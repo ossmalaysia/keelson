@@ -168,6 +168,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "keelson-engine"
+version = "0.0.1"
+dependencies = [
+ "keelson-expr",
+ "serde_json",
+]
+
+[[package]]
 name = "keelson-expr"
 version = "0.0.1"
 dependencies = [

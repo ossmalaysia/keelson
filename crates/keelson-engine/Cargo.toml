@@ -1,0 +1,9 @@
+[package]
+name = "keelson-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+keelson-expr = { path = "../keelson-expr" }

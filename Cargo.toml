@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keelson-expr", "crates/keelson-contract", "crates/keelson"]
+members = ["crates/keelson-expr", "crates/keelson-contract", "crates/keelson-engine", "crates/keelson"]
 
 [workspace.package]
 version = "0.0.1"

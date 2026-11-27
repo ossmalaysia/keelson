@@ -17,7 +17,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, keys, changes)
@@ -38,9 +44,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
         with:
-          key: ${{ matrix.target }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: build-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --release -p keelson --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v7

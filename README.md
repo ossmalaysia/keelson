@@ -1,1 +1,41 @@
-# keelson
+# Keelson
+
+> Working name (placeholder, trademark/domain not yet checked). Status: v0 spike.
+
+**The contract is the app. AI proposes, owners approve, the engine enforces.**
+
+Keelson gives AI a stable, governed, machine-checkable foundation for an app's
+logic and data. See [`docs/intents.md`](docs/intents.md) and
+[`docs/spec.md`](docs/spec.md).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/keelson-expr` | Expression language (spec §5): parser, evaluator, trace |
+| `crates/keelson-contract` | Contract model (spec §4): load + validate |
+| `crates/keelson` | CLI + server: `init`, `validate`, `serve` (SQLite, REST, built-in UI) |
+| `templates/crm` | CRM template contract |
+| `ui/index.html` | Built-in Use-mode UI (grid + form) |
+
+## Quick start
+
+```bash
+cargo build -p keelson
+./target/debug/keelson init --template crm myapp
+./target/debug/keelson validate myapp/contract.yaml
+./target/debug/keelson serve --contract myapp/contract.yaml --db myapp/keelson.db --port 8080
+```
+
+Then open `http://localhost:8080/`.
+
+## Status of this spike
+
+This is a time-boxed first slice, not the v1 scope in the spec. Not yet built:
+change management and hot reload (§11), policies and access (§8), MCP (§9.2),
+webhooks (§9.3), commands/lifecycle enforcement (§6), explain surfaces (§13),
+Postgres adapter (§7), Build mode (§12).
+
+## Licence
+
+Proposed: Apache-2.0 (not yet confirmed — see intents §9).

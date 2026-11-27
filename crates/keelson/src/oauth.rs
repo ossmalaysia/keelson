@@ -3,12 +3,13 @@
 //! static key: dynamic client registration (RFC 7591), authorization code with
 //! PKCE S256, refresh token rotation, and discovery metadata (RFC 8414, RFC 9728).
 //!
-//! Keelson has no user accounts yet, so the person signs in on the consent page
-//! with their own Keelson API key. The key never leaves the browser/Keelson; the
-//! client only receives short-lived tokens tied to that key. Revoking the key
-//! kills its tokens. Tokens issued this way are capped at `build` scope: an AI
-//! client can never approve a change.
-use crate::auth::{self, Actor, Scope};
+//! The person signs in on the consent page with their Keelson user account (or
+//! is already signed in to the UI in that browser). The client only receives
+//! short-lived tokens tied to that user; removing the user kills them. Tokens
+//! issued this way are capped at `build` scope and at the user's own role: an
+//! AI client can never approve a change.
+use crate::auth::{Actor, Scope};
+use crate::users::{self, Login, Throttle};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -248,7 +249,7 @@ main{{background:var(--card);border:1px solid var(--bd);border-radius:12px;paddi
 h1{{font-size:19px;margin:10px 0 6px}}p{{margin:8px 0}}.mut{{color:var(--mut);font-size:13px}}.err{{color:var(--err)}}
 img{{width:40px;height:40px;border-radius:9px}}code{{background:var(--bg);padding:1px 5px;border-radius:4px;word-break:break-all}}
 label{{display:block;margin:14px 0 4px;font-size:13px;color:var(--mut)}}
-input[type=password]{{width:100%;font:inherit;padding:8px 10px;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg)}}
+input[type=password],input[type=text]{{width:100%;font:inherit;padding:8px 10px;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg)}}
 .opt{{display:flex;gap:8px;align-items:flex-start;margin:6px 0}}.opt input{{margin-top:5px}}
 .row{{display:flex;gap:8px;margin-top:18px}}button{{font:inherit;padding:8px 16px;border-radius:6px;border:1px solid var(--bd);background:var(--card);color:var(--fg);cursor:pointer}}
 button.p{{background:var(--acc);border-color:var(--acc);color:#fff;flex:1}}
@@ -263,12 +264,11 @@ fn error_page(msg: &str) -> String {
 }
 
 /// GET /oauth/authorize: the sign-in and consent page.
-pub fn authorize_page(db: &Connection, app_title: &str, f: &Form, error: Option<&str>) -> (u16, String) {
+pub fn authorize_page(db: &Connection, app_title: &str, f: &Form, error: Option<&str>, signed_in: Option<&Actor>) -> (u16, String) {
     let req = match check_request(db, f) {
         Ok(r) => r,
         Err(e) => return (400, error_page(&e)),
     };
-    let open = auth::count(db) == 0;
     let host = req.redirect_uri.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
     let mut hidden = String::new();
     for k in ["response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource"] {
@@ -277,11 +277,12 @@ pub fn authorize_page(db: &Connection, app_title: &str, f: &Form, error: Option<
         }
     }
     let want_build = f.get("grant_scope").map(|s| s == "build").unwrap_or(false);
-    let key_field = if open {
-        "<p class=\"mut\">This Keelson server has no access keys yet (local open mode), so no sign-in is needed.</p>".to_string()
-    } else {
-        "<label for=\"key\">Your Keelson access key</label><input id=\"key\" name=\"key\" type=\"password\" placeholder=\"kl_...\" autocomplete=\"off\" required autofocus>\
-         <p class=\"mut\">Entered here once. The client never sees it; it receives its own access that stops working if this key is revoked.</p>".to_string()
+    let key_field = match signed_in {
+        Some(a) => format!("<p class=\"mut\">Signed in to Keelson as <b>{}</b>.</p>", esc(&a.name)),
+        None => "<label for=\"u\">Keelson user name</label><input id=\"u\" name=\"username\" type=\"text\" autocomplete=\"username\" required autofocus>\
+                 <label for=\"pw\">Password</label><input id=\"pw\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>\
+                 <p class=\"mut\">Your password stays with Keelson. The client receives its own access, which stops working if your account is removed.</p>"
+            .to_string(),
     };
     let body = format!(
         "<h1>Connect {client} to {app}</h1>\
@@ -289,7 +290,7 @@ pub fn authorize_page(db: &Connection, app_title: &str, f: &Form, error: Option<
          {err}<form method=\"post\" action=\"/oauth/authorize\">{hidden}{key_field}\
          <label>What may it do?</label>\
          <div class=\"opt\"><input type=\"radio\" id=\"s1\" name=\"grant_scope\" value=\"use\" {c1}><label for=\"s1\" style=\"margin:0;color:inherit;font-size:15px\">Work with records<br><span class=\"mut\">Read, create, update and delete records, and explain values.</span></label></div>\
-         <div class=\"opt\"><input type=\"radio\" id=\"s2\" name=\"grant_scope\" value=\"build\" {c2}><label for=\"s2\" style=\"margin:0;color:inherit;font-size:15px\">Also propose changes to the app<br><span class=\"mut\">Proposals still need an owner's approval in Keelson. Needs a build or owner key.</span></label></div>\
+         <div class=\"opt\"><input type=\"radio\" id=\"s2\" name=\"grant_scope\" value=\"build\" {c2}><label for=\"s2\" style=\"margin:0;color:inherit;font-size:15px\">Also propose changes to the app<br><span class=\"mut\">Proposals still need an owner's approval in Keelson. Needs a builder or admin account.</span></label></div>\
          <div class=\"row\"><button class=\"p\" name=\"action\" value=\"allow\">Allow</button><button name=\"action\" value=\"deny\" formnovalidate>Cancel</button></div></form>",
         client = esc(&req.client_name),
         app = esc(app_title),
@@ -317,18 +318,22 @@ fn with_params(uri: &str, params: &[(&str, &str)]) -> String {
 
 /// POST /oauth/authorize. `Ok(location)` = redirect back to the client;
 /// `Err((status, html))` = show the page again.
-pub fn authorize_submit(db: &Connection, app_title: &str, f: &Form) -> Result<String, (u16, String)> {
+pub fn authorize_submit(db: &Connection, throttle: &mut Throttle, app_title: &str, f: &Form, signed_in: Option<&Actor>) -> Result<String, (u16, String)> {
     let req = check_request(db, f).map_err(|e| (400, error_page(&e)))?;
     if f.get("action").map(|a| a.as_str()) != Some("allow") {
         return Ok(with_params(&req.redirect_uri, &[("error", "access_denied"), ("state", &req.state)]));
     }
-    let person = match auth::authenticate(db, f.get("key").map(|k| k.trim())) {
-        Ok(a) => a,
-        Err(()) => return Err(authorize_page(db, app_title, f, Some("That access key was not accepted. Check it and try again."))),
+    let person = match signed_in {
+        Some(a) => a.clone(),
+        None => match users::verify(db, throttle, f.get("username").map(|s| s.trim()).unwrap_or(""), f.get("password").map(|s| s.as_str()).unwrap_or("")) {
+            Login::Ok(a) => a,
+            Login::Wrong => return Err(authorize_page(db, app_title, f, Some("That user name and password were not accepted."), None)),
+            Login::Locked(secs) => return Err(authorize_page(db, app_title, f, Some(&format!("Too many wrong attempts. Try again in {} seconds.", secs)), None)),
+        },
     };
     let wanted = if f.get("grant_scope").map(|s| s.as_str()) == Some("build") { Scope::Build } else { Scope::Use };
     if wanted > person.scope {
-        return Err(authorize_page(db, app_title, f, Some("This key only allows working with records. Choose that option, or use a build or owner key.")));
+        return Err(authorize_page(db, app_title, f, Some("Your account only allows working with records. Choose that option, or ask an admin for a builder role."), signed_in));
     }
     let code = secret("kcode_").map_err(|e| (500, error_page(&e)))?;
     let _ = db.execute("DELETE FROM _oauth_codes WHERE expires < ?1", params![epoch()]);
@@ -361,12 +366,9 @@ fn issue(db: &Connection, client_id: &str, actor: &str, scope: &str) -> (u16, Va
     (200, json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": scope}))
 }
 
-/// Is the person behind a grant still allowed in? (key revoked, or open mode ended)
+/// Is the person behind a grant still allowed in?
 fn still_valid(db: &Connection, actor: &str) -> bool {
-    if actor == "local" {
-        return auth::count(db) == 0;
-    }
-    db.query_row("SELECT 1 FROM _keys WHERE name = ?1", params![actor], |_| Ok(())).is_ok()
+    users::exists(db, actor)
 }
 
 /// POST /oauth/token
@@ -393,7 +395,7 @@ pub fn token(db: &Connection, f: &Form) -> (u16, Value) {
                 return oauth_err(400, "invalid_grant", "PKCE verification failed");
             }
             if !still_valid(db, &actor) {
-                return oauth_err(400, "invalid_grant", "the access key behind this sign-in was revoked");
+                return oauth_err(400, "invalid_grant", "the account behind this sign-in was removed");
             }
             issue(db, &client_id, &actor, &scope)
         }
@@ -430,7 +432,8 @@ pub fn lookup(db: &Connection, bearer: &str) -> Option<Actor> {
     if expires < epoch() || !still_valid(db, &actor) {
         return None;
     }
-    Some(Actor { name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build) })
+    let role = users::list(db).into_iter().find(|u| u.0 == actor).and_then(|u| Scope::parse(&u.1))?;
+    Some(Actor { name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

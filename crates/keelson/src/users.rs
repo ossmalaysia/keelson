@@ -1,0 +1,241 @@
+//! User accounts and browser sessions. The first account created on a server
+//! is its admin (owner role). Passwords are stored as salted
+//! PBKDF2-HMAC-SHA256 hashes; sessions as SHA-256 hashes of random tokens.
+use crate::auth::{Actor, Scope};
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+const ROUNDS: u32 = 600_000;
+const SESSION_TTL: i64 = 14 * 24 * 3600;
+const MAX_FAILS: u32 = 5;
+const LOCK_SECS: i64 = 60;
+
+pub fn ensure(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _users (name TEXT PRIMARY KEY, role TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, rounds INTEGER NOT NULL, created_at TEXT);
+         CREATE TABLE IF NOT EXISTS _sessions (hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn epoch() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn random_hex(n: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; n];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("no secure random source: {}", e))?;
+    Ok(hex(&buf))
+}
+
+fn derive(password: &str, salt: &str, rounds: u32) -> String {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt.as_bytes(), rounds, &mut out);
+    hex(&out)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn count(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM _users", [], |r| r.get(0)).unwrap_or(0)
+}
+
+pub fn exists(db: &Connection, name: &str) -> bool {
+    db.query_row("SELECT 1 FROM _users WHERE name = ?1", params![name], |_| Ok(())).is_ok()
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) {
+        return Err("user name must be 1-64 letters, digits, '-', '_', '.' or '@'".into());
+    }
+    Ok(())
+}
+
+fn check_password(pw: &str) -> Result<(), String> {
+    if pw.chars().count() < 10 {
+        return Err("password must be at least 10 characters".into());
+    }
+    if pw.len() > 256 {
+        return Err("password is too long".into());
+    }
+    Ok(())
+}
+
+pub fn create(db: &Connection, name: &str, password: &str, role: Scope) -> Result<(), String> {
+    check_name(name)?;
+    check_password(password)?;
+    let salt = random_hex(16)?;
+    db.execute(
+        "INSERT INTO _users (name, role, salt, hash, rounds, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![name, role.as_str(), salt, derive(password, &salt, ROUNDS), ROUNDS, crate::now()],
+    )
+    .map_err(|_| format!("a user named `{}` already exists", name))?;
+    Ok(())
+}
+
+/// Create the very first account as admin. Atomic: fails if any user exists.
+pub fn create_first_admin(db: &Connection, name: &str, password: &str) -> Result<(), String> {
+    check_name(name)?;
+    check_password(password)?;
+    let salt = random_hex(16)?;
+    let n = db
+        .execute(
+            "INSERT INTO _users (name, role, salt, hash, rounds, created_at) SELECT ?1, 'owner', ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM _users)",
+            params![name, salt, derive(password, &salt, ROUNDS), ROUNDS, crate::now()],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("this server already has an admin".into());
+    }
+    Ok(())
+}
+
+pub fn set_password(db: &Connection, name: &str, password: &str) -> Result<(), String> {
+    check_password(password)?;
+    let salt = random_hex(16)?;
+    let n = db
+        .execute("UPDATE _users SET salt = ?2, hash = ?3, rounds = ?4 WHERE name = ?1", params![name, salt, derive(password, &salt, ROUNDS), ROUNDS])
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("no user named `{}`", name));
+    }
+    // changing a password signs that user out everywhere
+    let _ = db.execute("DELETE FROM _sessions WHERE user = ?1", params![name]);
+    Ok(())
+}
+
+fn owners(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM _users WHERE role = 'owner'", [], |r| r.get(0)).unwrap_or(0)
+}
+
+fn role_of(db: &Connection, name: &str) -> Option<Scope> {
+    db.query_row("SELECT role FROM _users WHERE name = ?1", params![name], |r| r.get::<_, String>(0)).ok().and_then(|r| Scope::parse(&r))
+}
+
+pub fn set_role(db: &Connection, name: &str, role: Scope) -> Result<(), String> {
+    let cur = role_of(db, name).ok_or(format!("no user named `{}`", name))?;
+    if cur == Scope::Owner && role != Scope::Owner && owners(db) <= 1 {
+        return Err("this is the only admin; make someone else an admin first".into());
+    }
+    db.execute("UPDATE _users SET role = ?2 WHERE name = ?1", params![name, role.as_str()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
+    let cur = role_of(db, name).ok_or(format!("no user named `{}`", name))?;
+    if cur == Scope::Owner && owners(db) <= 1 {
+        return Err("this is the only admin and cannot be removed".into());
+    }
+    db.execute("DELETE FROM _users WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
+    let _ = db.execute("DELETE FROM _sessions WHERE user = ?1", params![name]);
+    Ok(())
+}
+
+pub fn list(db: &Connection) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    if let Ok(mut st) = db.prepare("SELECT name, role, created_at FROM _users ORDER BY created_at") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// In-memory brute-force brake: after MAX_FAILS wrong passwords for a name,
+/// that name is locked for LOCK_SECS.
+#[derive(Default)]
+pub struct Throttle {
+    fails: HashMap<String, (u32, i64)>,
+}
+
+pub enum Login {
+    Ok(Actor),
+    Wrong,
+    Locked(i64),
+}
+
+pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &str) -> Login {
+    let now = epoch();
+    let key = name.to_lowercase();
+    if let Some((n, until)) = throttle.fails.get(&key) {
+        if *n >= MAX_FAILS && *until > now {
+            return Login::Locked(*until - now);
+        }
+    }
+    let row: Option<(String, String, String, u32)> =
+        db.query_row("SELECT role, salt, hash, rounds FROM _users WHERE name = ?1", params![name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok();
+    let ok = match &row {
+        Some((_, salt, hash, rounds)) => same(&derive(password, salt, *rounds), hash),
+        None => {
+            // spend the same time for unknown names
+            let _ = derive(password, "0000000000000000", ROUNDS);
+            false
+        }
+    };
+    if ok {
+        throttle.fails.remove(&key);
+        let role = row.and_then(|r| Scope::parse(&r.0)).unwrap_or(Scope::Use);
+        return Login::Ok(Actor { name: name.to_string(), scope: role });
+    }
+    if throttle.fails.len() > 10_000 {
+        throttle.fails.clear();
+    }
+    let e = throttle.fails.entry(key).or_insert((0, 0));
+    if e.1 <= now && e.0 >= MAX_FAILS {
+        e.0 = 0;
+    }
+    e.0 += 1;
+    e.1 = now + LOCK_SECS;
+    Login::Wrong
+}
+
+/// Start a browser session; returns the cookie value.
+pub fn start_session(db: &Connection, user: &str) -> Result<String, String> {
+    let token = random_hex(32)?;
+    let _ = db.execute("DELETE FROM _sessions WHERE expires < ?1", params![epoch()]);
+    db.execute("INSERT INTO _sessions (hash, user, expires) VALUES (?1, ?2, ?3)", params![hex(&Sha256::digest(token.as_bytes())), user, epoch() + SESSION_TTL])
+        .map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+pub fn end_session(db: &Connection, token: &str) {
+    let _ = db.execute("DELETE FROM _sessions WHERE hash = ?1", params![hex(&Sha256::digest(token.as_bytes()))]);
+}
+
+pub fn session(db: &Connection, token: &str) -> Option<Actor> {
+    let (user, expires): (String, i64) = db
+        .query_row("SELECT user, expires FROM _sessions WHERE hash = ?1", params![hex(&Sha256::digest(token.as_bytes()))], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok()?;
+    if expires < epoch() {
+        return None;
+    }
+    Some(Actor { name: user.clone(), scope: role_of(db, &user)? })
+}
+
+pub const COOKIE: &str = "keelson_session";
+
+pub fn cookie_from(header: Option<&str>) -> Option<String> {
+    header?.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == COOKIE).map(|(_, v)| v.to_string())
+}
+
+pub fn set_cookie(token: &str, secure: bool) -> String {
+    format!("{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", COOKIE, token, SESSION_TTL, if secure { "; Secure" } else { "" })
+}
+
+pub fn clear_cookie() -> String {
+    format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0", COOKIE)
+}
+
+/// Short code printed on the server console; needed to create the admin
+/// account from anywhere other than this machine.
+pub fn setup_code() -> String {
+    let h = random_hex(4).unwrap_or_else(|_| "00000000".into()).to_uppercase();
+    format!("{}-{}", &h[..4], &h[4..])
+}

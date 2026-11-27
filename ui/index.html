@@ -35,30 +35,45 @@ form h3{margin:0 0 12px}.f{margin-bottom:10px}.f label{display:block;color:var(-
 .warn{color:#b26a00}@media (prefers-color-scheme:dark){.warn{color:#f0b35a}}
 textarea{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;width:100%;max-width:860px;height:52vh;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:10px;tab-size:2}
 pre{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;background:var(--side);border:1px solid var(--bd);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
-.row{display:flex;gap:8px;align-items:center;max-width:860px;margin:8px 0}.row input{flex:1}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:860px;margin:8px 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
 .acts{display:flex;gap:8px;margin-top:14px}.acts .sp{flex:1}.mut{color:var(--mut)}
 </style></head><body>
 <nav id="side"><h1></h1></nav><div id="main"></div><div id="ov"></div>
 <script>
 const $=(t,p,x)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];if(x!=null)e.textContent=x;return e};
-const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'owner'},key='';
-try{key=localStorage.getItem('keelson_key')||''}catch(e){}
+const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'use'};
 const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
-function askKey(msg){return new Promise(res=>{const fm=$('form');fm.append($('h3',0,'API key required'),$('p',{className:'mut'},msg||'This workspace is protected. Enter your Keelson API key.'));
- const i=$('input',{type:'password',placeholder:'kl_...',autocomplete:'off'});const w=$('div',{className:'f'});w.append(i);const a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Continue'));fm.append(w,a);
- fm.onsubmit=e=>{e.preventDefault();key=i.value.trim();try{localStorage.setItem('keelson_key',key)}catch(e){}ov.className='';res()};ov.replaceChildren(fm);ov.className='on';i.focus()})}
-async function api(m,u,b){const h=b?{'Content-Type':'application/json'}:{};if(key)h.Authorization='Bearer '+key;
- const r=await fetch(A+u,{method:m,headers:h,body:b?JSON.stringify(b):undefined});
- if(r.status===401){await askKey(key?'That key was not accepted. Enter a valid Keelson API key.':'');return api(m,u,b)}
+const ROLE={use:'Staff',build:'Builder',owner:'Admin'};
+async function post(u,b){const r=await fetch(A+u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=null;try{j=await r.json()}catch(e){}
+ if(!r.ok)throw new Error((j&&j.error&&j.error.message)||r.statusText);return j}
+function field(fm,label,props){const w=$('div',{className:'f'}),i=$('input',props);w.append($('label',0,label),i);fm.append(w);return i}
+function signIn(msg){return new Promise(res=>{const fm=$('form');fm.append($('h3',0,'Sign in to Keelson'));if(msg)fm.append($('p',{className:'mut'},msg));
+ const u=field(fm,'User name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password',{type:'password',autocomplete:'current-password',required:true});
+ const er=$('div',{className:'er'}),a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Sign in'));fm.append(er,a);
+ fm.onsubmit=async e=>{e.preventDefault();er.textContent='';try{await post('/auth/login',{name:u.value.trim(),password:p.value});ov.className='';locked=false;res()}catch(x){er.textContent=x.message}};
+ locked=true;ov.replaceChildren(fm);ov.className='on';u.focus()})}
+function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head('Keelson'));const fm=$('form');fm.style.border='0';fm.style.padding='0';
+ const u=field(fm,'Your user name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password (at least 10 characters)',{type:'password',autocomplete:'new-password',required:true,minLength:10}),
+  p2=field(fm,'Password again',{type:'password',autocomplete:'new-password',required:true});
+ const c=needCode?field(fm,'Setup code (shown in the Keelson server console)',{type:'text',autocomplete:'off',required:true,placeholder:'XXXX-XXXX'}):null;
+ const er=$('div',{className:'er'}),a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Create admin account'));fm.append(er,a);
+ fm.onsubmit=async e=>{e.preventDefault();er.textContent='';if(p.value!==p2.value){er.textContent='The two passwords do not match.';return}
+  try{await post('/auth/setup',{name:u.value.trim(),password:p.value,setup_code:c?c.value:undefined});res()}catch(x){er.textContent=x.message}};
+ main.replaceChildren($('h2',0,'Welcome to Keelson'),$('p',{className:'mut'},'This server has no accounts yet. The first account is the admin: it can add people, approve changes to the app and manage access.'),fm);u.focus()})}
+let locked=false,signing=null;
+async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined});
+ if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});await signing;return api(m,u,b)}
  let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov');
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage()};
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
 function head(t){const h=$('h1');h.append($('img',{src:'/assets/icon.png',alt:''}),$('span',0,t));return h}
 function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
  const add=n=>{const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)};
  for(const n of Object.keys(meta.entities))add(n);add('Audit');
- side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect')}
+ side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect');
+ side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)));add('Settings');
+ const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o)}
 async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
@@ -108,14 +123,39 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
    try{await api('POST','/versions/'+v.version+'/rollback',{});meta=await api('GET','/meta');show('Contract')}catch(e){er.textContent=e.message}};td.append(b)}
   tr.append(td);tb.append(tr)}
  main.append(t)}
+async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($('h2',0,'Settings'));const er=$('p',{className:'er'});main.replaceChildren(bar,er);
+ const run=async(f)=>{er.textContent='';try{await f();show('Settings')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
+ const sel=(opts,v)=>{const s=$('select');for(const[k,l]of opts)s.append($('option',{value:k},l));s.value=v;return s};
+ const roles=[['use','Staff: work with records'],['build','Builder: also propose changes'],['owner','Admin: also approve changes and manage access']];
+ const pw=$('div',{className:'box'});pw.append($('h3',0,'My password'));const r0=$('div',{className:'row'}),c0=$('input',{type:'password',placeholder:'Current password',autocomplete:'current-password'}),n0=$('input',{type:'password',placeholder:'New password (10+ characters)',autocomplete:'new-password'}),b0=$('button',0,'Change');
+ b0.onclick=()=>run(async()=>{await api('POST','/account/password',{current:c0.value,new:n0.value});alert('Password changed. Sign in again.')});r0.append(c0,n0,b0);pw.append(r0);
+ if(me.is_user)main.append(pw);
+ if(!can('owner')){main.append($('p',{className:'mut'},'People and API keys are managed by an admin.'));return}
+ const us=await api('GET','/users'),ks=await api('GET','/keys');
+ const ub=$('div',{className:'box'});ub.append($('h3',0,'People'),$('p',{className:'mut'},'Everyone signs in with their own account. The same sign-in is used when they connect Claude or another AI client.'));
+ const t=$('table'),tb=$('tbody');t.append(tb);
+ for(const u of us.items){const tr=$('tr');tr.style.cursor='default';const rs=sel(roles.map(([k])=>[k,ROLE[k]]),u.role);rs.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/role',{role:rs.value}));
+  const rp=$('button',0,'Reset password'),rm=$('button',{className:'d'},'Remove'),td1=$('td'),td2=$('td');td1.append(rs);
+  rp.onclick=()=>{const p=prompt('New temporary password for '+u.name+' (10+ characters). Tell them to change it after signing in.');if(p)run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/password',{password:p}))};
+  rm.onclick=()=>{if(confirm('Remove '+u.name+'? Their sign-in and any AI client they connected stop working at once.'))run(()=>api('DELETE','/users/'+encodeURIComponent(u.name)))};
+  td2.append(rp,' ',u.name===me.actor?'':rm);tr.append($('td',0,u.name+(u.name===me.actor?' (you)':'')),td1,td2);tb.append(tr)}
+ const r1=$('div',{className:'row'}),un=$('input',{placeholder:'User name'}),up=$('input',{type:'password',placeholder:'Temporary password (10+ characters)',autocomplete:'new-password'}),ur=sel(roles,'use'),ua=$('button',{className:'p'},'Add person');
+ ua.onclick=()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.value}));r1.append(un,up,ur,ua);ub.append(t,r1);main.append(ub);
+ const kb=$('div',{className:'box'});kb.append($('h3',0,'API keys'),$('p',{className:'mut'},'For scripts and integrations that cannot sign in. A key is shown once, when it is created.'));
+ const t2=$('table'),tb2=$('tbody');t2.append(tb2);
+ for(const k of ks.items){const tr=$('tr');tr.style.cursor='default';const rv=$('button',{className:'d'},'Revoke'),td=$('td');rv.onclick=()=>{if(confirm('Revoke key '+k.name+'?'))run(()=>api('DELETE','/keys/'+encodeURIComponent(k.name)))};td.append(rv);
+  tr.append($('td',0,k.name),$('td',0,ROLE[k.scope]||k.scope),td);tb2.append(tr)}
+ if(!ks.items.length){const tr=$('tr');tr.append($('td',{className:'mut'},'No API keys'));tb2.append(tr)}
+ const r2=$('div',{className:'row'}),kn=$('input',{placeholder:'Key name, e.g. erp-sync'}),ksc=sel(roles.slice(0,2),'use'),ka=$('button',0,'Create key'),shown=$('div');
+ ka.onclick=async()=>{er.textContent='';try{const k=await api('POST','/keys',{name:kn.value.trim(),scope:ksc.value});shown.replaceChildren($('p',{className:'warn'},'Copy this key now. It is not shown again.'),$('pre',0,k.key))}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
+ r2.append(kn,ksc,ka);kb.append(t2,r2,shown);main.append(kb)}
 function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{className:'bar'});bar.append($('h2',0,'Connect an AI client'));
- main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen. You are signed in as '+me.actor+' ('+me.scope+' scope).'),
+ main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen, and acts as the person who connected it.'),
   $('h3',0,'MCP endpoint'),$('pre',0,u),
-  $('h3',0,'Claude (claude.ai or desktop) custom connector'),$('p',{className:'mut'},'Add a custom connector with the endpoint above as the URL. Claude opens a Keelson sign-in page; enter your own key once and choose what Claude may do. Claude receives its own short-lived access, never your key. The endpoint must be a public https address (see docs/deploy-cloudflare.md).'),
-  $('h3',0,'Claude Code'),$('pre',0,'claude mcp add --transport http keelson '+u+(me.auth_required?' --header "Authorization: Bearer <your key>"':'')),
-  $('h3',0,'Local (stdio) for Claude Desktop or Claude Code'),$('pre',0,'keelson mcp --contract contract.yaml --db keelson.db'),
-  $('p',{className:me.auth_required?'mut':'warn'},me.auth_required?'API keys are required on this workspace. Create one per person or client: keelson key create --name <name> --scope use|build|owner':'Open mode: no API keys exist, so anyone who can reach this address has owner access. Create keys before sharing it: keelson key create --name <you> --scope owner'),
-  $('p',{className:'mut'},'Scopes: use = work with records · build = also propose contract changes · owner = also approve them. See docs/deploy-cloudflare.md to publish this for your company.'))}
+  $('h3',0,'Claude (claude.ai or desktop) custom connector'),$('p',{className:'mut'},'Add a custom connector with the endpoint above as the URL and leave the client ID fields empty. Claude opens a Keelson sign-in page; sign in with your Keelson account and choose what Claude may do. The endpoint must be a public https address (see docs/deploy-cloudflare.md).'),
+  $('h3',0,'Claude Code'),$('pre',0,'claude mcp add --transport http keelson '+u),$('p',{className:'mut'},'Claude Code opens the same sign-in page in your browser. For a script that cannot sign in, an admin can create an API key in Settings and send it as: Authorization: Bearer <key>'),
+  $('h3',0,'Local (stdio), on the machine that runs Keelson'),$('pre',0,'keelson mcp --contract contract.yaml --db keelson.db'),
+  $('p',{className:'mut'},'Roles: Staff = work with records · Builder = also propose changes to the app · Admin = also approve them. A connected AI client can propose changes at most; approving is always done by an admin here.'))}
 async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+rec.id);const L=[];
   for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
@@ -145,15 +185,15 @@ async function form(rec){const fields=meta.entities[cur].fields;
   g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+cur+'/'+rec.id,b)}else await api('POST','/records/'+cur,b);ov.className='';show(cur)}
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
  ov.replaceChildren(fm);ov.className='on'}
-ov.onclick=e=>{if(e.target===ov)ov.className=''};
-async function gallery(){side.replaceChildren(head('Keelson'));
+ov.onclick=e=>{if(e.target===ov&&!locked)ov.className=''};
+async function gallery(){side.replaceChildren(head('Keelson'));if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
  const g=$('div',{className:'gal'});
  for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});if(x.id==='crm'||x.empty)c.append($('img',{src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
   c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
+async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
 start();

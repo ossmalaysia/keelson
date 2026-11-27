@@ -19,24 +19,31 @@ def check(name, cond, detail=""):
     passed += 1
     print(f"ok   {name}")
 
-def http(method, path, body=None, key=None):
+from http.client import HTTPConnection
+cookie = None  # admin browser session
+
+def raw(method, path, body=None, headers=None):
+    c = HTTPConnection("127.0.0.1", PORT, timeout=20)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read().decode("latin-1")
+
+def http(method, path, body=None, key=None, anon=False, session=None):
     h = {"Content-Type": "application/json"}
     if key:
         h["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(BASE + path, method=method, headers=h, data=json.dumps(body).encode() if body is not None else None)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            raw = r.read()
-            return r.status, (json.loads(raw) if raw and "json" in r.headers.get("Content-Type", "") else raw)
-    except urllib.error.HTTPError as e:
-        raw = e.read()
-        return e.code, (json.loads(raw) if raw else None)
+    elif not anon and (session or cookie):
+        h["Cookie"] = session or cookie
+    st, hd, text = raw(method, path, json.dumps(body) if body is not None else None, h)
+    if "json" in hd.get("content-type", "") and text:
+        return st, json.loads(text)
+    return st, text.encode("latin-1", "replace") if text else None
 
 _id = 0
-def mcp(method, params=None, key=None):
+def mcp(method, params=None, key=None, anon=False):
     global _id
     _id += 1
-    return http("POST", "/mcp", {"jsonrpc": "2.0", "id": _id, "method": method, "params": params or {}}, key)
+    return http("POST", "/mcp", {"jsonrpc": "2.0", "id": _id, "method": method, "params": params or {}}, key, anon)
 
 def tool(name, args=None, key=None):
     c, r = mcp("tools/call", {"name": name, "arguments": args or {}}, key)
@@ -61,10 +68,25 @@ for _ in range(50):
     except Exception:
         time.sleep(0.1)
 
+# --- first login is the admin
+c, r = http("GET", "/api/v1/auth/state"); check("fresh server is unclaimed", c == 200 and r["claimed"] is False and r["setup_code_required"] is False)
+c, r = http("GET", "/api/v1/meta"); check("nothing is readable before sign-in", c == 401)
+c, r = mcp("tools/list"); check("mcp closed before sign-in", c == 401)
+c, r = http("POST", "/api/v1/auth/setup", {"name": "jazz", "password": "short"}); check("weak password refused", c == 422)
+ADMIN_PW = "correct horse battery"
+st, hd, text = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+check("first account becomes admin", st == 201 and json.loads(text)["role"] == "owner" and "HttpOnly" in hd.get("set-cookie", ""))
+cookie = hd["set-cookie"].split(";")[0]
+c, r = http("POST", "/api/v1/auth/setup", {"name": "mallory", "password": "another long password"}, anon=True); check("second claim refused", c == 409)
+c, r = http("GET", "/api/v1/whoami"); check("admin session", c == 200 and r["actor"] == "jazz" and r["scope"] == "owner")
+c, r = http("POST", "/api/v1/auth/login", {"name": "jazz", "password": "wrong password!"}, anon=True); check("wrong password refused", c == 401)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+check("login gives a session", st == 200 and "keelson_session=" in hd.get("set-cookie", ""))
+
 # --- setup mode: gallery, start from EMPTY workspace
 c, r = http("GET", "/api/v1/meta"); check("setup mode", c == 200 and r.get("setup") is True)
 c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty"})
-c, r = http("GET", "/assets/icon.png"); check("icon served", c == 200 and r[:4] == b"\x89PNG")
+c, r = http("GET", "/assets/icon.png"); check("icon served", c == 200 and r[1:4] == b"PNG")
 c, r = http("POST", "/api/v1/workspace", {"template": "empty"}); check("empty workspace created", c == 201)
 c, r = http("POST", "/api/v1/workspace", {"template": "crm"}); check("workspace not overwritten", c == 409)
 
@@ -120,10 +142,12 @@ use_key = cli("key", "create", "--name", "sales-ai", "--scope", "use", "--db", D
 build_key = cli("key", "create", "--name", "builder-ai", "--scope", "build", "--db", DB).stdout.strip()
 owner_key = cli("key", "create", "--name", "owner", "--scope", "owner", "--db", DB).stdout.strip()
 check("keys created", all(k.startswith("kl_") for k in (use_key, build_key, owner_key)))
-c, r = http("GET", "/api/v1/meta"); check("no key -> 401", c == 401)
-c, r = mcp("tools/list"); check("mcp no key -> 401", c == 401)
+c, r = http("GET", "/api/v1/meta", anon=True); check("no key -> 401", c == 401)
+c, r = mcp("tools/list", anon=True); check("mcp no key -> 401", c == 401)
 c, r = http("GET", "/api/v1/meta", key="kl_wrong"); check("wrong key -> 401", c == 401)
-c, r = http("GET", "/"); check("ui shell still loads", c == 200)
+c, r = http("GET", "/", anon=True); check("ui shell still loads", c == 200)
+c, r = http("POST", "/api/v1/keys", {"name": "erp-sync", "scope": "use"}); check("admin creates key in UI", c == 201 and r["key"].startswith("kl_"))
+c, r = http("GET", "/api/v1/keys", key=use_key); check("non-admin cannot list keys", c == 403)
 c, r = mcp("tools/list", key=use_key); names = {t["name"] for t in r["result"]["tools"]}
 check("use scope hides build tools", "propose_change" not in names and "create_record" in names)
 c, r = mcp("tools/call", {"name": "propose_change", "arguments": {"contract": smaller, "summary": "x"}}, key=use_key); check("use key cannot call build tool", "error" in r)
@@ -135,36 +159,48 @@ c, r = http("GET", "/api/v1/audit", key=owner_key)
 check("audit has actor + surface", any(a["actor"] == "builder-ai" and a["surface"] == "mcp" for a in r["items"]))
 check("key revoke", cli("key", "revoke", "sales-ai", "--db", DB).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
 
-# --- OAuth for MCP: dynamic registration + PKCE, no static key in the client
+# --- people: admin adds users with roles
+c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "aisha long password", "role": "use"}); check("admin adds a person", c == 201)
+c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "aisha long password", "role": "use"}); check("duplicate user refused", c == 422)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "aisha", "password": "aisha long password"}), {"Content-Type": "application/json"})
+aisha = hd["set-cookie"].split(";")[0]
+c, r = http("GET", "/api/v1/records/Company", session=aisha); check("staff can use records", c == 200)
+c, r = http("GET", "/api/v1/users", session=aisha); check("staff cannot manage people", c == 403)
+c, r = http("GET", "/api/v1/contract", session=aisha); check("staff cannot read contract", c == 403)
+c, r = http("DELETE", "/api/v1/users/jazz"); check("last admin cannot be removed", c == 422)
+c, r = http("POST", "/api/v1/users/jazz/role", {"role": "use"}); check("last admin cannot be demoted", c == 422)
+c, r = http("POST", "/api/v1/account/password", {"current": "nope nope nope", "new": "a brand new password"}, session=aisha); check("change password needs current", c == 422)
+for _ in range(5):
+    http("POST", "/api/v1/auth/login", {"name": "ghost", "password": "wrong wrong wrong"}, anon=True)
+c, r = http("POST", "/api/v1/auth/login", {"name": "ghost", "password": "wrong wrong wrong"}, anon=True); check("repeated wrong logins are locked out", c == 429)
+st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "application/json", "Cookie": cookie, "Origin": "https://evil.example"})
+check("cross-site request with session cookie refused", st == 403)
+
+# --- OAuth for MCP: dynamic registration + PKCE; people sign in with their account
 import base64, hashlib, urllib.parse
-from http.client import HTTPConnection
-def raw(method, path, body=None, headers=None):
-    c = HTTPConnection("127.0.0.1", PORT, timeout=10)
-    c.request(method, path, body=body, headers=headers or {})
-    r = c.getresponse()
-    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read().decode()
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 st, h, _ = raw("POST", "/mcp", "{}", {"Content-Type": "application/json"})
 check("401 points to oauth metadata", st == 401 and "resource_metadata=" in h.get("www-authenticate", ""))
-c, prm = http("GET", "/.well-known/oauth-protected-resource"); check("protected resource metadata", prm["resource"].endswith("/mcp"))
-c, asm = http("GET", "/.well-known/oauth-authorization-server"); check("authorization server metadata", "S256" in asm["code_challenge_methods_supported"] and asm["registration_endpoint"].endswith("/oauth/register"))
-c, bad = http("POST", "/oauth/register", {"redirect_uris": ["http://evil.example/cb"]}); check("non-https redirect refused", c == 400)
+c, prm = http("GET", "/.well-known/oauth-protected-resource", anon=True); check("protected resource metadata", prm["resource"].endswith("/mcp"))
+c, asm = http("GET", "/.well-known/oauth-authorization-server", anon=True); check("authorization server metadata", "S256" in asm["code_challenge_methods_supported"] and asm["registration_endpoint"].endswith("/oauth/register"))
+c, bad = http("POST", "/oauth/register", {"redirect_uris": ["http://evil.example/cb"]}, anon=True); check("non-https redirect refused", c == 400)
 CB = "https://claude.ai/api/mcp/auth_callback"
-c, cl = http("POST", "/oauth/register", {"client_name": "Claude <test>", "redirect_uris": [CB]}); check("dynamic client registration", c == 201 and cl["client_id"])
+c, cl = http("POST", "/oauth/register", {"client_name": "Claude <test>", "redirect_uris": [CB]}, anon=True); check("dynamic client registration", c == 201 and cl["client_id"])
 verifier = "v" * 50
 challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
 q = {"response_type": "code", "client_id": cl["client_id"], "redirect_uri": CB, "state": "st 1&x", "code_challenge": challenge, "code_challenge_method": "S256"}
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))
-check("consent page", st == 200 and "Claude &lt;test&gt;" in page and "<test>" not in page and h.get("x-frame-options") == "DENY")
+check("sign-in page", st == 200 and "Claude &lt;test&gt;" in page and "<test>" not in page and 'name="password"' in page and h.get("x-frame-options") == "DENY")
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q), headers={"Cookie": aisha})
+check("already signed in: no password asked", st == 200 and 'name="password"' not in page and "aisha" in page)
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode({**q, "redirect_uri": "https://evil.example/cb"}))
 check("unregistered redirect refused, no redirect", st == 400 and "location" not in h)
-def authorize(key, scope, action="allow"):
-    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "key": key, "grant_scope": scope, "action": action}), FORM)
-st, h, page = authorize("kl_wrong", "use"); check("wrong key on consent page", st == 400 and "not accepted" in page)
-st, h, page = authorize(build_key, "use", "deny"); check("deny returns error to client", st == 302 and "error=access_denied" in h["location"])
-oauth_person = cli("key", "create", "--name", "aisha", "--scope", "use", "--db", DB).stdout.strip()
-st, h, page = authorize(oauth_person, "build"); check("cannot grant more than the key has", st == 400)
-st, h, _ = authorize(oauth_person, "use"); loc = urllib.parse.urlparse(h.get("location", "")); got = urllib.parse.parse_qs(loc.query)
+def authorize(user, pw, scope, action="allow"):
+    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": user, "password": pw, "grant_scope": scope, "action": action}), FORM)
+st, h, page = authorize("aisha", "not her password", "use"); check("wrong password on sign-in page", st == 400 and "not accepted" in page)
+st, h, page = authorize("aisha", "aisha long password", "use", "deny"); check("deny returns error to client", st == 302 and "error=access_denied" in h["location"])
+st, h, page = authorize("aisha", "aisha long password", "build"); check("cannot grant more than the role allows", st == 400)
+st, h, _ = authorize("aisha", "aisha long password", "use"); loc = urllib.parse.urlparse(h.get("location", "")); got = urllib.parse.parse_qs(loc.query)
 check("approve redirects with code + state", st == 302 and h["location"].startswith(CB) and got["state"] == ["st 1&x"])
 def token(**kw):
     st, h, body = raw("POST", "/oauth/token", urllib.parse.urlencode(kw), FORM)
@@ -174,18 +210,26 @@ st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_i
 check("wrong PKCE verifier refused", st == 400 and t["error"] == "invalid_grant")
 st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
 check("code is single use", st == 400)
-st, h, _ = authorize(oauth_person, "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, h, _ = authorize("aisha", "aisha long password", "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
 st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
 check("token exchange", st == 200 and t["access_token"].startswith("kat_") and t["refresh_token"] and t["scope"] == "use")
 err, r = tool("list_records", {"entity": "Company"}, key=t["access_token"]); check("mcp works with oauth token", not err and r["total"] == 1)
 c, r = mcp("tools/list", key=t["access_token"]); check("oauth token scope applies", "propose_change" not in {x["name"] for x in r["result"]["tools"]})
-c, r = http("GET", "/api/v1/audit", key=owner_key); check("audit names the person behind the token", any(a["actor"] == "aisha" and a["surface"] == "oauth" for a in r["items"]))
+err, r = tool("create_record", {"entity": "Task", "data": {"subject": "Call Acme"}}, key=t["access_token"])
+c, r = http("GET", "/api/v1/audit"); check("audit names the person behind the AI client", any(a["actor"] == "aisha" and a["surface"] == "mcp" and a["entity"] == "Task" for a in r["items"]))
+# admin consents via existing browser session, asks for build
+st, h, _ = raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "grant_scope": "build", "action": "allow"}), {**FORM, "Cookie": cookie})
+code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, ta = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("admin connects AI client with build", st == 200 and ta["scope"] == "build")
+err, chg4 = tool("propose_change", {"contract": smaller, "summary": "AI proposal via oauth"}, key=ta["access_token"]); check("ai client can propose", not err)
+c, r = http("POST", f"/api/v1/changes/{chg4['id']}/approve", {}, key=ta["access_token"]); check("ai client can never approve, even for an admin", c == 403)
+c, r = http("POST", f"/api/v1/changes/{chg4['id']}/reject", {}); check("admin decides in the UI", c == 200)
 st, t2 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh", st == 200 and t2["access_token"] != t["access_token"])
 st, t3 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh token rotates", st == 400)
-cli("key", "revoke", "aisha", "--db", DB)
-check("revoking the key kills its tokens", mcp("tools/list", key=t2["access_token"])[0] == 401 and token(grant_type="refresh_token", refresh_token=t2["refresh_token"], client_id=cl["client_id"])[0] == 400)
-st, h, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "application/json", "Authorization": "Bearer " + owner_key, "Origin": "https://evil.example"})
-check("cross-site browser request refused", st == 403)
+c, r = http("DELETE", "/api/v1/users/aisha"); check("admin removes a person", c == 200)
+check("removing the person kills their AI client access", mcp("tools/list", key=t2["access_token"])[0] == 401 and token(grant_type="refresh_token", refresh_token=t2["refresh_token"], client_id=cl["client_id"])[0] == 400)
+check("and their browser session", http("GET", "/api/v1/whoami", session=aisha)[0] == 401)
 
 # --- stdio MCP against the same workspace
 msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s", "version": "0"}}},
@@ -197,17 +241,27 @@ check("stdio mcp", len(lines) == 2 and json.loads(lines[1]["result"]["content"][
 
 srv.terminate()
 
-# --- open mode never answers on a public hostname (e.g. a tunnel started before keys exist)
+# --- a fresh server reached from outside (tunnel) cannot be claimed without the console code
 d2 = tempfile.mkdtemp(prefix="keelson-smoke-")
-srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), "--db", os.path.join(d2, "k.db"), "--port", str(PORT)], stdout=subprocess.DEVNULL)
+srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), "--db", os.path.join(d2, "k.db"), "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
+setup_code = ""
+for _ in range(5):
+    line = srv.stdout.readline()
+    if "setup code:" in line:
+        setup_code = line.strip().split()[-1]
+        break
+check("console prints a setup code", len(setup_code) == 9)
 for _ in range(50):
     try:
         urllib.request.urlopen(BASE + "/", timeout=1)
         break
     except Exception:
         time.sleep(0.1)
-st, h, body = raw("GET", "/api/v1/meta", headers={"Host": "keelson.example.com"}); check("open mode refuses public hostname", st == 403 and "keys_required" in body)
-st, h, body = raw("POST", "/mcp", "{}", {"Host": "keelson.example.com", "Content-Type": "application/json"}); check("open mode refuses public mcp", st == 403)
-st, h, body = raw("GET", "/api/v1/meta"); check("open mode still works on localhost", st == 200)
+REMOTE = {"Content-Type": "application/json", "Host": "keelson.example.com", "X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"}
+st, h, body = raw("GET", "/api/v1/auth/state", headers=REMOTE); check("remote visitor is told a setup code is needed", json.loads(body)["setup_code_required"] is True)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1"}), REMOTE); check("stranger cannot claim a public server", st == 403)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1", "setup_code": "AAAA-BBBB"}), REMOTE); check("wrong setup code refused", st == 403)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "owner", "password": "owner long password", "setup_code": setup_code.lower()}), REMOTE)
+check("owner claims remotely with the console code", st == 201 and "Secure" in h.get("set-cookie", ""))
 srv.terminate()
 print(f"\nall {passed} checks passed")

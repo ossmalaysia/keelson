@@ -2,6 +2,7 @@ mod auth;
 mod changes;
 mod mcp;
 mod oauth;
+mod users;
 
 use auth::{Actor, Scope};
 use rusqlite::{params, Connection};
@@ -16,6 +17,7 @@ pub struct App {
     pub db: Connection,
     pub contract: Value,
     pub contract_path: String,
+    pub throttle: users::Throttle,
 }
 
 thread_local! {
@@ -434,10 +436,80 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     let setup = app.contract.is_null();
     match (method, p.as_slice()) {
         ("GET", ["whoami"]) => Ok((200, json!({
-            "actor": actor.name, "scope": actor.scope.as_str(), "auth_required": auth::count(&app.db) > 0,
+            "actor": actor.name, "scope": actor.scope.as_str(), "is_user": users::exists(&app.db, &actor.name),
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- admin: people and API keys
+        ("GET", ["users"]) => {
+            need(actor, Scope::Owner)?;
+            let items: Vec<Value> = users::list(&app.db).into_iter().map(|(n, r, c)| json!({"name": n, "role": r, "created_at": c})).collect();
+            Ok((200, json!({ "items": items })))
+        }
+        ("POST", ["users"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let role = Scope::parse(b.get("role").and_then(|v| v.as_str()).unwrap_or("use")).ok_or((422, "invalid_role", "role must be use, build or owner".to_string(), Some("role".to_string())))?;
+            users::create(&app.db, name, b.get("password").and_then(|v| v.as_str()).unwrap_or(""), role).map_err(|e| (422, "invalid_user", e, None))?;
+            audit(&app.db, "_user", name, &format!("create with role {}", role.as_str()));
+            Ok((201, json!({"name": name, "role": role.as_str()})))
+        }
+        ("DELETE", ["users", name]) => {
+            need(actor, Scope::Owner)?;
+            users::remove(&app.db, name).map_err(|e| (422, "cannot_remove", e, None))?;
+            audit(&app.db, "_user", name, "remove");
+            Ok((200, json!({"removed": name})))
+        }
+        ("POST", ["users", name, "role"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let role = Scope::parse(b.get("role").and_then(|v| v.as_str()).unwrap_or("")).ok_or((422, "invalid_role", "role must be use, build or owner".to_string(), Some("role".to_string())))?;
+            users::set_role(&app.db, name, role).map_err(|e| (422, "cannot_change", e, None))?;
+            audit(&app.db, "_user", name, &format!("set role {}", role.as_str()));
+            Ok((200, json!({"name": name, "role": role.as_str()})))
+        }
+        ("POST", ["users", name, "password"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            users::set_password(&app.db, name, b.get("password").and_then(|v| v.as_str()).unwrap_or("")).map_err(|e| (422, "invalid_password", e, Some("password".to_string())))?;
+            audit(&app.db, "_user", name, "reset password");
+            Ok((200, json!({"name": name})))
+        }
+        ("POST", ["account", "password"]) => {
+            let b = parse_body(body)?;
+            let cur = b.get("current").and_then(|v| v.as_str()).unwrap_or("");
+            match users::verify(&app.db, &mut app.throttle, &actor.name, cur) {
+                users::Login::Ok(_) => {}
+                users::Login::Locked(s) => return Err((429, "locked", format!("too many wrong attempts; try again in {} seconds", s), None)),
+                users::Login::Wrong => return Err((422, "wrong_password", "current password is not correct".to_string(), Some("current".to_string()))),
+            }
+            users::set_password(&app.db, &actor.name, b.get("new").and_then(|v| v.as_str()).unwrap_or("")).map_err(|e| (422, "invalid_password", e, Some("new".to_string())))?;
+            audit(&app.db, "_user", &actor.name, "change own password");
+            Ok((200, json!({"changed": true})))
+        }
+        ("GET", ["keys"]) => {
+            need(actor, Scope::Owner)?;
+            let items: Vec<Value> = auth::list(&app.db).into_iter().map(|(n, s, c)| json!({"name": n, "scope": s, "created_at": c})).collect();
+            Ok((200, json!({ "items": items })))
+        }
+        ("POST", ["keys"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let scope = Scope::parse(b.get("scope").and_then(|v| v.as_str()).unwrap_or("use")).ok_or((422, "invalid_scope", "scope must be use, build or owner".to_string(), Some("scope".to_string())))?;
+            let key = auth::create(&app.db, name, scope).map_err(|e| (422, "invalid_key", e, Some("name".to_string())))?;
+            audit(&app.db, "_key", name, &format!("create with scope {}", scope.as_str()));
+            Ok((201, json!({"name": name, "scope": scope.as_str(), "key": key})))
+        }
+        ("DELETE", ["keys", name]) => {
+            need(actor, Scope::Owner)?;
+            if auth::revoke(&app.db, name) == 0 {
+                return Err((404, "not_found", format!("no key named `{}`", name), None));
+            }
+            audit(&app.db, "_key", name, "revoke");
+            Ok((200, json!({"revoked": name})))
+        }
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
         ("GET", ["meta"]) => {
             let mut m = app.contract.clone();
@@ -526,11 +598,12 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     ensure_tables(&db, &contract)?;
     auth::ensure(&db)?;
     oauth::ensure(&db)?;
+    users::ensure(&db)?;
     changes::ensure(&db)?;
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
     }
-    Ok(App { db, contract, contract_path: contract_path.to_string() })
+    Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default() })
 }
 
 fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -566,9 +639,17 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     } else {
         println!("keelson serving {} on http://localhost:{}  (MCP: http://localhost:{}/mcp)", contract_path, port, port);
     }
-    if auth::count(&app.db) == 0 {
-        println!("keelson: OPEN MODE - no API keys exist, so anyone who can reach this port is the owner.");
-        println!("         Before exposing it beyond this machine run: keelson key create --name <you> --scope owner --db {}", db_path);
+    // Until the first account exists, the next person to open the UI creates
+    // the admin. From this machine that needs nothing; from anywhere else it
+    // needs the code below, so a public address cannot be claimed by a stranger.
+    let setup_code = users::setup_code();
+    if users::count(&app.db) == 0 {
+        println!("keelson: no admin account yet. Open http://localhost:{} on this machine to create it.", port);
+        println!("         Creating it from another machine needs this setup code: {}", setup_code);
+    }
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
     }
     for mut req in server.incoming_requests() {
         let method = req.method().as_str().to_string();
@@ -580,6 +661,10 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         let bearer = header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
         let host_hdr = header("Host").unwrap_or_default();
         let origin = header("Origin");
+        let cookie = users::cookie_from(header("Cookie").as_deref());
+        // "This machine" = a direct loopback connection, not one relayed by a tunnel or proxy.
+        let forwarded = header("X-Forwarded-For").is_some() || header("Cf-Connecting-Ip").is_some() || header("Forwarded").is_some();
+        let local = req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) && !forwarded && oauth::is_loopback_host(&host_hdr);
         // Public base URL: explicit --public-url, else what the proxy/tunnel reports.
         let base = if !public_url.is_empty() {
             public_url.trim_end_matches('/').to_string()
@@ -587,7 +672,8 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             let proto = header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
             format!("{}://{}", proto, host_hdr)
         };
-        let open = auth::count(&app.db) == 0;
+        let secure = base.starts_with("https://");
+        let session_actor = cookie.as_deref().and_then(|c| users::session(&app.db, c));
         let app_title = app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
 
         let mut headers: Vec<(String, String)> = vec![];
@@ -602,11 +688,49 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         } else if let (true, Some((ct, bytes))) = (method == "GET", asset(&path)) {
             headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
             (200, ct, bytes.to_vec())
-        } else if protected && open && !oauth::is_loopback_host(&host_hdr) {
-            // Open mode is for this machine only. Reached through a tunnel or LAN
-            // name with no keys set = refuse, rather than hand out owner access.
-            json_out(403, json!({"error": {"code": "keys_required", "field": null,
-                "message": "This Keelson server has no access keys, so it only answers on localhost. Create one first: keelson key create --name <you> --scope owner"}}))
+        } else if protected && cross_site && method != "GET" {
+            json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
+        } else if method == "GET" && path == "/api/v1/auth/state" {
+            json_out(200, json!({"claimed": users::count(&app.db) > 0, "setup_code_required": !local, "signed_in": session_actor.is_some()}))
+        } else if method == "POST" && path == "/api/v1/auth/setup" {
+            let b = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            let name = b["name"].as_str().unwrap_or("").trim().to_string();
+            if users::count(&app.db) > 0 {
+                json_out(409, json!({"error": {"code": "already_claimed", "message": "this server already has an admin; sign in instead", "field": null}}))
+            } else if !local && b["setup_code"].as_str().map(|c| c.trim().to_uppercase()) != Some(setup_code.clone()) {
+                json_out(403, json!({"error": {"code": "setup_code_required", "field": "setup_code",
+                    "message": "Enter the setup code shown in the Keelson server console. It is needed when creating the admin account from another machine."}}))
+            } else {
+                match users::create_first_admin(&app.db, &name, b["password"].as_str().unwrap_or("")).and_then(|_| users::start_session(&app.db, &name)) {
+                    Ok(tok) => {
+                        set_ctx(&name, "ui");
+                        audit(&app.db, "_user", &name, "create first admin");
+                        headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));
+                        json_out(201, json!({"name": name, "role": "owner"}))
+                    }
+                    Err(e) => json_out(422, json!({"error": {"code": "invalid_user", "message": e, "field": null}})),
+                }
+            }
+        } else if method == "POST" && path == "/api/v1/auth/login" {
+            let b = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            let name = b["name"].as_str().unwrap_or("").trim().to_string();
+            match users::verify(&app.db, &mut app.throttle, &name, b["password"].as_str().unwrap_or("")) {
+                users::Login::Ok(a) => match users::start_session(&app.db, &a.name) {
+                    Ok(tok) => {
+                        headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));
+                        json_out(200, json!({"name": a.name, "role": a.scope.as_str()}))
+                    }
+                    Err(e) => json_out(500, json!({"error": {"code": "server_error", "message": e, "field": null}})),
+                },
+                users::Login::Wrong => json_out(401, json!({"error": {"code": "wrong_credentials", "message": "That user name and password were not accepted.", "field": null}})),
+                users::Login::Locked(secs) => json_out(429, json!({"error": {"code": "locked", "message": format!("Too many wrong attempts. Try again in {} seconds.", secs), "field": null}})),
+            }
+        } else if method == "POST" && path == "/api/v1/auth/logout" {
+            if let Some(c) = cookie.as_deref() {
+                users::end_session(&app.db, c);
+            }
+            headers.push(("Set-Cookie".into(), users::clear_cookie()));
+            json_out(200, json!({"signed_out": true}))
         } else if method == "GET" && (path == "/.well-known/oauth-protected-resource" || path == "/.well-known/oauth-protected-resource/mcp") {
             json_out(200, oauth::resource_metadata(&base))
         } else if method == "GET" && (path == "/.well-known/oauth-authorization-server" || path == "/.well-known/oauth-authorization-server/mcp") {
@@ -624,12 +748,12 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             headers.push(("Content-Security-Policy".into(), "frame-ancestors 'none'".into()));
             headers.push(("Referrer-Policy".into(), "no-referrer".into()));
             if method == "GET" {
-                let (c, html) = oauth::authorize_page(&app.db, &app_title, &oauth::parse_form(&query), None);
+                let (c, html) = oauth::authorize_page(&app.db, &app_title, &oauth::parse_form(&query), None, session_actor.as_ref());
                 (c, "text/html; charset=utf-8", html.into_bytes())
             } else if cross_site {
                 (403, "text/html; charset=utf-8", b"cross-site request refused".to_vec())
             } else {
-                match oauth::authorize_submit(&app.db, &app_title, &oauth::parse_form(&body)) {
+                match oauth::authorize_submit(&app.db, &mut app.throttle, &app_title, &oauth::parse_form(&body), session_actor.as_ref()) {
                     Ok(location) => {
                         headers.push(("Location".into(), location));
                         (302, "text/html; charset=utf-8", Vec::new())
@@ -638,16 +762,17 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 }
             }
         } else if path == "/mcp" || path.starts_with("/api/") {
-            let actor = match bearer.as_deref().and_then(|b| oauth::lookup(&app.db, b)) {
-                Some(a) => Ok(a),
-                None => auth::authenticate(&app.db, bearer.as_deref()),
+            // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
+            let actor = match bearer.as_deref() {
+                Some(b) => oauth::lookup(&app.db, b).ok_or(()).or_else(|_| auth::authenticate(&app.db, Some(b))),
+                None => session_actor.clone().ok_or(()),
             };
             match actor {
                 _ if cross_site => json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}})),
                 Err(()) => {
                     // RFC 9728: tell MCP clients where to start the OAuth flow
                     headers.push(("WWW-Authenticate".into(), format!("Bearer realm=\"keelson\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", base)));
-                    (401, "application/json", err_json("unauthorized", "sign in, or send `Authorization: Bearer <key>`").into_bytes())
+                    (401, "application/json", err_json("unauthorized", "sign in, or send `Authorization: Bearer <key or token>`").into_bytes())
                 }
                 Ok(actor) if path == "/mcp" => {
                     set_ctx(&actor.name, "mcp");
@@ -665,7 +790,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                     }
                 }
                 Ok(actor) => {
-                    set_ctx(&actor.name, "api");
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     match route(&mut app, &actor, &method, &path, &body) {
                         Ok((c, v)) => json_out(c, v),
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
@@ -728,6 +853,75 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
     0
 }
 
+/// Local account administration and lock-out recovery (needs access to the database file).
+fn user_cmd(rest: &[String]) -> i32 {
+    let db_path = opt(rest, "--db", "keelson.db");
+    let db = match Connection::open(&db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: cannot open db {}: {}", db_path, e);
+            return 1;
+        }
+    };
+    if let Err(e) = users::ensure(&db) {
+        eprintln!("error: {}", e);
+        return 1;
+    }
+    let name = opt(rest, "--name", "");
+    let password = |given: String| -> (String, bool) {
+        if given.is_empty() {
+            (format!("{}-{}", users::setup_code(), users::setup_code()), true)
+        } else {
+            (given, false)
+        }
+    };
+    let done = |r: Result<(), String>, pw: &str, generated: bool, what: &str| -> i32 {
+        match r {
+            Ok(()) => {
+                if generated {
+                    println!("{}", pw);
+                    eprintln!("{} `{}`. Temporary password printed above; change it after signing in.", what, name);
+                } else {
+                    eprintln!("{} `{}`.", what, name);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        }
+    };
+    match rest.first().map(|s| s.as_str()) {
+        Some("add") => {
+            let role = match Scope::parse(&opt(rest, "--role", "use")) {
+                Some(s) => s,
+                None => {
+                    eprintln!("error: --role must be use, build or owner");
+                    return 2;
+                }
+            };
+            let (pw, generated) = password(opt(rest, "--password", ""));
+            done(users::create(&db, &name, &pw, role), &pw, generated, "created user")
+        }
+        Some("reset-password") => {
+            let (pw, generated) = password(opt(rest, "--password", ""));
+            done(users::set_password(&db, &name, &pw), &pw, generated, "reset password for")
+        }
+        Some("list") => {
+            for (n, role, _) in users::list(&db) {
+                println!("{:<24} {}", n, if role == "owner" { "owner (admin)" } else { &role });
+            }
+            0
+        }
+        Some("remove") => done(users::remove(&db, &name), "", false, "removed user"),
+        _ => {
+            eprintln!("usage: keelson user add --name <name> --role use|build|owner [--password <pw>] [--db keelson.db] | user list | user reset-password --name <name> | user remove --name <name>");
+            2
+        }
+    }
+}
+
 fn key_cmd(rest: &[String]) -> i32 {
     let db_path = opt(rest, "--db", "keelson.db");
     let db = match Connection::open(&db_path) {
@@ -766,7 +960,7 @@ fn key_cmd(rest: &[String]) -> i32 {
         Some("list") => {
             let keys = auth::list(&db);
             if keys.is_empty() {
-                println!("no keys: the server runs in open mode");
+                println!("no API keys");
             }
             for (name, scope, _) in keys {
                 println!("{:<24} {}", name, scope);
@@ -871,8 +1065,9 @@ fn main() {
             }
         },
         Some("key") => key_cmd(rest),
+        Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke");
+            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
             2
         }
     };

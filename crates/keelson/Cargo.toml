@@ -13,3 +13,4 @@ keelson-engine = { path = "../keelson-engine" }
 sha2 = "0.10"
 getrandom = "0.2"
 keelson-expr = { path = "../keelson-expr" }
+pbkdf2 = "0.12"

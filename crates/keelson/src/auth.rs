@@ -1,5 +1,5 @@
 //! API keys and scopes (spec §8.6, minimal): use < build < owner.
-//! No keys in the database = open local mode (everything runs as local owner).
+//! Keys are for programs and scripts; people sign in with a user account.
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
@@ -84,16 +84,8 @@ pub fn revoke(db: &Connection, name: &str) -> usize {
     db.execute("DELETE FROM _keys WHERE name = ?1", params![name]).unwrap_or(0)
 }
 
-pub fn count(db: &Connection) -> i64 {
-    db.query_row("SELECT COUNT(*) FROM _keys", [], |r| r.get(0)).unwrap_or(0)
-}
-
-/// `Err(())` = credentials required or wrong. A database error fails closed.
+/// Resolve an API key. `Err(())` = missing or wrong.
 pub fn authenticate(db: &Connection, bearer: Option<&str>) -> Result<Actor, ()> {
-    let n: i64 = db.query_row("SELECT COUNT(*) FROM _keys", [], |r| r.get(0)).map_err(|_| ())?;
-    if n == 0 {
-        return Ok(Actor { name: "local".into(), scope: Scope::Owner });
-    }
     let key = bearer.ok_or(())?;
     let (name, scope): (String, String) = db
         .query_row("SELECT name, scope FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?)))

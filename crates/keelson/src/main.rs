@@ -19,6 +19,89 @@ fn load_contract(path: &str) -> Result<Value, String> {
     serde_yaml::from_str::<Value>(&s).map_err(|e| format!("YAML parse error: {}", e))
 }
 
+/// Built-in templates (embedded) plus any `templates/<id>/contract.yaml` on disk.
+fn template_text(id: &str) -> Option<String> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    std::fs::read_to_string(format!("templates/{}/contract.yaml", id)).ok().or_else(|| match id {
+        "crm" => Some(include_str!("../../../templates/crm/contract.yaml").to_string()),
+        "empty" => Some(include_str!("../../../templates/empty/contract.yaml").to_string()),
+        _ => None,
+    })
+}
+
+fn template_ids() -> Vec<String> {
+    let mut ids = vec!["crm".to_string(), "empty".to_string()];
+    if let Ok(rd) = std::fs::read_dir("templates") {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            if e.path().join("contract.yaml").is_file() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_by_key(|i| (i == "empty", i.clone())); // "empty" always last
+    ids
+}
+
+fn template_list() -> Value {
+    let items: Vec<Value> = template_ids()
+        .iter()
+        .filter_map(|id| {
+            let c = serde_yaml::from_str::<Value>(&template_text(id)?).ok()?;
+            let ents: Vec<String> = c.get("entities").and_then(|e| e.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            Some(json!({
+                "id": id,
+                "title": c["app"]["title"].as_str().unwrap_or(id),
+                "description": c["app"]["description"].as_str().unwrap_or(""),
+                "entities": ents,
+                "empty": ents.is_empty(),
+            }))
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
+    let mut ddl = String::from("CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT);");
+    if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
+        for name in ents.keys() {
+            ddl.push_str(&format!(
+                "CREATE TABLE IF NOT EXISTS \"{}\" (id TEXT PRIMARY KEY, data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, created_at TEXT, updated_at TEXT);",
+                name
+            ));
+        }
+    }
+    db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))
+}
+
+/// Setup mode only: write the chosen template as the workspace contract and load it.
+fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Result<Value, ApiErr> {
+    let b = parse_body(body)?;
+    let id = b.get("template").and_then(|v| v.as_str()).unwrap_or("");
+    let text = template_text(id).ok_or((422, "unknown_template", format!("unknown template `{}`", id), Some("template".to_string())))?;
+    let c = serde_yaml::from_str::<Value>(&text).map_err(|e| (422, "invalid_template", e.to_string(), None))?;
+    let errs = check_contract(&c);
+    if !errs.is_empty() {
+        return Err((422, "invalid_template", errs.join("; "), None));
+    }
+    if let Some(dir) = std::path::Path::new(contract_path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // create_new: never overwrite an existing contract
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(contract_path)
+        .map_err(|e| (409, "workspace_exists", format!("cannot create {}: {}", contract_path, e), None))?;
+    f.write_all(text.as_bytes()).map_err(|e| (500, "io_error", e.to_string(), None))?;
+    ensure_tables(db, &c).map_err(|e| (500, "db_error", e, None))?;
+    audit(db, "_workspace", id, "create_from_template");
+    Ok(c)
+}
+
 fn check_contract(c: &Value) -> Vec<String> {
     let mut errs = vec![];
     match c.get("entities").and_then(|e| e.as_object()) {
@@ -276,14 +359,19 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
 }
 
 fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
-    let contract = match load_contract(contract_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {}", e);
-            return 1;
+    // No contract file yet = setup mode: the UI shows the template gallery.
+    let mut contract = if std::path::Path::new(contract_path).exists() {
+        match load_contract(contract_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 1;
+            }
         }
+    } else {
+        Value::Null
     };
-    let errs = check_contract(&contract);
+    let errs = if contract.is_null() { vec![] } else { check_contract(&contract) };
     if !errs.is_empty() {
         for e in errs {
             eprintln!("error: {}", e);
@@ -297,15 +385,8 @@ fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
             return 1;
         }
     };
-    let mut ddl = String::from("CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT);");
-    for name in contract["entities"].as_object().unwrap().keys() {
-        ddl.push_str(&format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" (id TEXT PRIMARY KEY, data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, created_at TEXT, updated_at TEXT);",
-            name
-        ));
-    }
-    if let Err(e) = db.execute_batch(&ddl) {
-        eprintln!("error: schema: {}", e);
+    if let Err(e) = ensure_tables(&db, &contract) {
+        eprintln!("error: {}", e);
         return 1;
     }
     let server = match tiny_http::Server::http(("0.0.0.0", port)) {
@@ -315,7 +396,11 @@ fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
             return 1;
         }
     };
-    println!("keelson serving {} on http://localhost:{}", contract_path, port);
+    if contract.is_null() {
+        println!("keelson: no contract at {} - open http://localhost:{} to choose a template or start empty", contract_path, port);
+    } else {
+        println!("keelson serving {} on http://localhost:{}", contract_path, port);
+    }
     for mut req in server.incoming_requests() {
         let method = req.method().as_str().to_string();
         let url = req.url().to_string();
@@ -325,6 +410,23 @@ fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
         let (code, ctype, out) = if method == "GET" && (path == "/" || path == "/index.html") {
             let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
             (200, "text/html; charset=utf-8", html)
+        } else if method == "GET" && path == "/api/v1/templates" {
+            (200, "application/json", template_list().to_string())
+        } else if method == "GET" && path == "/api/v1/meta" && contract.is_null() {
+            (200, "application/json", json!({"setup": true, "entities": {}}).to_string())
+        } else if method == "POST" && path == "/api/v1/workspace" {
+            let r = if contract.is_null() {
+                create_workspace(&db, contract_path, &body)
+            } else {
+                Err((409, "workspace_exists", "this workspace already has a contract".to_string(), None))
+            };
+            match r {
+                Ok(c) => {
+                    contract = c;
+                    (201, "application/json", contract.to_string())
+                }
+                Err((c, code, msg, field)) => (c, "application/json", json!({"error": {"code": code, "message": msg, "field": field}}).to_string()),
+            }
         } else {
             match handle(&db, &contract, &method, &path, &body) {
                 Ok((c, v)) => (c, "application/json", v.to_string()),
@@ -370,16 +472,10 @@ fn main() {
         Some("init") => {
             let tpl = opt(rest, "--template", "crm");
             let dir = positional(rest).unwrap_or_else(|| ".".to_string());
-            let text = std::fs::read_to_string(format!("templates/{}/contract.yaml", tpl)).ok().or_else(|| {
-                if tpl == "crm" {
-                    Some(include_str!("../../../templates/crm/contract.yaml").to_string())
-                } else {
-                    None
-                }
-            });
+            let text = template_text(&tpl);
             match text {
                 None => {
-                    eprintln!("error: unknown template `{}`", tpl);
+                    eprintln!("error: unknown template `{}` (available: {})", tpl, template_ids().join(", "));
                     1
                 }
                 Some(t) => {
@@ -396,6 +492,12 @@ fn main() {
                     }
                 }
             }
+        }
+        Some("templates") => {
+            for t in template_list()["items"].as_array().unwrap() {
+                println!("{:<10} {} - {}", t["id"].as_str().unwrap(), t["title"].as_str().unwrap(), t["description"].as_str().unwrap());
+            }
+            0
         }
         Some("validate") => {
             let p = positional(rest).unwrap_or_else(|| "contract.yaml".to_string());
@@ -423,7 +525,7 @@ fn main() {
             serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), port)
         }
         _ => {
-            eprintln!("usage: keelson init --template crm [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--port 8080]");
+            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--port 8080]");
             2
         }
     };

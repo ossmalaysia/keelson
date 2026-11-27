@@ -21,6 +21,10 @@ th{cursor:pointer;user-select:none;color:var(--mut);font-weight:600}tbody tr{cur
 form{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:18px;width:min(440px,94vw);max-height:90vh;overflow:auto}
 form h3{margin:0 0 12px}.f{margin-bottom:10px}.f label{display:block;color:var(--mut);margin-bottom:3px;font-size:12px}
 .f input:not([type=checkbox]),.f select{width:100%}.er{color:var(--err);font-size:12px;margin-top:2px}
+.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;max-width:900px}
+.card{border:1px solid var(--bd);border-radius:8px;padding:14px;cursor:pointer;display:flex;flex-direction:column;gap:6px;text-align:left}
+.card:hover{border-color:var(--acc);background:var(--hov)}.card b{font-size:15px}.card.e{border-style:dashed}
+.tag{display:inline-block;border:1px solid var(--bd);border-radius:10px;padding:0 7px;margin:0 4px 4px 0;font-size:12px;color:var(--mut)}
 .acts{display:flex;gap:8px;margin-top:14px}.acts .sp{flex:1}.mut{color:var(--mut)}
 </style></head><body>
 <nav id="side"><h1></h1></nav><div id="main"></div><div id="ov"></div>
@@ -78,5 +82,15 @@ async function form(rec){const fields=meta.entities[cur].fields;
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
  ov.replaceChildren(fm);ov.className='on'}
 ov.onclick=e=>{if(e.target===ov)ov.className=''};
-(async()=>{try{meta=await api('GET','/meta');const n=Object.keys(meta.entities);show(n[0]||'Audit')}catch(e){main.textContent='Failed to load: '+e.message}})();
+async function gallery(){side.replaceChildren($('h1',0,'Keelson'));
+ const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
+ const g=$('div',{className:'gal'});
+ for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));
+  if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
+  c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
+ main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
+async function start(){try{meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
+ if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Add entities to contract.yaml and restart the server.'));return}
+ show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
+start();
 </script></body></html>

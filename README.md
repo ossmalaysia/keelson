@@ -16,7 +16,7 @@ logic and data. See [`docs/intents.md`](docs/intents.md) and
 | `crates/keelson-contract` | Contract model (spec §4): load + validate |
 | `crates/keelson-engine` | Rule engine: computed fields, invariants, lifecycle transitions, explain trace |
 | `crates/keelson` | CLI + server: `init`, `validate`, `serve` (SQLite, REST, built-in UI) |
-| `templates/crm` | CRM template contract |
+| `templates/crm`, `templates/empty` | CRM template contract; empty workspace |
 | `ui/index.html` | Built-in Use-mode UI (grid + form) |
 
 ## Quick start
@@ -29,6 +29,11 @@ cargo build -p keelson
 ```
 
 Then open `http://localhost:8080/`.
+
+To pick a template in the browser instead, run `keelson serve` where no contract
+exists yet: the UI opens a template gallery (or start from an empty workspace).
+`keelson templates` lists what is available; any `templates/<id>/contract.yaml`
+on disk is added to the gallery.
 
 ## Status of this spike
 

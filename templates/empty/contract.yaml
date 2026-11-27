@@ -1,0 +1,3 @@
+keelson: 1
+app: { name: workspace, title: New workspace, description: "Empty workspace: no entities yet. Add them to the contract." }
+entities: {}

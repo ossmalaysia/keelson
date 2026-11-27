@@ -1,5 +1,11 @@
 name: build
 
+# This organisation's Actions policy does not allow `uses:` steps (even
+# actions/checkout fails at startup), so every step is a plain `run`.
+# Binaries are published by pushing a `v*` tag, which attaches them to a
+# GitHub Release. If the policy is relaxed, switch to actions/checkout,
+# actions/cache and actions/upload-artifact.
+
 on:
   push:
     branches: ["**"]
@@ -11,19 +17,22 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - run: cargo test --workspace
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, keys, changes)
@@ -32,6 +41,8 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # only used on v* tags, to attach binaries to the release
     strategy:
       fail-fast: false
       matrix:
@@ -39,61 +50,24 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
-          # Intel macOS runner label; GitHub lists macos-15-intel and macos-26-intel.
           - { target: x86_64-apple-darwin, os: macos-15-intel }
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup target add ${{ matrix.target }}
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: build-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo build --release -p keelson --target ${{ matrix.target }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: keelson-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/keelson
-            target/${{ matrix.target }}/release/keelson.exe
-          if-no-files-found: error
-
-      # Release archives keep the executable bit (plain artifacts do not).
-      - name: Package for release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
+      - name: Checkout
         run: |
-          mkdir dist
-          cd "target/${{ matrix.target }}/release"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a "$GITHUB_WORKSPACE/dist/keelson-${{ matrix.target }}.zip" keelson.exe
-          else
-            tar -czf "$GITHUB_WORKSPACE/dist/keelson-${{ matrix.target }}.tar.gz" keelson
-          fi
-      - uses: actions/upload-artifact@v7
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release -p keelson --target ${{ matrix.target }}
+      - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          name: release-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 1
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "keelson-${{ matrix.target }}.zip" keelson.exe
+          else
+            tar -czf "keelson-${{ matrix.target }}.tar.gz" keelson
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" keelson-${{ matrix.target }}.* --repo "$GITHUB_REPOSITORY" --clobber

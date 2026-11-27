@@ -11,7 +11,7 @@ Checked against Cloudflare and Claude documentation on 2026-11-27. Source URLs a
 
 ## 1. Run locally
 
-Download the binary for your platform from the repository's GitHub Releases (`keelson-<target>.tar.gz` / `.zip`), or from a workflow run's artifacts (`keelson-<target>`; run `chmod +x keelson` on macOS/Linux, as artifacts drop the executable bit). Binaries are unsigned, so macOS and Windows may warn on first run.
+Download the binary for your platform from the repository's GitHub Releases (`keelson-<target>.tar.gz` / `.zip`; a release is built when a `v*` tag is pushed). Binaries are unsigned, so macOS and Windows may warn on first run.
 
 ```sh
 keelson key create --name admin --scope owner --db keelson.db     # do this first; prints the key once

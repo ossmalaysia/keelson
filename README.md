@@ -12,9 +12,9 @@ and [`docs/spec.md`](docs/spec.md).
 
 ## Get it running
 
-1. Download the binary for your platform: open the latest **build** run under
-   the repository's Actions tab and take the `keelson-<target>` artifact
-   (tagged `v*` releases also attach archives). Or build it: `cargo build --release -p keelson`.
+1. Download the binary for your platform from the repository's GitHub
+   Releases (pushing a `v*` tag builds Linux, Windows and macOS binaries and
+   attaches them). Or build it: `cargo build --release -p keelson`.
 2. In an empty folder:
 
 ```bash

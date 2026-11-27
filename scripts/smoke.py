@@ -51,6 +51,8 @@ def tool(name, args=None, key=None):
 def cli(*args):
     return subprocess.run([BIN, *args], capture_output=True, text=True)
 
+import atexit
+atexit.register(lambda: srv.kill())
 srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, "--db", DB, "--port", str(PORT)], stdout=subprocess.DEVNULL)
 for _ in range(50):
     try:
@@ -133,6 +135,58 @@ c, r = http("GET", "/api/v1/audit", key=owner_key)
 check("audit has actor + surface", any(a["actor"] == "builder-ai" and a["surface"] == "mcp" for a in r["items"]))
 check("key revoke", cli("key", "revoke", "sales-ai", "--db", DB).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
 
+# --- OAuth for MCP: dynamic registration + PKCE, no static key in the client
+import base64, hashlib, urllib.parse
+from http.client import HTTPConnection
+def raw(method, path, body=None, headers=None):
+    c = HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read().decode()
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+st, h, _ = raw("POST", "/mcp", "{}", {"Content-Type": "application/json"})
+check("401 points to oauth metadata", st == 401 and "resource_metadata=" in h.get("www-authenticate", ""))
+c, prm = http("GET", "/.well-known/oauth-protected-resource"); check("protected resource metadata", prm["resource"].endswith("/mcp"))
+c, asm = http("GET", "/.well-known/oauth-authorization-server"); check("authorization server metadata", "S256" in asm["code_challenge_methods_supported"] and asm["registration_endpoint"].endswith("/oauth/register"))
+c, bad = http("POST", "/oauth/register", {"redirect_uris": ["http://evil.example/cb"]}); check("non-https redirect refused", c == 400)
+CB = "https://claude.ai/api/mcp/auth_callback"
+c, cl = http("POST", "/oauth/register", {"client_name": "Claude <test>", "redirect_uris": [CB]}); check("dynamic client registration", c == 201 and cl["client_id"])
+verifier = "v" * 50
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+q = {"response_type": "code", "client_id": cl["client_id"], "redirect_uri": CB, "state": "st 1&x", "code_challenge": challenge, "code_challenge_method": "S256"}
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))
+check("consent page", st == 200 and "Claude &lt;test&gt;" in page and "<test>" not in page and h.get("x-frame-options") == "DENY")
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode({**q, "redirect_uri": "https://evil.example/cb"}))
+check("unregistered redirect refused, no redirect", st == 400 and "location" not in h)
+def authorize(key, scope, action="allow"):
+    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "key": key, "grant_scope": scope, "action": action}), FORM)
+st, h, page = authorize("kl_wrong", "use"); check("wrong key on consent page", st == 400 and "not accepted" in page)
+st, h, page = authorize(build_key, "use", "deny"); check("deny returns error to client", st == 302 and "error=access_denied" in h["location"])
+oauth_person = cli("key", "create", "--name", "aisha", "--scope", "use", "--db", DB).stdout.strip()
+st, h, page = authorize(oauth_person, "build"); check("cannot grant more than the key has", st == 400)
+st, h, _ = authorize(oauth_person, "use"); loc = urllib.parse.urlparse(h.get("location", "")); got = urllib.parse.parse_qs(loc.query)
+check("approve redirects with code + state", st == 302 and h["location"].startswith(CB) and got["state"] == ["st 1&x"])
+def token(**kw):
+    st, h, body = raw("POST", "/oauth/token", urllib.parse.urlencode(kw), FORM)
+    return st, json.loads(body)
+code = got["code"][0]
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier="w" * 50)
+check("wrong PKCE verifier refused", st == 400 and t["error"] == "invalid_grant")
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("code is single use", st == 400)
+st, h, _ = authorize(oauth_person, "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("token exchange", st == 200 and t["access_token"].startswith("kat_") and t["refresh_token"] and t["scope"] == "use")
+err, r = tool("list_records", {"entity": "Company"}, key=t["access_token"]); check("mcp works with oauth token", not err and r["total"] == 1)
+c, r = mcp("tools/list", key=t["access_token"]); check("oauth token scope applies", "propose_change" not in {x["name"] for x in r["result"]["tools"]})
+c, r = http("GET", "/api/v1/audit", key=owner_key); check("audit names the person behind the token", any(a["actor"] == "aisha" and a["surface"] == "oauth" for a in r["items"]))
+st, t2 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh", st == 200 and t2["access_token"] != t["access_token"])
+st, t3 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh token rotates", st == 400)
+cli("key", "revoke", "aisha", "--db", DB)
+check("revoking the key kills its tokens", mcp("tools/list", key=t2["access_token"])[0] == 401 and token(grant_type="refresh_token", refresh_token=t2["refresh_token"], client_id=cl["client_id"])[0] == 400)
+st, h, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "application/json", "Authorization": "Bearer " + owner_key, "Origin": "https://evil.example"})
+check("cross-site browser request refused", st == 403)
+
 # --- stdio MCP against the same workspace
 msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s", "version": "0"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -141,5 +195,19 @@ out = subprocess.run([BIN, "mcp", "--contract", CONTRACT, "--db", DB], input="\n
 lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
 check("stdio mcp", len(lines) == 2 and json.loads(lines[1]["result"]["content"][0]["text"])["total"] == 1, out.stderr)
 
+srv.terminate()
+
+# --- open mode never answers on a public hostname (e.g. a tunnel started before keys exist)
+d2 = tempfile.mkdtemp(prefix="keelson-smoke-")
+srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), "--db", os.path.join(d2, "k.db"), "--port", str(PORT)], stdout=subprocess.DEVNULL)
+for _ in range(50):
+    try:
+        urllib.request.urlopen(BASE + "/", timeout=1)
+        break
+    except Exception:
+        time.sleep(0.1)
+st, h, body = raw("GET", "/api/v1/meta", headers={"Host": "keelson.example.com"}); check("open mode refuses public hostname", st == 403 and "keys_required" in body)
+st, h, body = raw("POST", "/mcp", "{}", {"Host": "keelson.example.com", "Content-Type": "application/json"}); check("open mode refuses public mcp", st == 403)
+st, h, body = raw("GET", "/api/v1/meta"); check("open mode still works on localhost", st == 200)
 srv.terminate()
 print(f"\nall {passed} checks passed")

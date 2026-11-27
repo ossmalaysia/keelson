@@ -19,6 +19,13 @@ impl Scope {
             _ => None,
         }
     }
+    pub fn min_with(self, cap: Scope) -> Scope {
+        if self > cap {
+            cap
+        } else {
+            self
+        }
+    }
     pub fn as_str(&self) -> &'static str {
         match self {
             Scope::Use => "use",

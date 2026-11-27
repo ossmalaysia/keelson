@@ -1,6 +1,7 @@
 mod auth;
 mod changes;
 mod mcp;
+mod oauth;
 
 use auth::{Actor, Scope};
 use rusqlite::{params, Connection};
@@ -22,7 +23,7 @@ thread_local! {
     static CTX: RefCell<(String, String)> = RefCell::new(("local".to_string(), "cli".to_string()));
 }
 
-fn set_ctx(actor: &str, surface: &str) {
+pub fn set_ctx(actor: &str, surface: &str) {
     CTX.with(|c| *c.borrow_mut() = (actor.to_string(), surface.to_string()));
 }
 
@@ -524,6 +525,7 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     let _ = db.pragma_update(None, "journal_mode", "WAL");
     ensure_tables(&db, &contract)?;
     auth::ensure(&db)?;
+    oauth::ensure(&db)?;
     changes::ensure(&db)?;
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
@@ -544,7 +546,7 @@ fn err_json(code: &str, msg: &str) -> String {
     json!({"error": {"code": code, "message": msg, "field": null}}).to_string()
 }
 
-fn serve(contract_path: &str, db_path: &str, host: &str, port: u16) -> i32 {
+fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str) -> i32 {
     let mut app = match open_app(contract_path, db_path) {
         Ok(a) => a,
         Err(e) => {
@@ -571,53 +573,102 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16) -> i32 {
     for mut req in server.incoming_requests() {
         let method = req.method().as_str().to_string();
         let url = req.url().to_string();
-        let path = url.split('?').next().unwrap_or("/").to_string();
+        let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
-        let bearer = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .map(|h| h.value.as_str().to_string())
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
+        let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string());
+        let bearer = header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
+        let host_hdr = header("Host").unwrap_or_default();
+        let origin = header("Origin");
+        // Public base URL: explicit --public-url, else what the proxy/tunnel reports.
+        let base = if !public_url.is_empty() {
+            public_url.trim_end_matches('/').to_string()
+        } else {
+            let proto = header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
+            format!("{}://{}", proto, host_hdr)
+        };
+        let open = auth::count(&app.db) == 0;
+        let app_title = app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
 
-        let mut extra: Option<(&str, &str)> = None;
+        let mut headers: Vec<(String, String)> = vec![];
+        let json_out = |c: u16, v: Value| (c, "application/json", v.to_string().into_bytes());
+        let protected = path == "/mcp" || path.starts_with("/api/") || path.starts_with("/oauth/");
+        // A browser on another site must not drive this server (CSRF / DNS rebinding).
+        let cross_site = origin.as_deref().map(|o| o != "null" && o.split("://").nth(1).unwrap_or("") != host_hdr).unwrap_or(false);
+
         let (code, ctype, out): (u16, &str, Vec<u8>) = if method == "GET" && (path == "/" || path == "/index.html") {
             let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
             (200, "text/html; charset=utf-8", html.into_bytes())
         } else if let (true, Some((ct, bytes))) = (method == "GET", asset(&path)) {
-            extra = Some(("Cache-Control", "public, max-age=86400"));
+            headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
             (200, ct, bytes.to_vec())
+        } else if protected && open && !oauth::is_loopback_host(&host_hdr) {
+            // Open mode is for this machine only. Reached through a tunnel or LAN
+            // name with no keys set = refuse, rather than hand out owner access.
+            json_out(403, json!({"error": {"code": "keys_required", "field": null,
+                "message": "This Keelson server has no access keys, so it only answers on localhost. Create one first: keelson key create --name <you> --scope owner"}}))
+        } else if method == "GET" && (path == "/.well-known/oauth-protected-resource" || path == "/.well-known/oauth-protected-resource/mcp") {
+            json_out(200, oauth::resource_metadata(&base))
+        } else if method == "GET" && (path == "/.well-known/oauth-authorization-server" || path == "/.well-known/oauth-authorization-server/mcp") {
+            json_out(200, oauth::server_metadata(&base))
+        } else if method == "POST" && path == "/oauth/register" {
+            let (c, v) = oauth::register(&app.db, &body);
+            json_out(c, v)
+        } else if method == "POST" && path == "/oauth/token" {
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            let (c, v) = oauth::token(&app.db, &oauth::parse_form(&body));
+            json_out(c, v)
+        } else if path == "/oauth/authorize" && (method == "GET" || method == "POST") {
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            headers.push(("X-Frame-Options".into(), "DENY".into()));
+            headers.push(("Content-Security-Policy".into(), "frame-ancestors 'none'".into()));
+            headers.push(("Referrer-Policy".into(), "no-referrer".into()));
+            if method == "GET" {
+                let (c, html) = oauth::authorize_page(&app.db, &app_title, &oauth::parse_form(&query), None);
+                (c, "text/html; charset=utf-8", html.into_bytes())
+            } else if cross_site {
+                (403, "text/html; charset=utf-8", b"cross-site request refused".to_vec())
+            } else {
+                match oauth::authorize_submit(&app.db, &app_title, &oauth::parse_form(&body)) {
+                    Ok(location) => {
+                        headers.push(("Location".into(), location));
+                        (302, "text/html; charset=utf-8", Vec::new())
+                    }
+                    Err((c, html)) => (c, "text/html; charset=utf-8", html.into_bytes()),
+                }
+            }
         } else if path == "/mcp" || path.starts_with("/api/") {
-            match auth::authenticate(&app.db, bearer.as_deref()) {
+            let actor = match bearer.as_deref().and_then(|b| oauth::lookup(&app.db, b)) {
+                Some(a) => Ok(a),
+                None => auth::authenticate(&app.db, bearer.as_deref()),
+            };
+            match actor {
+                _ if cross_site => json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}})),
                 Err(()) => {
-                    extra = Some(("WWW-Authenticate", "Bearer realm=\"keelson\""));
-                    (401, "application/json", err_json("unauthorized", "a valid API key is required: send `Authorization: Bearer <key>`").into_bytes())
+                    // RFC 9728: tell MCP clients where to start the OAuth flow
+                    headers.push(("WWW-Authenticate".into(), format!("Bearer realm=\"keelson\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", base)));
+                    (401, "application/json", err_json("unauthorized", "sign in, or send `Authorization: Bearer <key>`").into_bytes())
                 }
                 Ok(actor) if path == "/mcp" => {
                     set_ctx(&actor.name, "mcp");
                     if method != "POST" {
-                        extra = Some(("Allow", "POST"));
+                        headers.push(("Allow".into(), "POST".into()));
                         (405, "application/json", err_json("method_not_allowed", "this MCP endpoint is stateless: POST JSON-RPC messages only").into_bytes())
                     } else {
                         match serde_json::from_str::<Value>(&body) {
                             Ok(msg) if msg.is_object() => match mcp::handle(&mut app, &actor, &msg) {
-                                Some(resp) => (200, "application/json", resp.to_string().into_bytes()),
+                                Some(resp) => json_out(200, resp),
                                 None => (202, "application/json", Vec::new()),
                             },
-                            _ => (
-                                400,
-                                "application/json",
-                                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "expected one JSON-RPC message object"}}).to_string().into_bytes(),
-                            ),
+                            _ => json_out(400, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "expected one JSON-RPC message object"}})),
                         }
                     }
                 }
                 Ok(actor) => {
                     set_ctx(&actor.name, "api");
                     match route(&mut app, &actor, &method, &path, &body) {
-                        Ok((c, v)) => (c, "application/json", v.to_string().into_bytes()),
-                        Err((c, code, msg, field)) => (c, "application/json", json!({"error": {"code": code, "message": msg, "field": field}}).to_string().into_bytes()),
+                        Ok((c, v)) => json_out(c, v),
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }
                 }
             }
@@ -627,8 +678,10 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16) -> i32 {
         let mut resp = tiny_http::Response::from_data(out)
             .with_status_code(code)
             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap());
-        if let Some((k, v)) = extra {
-            resp = resp.with_header(tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+        for (k, v) in headers {
+            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                resp = resp.with_header(h);
+            }
         }
         let _ = req.respond(resp);
     }
@@ -808,7 +861,7 @@ fn main() {
         }
         Some("serve") => {
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port)
+            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""))
         }
         Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
             Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), scope),
@@ -819,7 +872,7 @@ fn main() {
         },
         Some("key") => key_cmd(rest),
         _ => {
-            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke");
+            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke");
             2
         }
     };

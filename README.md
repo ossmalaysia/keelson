@@ -55,13 +55,21 @@ it is restored.
 claude mcp add --transport http keelson http://localhost:8080/mcp
 ```
 
+MCP clients that support OAuth (claude.ai custom connectors, Claude Code)
+connect by **signing in**: add the URL `https://<your-host>/mcp`, and Keelson
+shows a sign-in page where the person enters their own key once and chooses
+what the client may do. The client gets short-lived tokens, never the key
+(dynamic client registration + PKCE). A static `Authorization: Bearer <key>`
+header also works.
+
 Local stdio alternative: `keelson mcp --contract contract.yaml --db keelson.db`.
 The **Connect** page in the UI shows the exact commands for your workspace.
 
 ## Keys, and sharing it with your company
 
-With no API keys the server is in **open mode**: anyone who can reach the port
-is the owner. Create keys before exposing it beyond your machine:
+With no API keys the server is in **open mode**: it treats the local user as
+owner and answers only on `localhost` (a tunnel hostname gets `403` until a
+key exists). Create keys before sharing it:
 
 ```bash
 keelson key create --name jazz --scope owner
@@ -96,7 +104,8 @@ Cloudflare Tunnel and connect Claude, follow
 ## Not built yet
 
 Per-user roles and record/field-level policies (§8): every key holder sees all
-data within its scope. Also: OAuth, the spec §4 contract format (this uses a
+data within its scope. Also: user accounts and SSO (OAuth sign-in uses the
+person's Keelson key), the spec §4 contract format (this uses a
 simplified single file), commands, decision tables, automations, views,
 webhooks, Postgres, AI chat inside Build mode, encryption at rest. The server
 is single-threaded and suited to a small team.

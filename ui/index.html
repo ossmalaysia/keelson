@@ -111,6 +111,7 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
 function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{className:'bar'});bar.append($('h2',0,'Connect an AI client'));
  main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen. You are signed in as '+me.actor+' ('+me.scope+' scope).'),
   $('h3',0,'MCP endpoint'),$('pre',0,u),
+  $('h3',0,'Claude (claude.ai or desktop) custom connector'),$('p',{className:'mut'},'Add a custom connector with the endpoint above as the URL. Claude opens a Keelson sign-in page; enter your own key once and choose what Claude may do. Claude receives its own short-lived access, never your key. The endpoint must be a public https address (see docs/deploy-cloudflare.md).'),
   $('h3',0,'Claude Code'),$('pre',0,'claude mcp add --transport http keelson '+u+(me.auth_required?' --header "Authorization: Bearer <your key>"':'')),
   $('h3',0,'Local (stdio) for Claude Desktop or Claude Code'),$('pre',0,'keelson mcp --contract contract.yaml --db keelson.db'),
   $('p',{className:me.auth_required?'mut':'warn'},me.auth_required?'API keys are required on this workspace. Create one per person or client: keelson key create --name <name> --scope use|build|owner':'Open mode: no API keys exist, so anyone who can reach this address has owner access. Create keys before sharing it: keelson key create --name <you> --scope owner'),

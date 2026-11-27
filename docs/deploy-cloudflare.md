@@ -4,7 +4,7 @@ Checked against Cloudflare and Claude documentation on 2026-11-27. Source URLs a
 
 ## Security position (read first)
 
-- **Create API keys before any tunnel is started.** With zero keys, the API and MCP endpoint are open to anyone who has the URL.
+- **Create API keys before any tunnel is started.** With zero keys Keelson is in open mode and answers the API and MCP only on `localhost`; through a tunnel hostname it returns `403 keys_required` until a key exists.
 - **Keelson has no per-user roles or policies yet.** Every key holder sees and can act on all data, within the key's scope (`use`: work with records; `build`: also propose contract changes; `owner`: also approve them). Cloudflare Access controls who reaches the server; it does not limit what they see once in.
 - A published tunnel hostname is public by default: "Anyone on the Internet can reach a published application" unless an Access application restricts it ([Cloudflare: create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)).
 - One key per person or integration, so a key can be withdrawn individually. Never put a key in a URL.
@@ -16,8 +16,10 @@ Download the binary for your platform from the repository's GitHub Releases (`ke
 ```sh
 keelson key create --name admin --scope owner --db keelson.db     # do this first; prints the key once
 keelson key create --name claude --scope use --db keelson.db
-keelson serve --contract contract.yaml --db keelson.db --port 8080
+keelson serve --contract contract.yaml --db keelson.db --port 8080 --public-url https://keelson.example.com
 ```
+
+`--public-url` is the address people and Claude will use. Keelson puts it in its OAuth metadata. Leave it out for local-only use.
 
 - UI: `http://localhost:8080/`
 - REST: `http://localhost:8080/api/v1/...`
@@ -99,13 +101,23 @@ Claude reaches the server from Anthropic's cloud (egress range `160.79.104.0/21`
 
 | Method | Status | Fit with Keelson today |
 | - | - | - |
-| OAuth 2.0 (CIMD, DCR, or your own client ID/secret; PKCE S256; callback `https://claude.ai/api/mcp/auth_callback`) | Supported by default | Keelson has no OAuth. Needs Cloudflare in front (Option A). |
+| OAuth 2.0 (CIMD, DCR, or your own client ID/secret; PKCE S256; callback `https://claude.ai/api/mcp/auth_callback`) | Supported by default | **Built in** (dynamic client registration + PKCE S256). See "Built-in OAuth" below. Tested with a scripted client, not yet against claude.ai itself. |
 | Request headers (fixed API key / bearer token; `authorization` is an allowed name; enter the full value `Bearer <key>`) | **Beta, limited set of organisations.** No **Request headers** section in the dialog means no access. | Works directly with a Keelson key (Option B). |
 | No sign-in | Supported by default | Only if Keelson has no keys. Do not use. |
 
 Adding it: Team/Enterprise owner goes to **Organization settings > Connectors > Add > Custom > Web**; Free/Pro/Max go to **Customize > Connectors > Add > Add custom connector**. Auth settings cannot be edited later; remove and re-add to rotate a key.
 
-**Option A: Cloudflare MCP server portal (OAuth in front, Keelson key behind).** Per [Cloudflare: MCP server portals](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/mcp-portals/):
+**Built-in OAuth (recommended): no key in Claude, no extra Cloudflare product.**
+
+1. Start Keelson with `--public-url https://keelson.example.com` and publish that hostname through the tunnel (section 3). Do **not** put a Cloudflare Access browser login on this hostname: Claude's servers cannot pass it. Keelson's own sign-in protects `/mcp` and `/api`.
+2. In Claude, add a custom connector with URL `https://keelson.example.com/mcp` and leave the OAuth client fields empty. Claude registers itself (dynamic client registration).
+3. Each person presses Connect, lands on Keelson's sign-in page, enters **their own Keelson key** once, chooses "work with records" or "also propose changes", and presses Allow.
+4. Claude receives a one-hour access token and a 30-day rotating refresh token tied to that person's key. The key itself is never given to Claude. Every action is audited under that person's key name.
+5. To cut someone off: `keelson key revoke <name>`. Their tokens stop working at once.
+
+Limits: sign-in uses the person's Keelson key because Keelson has no user accounts or SSO yet. OAuth tokens are capped at `build` scope, so a connected AI client can propose but never approve a change. Endpoints: `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`.
+
+**Option A: Cloudflare MCP server portal (OAuth in front, Keelson key behind).** Use this instead if you want sign-in through your company identity provider rather than Keelson keys. Per [Cloudflare: MCP server portals](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/mcp-portals/):
 
 1. Needs a domain on Cloudflare and an identity provider in Zero Trust.
 2. **Zero Trust > Access controls > MCP Portals > MCP servers**: add Keelson's `https://keelson.example.com/mcp`. The API field `auth_type: bearer` covers "a static bearer token or custom authentication headers"; set the Keelson key there. The dashboard label for this is **not confirmed** (documented in the API section only).
@@ -123,7 +135,8 @@ Points to know: all portal users share the one Keelson key (assumed, not stated)
 
 ## 6. Checklist before sharing the URL
 
-- [ ] At least one key exists; a request to `/mcp` without a key is rejected.
+- [ ] At least one key exists; a request to `/mcp` without a key or token returns 401.
+- [ ] `--public-url` matches the tunnel hostname exactly.
 - [ ] Access application created before the tunnel route; a private browser window gets the Access login, not the UI.
 - [ ] One key per person or integration; names recorded.
 - [ ] Everyone given a key is cleared to see all data in this Keelson instance.

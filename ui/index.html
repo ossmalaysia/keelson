@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keelson</title>
+<style>
+:root{--bg:#fff;--fg:#1c1f23;--mut:#6a7280;--bd:#d8dce2;--side:#f3f5f8;--acc:#2f6fed;--err:#c62828;--hov:#eef2fb}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e8eb;--mut:#9099a6;--bd:#33383f;--side:#1d2025;--acc:#6b9bff;--err:#ff7b72;--hov:#222833}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg);display:flex;height:100vh}
+#side{width:200px;background:var(--side);border-right:1px solid var(--bd);padding:12px 0;overflow:auto;flex:none}
+#side h1{font-size:15px;margin:0 16px 12px}
+#side a{display:block;padding:7px 16px;cursor:pointer;color:var(--fg)}
+#side a:hover{background:var(--hov)}#side a.on{background:var(--acc);color:#fff}
+#main{flex:1;padding:16px;overflow:auto;min-width:0}
+.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}.bar h2{margin:0;flex:1;font-size:18px}
+button,input,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:4px;padding:5px 9px}
+button{cursor:pointer}button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color:var(--err)}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--bd);white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+th{cursor:pointer;user-select:none;color:var(--mut);font-weight:600}tbody tr{cursor:pointer}tbody tr:hover{background:var(--hov)}
+#ov{position:fixed;inset:0;background:#0006;display:none;align-items:center;justify-content:center}
+#ov.on{display:flex}
+form{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:18px;width:min(440px,94vw);max-height:90vh;overflow:auto}
+form h3{margin:0 0 12px}.f{margin-bottom:10px}.f label{display:block;color:var(--mut);margin-bottom:3px;font-size:12px}
+.f input:not([type=checkbox]),.f select{width:100%}.er{color:var(--err);font-size:12px;margin-top:2px}
+.acts{display:flex;gap:8px;margin-top:14px}.acts .sp{flex:1}.mut{color:var(--mut)}
+</style></head><body>
+<nav id="side"><h1></h1></nav><div id="main"></div><div id="ov"></div>
+<script>
+const $=(t,p,x)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];if(x!=null)e.textContent=x;return e};
+const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={};
+async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined});
+ let j=null;try{j=await r.json()}catch(e){}
+ if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
+const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov');
+function nav(){side.replaceChildren($('h1',0,(meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
+ for(const n of [...Object.keys(meta.entities),'Audit']){const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)}}
+async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
+ try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
+ catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
+ render()}
+function cols(){if(cur==='Audit')return['at','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
+function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';
+ if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}}
+ return typeof v==='object'?JSON.stringify(v):String(v)}
+function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
+ const fi=$('input',{placeholder:'Filter...',value:filt});fi.oninput=()=>{filt=fi.value;body()};bar.append(fi);
+ if(cur!=='Audit'){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
+ const t=$('table'),th=$('thead'),tr=$('tr');
+ for(const c of cols()){const h=$('th',0,c+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};render()};tr.append(h)}
+ th.append(tr);const tb=$('tbody');t.append(th,tb);main.replaceChildren(bar,t);
+ function body(){tb.replaceChildren();let r=rows.slice();const q=filt.toLowerCase();
+  if(q)r=r.filter(x=>cols().some(c=>fmt(c,x[c]).toLowerCase().includes(q)));
+  if(sort)r.sort((a,b)=>{let x=a[sort.c],y=b[sort.c];if(x==null)return 1;if(y==null)return-1;return(typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y)))*sort.d});
+  for(const x of r){const tr=$('tr');for(const c of cols())tr.append($('td',0,fmt(c,x[c])));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
+  if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
+ body()}
+async function form(rec){const fields=meta.entities[cur].fields;
+ for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
+ const fm=$('form'),inp={},errs={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
+ for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,k+(f.required?' *':''));let i;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
+  if(f.type==='enum'){i=$('select');if(!f.required||!f.default)i.append($('option',{value:''},''));for(const o of f.values||[])i.append($('option',{value:o},o));i.value=v==null?'':v}
+  else if(f.type==='ref'){i=$('select');i.append($('option',{value:''},''));for(const r of refs[f.entity]||[])i.append($('option',{value:r.id},String(r.title||r.name||r.id)));i.value=v==null?'':v}
+  else if(f.type==='bool'){i=$('input',{type:'checkbox',checked:!!v})}
+  else if(f.type==='date'){i=$('input',{type:'date',value:v||''})}
+  else if(f.type==='number'||f.type==='money'){i=$('input',{type:'number',step:'any',value:v==null?'':v})}
+  else i=$('input',{type:'text',value:v==null?'':v});
+  if(f.computed||f.readonly||f.read_only)i.disabled=true;
+  inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,i,errs[k]);fm.append(w)}
+ const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
+ const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
+ acts.append(sv);if(rec){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
+  try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
+ acts.append($('span',{className:'sp'}),ca);fm.append(g,acts);
+ fm.onsubmit=async e=>{e.preventDefault();const b={};
+  for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled)continue;errs[k].textContent='';let v;
+   if(f.type==='bool')v=i.checked;else if(i.value==='')v=rec?null:undefined;else if(f.type==='number'||f.type==='money')v=Number(i.value);else v=i.value;
+   if(v!==undefined)b[k]=v}
+  g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+cur+'/'+rec.id,b)}else await api('POST','/records/'+cur,b);ov.className='';show(cur)}
+  catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
+ ov.replaceChildren(fm);ov.className='on'}
+ov.onclick=e=>{if(e.target===ov)ov.className=''};
+(async()=>{try{meta=await api('GET','/meta');const n=Object.keys(meta.entities);show(n[0]||'Audit')}catch(e){main.textContent='Failed to load: '+e.message}})();
+</script></body></html>

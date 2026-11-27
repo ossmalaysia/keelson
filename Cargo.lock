@@ -152,6 +152,7 @@ dependencies = [
 name = "keelson"
 version = "0.0.1"
 dependencies = [
+ "keelson-engine",
  "rusqlite",
  "serde_json",
  "serde_yaml",

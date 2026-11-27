@@ -149,6 +149,27 @@ fn parse_body(body: &str) -> Result<Map<String, Value>, ApiErr> {
     }
 }
 
+/// Engine rules on every write: lifecycle transition, computed fields, invariants.
+fn rules(edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<Map<String, Value>, ApiErr> {
+    let mut rec = Value::Object(data);
+    let mut v = keelson_engine::check_transition(edef, old, &rec);
+    keelson_engine::apply_computed(edef, &mut rec);
+    v.extend(keelson_engine::check_invariants(edef, &rec));
+    if let Some(x) = v.into_iter().next() {
+        let code = match x.code.as_str() {
+            "transition_not_allowed" => "transition_not_allowed",
+            "guard_failed" => "guard_failed",
+            "invariant_failed" => "invariant_failed",
+            _ => "rule_violation",
+        };
+        return Err((422, code, x.message, x.field));
+    }
+    match rec {
+        Value::Object(m) => Ok(m),
+        _ => unreachable!(),
+    }
+}
+
 fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" {
@@ -166,6 +187,14 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 .filter_map(|x| x.ok())
                 .collect();
             return Ok((200, json!({ "items": items })));
+        }
+        ("GET", "explain", 5) => {
+            let edef = contract
+                .get("entities")
+                .and_then(|e| e.get(parts[3]))
+                .ok_or((404, "unknown_entity", format!("unknown entity `{}`", parts[3]), None))?;
+            let rec = get_one(db, parts[3], parts[4])?;
+            return Ok((200, keelson_engine::explain(edef, &rec)));
         }
         (_, "records", 4) | (_, "records", 5) => {}
         _ => return Err((404, "not_found", "no such route".to_string(), None)),
@@ -197,7 +226,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 Ok((200, json!({ "items": items })))
             }
             "POST" => {
-                let data = validate(edef, &parse_body(body)?, None)?;
+                let data = rules(edef, None, validate(edef, &parse_body(body)?, None)?)?;
                 let id = new_id();
                 let t = now();
                 db.execute(
@@ -226,7 +255,8 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                         }
                     }
                 }
-                let data = validate(edef, &parse_body(body)?, Some(base))?;
+                let old = Value::Object(base.clone());
+                let data = rules(edef, Some(&old), validate(edef, &parse_body(body)?, Some(base))?)?;
                 db.execute(
                     &format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent),
                     params![Value::Object(data).to_string(), now(), id],

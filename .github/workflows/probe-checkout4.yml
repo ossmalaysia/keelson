@@ -1,0 +1,9 @@
+name: probe-checkout4
+on: push
+permissions:
+  contents: read
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4

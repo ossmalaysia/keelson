@@ -1,9 +1,11 @@
-name: probe
+name: probe-write
 on: push
 permissions:
   contents: read
 jobs:
-  probe:
+  p:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - run: echo ok

@@ -1,49 +1,105 @@
 # Keelson
 
-> Working name (placeholder, trademark/domain not yet checked). Status: v0 spike.
+> Working name (placeholder, trademark/domain not yet checked). Status: early build, not the full v1 scope.
 
 **The contract is the app. AI proposes, owners approve, the engine enforces.**
 
 Keelson gives AI a stable, governed, machine-checkable foundation for an app's
-logic and data. See [`docs/intents.md`](docs/intents.md) and
-[`docs/spec.md`](docs/spec.md).
+logic and data. One contract file defines entities, fields, computed values,
+invariants and lifecycles; one small binary serves a grid/form UI, a REST API
+and an MCP endpoint on top of SQLite. See [`docs/intents.md`](docs/intents.md)
+and [`docs/spec.md`](docs/spec.md).
+
+## Get it running
+
+1. Download the binary for your platform: open the latest **build** run under
+   the repository's Actions tab and take the `keelson-<target>` artifact
+   (tagged `v*` releases also attach archives). Or build it: `cargo build --release -p keelson`.
+2. In an empty folder:
+
+```bash
+keelson serve
+```
+
+3. Open `http://localhost:8080/`. Pick the **CRM** template or an **Empty
+   workspace**. This writes `contract.yaml` and `keelson.db` in that folder.
+
+`keelson serve` options: `--contract contract.yaml --db keelson.db --host 127.0.0.1 --port 8080`.
+
+## Use it
+
+- **Records:** grid and form per entity. Every write goes through the engine:
+  required fields, enums, lifecycle transitions and guards, invariants.
+- **Explain:** open a record and press Explain to see each computed value and
+  rule with its evaluation trace.
+- **Audit:** every write, proposal and approval, with who and which surface.
+
+## Change the app (Build)
+
+Nothing changes the live app without an owner's approval.
+
+1. Propose a new contract: from the **Contract** page, or from an AI client
+   through MCP (`get_contract` → `validate_change` → `propose_change`).
+2. Keelson validates it and reports the plain-language diff and the impact on
+   existing data.
+3. An owner presses **Approve and apply** on the **Changes** page. It is live
+   on the next request, no restart. Every contract version is kept and can be
+   rolled back.
+
+Removing a field or entity hides it; stored values are kept and come back if
+it is restored.
+
+## Connect an AI client (MCP)
+
+```bash
+claude mcp add --transport http keelson http://localhost:8080/mcp
+```
+
+Local stdio alternative: `keelson mcp --contract contract.yaml --db keelson.db`.
+The **Connect** page in the UI shows the exact commands for your workspace.
+
+## Keys, and sharing it with your company
+
+With no API keys the server is in **open mode**: anyone who can reach the port
+is the owner. Create keys before exposing it beyond your machine:
+
+```bash
+keelson key create --name jazz --scope owner
+```
+
+```bash
+keelson key create --name sales-claude --scope use
+```
+
+| Scope | Can |
+|---|---|
+| `use` | Read and write records, explain, audit |
+| `build` | Also read the contract and propose changes |
+| `owner` | Also approve, reject and roll back changes |
+
+Give AI clients `use` or `build`, never `owner`. To publish it through a
+Cloudflare Tunnel and connect Claude, follow
+[`docs/deploy-cloudflare.md`](docs/deploy-cloudflare.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/keelson-expr` | Expression language (spec §5): parser, evaluator, trace |
-| `crates/keelson-contract` | Contract model (spec §4): load + validate |
+| `crates/keelson` | CLI + server: REST, MCP, keys, change management, embedded UI |
 | `crates/keelson-engine` | Rule engine: computed fields, invariants, lifecycle transitions, explain trace |
-| `crates/keelson` | CLI + server: `init`, `validate`, `serve` (SQLite, REST, built-in UI) |
-| `templates/crm`, `templates/empty` | CRM template contract; empty workspace |
-| `ui/index.html` | Built-in Use-mode UI (grid + form) |
+| `crates/keelson-expr` | Expression language (spec §5): parser, evaluator, trace |
+| `crates/keelson-contract` | Typed contract model (not yet used by the server) |
+| `templates/` | `crm`, `empty`; any `templates/<id>/contract.yaml` beside the binary joins the gallery |
+| `ui/` | Built-in UI (single HTML file) and image assets |
+| `scripts/smoke.py` | End-to-end test of REST, MCP, keys and changes |
 
-## Quick start
+## Not built yet
 
-```bash
-cargo build -p keelson
-./target/debug/keelson init --template crm myapp
-./target/debug/keelson validate myapp/contract.yaml
-./target/debug/keelson serve --contract myapp/contract.yaml --db myapp/keelson.db --port 8080
-```
-
-Then open `http://localhost:8080/`.
-
-To pick a template in the browser instead, run `keelson serve` where no contract
-exists yet: the UI opens a template gallery (or start from an empty workspace).
-`keelson templates` lists what is available; any `templates/<id>/contract.yaml`
-on disk is added to the gallery.
-
-## Status of this spike
-
-This is a time-boxed first slice, not the v1 scope in the spec. Working: contract-driven
-SQLite records API with field validation, lifecycle/guard/invariant enforcement,
-computed fields, audit log, `GET /api/v1/explain/{Entity}/{id}` and the grid/form UI.
-The contract shape is a simplified single file, not yet the spec §4 format. Not yet built:
-change management and hot reload (§11), policies and access (§8), MCP (§9.2),
-webhooks (§9.3), commands and the full execution pipeline (§6), decision tables, automations, views,
-Postgres adapter (§7), Build mode (§12).
+Per-user roles and record/field-level policies (§8): every key holder sees all
+data within its scope. Also: OAuth, the spec §4 contract format (this uses a
+simplified single file), commands, decision tables, automations, views,
+webhooks, Postgres, AI chat inside Build mode, encryption at rest. The server
+is single-threaded and suited to a small team.
 
 ## Licence
 

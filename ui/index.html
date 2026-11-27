@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Keelson</title>
-<style>
+<link rel="icon" href="/assets/icon.png"><style>
 :root{--bg:#fff;--fg:#1c1f23;--mut:#6a7280;--bd:#d8dce2;--side:#f3f5f8;--acc:#2f6fed;--err:#c62828;--hov:#eef2fb}
 @media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e8eb;--mut:#9099a6;--bd:#33383f;--side:#1d2025;--acc:#6b9bff;--err:#ff7b72;--hov:#222833}}
 *{box-sizing:border-box}
@@ -25,24 +25,47 @@ form h3{margin:0 0 12px}.f{margin-bottom:10px}.f label{display:block;color:var(-
 .card{border:1px solid var(--bd);border-radius:8px;padding:14px;cursor:pointer;display:flex;flex-direction:column;gap:6px;text-align:left}
 .card:hover{border-color:var(--acc);background:var(--hov)}.card b{font-size:15px}.card.e{border-style:dashed}
 .tag{display:inline-block;border:1px solid var(--bd);border-radius:10px;padding:0 7px;margin:0 4px 4px 0;font-size:12px;color:var(--mut)}
+.card img{height:84px;max-width:100%;object-fit:contain;align-self:flex-start;background:#fff;border-radius:6px}
+#side h1{display:flex;align-items:center;gap:8px}#side h1 img{width:22px;height:22px;border-radius:5px}
+#side .sec{margin:14px 16px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+.box{border:1px solid var(--bd);border-radius:8px;padding:14px;margin-bottom:12px;max-width:860px}
+.box h3{margin:0 0 4px;font-size:15px}.box ul{margin:6px 0;padding-left:20px}.box .acts{margin-top:10px}
+.st{display:inline-block;border-radius:10px;padding:0 8px;font-size:12px;border:1px solid var(--bd);margin-left:8px;vertical-align:middle}
+.st.proposed{border-color:var(--acc);color:var(--acc)}.st.applied{color:#2e7d32;border-color:#2e7d32}.st.rejected,.st.stale{color:var(--mut)}
+.warn{color:#b26a00}@media (prefers-color-scheme:dark){.warn{color:#f0b35a}}
+textarea{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;width:100%;max-width:860px;height:52vh;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:10px;tab-size:2}
+pre{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;background:var(--side);border:1px solid var(--bd);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
+.row{display:flex;gap:8px;align-items:center;max-width:860px;margin:8px 0}.row input{flex:1}
 .acts{display:flex;gap:8px;margin-top:14px}.acts .sp{flex:1}.mut{color:var(--mut)}
 </style></head><body>
 <nav id="side"><h1></h1></nav><div id="main"></div><div id="ov"></div>
 <script>
 const $=(t,p,x)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];if(x!=null)e.textContent=x;return e};
-const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={};
-async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined});
+const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'owner'},key='';
+try{key=localStorage.getItem('keelson_key')||''}catch(e){}
+const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
+function askKey(msg){return new Promise(res=>{const fm=$('form');fm.append($('h3',0,'API key required'),$('p',{className:'mut'},msg||'This workspace is protected. Enter your Keelson API key.'));
+ const i=$('input',{type:'password',placeholder:'kl_...',autocomplete:'off'});const w=$('div',{className:'f'});w.append(i);const a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Continue'));fm.append(w,a);
+ fm.onsubmit=e=>{e.preventDefault();key=i.value.trim();try{localStorage.setItem('keelson_key',key)}catch(e){}ov.className='';res()};ov.replaceChildren(fm);ov.className='on';i.focus()})}
+async function api(m,u,b){const h=b?{'Content-Type':'application/json'}:{};if(key)h.Authorization='Bearer '+key;
+ const r=await fetch(A+u,{method:m,headers:h,body:b?JSON.stringify(b):undefined});
+ if(r.status===401){await askKey(key?'That key was not accepted. Enter a valid Keelson API key.':'');return api(m,u,b)}
  let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov');
-function nav(){side.replaceChildren($('h1',0,(meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
- for(const n of [...Object.keys(meta.entities),'Audit']){const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)}}
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage()};
+function head(t){const h=$('h1');h.append($('img',{src:'/assets/icon.png',alt:''}),$('span',0,t));return h}
+function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
+ const add=n=>{const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)};
+ for(const n of Object.keys(meta.entities))add(n);add('Audit');
+ side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect')}
 async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
+ if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
  catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
-function cols(){if(cur==='Audit')return['at','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
-function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';
+function cols(){if(cur==='Audit')return['at','actor','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
+function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
  if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}}
  return typeof v==='object'?JSON.stringify(v):String(v)}
 function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
@@ -57,6 +80,45 @@ function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur))
   for(const x of r){const tr=$('tr');for(const c of cols())tr.append($('td',0,fmt(c,x[c])));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
  body()}
+function when(v){const n=Number(v);return n>1e9?new Date(n*1000).toLocaleString():String(v==null?'':v)}
+function reportBox(r){const d=$('div');if(!r)return d;
+ if(r.changes&&r.changes.length){const u=$('ul');for(const c of r.changes)u.append($('li',0,c.text));d.append(u)}else d.append($('p',{className:'mut'},'No differences from the live contract.'));
+ if(r.impact&&r.impact.length){d.append($('b',0,'Impact on existing data'));const u=$('ul',{className:'warn'});for(const c of r.impact)u.append($('li',0,c));d.append(u)}
+ d.append($('p',{className:'mut'},(r.class==='breaking'?'Breaking change: hides fields or entities from the app. ':r.class==='additive'?'Additive change. ':'')+'No stored data is deleted.'));return d}
+async function changesPage(){const j=await api('GET','/changes');const er=$('p',{className:'er'});
+ const bar=$('div',{className:'bar'});bar.append($('h2',0,'Changes'));main.replaceChildren(bar,$('p',{className:'mut'},'AI clients and developers propose changes to the contract. Nothing goes live until an owner approves it here.'),er);
+ if(!j.items.length)main.append($('p',{className:'mut'},'No change requests yet. Ask your AI client to propose one, or use the Contract page.'));
+ for(const c of j.items){const b=$('div',{className:'box'}),h=$('h3',0,c.summary||'(no summary)');h.append($('span',{className:'st '+c.status},c.status));
+  b.append(h,$('div',{className:'mut'},'Proposed by '+(c.created_by||'?')+' via '+(c.surface||'?')+' on '+when(c.created_at)+(c.decided_by?' · '+c.status+' by '+c.decided_by+' on '+when(c.decided_at):'')),reportBox(c.report));
+  if(c.status==='proposed'&&can('owner')){const a=$('div',{className:'acts'}),ok=$('button',{className:'p'},'Approve and apply'),no=$('button',0,'Reject');
+   const act=async u=>{er.textContent='';try{await api('POST','/changes/'+c.id+'/'+u,{});meta=await api('GET','/meta');show('Changes')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
+   ok.onclick=()=>act('approve');no.onclick=()=>act('reject');a.append(ok,no);b.append(a)}
+  main.append(b)}}
+async function contractPage(){const c=await api('GET','/contract'),vs=await api('GET','/versions');
+ const bar=$('div',{className:'bar'});bar.append($('h2',0,'Contract'),$('span',{className:'mut'},'Live version '+c.version));
+ const ta=$('textarea',{value:c.contract,spellcheck:false}),sm=$('input',{placeholder:'Summary: what changes and why'}),out=$('div'),er=$('p',{className:'er'});
+ const chk=$('button',0,'Check'),pr=$('button',{className:'p'},'Propose change'),row=$('div',{className:'row'});row.append(sm,chk,pr);
+ chk.onclick=async()=>{er.textContent='';out.replaceChildren();try{out.append(reportBox(await api('POST','/changes/validate',{contract:ta.value})))}catch(e){er.textContent=e.message}};
+ pr.onclick=async()=>{er.textContent='';if(!sm.value.trim()){er.textContent='Add a one-line summary first.';return}
+  try{await api('POST','/changes',{contract:ta.value,summary:sm.value.trim()});show('Changes')}catch(e){er.textContent=e.message}};
+ main.replaceChildren(bar,$('p',{className:'mut'},'The contract is the app. Edit it here, check the impact, then propose the change for approval.'),ta,row,er,out,$('h3',0,'Versions'));
+ const t=$('table'),tb=$('tbody');t.style.maxWidth='860px';t.append(tb);
+ for(const v of vs.items){const tr=$('tr');tr.style.cursor='default';tr.append($('td',0,'v'+v.version+(v.version===vs.current?' (live)':'')),$('td',0,when(v.applied_at)),$('td',0,v.applied_by||''),$('td',0,v.note||''));const td=$('td');
+  if(v.version!==vs.current&&can('owner')){const b=$('button',0,'Roll back to this');b.onclick=async()=>{if(!confirm('Make version '+v.version+' the live contract again? Data is not changed.'))return;
+   try{await api('POST','/versions/'+v.version+'/rollback',{});meta=await api('GET','/meta');show('Contract')}catch(e){er.textContent=e.message}};td.append(b)}
+  tr.append(td);tb.append(tr)}
+ main.append(t)}
+function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{className:'bar'});bar.append($('h2',0,'Connect an AI client'));
+ main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen. You are signed in as '+me.actor+' ('+me.scope+' scope).'),
+  $('h3',0,'MCP endpoint'),$('pre',0,u),
+  $('h3',0,'Claude Code'),$('pre',0,'claude mcp add --transport http keelson '+u+(me.auth_required?' --header "Authorization: Bearer <your key>"':'')),
+  $('h3',0,'Local (stdio) for Claude Desktop or Claude Code'),$('pre',0,'keelson mcp --contract contract.yaml --db keelson.db'),
+  $('p',{className:me.auth_required?'mut':'warn'},me.auth_required?'API keys are required on this workspace. Create one per person or client: keelson key create --name <name> --scope use|build|owner':'Open mode: no API keys exist, so anyone who can reach this address has owner access. Create keys before sharing it: keelson key create --name <you> --scope owner'),
+  $('p',{className:'mut'},'Scopes: use = work with records · build = also propose contract changes · owner = also approve them. See docs/deploy-cloudflare.md to publish this for your company.'))}
+async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+rec.id);const L=[];
+  for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
+  for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
+  box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
 async function form(rec){const fields=meta.entities[cur].fields;
  for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
  const fm=$('form'),inp={},errs={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
@@ -73,7 +135,8 @@ async function form(rec){const fields=meta.entities[cur].fields;
  const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
  acts.append(sv);if(rec){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
   try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
- acts.append($('span',{className:'sp'}),ca);fm.append(g,acts);
+ const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
+ acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);
  fm.onsubmit=async e=>{e.preventDefault();const b={};
   for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled)continue;errs[k].textContent='';let v;
    if(f.type==='bool')v=i.checked;else if(i.value==='')v=rec?null:undefined;else if(f.type==='number'||f.type==='money')v=Number(i.value);else v=i.value;
@@ -82,15 +145,15 @@ async function form(rec){const fields=meta.entities[cur].fields;
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
  ov.replaceChildren(fm);ov.className='on'}
 ov.onclick=e=>{if(e.target===ov)ov.className=''};
-async function gallery(){side.replaceChildren($('h1',0,'Keelson'));
+async function gallery(){side.replaceChildren(head('Keelson'));
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
  const g=$('div',{className:'gal'});
- for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));
+ for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});if(x.id==='crm'||x.empty)c.append($('img',{src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
   c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
- if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Add entities to contract.yaml and restart the server.'));return}
+async function start(){try{me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
+ if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
 start();
 </script></body></html>

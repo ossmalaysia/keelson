@@ -10,3 +10,6 @@ serde_yaml.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
 keelson-engine = { path = "../keelson-engine" }
+sha2 = "0.10"
+getrandom = "0.2"
+keelson-expr = { path = "../keelson-expr" }

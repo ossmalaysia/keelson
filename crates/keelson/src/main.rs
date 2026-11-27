@@ -1,8 +1,30 @@
+mod auth;
+mod changes;
+mod mcp;
+
+use auth::{Actor, Scope};
 use rusqlite::{params, Connection};
+use std::cell::RefCell;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type ApiErr = (u16, &'static str, String, Option<String>);
+
+/// One running workspace: database, live contract, and where the contract lives.
+pub struct App {
+    pub db: Connection,
+    pub contract: Value,
+    pub contract_path: String,
+}
+
+thread_local! {
+    /// Who is acting and through which surface, for the audit log.
+    static CTX: RefCell<(String, String)> = RefCell::new(("local".to_string(), "cli".to_string()));
+}
+
+fn set_ctx(actor: &str, surface: &str) {
+    CTX.with(|c| *c.borrow_mut() = (actor.to_string(), surface.to_string()));
+}
 
 fn now() -> String {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -12,11 +34,6 @@ fn now() -> String {
 fn new_id() -> String {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     format!("{:x}{:x}", d.as_nanos(), std::process::id())
-}
-
-fn load_contract(path: &str) -> Result<Value, String> {
-    let s = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
-    serde_yaml::from_str::<Value>(&s).map_err(|e| format!("YAML parse error: {}", e))
 }
 
 /// Built-in templates (embedded) plus any `templates/<id>/contract.yaml` on disk.
@@ -64,7 +81,10 @@ fn template_list() -> Value {
 }
 
 fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
-    let mut ddl = String::from("CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT);");
+    let mut ddl = String::from("CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);");
+    // databases created before actor/surface existed
+    let _ = db.execute("ALTER TABLE _audit ADD COLUMN actor TEXT", []);
+    let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", []);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -98,6 +118,7 @@ fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Result<
         .map_err(|e| (409, "workspace_exists", format!("cannot create {}: {}", contract_path, e), None))?;
     f.write_all(text.as_bytes()).map_err(|e| (500, "io_error", e.to_string(), None))?;
     ensure_tables(db, &c).map_err(|e| (500, "db_error", e, None))?;
+    changes::record_version(db, &text, "setup", None, &format!("created from template `{}`", id)).map_err(|e| (500, "db_error", e, None))?;
     audit(db, "_workspace", id, "create_from_template");
     Ok(c)
 }
@@ -116,8 +137,15 @@ fn check_contract(c: &Value) -> Vec<String> {
                     Some(fields) => {
                         for (fname, fdef) in fields {
                             let t = fdef.get("type").and_then(|t| t.as_str());
-                            if t.is_none() {
-                                errs.push(format!("{}.{}: missing `type`", name, fname));
+                            match t {
+                                None => errs.push(format!("{}.{}: missing `type`", name, fname)),
+                                Some(t) if !["text", "number", "money", "date", "enum", "ref", "bool"].contains(&t) => {
+                                    errs.push(format!("{}.{}: unknown type `{}` (use text, number, money, date, enum, ref or bool)", name, fname, t))
+                                }
+                                _ => {}
+                            }
+                            if META.contains(&fname.as_str()) {
+                                errs.push(format!("{}.{}: `{}` is a reserved name", name, fname, fname));
                             }
                             if t == Some("enum") && fdef.get("values").and_then(|v| v.as_array()).is_none() {
                                 errs.push(format!("{}.{}: enum needs `values` list", name, fname));
@@ -214,10 +242,26 @@ fn get_one(db: &Connection, ent: &str, id: &str) -> Result<Value, ApiErr> {
     .map_err(|_| (404, "not_found", format!("{} `{}` not found", ent, id), None))
 }
 
+const META: [&str; 4] = ["id", "version", "created_at", "updated_at"];
+
+fn declared(edef: &Value, k: &str) -> bool {
+    META.contains(&k) || edef.get("fields").and_then(|f| f.get(k)).is_some() || edef.get("computed").and_then(|f| f.get(k)).is_some()
+}
+
+/// Only fields the live contract declares are shown. Values of fields removed
+/// from the contract stay in storage (never lose data) but are hidden.
+fn visible(edef: &Value, mut rec: Value) -> Value {
+    if let Value::Object(m) = &mut rec {
+        m.retain(|k, _| declared(edef, k));
+    }
+    rec
+}
+
 fn audit(db: &Connection, ent: &str, id: &str, action: &str) {
+    let (actor, surface) = CTX.with(|c| c.borrow().clone());
     let _ = db.execute(
-        "INSERT INTO _audit (entity, record_id, action, at) VALUES (?1, ?2, ?3, ?4)",
-        params![ent, id, action, now()],
+        "INSERT INTO _audit (entity, record_id, action, at, actor, surface) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![ent, id, action, now(), actor, surface],
     );
 }
 
@@ -261,10 +305,11 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
     match (method, parts[2], parts.len()) {
         ("GET", "meta", 3) => return Ok((200, contract.clone())),
         ("GET", "audit", 3) => {
-            let mut st = db.prepare("SELECT entity, record_id, action, at FROM _audit ORDER BY rowid").map_err(dberr)?;
+            let mut st = db.prepare("SELECT entity, record_id, action, at, actor, surface FROM _audit ORDER BY rowid DESC LIMIT 1000").map_err(dberr)?;
             let items: Vec<Value> = st
                 .query_map([], |r| {
-                    Ok(json!({"entity": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?, "at": r.get::<_, String>(3)?}))
+                    Ok(json!({"entity": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?, "at": r.get::<_, String>(3)?,
+                        "actor": r.get::<_, Option<String>>(4)?, "surface": r.get::<_, Option<String>>(5)?}))
                 })
                 .map_err(dberr)?
                 .filter_map(|x| x.ok())
@@ -306,6 +351,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     .map_err(dberr)?
                     .filter_map(|x| x.ok())
                     .collect();
+                let items: Vec<Value> = items.into_iter().map(|r| visible(edef, r)).collect();
                 Ok((200, json!({ "items": items })))
             }
             "POST" => {
@@ -318,7 +364,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 )
                 .map_err(dberr)?;
                 audit(db, ent, &id, "create");
-                Ok((201, get_one(db, ent, &id)?))
+                Ok((201, visible(edef, get_one(db, ent, &id)?)))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
         }
@@ -326,7 +372,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
         let id = parts[4];
         let cur = get_one(db, ent, id)?;
         match method {
-            "GET" => Ok((200, cur)),
+            "GET" => Ok((200, visible(edef, cur))),
             "PATCH" | "PUT" => {
                 let empty = Map::new();
                 let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -338,15 +384,29 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                         }
                     }
                 }
+                let input = parse_body(body)?;
+                if let Some(v) = input.get("version").and_then(|v| v.as_i64()) {
+                    if Some(v) != cur.get("version").and_then(|x| x.as_i64()) {
+                        return Err((409, "conflict", "this record was changed by someone else; reload and try again".to_string(), None));
+                    }
+                }
                 let old = Value::Object(base.clone());
-                let data = rules(edef, Some(&old), validate(edef, &parse_body(body)?, Some(base))?)?;
+                let mut data = rules(edef, Some(&old), validate(edef, &input, Some(base))?)?;
+                // carry over values of fields the contract no longer declares
+                if let Value::Object(m) = &cur {
+                    for (k, v) in m {
+                        if !declared(edef, k) {
+                            data.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
                 db.execute(
                     &format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent),
                     params![Value::Object(data).to_string(), now(), id],
                 )
                 .map_err(dberr)?;
                 audit(db, ent, id, "update");
-                Ok((200, get_one(db, ent, id)?))
+                Ok((200, visible(edef, get_one(db, ent, id)?)))
             }
             "DELETE" => {
                 db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
@@ -358,48 +418,155 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
     }
 }
 
-fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
-    // No contract file yet = setup mode: the UI shows the template gallery.
-    let mut contract = if std::path::Path::new(contract_path).exists() {
-        match load_contract(contract_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: {}", e);
-                return 1;
-            }
-        }
+fn need(actor: &Actor, scope: Scope) -> Result<(), ApiErr> {
+    if actor.scope >= scope {
+        Ok(())
     } else {
-        Value::Null
-    };
-    let errs = if contract.is_null() { vec![] } else { check_contract(&contract) };
-    if !errs.is_empty() {
-        for e in errs {
-            eprintln!("error: {}", e);
-        }
-        return 1;
+        Err((403, "forbidden", format!("this action needs `{}` scope; key `{}` has `{}`", scope.as_str(), actor.name, actor.scope.as_str()), None))
     }
-    let db = match Connection::open(db_path) {
-        Ok(d) => d,
+}
+
+/// Every surface (REST, MCP, UI) goes through here: one place for scopes.
+pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let p: Vec<&str> = if parts.len() >= 2 && parts[0] == "api" && parts[1] == "v1" { parts[2..].to_vec() } else { vec![] };
+    let setup = app.contract.is_null();
+    match (method, p.as_slice()) {
+        ("GET", ["whoami"]) => Ok((200, json!({
+            "actor": actor.name, "scope": actor.scope.as_str(), "auth_required": auth::count(&app.db) > 0,
+            "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
+        }))),
+        ("GET", ["templates"]) => Ok((200, template_list())),
+        ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
+        ("GET", ["meta"]) => {
+            let mut m = app.contract.clone();
+            m["contract_version"] = json!(changes::current_version(&app.db));
+            Ok((200, m))
+        }
+        ("POST", ["workspace"]) => {
+            need(actor, Scope::Owner)?;
+            if !setup {
+                return Err((409, "workspace_exists", "this workspace already has a contract".to_string(), None));
+            }
+            app.contract = create_workspace(&app.db, &app.contract_path, body)?;
+            Ok((201, app.contract.clone()))
+        }
+        ("GET", ["contract"]) => {
+            need(actor, Scope::Build)?;
+            let yaml = std::fs::read_to_string(&app.contract_path).unwrap_or_default();
+            Ok((200, json!({"version": changes::current_version(&app.db), "contract": yaml})))
+        }
+        ("GET", ["changes"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, changes::list(&app.db)))
+        }
+        ("POST", ["changes", "validate"]) => {
+            need(actor, Scope::Build)?;
+            let b = parse_body(body)?;
+            Ok((200, changes::validate(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""))?))
+        }
+        ("POST", ["changes"]) => {
+            need(actor, Scope::Build)?;
+            if setup {
+                return Err((409, "no_workspace", "choose a template or an empty workspace first".to_string(), None));
+            }
+            let b = parse_body(body)?;
+            let surface = CTX.with(|c| c.borrow().1.clone());
+            let chg = changes::propose(
+                &app.db,
+                &app.contract,
+                b.get("contract").and_then(|c| c.as_str()).unwrap_or(""),
+                b.get("summary").and_then(|c| c.as_str()).unwrap_or(""),
+                &actor.name,
+                &surface,
+            )?;
+            Ok((201, chg))
+        }
+        ("GET", ["changes", id]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, changes::get(&app.db, id)?))
+        }
+        ("POST", ["changes", id, "approve"]) => {
+            need(actor, Scope::Owner)?;
+            let (chg, new) = changes::approve(&app.db, &app.contract_path, id, &actor.name)?;
+            app.contract = new; // hot swap: live for the next request, no restart
+            Ok((200, chg))
+        }
+        ("POST", ["changes", id, "reject"]) => {
+            need(actor, Scope::Owner)?;
+            let note = serde_json::from_str::<Value>(body).ok().and_then(|b| b.get("note").and_then(|n| n.as_str()).map(|s| s.to_string())).unwrap_or_default();
+            Ok((200, changes::reject(&app.db, id, &actor.name, &note)?))
+        }
+        ("GET", ["versions"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, changes::versions(&app.db)))
+        }
+        ("POST", ["versions", v, "rollback"]) => {
+            need(actor, Scope::Owner)?;
+            let v: i64 = v.parse().map_err(|_| (400, "bad_request", "version must be a number".to_string(), None))?;
+            app.contract = changes::rollback(&app.db, &app.contract_path, v, &actor.name)?;
+            Ok((200, changes::versions(&app.db)))
+        }
+        _ => handle(&app.db, &app.contract, method, path, body),
+    }
+}
+
+fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
+    // No contract file yet = setup mode: the UI shows the template gallery.
+    let (contract, text) = if std::path::Path::new(contract_path).exists() {
+        let text = std::fs::read_to_string(contract_path).map_err(|e| format!("cannot read {}: {}", contract_path, e))?;
+        (changes::parse_and_check(&text).map_err(|e| e.join("\n"))?, Some(text))
+    } else {
+        (Value::Null, None)
+    };
+    let db = Connection::open(db_path).map_err(|e| format!("cannot open db {}: {}", db_path, e))?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = db.pragma_update(None, "journal_mode", "WAL");
+    ensure_tables(&db, &contract)?;
+    auth::ensure(&db)?;
+    changes::ensure(&db)?;
+    if let Some(t) = text {
+        changes::sync_from_disk(&db, &t)?;
+    }
+    Ok(App { db, contract, contract_path: contract_path.to_string() })
+}
+
+fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    match path {
+        "/assets/icon.png" | "/favicon.ico" => Some(("image/png", include_bytes!("../../../ui/assets/icon.png"))),
+        "/assets/template-crm.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
+        "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
+        _ => None,
+    }
+}
+
+fn err_json(code: &str, msg: &str) -> String {
+    json!({"error": {"code": code, "message": msg, "field": null}}).to_string()
+}
+
+fn serve(contract_path: &str, db_path: &str, host: &str, port: u16) -> i32 {
+    let mut app = match open_app(contract_path, db_path) {
+        Ok(a) => a,
         Err(e) => {
-            eprintln!("error: cannot open db: {}", e);
+            eprintln!("error: {}", e);
             return 1;
         }
     };
-    if let Err(e) = ensure_tables(&db, &contract) {
-        eprintln!("error: {}", e);
-        return 1;
-    }
-    let server = match tiny_http::Server::http(("0.0.0.0", port)) {
+    let server = match tiny_http::Server::http((host, port)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: cannot bind port {}: {}", port, e);
+            eprintln!("error: cannot bind {}:{}: {}", host, port, e);
             return 1;
         }
     };
-    if contract.is_null() {
+    if app.contract.is_null() {
         println!("keelson: no contract at {} - open http://localhost:{} to choose a template or start empty", contract_path, port);
     } else {
-        println!("keelson serving {} on http://localhost:{}", contract_path, port);
+        println!("keelson serving {} on http://localhost:{}  (MCP: http://localhost:{}/mcp)", contract_path, port, port);
+    }
+    if auth::count(&app.db) == 0 {
+        println!("keelson: OPEN MODE - no API keys exist, so anyone who can reach this port is the owner.");
+        println!("         Before exposing it beyond this machine run: keelson key create --name <you> --scope owner --db {}", db_path);
     }
     for mut req in server.incoming_requests() {
         let method = req.method().as_str().to_string();
@@ -407,42 +574,167 @@ fn serve(contract_path: &str, db_path: &str, port: u16) -> i32 {
         let path = url.split('?').next().unwrap_or("/").to_string();
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
-        let (code, ctype, out) = if method == "GET" && (path == "/" || path == "/index.html") {
+        let bearer = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.as_str().to_string())
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
+
+        let mut extra: Option<(&str, &str)> = None;
+        let (code, ctype, out): (u16, &str, Vec<u8>) = if method == "GET" && (path == "/" || path == "/index.html") {
             let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
-            (200, "text/html; charset=utf-8", html)
-        } else if method == "GET" && path == "/api/v1/templates" {
-            (200, "application/json", template_list().to_string())
-        } else if method == "GET" && path == "/api/v1/meta" && contract.is_null() {
-            (200, "application/json", json!({"setup": true, "entities": {}}).to_string())
-        } else if method == "POST" && path == "/api/v1/workspace" {
-            let r = if contract.is_null() {
-                create_workspace(&db, contract_path, &body)
-            } else {
-                Err((409, "workspace_exists", "this workspace already has a contract".to_string(), None))
-            };
-            match r {
-                Ok(c) => {
-                    contract = c;
-                    (201, "application/json", contract.to_string())
+            (200, "text/html; charset=utf-8", html.into_bytes())
+        } else if let (true, Some((ct, bytes))) = (method == "GET", asset(&path)) {
+            extra = Some(("Cache-Control", "public, max-age=86400"));
+            (200, ct, bytes.to_vec())
+        } else if path == "/mcp" || path.starts_with("/api/") {
+            match auth::authenticate(&app.db, bearer.as_deref()) {
+                Err(()) => {
+                    extra = Some(("WWW-Authenticate", "Bearer realm=\"keelson\""));
+                    (401, "application/json", err_json("unauthorized", "a valid API key is required: send `Authorization: Bearer <key>`").into_bytes())
                 }
-                Err((c, code, msg, field)) => (c, "application/json", json!({"error": {"code": code, "message": msg, "field": field}}).to_string()),
+                Ok(actor) if path == "/mcp" => {
+                    set_ctx(&actor.name, "mcp");
+                    if method != "POST" {
+                        extra = Some(("Allow", "POST"));
+                        (405, "application/json", err_json("method_not_allowed", "this MCP endpoint is stateless: POST JSON-RPC messages only").into_bytes())
+                    } else {
+                        match serde_json::from_str::<Value>(&body) {
+                            Ok(msg) if msg.is_object() => match mcp::handle(&mut app, &actor, &msg) {
+                                Some(resp) => (200, "application/json", resp.to_string().into_bytes()),
+                                None => (202, "application/json", Vec::new()),
+                            },
+                            _ => (
+                                400,
+                                "application/json",
+                                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "expected one JSON-RPC message object"}}).to_string().into_bytes(),
+                            ),
+                        }
+                    }
+                }
+                Ok(actor) => {
+                    set_ctx(&actor.name, "api");
+                    match route(&mut app, &actor, &method, &path, &body) {
+                        Ok((c, v)) => (c, "application/json", v.to_string().into_bytes()),
+                        Err((c, code, msg, field)) => (c, "application/json", json!({"error": {"code": code, "message": msg, "field": field}}).to_string().into_bytes()),
+                    }
+                }
             }
         } else {
-            match handle(&db, &contract, &method, &path, &body) {
-                Ok((c, v)) => (c, "application/json", v.to_string()),
-                Err((c, code, msg, field)) => (
-                    c,
-                    "application/json",
-                    json!({"error": {"code": code, "message": msg, "field": field}}).to_string(),
-                ),
-            }
+            (404, "application/json", err_json("not_found", "no such route").into_bytes())
         };
-        let resp = tiny_http::Response::from_string(out)
+        let mut resp = tiny_http::Response::from_data(out)
             .with_status_code(code)
             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap());
+        if let Some((k, v)) = extra {
+            resp = resp.with_header(tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+        }
         let _ = req.respond(resp);
     }
     0
+}
+
+/// stdio MCP server for local clients (Claude Desktop, Claude Code).
+fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
+    use std::io::{BufRead, Write};
+    let mut app = match open_app(contract_path, db_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let actor = Actor { name: "stdio".to_string(), scope };
+    set_ctx("stdio", "mcp-stdio");
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        // another process (keelson serve) may have applied a change: reload
+        if let Ok(text) = std::fs::read_to_string(contract_path) {
+            if let Ok(c) = changes::parse_and_check(&text) {
+                app.contract = c;
+            }
+        }
+        let resp = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => mcp::handle(&mut app, &actor, &msg),
+            Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
+        };
+        if let Some(r) = resp {
+            let _ = writeln!(stdout, "{}", r);
+            let _ = stdout.flush();
+        }
+    }
+    0
+}
+
+fn key_cmd(rest: &[String]) -> i32 {
+    let db_path = opt(rest, "--db", "keelson.db");
+    let db = match Connection::open(&db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: cannot open db {}: {}", db_path, e);
+            return 1;
+        }
+    };
+    if let Err(e) = auth::ensure(&db) {
+        eprintln!("error: {}", e);
+        return 1;
+    }
+    match rest.first().map(|s| s.as_str()) {
+        Some("create") => {
+            let name = opt(rest, "--name", "");
+            let scope = match Scope::parse(&opt(rest, "--scope", "use")) {
+                Some(s) => s,
+                None => {
+                    eprintln!("error: --scope must be use, build or owner");
+                    return 2;
+                }
+            };
+            match auth::create(&db, &name, scope) {
+                Ok(key) => {
+                    println!("{}", key);
+                    eprintln!("created key `{}` with scope `{}`. Store it now: it is not shown again.", name, scope.as_str());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    1
+                }
+            }
+        }
+        Some("list") => {
+            let keys = auth::list(&db);
+            if keys.is_empty() {
+                println!("no keys: the server runs in open mode");
+            }
+            for (name, scope, _) in keys {
+                println!("{:<24} {}", name, scope);
+            }
+            0
+        }
+        Some("revoke") => {
+            let name = rest.get(1).cloned().unwrap_or_default();
+            if auth::revoke(&db, &name) > 0 {
+                println!("revoked `{}`", name);
+                0
+            } else {
+                eprintln!("error: no key named `{}`", name);
+                1
+            }
+        }
+        _ => {
+            eprintln!("usage: keelson key create --name <name> --scope use|build|owner [--db keelson.db] | key list | key revoke <name>");
+            2
+        }
+    }
 }
 
 fn opt(args: &[String], name: &str, default: &str) -> String {
@@ -501,31 +793,33 @@ fn main() {
         }
         Some("validate") => {
             let p = positional(rest).unwrap_or_else(|| "contract.yaml".to_string());
-            match load_contract(&p) {
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    1
+            match std::fs::read_to_string(&p).map_err(|e| vec![format!("cannot read {}: {}", p, e)]).and_then(|t| changes::parse_and_check(&t)) {
+                Ok(_) => {
+                    println!("OK {}", p);
+                    0
                 }
-                Ok(c) => {
-                    let errs = check_contract(&c);
-                    if errs.is_empty() {
-                        println!("OK {}", p);
-                        0
-                    } else {
-                        for e in errs {
-                            eprintln!("error: {}", e);
-                        }
-                        1
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("error: {}", e);
                     }
+                    1
                 }
             }
         }
         Some("serve") => {
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), port)
+            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port)
         }
+        Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
+            Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), scope),
+            None => {
+                eprintln!("error: --scope must be use or build (approval stays with a human owner)");
+                2
+            }
+        },
+        Some("key") => key_cmd(rest),
         _ => {
-            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--port 8080]");
+            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke");
             2
         }
     };

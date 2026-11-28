@@ -118,7 +118,8 @@ entities:
 ```
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`.
-- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`).
+- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
+- Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
 - A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
@@ -234,7 +235,7 @@ A misspelt field or an unknown function is rejected when the contract loads.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match) and `?limit=N`. There is no default limit and no paging: a list returns every record |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match, repeatable), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists |
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |

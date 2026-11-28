@@ -139,7 +139,65 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
             ));
         }
     }
-    db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))
+    db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
+    ensure_indexes(db, contract);
+    Ok(())
+}
+
+/// The fields of an entity that get an index: links to other records (`ref`),
+/// `unique` and `searchable` fields, the lifecycle field, and any field marked
+/// `index: true`. These are the fields Keelson looks up by and people filter on.
+pub fn indexed_fields(edef: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for (name, f) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
+        let flag = |k: &str| f.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        if f.get("type").and_then(|t| t.as_str()) == Some("ref") || flag("unique") || flag("searchable") || flag("index") {
+            out.push(name.clone());
+        }
+    }
+    if let Some(lf) = edef.get("lifecycle").and_then(|l| l.get("field")).and_then(|f| f.as_str()) {
+        if !out.iter().any(|n| n == lf) {
+            out.push(lf.to_string());
+        }
+    }
+    out
+}
+
+/// The name Keelson gives the index on `entity.field`; only indexes named this
+/// way are ever created or dropped by Keelson.
+pub fn index_name(ent: &str, field: &str) -> String {
+    format!("kx_{}_{}", ent, field)
+}
+
+/// Keep each entity's indexes in step with the contract: create the ones it
+/// needs and drop the ones it no longer needs. Indexes only make reads faster,
+/// so a database that refuses one still works; the failure is only logged.
+pub fn ensure_indexes(db: &Connection, contract: &Value) {
+    let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) else { return };
+    for (ent, edef) in ents {
+        let want = indexed_fields(edef);
+        for f in &want {
+            let sql = format!("CREATE INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({})", index_name(ent, f), ent, db.data_field(f));
+            if let Err(e) = db.execute(&sql, params![]) {
+                eprintln!("keelson: could not create index on {}.{}: {}", ent, f, e);
+            }
+        }
+        let existing_sql = if db.is_postgres() {
+            "SELECT indexname FROM pg_indexes WHERE tablename = ?1"
+        } else {
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1"
+        };
+        let prefix = format!("kx_{}_", ent);
+        let existing: Vec<String> = match db.prepare(existing_sql) {
+            Ok(mut st) => st.query_map(params![ent.as_str()], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()).unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        for name in existing.into_iter().filter(|n| n.starts_with(&prefix)) {
+            if !want.iter().any(|f| index_name(ent, f) == name) {
+                let _ = db.execute(&format!("DROP INDEX IF EXISTS \"{}\"", name), params![]);
+            }
+        }
+    }
 }
 
 /// Setup mode only: write the chosen template as the workspace contract and load it.
@@ -284,13 +342,21 @@ pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String,
             continue;
         }
         let Some(v) = data.get(name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
-        let clash: i64 = db
-            .query_row(
+        // Text values (the usual case: emails, codes, names) compare on the
+        // indexed expression; other values keep the typed JSON comparison.
+        let clash: i64 = match v.as_str() {
+            Some(s) => db.query_row(
+                &format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1 AND id != ?2", ent, db.data_field(name)),
+                params![s, own_id.unwrap_or("")],
+                |r| r.get(0),
+            ),
+            None => db.query_row(
                 &format!("SELECT COUNT(*) FROM \"{}\" WHERE {} AND id != ?3", ent, db.json_equals("data", 1, 2)),
                 params![db.json_key(name), v.to_string(), own_id.unwrap_or("")],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
+            ),
+        }
+        .unwrap_or(0);
         if clash > 0 {
             return Err((422, "not_unique", format!("{} must be unique: another {} already has {}", label(name, def), ent, v), Some(name.clone())));
         }
@@ -457,9 +523,9 @@ pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value,
         let mut values: Vec<f64> = vec![];
         let mut count = 0usize;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
-            let sql = format!("SELECT data FROM \"{}\" WHERE {} = ?2", child, db.json_text("data", 1));
+            let sql = format!("SELECT data FROM \"{}\" WHERE {} = ?1", child, db.data_field(via));
             if let Ok(mut st) = db.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![db.json_key(via), id], |r| r.get::<_, String>(0)) {
+                if let Ok(rows) = st.query_map(params![id], |r| r.get::<_, String>(0)) {
                     for data in rows.flatten() {
                         let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
                         keelson_engine::apply_computed(&cdef_child, &mut c);
@@ -577,17 +643,38 @@ pub fn pct(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// List filters from the query string: `?field=value` (exact match, repeatable)
-/// and `?limit=N`. A filter on something that is not a field is an error, so a
-/// typo cannot quietly return everything.
-pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<Vec<Value>, ApiErr> {
+/// Field types whose values are stored as JSON text, so an exact-match filter
+/// on them can run in the database against the field's index.
+pub const TEXT_LIKE: [&str; 8] = ["text", "email", "phone", "url", "enum", "ref", "user", "date"];
+
+/// List options from the query string: `?field=value` (exact match,
+/// repeatable), `?sort=field` or `?sort=-field` (descending), `?limit=N` and
+/// `?offset=N`. Returns the page and, when more records follow, the offset of
+/// the next page. A filter or sort on something that is not a field is an
+/// error, so a typo cannot quietly return everything.
+pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<Value>, Option<usize>), ApiErr> {
     let mut items = items;
     let mut limit: Option<usize> = None;
+    let mut offset: usize = 0;
+    let mut sort: Option<(String, bool)> = None;
+    let number = |k: &str, v: &str| -> Result<usize, ApiErr> { v.parse().map_err(|_| (400, "bad_request", format!("{} must be a number", k), Some(k.to_string()))) };
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let (k, v) = (pct(k), pct(v));
         if k == "limit" {
-            limit = Some(v.parse().map_err(|_| (400, "bad_request", "limit must be a number".to_string(), Some("limit".to_string())))?);
+            limit = Some(number("limit", &v)?);
+            continue;
+        }
+        if k == "offset" {
+            offset = number("offset", &v)?;
+            continue;
+        }
+        if k == "sort" {
+            let (field, desc) = match v.strip_prefix('-') { Some(f) => (f.to_string(), true), None => (v.clone(), false) };
+            if !declared(edef, &field) {
+                return Err((400, "unknown_sort", format!("cannot sort on `{}`: it is not a field", field), Some("sort".to_string())));
+            }
+            sort = Some((field, desc));
             continue;
         }
         if !declared(edef, &k) {
@@ -599,10 +686,26 @@ pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<Vec<V
             Some(other) => other.to_string() == v,
         });
     }
-    if let Some(n) = limit {
-        items.truncate(n);
+    if let Some((field, desc)) = sort {
+        // Numbers by value, everything else as text; records with no value go last either way.
+        items.sort_by(|a, b| {
+            let (x, y) = (a.get(&field).filter(|v| !v.is_null()), b.get(&field).filter(|v| !v.is_null()));
+            let ord = match (x, y) {
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Greater,
+                (Some(_), None) => return std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => match (x.as_f64(), y.as_f64()) {
+                    (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => x.as_str().map(String::from).unwrap_or_else(|| x.to_string()).cmp(&y.as_str().map(String::from).unwrap_or_else(|| y.to_string())),
+                },
+            };
+            if desc { ord.reverse() } else { ord }
+        });
     }
-    Ok(items)
+    let total = items.len();
+    let items: Vec<Value> = items.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+    let next = offset + items.len();
+    Ok((items, if limit.is_some() && next < total { Some(next) } else { None }))
 }
 
 pub fn denied(what: &str) -> ApiErr {
@@ -705,11 +808,30 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     if parts.len() == 4 {
         match method {
             "GET" => {
-                let mut st = db
-                    .prepare(&format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" ORDER BY created_at, {}", ent, if db.is_postgres() { "id" } else { "rowid" }))
-                    .map_err(dberr)?;
+                // Exact-match filters on text-like fields run in the database,
+                // where the contract's indexes serve them; `apply_query` then
+                // applies every filter again in memory, after access rules.
+                let mut wheres: Vec<String> = vec![];
+                let mut binds: Vec<String> = vec![];
+                for pair in query.split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    let (k, v) = (pct(k), pct(v));
+                    let ty = edef.get("fields").and_then(|f| f.get(&k)).and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
+                    if !v.is_empty() && !hide.contains(&k) && TEXT_LIKE.contains(&ty) {
+                        binds.push(v);
+                        wheres.push(format!("{} = ?{}", db.data_field(&k), binds.len()));
+                    }
+                }
+                let sql = format!(
+                    "SELECT id, version, created_at, updated_at, data FROM \"{}\"{} ORDER BY created_at, {}",
+                    ent,
+                    if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) },
+                    if db.is_postgres() { "id" } else { "rowid" }
+                );
+                let mut st = db.prepare(&sql).map_err(dberr)?;
+                let bind_params: Vec<crate::db::Param> = binds.iter().map(|b| crate::db::ToParam::to_param(b)).collect();
                 let items: Vec<Value> = st
-                    .query_map([], |r| {
+                    .query_map(bind_params, |r| {
                         Ok(record(
                             &r.get::<_, String>(0)?,
                             r.get(1)?,
@@ -725,8 +847,12 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
                 }
                 let items: Vec<Value> = items.into_iter().filter(|r| access::can(contract, edef, actor, "read", r)).map(&shown).collect();
-                let items = apply_query(edef, query, items)?;
-                Ok((200, json!({ "items": items })))
+                let (items, next_offset) = apply_query(edef, query, items)?;
+                let mut out = json!({ "items": items });
+                if let Some(n) = next_offset {
+                    out["next_offset"] = json!(n);
+                }
+                Ok((200, out))
             }
             "POST" => {
                 let mut input = parse_body(body)?;
@@ -825,7 +951,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                                 continue;
                             }
                             let n: i64 = db
-                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?2", other, db.json_text("data", 1)), params![db.json_key(fname), id], |r| r.get(0))
+                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1", other, db.data_field(fname)), params![id], |r| r.get(0))
                                 .unwrap_or(0);
                             if n > 0 {
                                 return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, fname), None));
@@ -1081,5 +1207,63 @@ mod field_type_tests {
         assert_eq!(c["entities"]["Contact"]["fields"]["email"]["type"], "email");
         assert_eq!(c["entities"]["Company"]["fields"]["website"]["type"], "url");
         assert_eq!(template_list()["items"][0]["version"], "1.1.0");
+    }
+}
+
+#[cfg(test)]
+mod list_query_tests {
+    use super::*;
+
+    fn deals() -> (Value, Vec<Value>) {
+        let edef = json!({"fields": {"title": {"type": "text"}, "amount": {"type": "money"}, "stage": {"type": "enum"}}});
+        let items = vec![
+            json!({"id": "a", "title": "Beta", "amount": 500, "stage": "Lead"}),
+            json!({"id": "b", "title": "alpha", "amount": 1200, "stage": "Won"}),
+            json!({"id": "c", "title": "Gamma", "stage": "Lead"}),
+            json!({"id": "d", "title": "Delta", "amount": 90, "stage": "Lead"}),
+        ];
+        (edef, items)
+    }
+    fn ids(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|r| r["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn sorts_numbers_by_value_with_missing_values_last() {
+        let (edef, items) = deals();
+        let (asc, _) = apply_query(&edef, "sort=amount", items.clone()).unwrap();
+        assert_eq!(ids(&asc), ["d", "a", "b", "c"]);
+        let (desc, _) = apply_query(&edef, "sort=-amount", items).unwrap();
+        assert_eq!(ids(&desc), ["b", "a", "d", "c"]);
+    }
+
+    #[test]
+    fn pages_with_limit_and_offset_and_says_where_the_next_page_starts() {
+        let (edef, items) = deals();
+        let (p1, next) = apply_query(&edef, "stage=Lead&sort=title&limit=2", items.clone()).unwrap();
+        assert_eq!((ids(&p1), next), (vec!["a", "d"], Some(2)));
+        let (p2, next) = apply_query(&edef, "stage=Lead&sort=title&limit=2&offset=2", items.clone()).unwrap();
+        assert_eq!((ids(&p2), next), (vec!["c"], None));
+        let (all, next) = apply_query(&edef, "", items).unwrap();
+        assert_eq!((all.len(), next), (4, None));
+    }
+
+    #[test]
+    fn refuses_unknown_sort_fields_and_bad_numbers() {
+        let (edef, items) = deals();
+        assert_eq!(apply_query(&edef, "sort=nope", items.clone()).unwrap_err().1, "unknown_sort");
+        assert_eq!(apply_query(&edef, "offset=x", items).unwrap_err().1, "bad_request");
+    }
+
+    #[test]
+    fn indexed_fields_come_from_the_contract() {
+        let edef = json!({
+            "fields": {"name": {"type": "text", "searchable": true}, "co": {"type": "ref", "entity": "Company"},
+                       "code": {"type": "text", "unique": true}, "note": {"type": "text"}, "region": {"type": "text", "index": true}, "stage": {"type": "enum"}},
+            "lifecycle": {"field": "stage"}
+        });
+        let mut f = indexed_fields(&edef);
+        f.sort();
+        assert_eq!(f, ["co", "code", "name", "region", "stage"]);
     }
 }

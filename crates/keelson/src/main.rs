@@ -183,6 +183,55 @@ fn check_contract(c: &Value) -> Vec<String> {
     errs
 }
 
+/// What to call a field in a message: its `label` if the contract gives one.
+fn label(name: &str, fdef: &Value) -> String {
+    match fdef.get("label").and_then(|l| l.as_str()) {
+        Some(l) if !l.is_empty() => l.to_string(),
+        _ => format!("`{}`", name),
+    }
+}
+
+/// A real calendar date in YYYY-MM-DD form.
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(0);
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    d >= 1 && d <= days
+}
+
+/// Fields marked `unique: true` must not repeat across records of the entity.
+fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String, Value>, own_id: Option<&str>) -> Result<(), ApiErr> {
+    let Some(fields) = edef.get("fields").and_then(|f| f.as_object()) else { return Ok(()) };
+    for (name, def) in fields {
+        if !def.get("unique").and_then(|u| u.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(v) = data.get(name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
+        let clash: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM \"{}\" WHERE json_extract(data, ?1) = json_extract(?2, '$') AND id != ?3", ent),
+                params![format!("$.\"{}\"", name), v.to_string(), own_id.unwrap_or("")],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if clash > 0 {
+            return Err((422, "not_unique", format!("{} must be unique: another {} already has {}", label(name, def), ent, v), Some(name.clone())));
+        }
+    }
+    Ok(())
+}
+
 fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, Value>>) -> Result<Map<String, Value>, ApiErr> {
     let empty = Map::new();
     let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -207,7 +256,7 @@ fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, V
         let missing = val.is_null() || val.as_str().map(|s| s.is_empty()).unwrap_or(false);
         if missing {
             if fdef.get("required").and_then(|r| r.as_bool()).unwrap_or(false) {
-                return Err((422, "required", format!("field `{}` is required", k), Some(k.clone())));
+                return Err((422, "required", format!("{} is required", label(k, fdef)), Some(k.clone())));
             }
             continue;
         }
@@ -215,12 +264,28 @@ fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, V
             "enum" => {
                 let ok = fdef.get("values").and_then(|v| v.as_array()).map(|a| a.contains(&val)).unwrap_or(false);
                 if !ok {
-                    return Err((422, "invalid_enum", format!("field `{}` must be one of the allowed values", k), Some(k.clone())));
+                    let allowed: Vec<String> = fdef.get("values").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    return Err((422, "invalid_enum", format!("{} must be one of: {}", label(k, fdef), allowed.join(", ")), Some(k.clone())));
                 }
             }
             "number" | "money" => {
                 if !val.is_number() {
-                    return Err((422, "invalid_number", format!("field `{}` must be numeric", k), Some(k.clone())));
+                    return Err((422, "invalid_number", format!("{} must be a number", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "date" => {
+                if !val.as_str().map(is_iso_date).unwrap_or(false) {
+                    return Err((422, "invalid_date", format!("{} must be a date written as YYYY-MM-DD", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "bool" => {
+                if !val.is_boolean() {
+                    return Err((422, "invalid_bool", format!("{} must be true or false", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "text" => {
+                if !val.is_string() {
+                    return Err((422, "invalid_text", format!("{} must be text", label(k, fdef)), Some(k.clone())));
                 }
             }
             _ => {}
@@ -449,6 +514,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
             "POST" => {
                 let data = rules(edef, None, validate(edef, &parse_body(body)?, None)?)?;
                 check_refs(db, edef, &data)?;
+                check_unique(db, ent, edef, &data, None)?;
                 let id = new_id();
                 let t = now();
                 db.execute(
@@ -486,6 +552,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 let old = Value::Object(base.clone());
                 let mut data = rules(edef, Some(&old), validate(edef, &input, Some(base))?)?;
                 check_refs(db, edef, &data)?;
+                check_unique(db, ent, edef, &data, Some(id))?;
                 // carry over values of fields the contract no longer declares
                 if let Value::Object(m) = &cur {
                     for (k, v) in m {
@@ -1296,6 +1363,48 @@ fn main() {
             serve(&contract, &opt(rest, "--db", "keelson-dev.db"), "127.0.0.1", port, "", true)
         }
         Some(cmd @ ("propose" | "diff")) => remote_cmd(cmd, rest),
+        Some("pull") => {
+            // fetch another server's live contract, to start a change from what is really running
+            let url = opt(rest, "--url", &std::env::var("KEELSON_URL").unwrap_or_default());
+            let key = opt(rest, "--key", &std::env::var("KEELSON_API_KEY").unwrap_or_default());
+            let out = opt(rest, "--contract", "contract.yaml");
+            if url.is_empty() || key.is_empty() {
+                eprintln!("usage: keelson pull --url https://keelson.example.com --key <build key> [--contract contract.yaml] [--force]");
+                2
+            } else if std::path::Path::new(&out).exists() && !rest.iter().any(|a| a == "--force") {
+                eprintln!("error: {} already exists; pass --force to replace it", out);
+                1
+            } else {
+                match ureq::get(&format!("{}/api/v1/contract", url.trim_end_matches('/'))).set("Authorization", &format!("Bearer {}", key)).call() {
+                    Ok(r) => {
+                        let b: Value = r.into_json().unwrap_or(Value::Null);
+                        match b["contract"].as_str().filter(|c| !c.is_empty()).map(|c| std::fs::write(&out, c)) {
+                            Some(Ok(())) => {
+                                println!("wrote {} (live contract version {} from {})", out, b["version"], url);
+                                0
+                            }
+                            Some(Err(e)) => {
+                                eprintln!("error: cannot write {}: {}", out, e);
+                                1
+                            }
+                            None => {
+                                eprintln!("error: {} has no contract yet", url);
+                                1
+                            }
+                        }
+                    }
+                    Err(ureq::Error::Status(code, r)) => {
+                        let b: Value = r.into_json().unwrap_or(Value::Null);
+                        eprintln!("error: {} refused it (HTTP {}): {}", url, code, b["error"]["message"].as_str().unwrap_or("no details"));
+                        1
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot reach {}: {}", url, e);
+                        1
+                    }
+                }
+            }
+        }
         Some("claude-skill") => {
             // install the Keelson skill into a project so Claude Code knows the build flow
             let dir = std::path::Path::new(&positional(rest).unwrap_or_else(|| ".".to_string())).join(".claude/skills/keelson");
@@ -1320,7 +1429,7 @@ fn main() {
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
+            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
             2
         }
     };

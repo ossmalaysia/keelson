@@ -29,6 +29,16 @@ you only *propose*; a human admin approves in the Keelson UI.
    If `keelson` is not on the PATH, run every command as `npx keelson …`
    (for example `npx keelson dev --template empty`); no install is needed.
 
+   **Extending an app that is already live?** Start from what is really
+   running instead of a template, then run `keelson dev`:
+
+   ```bash
+   keelson pull --url https://keelson.example.com --key "$KEELSON_PROD_KEY"
+   ```
+
+   Read production records through its REST API if you need to see the data,
+   but never write to it.
+
 2. **Edit `contract.yaml`** to add what the app needs (format below).
 
 3. **Check it loaded.** After every edit:
@@ -107,7 +117,8 @@ entities:
         - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "trim(cancel_reason) != ''", message: "Give a reason before cancelling" }
 ```
 
-- Field types: `text`, `number`, `money`, `date`, `enum` (+ `values`), `ref` (+ `entity`), `bool`. Options: `required`, `default`.
+- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`.
+- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`).
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
 - A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
@@ -135,7 +146,7 @@ A misspelt field or an unknown function is rejected when the contract loads.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match) and `?limit=N` |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match) and `?limit=N`. There is no default limit and no paging: a list returns every record |
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
@@ -147,6 +158,13 @@ Codes worth handling: `transition_not_allowed`, `guard_failed`,
 on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show `message` to the user; never
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
+
+## Not possible yet (say so rather than work around silently)
+
+- Locking a whole record once it reaches a final state: `terminal` only stops
+  the lifecycle field from changing; other fields can still be edited.
+- Per-person permissions on records or fields.
+- File attachments.
 
 ## Do not
 

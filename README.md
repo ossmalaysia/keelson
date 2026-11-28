@@ -174,6 +174,7 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 | `keelson service install` | Install as an OS service that starts at boot |
 | `keelson dev` | Local build-and-test backend with live reload |
 | `keelson validate [file]` | Check a contract |
+| `keelson pull` | Fetch another server's live contract to start a change from |
 | `keelson diff` / `keelson propose` | Compare a contract with another server; submit it for approval |
 | `keelson mcp` | MCP over stdio for a local AI client |
 | `keelson user …` / `keelson key …` | Manage accounts and API keys from the server machine |

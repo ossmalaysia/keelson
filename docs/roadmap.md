@@ -6,9 +6,6 @@ matters most to you.
 
 ## Next
 
-0. **Faster lists on bigger data** (in progress for 0.0.4). Indexes generated
-   from the contract for links, unique, searchable and lifecycle fields (and any
-   field marked `index: true`), filters that use them, and sorted, paged lists.
 1. **Easier contract editing.** Pick a field type from a list instead of
    typing it, autocomplete for entities, fields, roles and lifecycle states as
    you type, and errors shown on the line before you propose the change.
@@ -26,6 +23,7 @@ matters most to you.
 
 ## Recently done
 
+- 0.0.4: indexes generated from the contract (links, unique, searchable and lifecycle fields, and `index: true`); sorted, paged lists.
 - 0.0.3: email, phone and url field types; CRM template 1.1.0 with labels; field labels in the portal.
 - 0.0.2: deploy to Cloudflare from the release with only Node.js; npm
   publishing through trusted publishing.

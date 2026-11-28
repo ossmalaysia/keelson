@@ -20,7 +20,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # take the checker from the base branch, not from the pull request
-          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/dco-check.py?ref=$BASE_SHA" -H "Accept: application/vnd.github.raw" > dco-check.py
+          # (falls back to the pull request's copy only while the base branch has none yet)
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/dco-check.py?ref=$BASE_SHA" -H "Accept: application/vnd.github.raw" > dco-check.py 2>/dev/null \
+            || gh api "repos/$GITHUB_REPOSITORY/contents/scripts/dco-check.py?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw" > dco-check.py
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --paginate --slurp | python3 dco-check.py

@@ -1,5 +1,7 @@
 import type { KRecord } from "@/lib/keelson";
 import { session } from "@/lib/session";
+import { formFields } from "@/lib/form-fields";
+import { RecordForm } from "../record-form";
 
 export const dynamic = "force-dynamic";
 type Contact = KRecord & { name: string; email?: string; phone?: string; company: string; primary?: boolean };
@@ -7,12 +9,13 @@ type Company = KRecord & { name: string };
 
 export default async function Contacts() {
   const keelson = await session();
-  const [contacts, companies] = await Promise.all([keelson.list<Contact>("Contact"), keelson.list<Company>("Company")]);
+  const [meta, contacts, companies] = await Promise.all([keelson.meta(), keelson.list<Contact>("Contact"), keelson.list<Company>("Company")]);
   const names = new Map(companies.map((c) => [c.id, c.name]));
   return (
     <>
       <h1>Contacts</h1>
-      <p className="sub">{contacts.length} people across {companies.length} companies.</p>
+      <p className="sub">{contacts.length} people across {companies.length} companies. The form below is built from the contract.</p>
+      <RecordForm entity="Contact" fields={formFields(meta, "Contact", { Company: companies.map((c) => ({ id: c.id, name: c.name })) })} />
       <div className="table-wrap"><table>
         <thead><tr><th>Name</th><th>Company</th><th>Email</th><th>Phone</th><th></th></tr></thead>
         <tbody>

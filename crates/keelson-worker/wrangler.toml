@@ -1,0 +1,24 @@
+# Keelson as a Cloudflare Worker with Durable Object SQLite storage.
+#   npx wrangler dev      # run locally
+#   npx wrangler deploy   # deploy to your Cloudflare account
+name = "keelson"
+main = "build/index.js"
+compatibility_date = "2026-06-01"
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "WORKSPACE"
+class_name = "Workspace"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Workspace"]
+
+# The public https address of this Worker, used for AI client sign-in.
+# [vars]
+# KEELSON_PUBLIC_URL = "https://keelson.example.workers.dev"
+
+# Set the code needed to create the first admin (otherwise read it from the logs):
+#   npx wrangler secret put KEELSON_SETUP_CODE

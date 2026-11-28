@@ -1,0 +1,196 @@
+//! Keelson on Cloudflare: the portable core compiled to WebAssembly, running
+//! inside a Durable Object whose built-in SQLite database holds the workspace.
+//!
+//! One Durable Object is one workspace: a single, always-consistent instance,
+//! which is exactly the model the native program has with its SQLite file.
+//! The Worker's fetch handler only forwards each request to that object.
+use keelson_core::db::{Backend, Cell, Db, DbErr, Dialect, Param, Row};
+use keelson_core::http::{Request as CoreRequest, Server};
+use keelson_core::{auth, changes, ensure_tables, oauth, params, users, App};
+use serde_json::Value;
+use std::cell::RefCell;
+use worker::*;
+
+fn db_err(e: worker::Error) -> DbErr {
+    DbErr { message: e.to_string(), no_rows: false }
+}
+
+/// The core writes `?1, ?2, ...`; Durable Object SQL binds plain `?` in order.
+/// Rewrite the statement and lay the values out in the order they are used.
+fn positional(sql: &str, params: &[Param]) -> (String, Vec<SqlStorageValue>) {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut values = vec![];
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                out.push(c);
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            None if c == '?' && chars.get(i + 1).map(|d| d.is_ascii_digit()).unwrap_or(false) => {
+                let mut n = 0usize;
+                while let Some(d) = chars.get(i + 1).and_then(|d| d.to_digit(10)) {
+                    n = n * 10 + d as usize;
+                    i += 1;
+                }
+                out.push('?');
+                values.push(match params.get(n.wrapping_sub(1)) {
+                    Some(Param::Int(v)) => SqlStorageValue::Integer(*v),
+                    Some(Param::Text(s)) => SqlStorageValue::String(s.clone()),
+                    Some(Param::Null) | None => SqlStorageValue::Null,
+                });
+            }
+            None => out.push(c),
+        }
+        i += 1;
+    }
+    (out, values)
+}
+
+struct DurableSqlite(SqlStorage);
+
+impl DurableSqlite {
+    fn run(&self, sql: &str, params: &[Param]) -> std::result::Result<SqlCursor, DbErr> {
+        let (sql, values) = positional(sql, params);
+        self.0.exec(&sql, values).map_err(db_err)
+    }
+}
+
+impl Backend for DurableSqlite {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+    fn execute(&self, sql: &str, params: &[Param]) -> std::result::Result<usize, DbErr> {
+        let cursor = self.run(sql, params)?;
+        for row in cursor.raw() {
+            row.map_err(db_err)?; // the statement runs as the cursor is read
+        }
+        Ok(cursor.rows_written())
+    }
+    fn execute_batch(&self, sql: &str) -> std::result::Result<(), DbErr> {
+        self.execute(sql, &[]).map(|_| ())
+    }
+    fn query(&self, sql: &str, params: &[Param]) -> std::result::Result<Vec<Row>, DbErr> {
+        let mut out = vec![];
+        for row in self.run(sql, params)?.raw() {
+            out.push(Row(row
+                .map_err(db_err)?
+                .into_iter()
+                .map(|v| match v {
+                    SqlStorageValue::Null | SqlStorageValue::Blob(_) => Cell::Null,
+                    SqlStorageValue::Boolean(b) => Cell::Int(b as i64),
+                    SqlStorageValue::Integer(i) => Cell::Int(i),
+                    // JavaScript has one number type: whole numbers come back as floats
+                    SqlStorageValue::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => Cell::Int(f as i64),
+                    SqlStorageValue::Float(f) => Cell::Real(f),
+                    SqlStorageValue::String(s) => Cell::Text(s),
+                })
+                .collect()));
+        }
+        Ok(out)
+    }
+}
+
+#[durable_object]
+pub struct Workspace {
+    state: State,
+    env: Env,
+    server: RefCell<Option<Server>>,
+}
+
+impl Workspace {
+    /// Open the workspace the first time this object is asked for anything.
+    fn open(&self) -> std::result::Result<Server, String> {
+        let db = Db::new(Box::new(DurableSqlite(self.state.storage().sql())));
+        auth::ensure(&db)?;
+        oauth::ensure(&db)?;
+        users::ensure(&db)?;
+        changes::ensure(&db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS _worker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);").map_err(|e| e.to_string())?;
+        // The database is the only store here, so it is the source of truth for the contract.
+        let contract = match changes::current_yaml(&db) {
+            Some(yaml) => changes::parse_and_check(&yaml).map_err(|e| e.join("\n"))?,
+            None => Value::Null,
+        };
+        ensure_tables(&db, &contract)?;
+        let public_url = self.env.var("KEELSON_PUBLIC_URL").map(|v| v.to_string()).unwrap_or_default();
+        let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default() };
+        let mut server = Server::new(app, &public_url, false, true);
+        // The first admin must present a setup code, because a Worker is public
+        // from the moment it is deployed. Set it yourself as the secret
+        // KEELSON_SETUP_CODE, or read the generated one from the Worker's logs.
+        // It is kept in the database so it survives this object being restarted.
+        let fixed = self.env.secret("KEELSON_SETUP_CODE").map(|s| s.to_string()).ok().filter(|s| !s.trim().is_empty());
+        let stored = server.app.db.query_row("SELECT value FROM _worker_meta WHERE key = 'setup_code'", params![], |r| r.get::<_, String>(0)).ok();
+        server.setup_code = match (fixed, stored) {
+            (Some(code), _) => code.trim().to_uppercase(),
+            (None, Some(code)) => code,
+            (None, None) => {
+                let code = server.setup_code.clone();
+                let _ = server.app.db.execute("INSERT INTO _worker_meta (key, value) VALUES ('setup_code', ?1)", params![code]);
+                code
+            }
+        };
+        if users::count(&server.app.db) == 0 {
+            console_log!("keelson: no admin account yet. Setup code: {}", server.setup_code);
+        }
+        Ok(server)
+    }
+}
+
+impl DurableObject for Workspace {
+    fn new(state: State, env: Env) -> Self {
+        Workspace { state, env, server: RefCell::new(None) }
+    }
+
+    async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let body = req.text().await.unwrap_or_default();
+        let url = req.url()?;
+        let mut headers: Vec<(String, String)> = req.headers().entries().collect();
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-proto")) {
+            headers.push(("X-Forwarded-Proto".to_string(), url.scheme().to_string()));
+        }
+        let request = CoreRequest {
+            method: req.method().to_string(),
+            path: url.path().to_string(),
+            query: url.query().unwrap_or("").to_string(),
+            body,
+            headers,
+            // nothing reaches a Worker "from this machine"
+            peer_loopback: false,
+        };
+        let out = {
+            let mut slot = self.server.borrow_mut();
+            if slot.is_none() {
+                match self.open() {
+                    Ok(s) => *slot = Some(s),
+                    Err(e) => return Response::error(format!("Keelson could not open its workspace: {}", e), 500),
+                }
+            }
+            slot.as_mut().unwrap().handle(&request)
+        };
+        let mut resp = if out.body.is_empty() { Response::empty()? } else { Response::from_bytes(out.body)? }.with_status(out.status);
+        let h = resp.headers_mut();
+        h.set("Content-Type", out.content_type)?;
+        for (k, v) in out.headers {
+            h.append(&k, &v)?;
+        }
+        Ok(resp)
+    }
+}
+
+/// Every request goes to the one Durable Object that is this workspace.
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let workspace = env.durable_object("WORKSPACE")?.id_from_name("workspace")?.get_stub()?;
+    workspace.fetch_with_request(req).await
+}

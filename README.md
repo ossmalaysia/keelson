@@ -220,7 +220,9 @@ change approval and the dev/propose flow end to end.
 
 | Path | What |
 |---|---|
-| `crates/keelson` | Server and CLI: REST, MCP, OAuth, accounts, changes, service mode, embedded UI |
+| `crates/keelson-core` | Everything not tied to a platform: request handling, sign-in, access rules, records, changes, REST, MCP, OpenAPI, the database interface. Compiles to WebAssembly |
+| `crates/keelson` | The native program: command line, socket loop, service mode, dev mode, SQLite and PostgreSQL drivers |
+| `crates/keelson-worker` | The Cloudflare Worker: the core on Durable Object SQLite |
 | `crates/keelson-engine` | Rule engine: computed fields, invariants, lifecycles, explain trace |
 | `crates/keelson-expr` | Expression language: parser, evaluator, trace |
 | `crates/keelson-contract` | Typed contract model (not yet used by the server) |
@@ -253,6 +255,11 @@ Keelson listens only on the local machine by default.
   ```bash
   docker run -d -p 127.0.0.1:8080:8080 -v keelson-data:/data ghcr.io/ossmalaysia/keelson
   ```
+
+- **On Cloudflare, with no server of your own:** the same logic compiled to
+  WebAssembly, with the data in Cloudflare's built-in SQLite. Runs locally in
+  Cloudflare's runtime; not yet deployed to a real account. See
+  [docs/deploy-cloudflare-worker.md](docs/deploy-cloudflare-worker.md).
 
 - **From a machine in your office:** publish it through a Cloudflare Tunnel on
   your own domain. See [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md).

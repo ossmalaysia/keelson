@@ -67,16 +67,20 @@ flowchart TB
 |---|---|
 | `crates/keelson-expr` | Expression language: lexer, parser, evaluator over a JSON record, and a step-by-step trace used by Explain. No dependencies beyond `serde_json`. |
 | `crates/keelson-engine` | Applies a contract's rules to a record: computed fields, invariants, lifecycle transitions and guards, and the explain report. Pure functions; no I/O. |
-| `crates/keelson/src/main.rs` | CLI, HTTP loop, record CRUD and validation, `route()`, dev mode, templates, embedded assets. |
-| `…/db.rs` | The only code that talks to a database. One `Db` type over SQLite and PostgreSQL: the rest of the server writes SQLite-flavoured SQL with `?1` placeholders, which is rewritten for PostgreSQL; the few real differences (JSON field access, insertion order) are helper methods. Handles TLS modes and reconnects. |
-| `…/users.rs` | Accounts, password hashing, sessions, login throttle, first-admin setup code. |
-| `…/auth.rs` | API keys and the three scopes. |
-| `…/access.rs` | Contract roles: record access rules, hidden and read-only fields, per-caller view of the contract, and the who-can-do-what summary. |
-| `…/oauth.rs` | OAuth 2.1 authorization server for MCP clients: dynamic client registration, authorization code + PKCE S256, refresh rotation, discovery metadata, consent page. |
-| `…/mcp.rs` | MCP JSON-RPC over HTTP (`POST /mcp`, stateless) and stdio. Each tool maps to a REST route. |
-| `…/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
-| `…/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
-| `…/service.rs` | Service mode: systemd, launchd, Windows SCM. |
+| `crates/keelson-core` | **Everything that is not tied to a platform.** No web server, no database driver, no threads; it asks its host only for the time and random numbers. Compiles to WebAssembly. |
+| `…core/src/lib.rs` | Record CRUD and validation, rollups, `route()`, templates, embedded portal assets. |
+| `…core/src/http.rs` | One request in, one response out: sign-in endpoints, OAuth endpoints, health, the portal, and dispatch to `route()` and MCP. Both hosts call this. |
+| `…core/src/db.rs` | The `Db` type and the `Backend` trait every database driver implements. The core writes SQLite-flavoured SQL with `?1` placeholders; the few real dialect differences (JSON field access, insertion order) are helper methods. |
+| `…core/src/users.rs` | Accounts, password hashing, sessions, login throttle, first-admin setup code. |
+| `…core/src/auth.rs` | API keys and the three scopes. |
+| `…core/src/access.rs` | Contract roles: record access rules, hidden and read-only fields, per-caller view of the contract, and the who-can-do-what summary. |
+| `…core/src/oauth.rs` | OAuth 2.1 authorization server for MCP clients: dynamic client registration, authorization code + PKCE S256, refresh rotation, discovery metadata, consent page. |
+| `…core/src/mcp.rs` | MCP JSON-RPC. Each tool maps to a REST route. |
+| `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
+| `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
+| `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
+| `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
+| `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
 | `crates/keelson-contract` | Typed contract structs and a validator. **Not used by the server yet**; the server reads the contract generically. |
 
 ## Design rules
@@ -193,6 +197,8 @@ request. See [the skill](../skills/keelson/SKILL.md).
 
 ## Packaging and release
 
+- The Cloudflare Worker is built with `worker-build` and deployed with
+  `wrangler`; it is not part of the tagged release.
 - A `v<version>` tag builds four programs (Linux x64 static, Windows x64,
   macOS arm64 and x64), attaches each to a GitHub Release as an archive and as
   a raw file with a `.sha256` beside it, and publishes the npm package when
@@ -208,6 +214,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | Rust unit tests | Expression parsing and evaluation, engine rules, contract validation |
 | `scripts/smoke.py` | Starts real servers and drives ~115 checks: first admin, sessions, roles, records and rules, MCP, OAuth with PKCE, change approval and rollback, dev mode, `diff`/`propose`, a server claimed from a remote address |
 | `scripts/service-test.sh` | Installs, stops, starts and removes a real OS service; run in CI on Linux, macOS (both chips) and Windows |
+| `scripts/worker-smoke.py` | 56 HTTP-only checks against the Worker running in Cloudflare's local runtime (`wrangler dev`): first admin, rules, MCP, OAuth, roles, totals, change approval, rollback |
 | `scripts/install-test.sh` | Runs the installer and the npm launcher against a local copy of a release, including a tampered download; run in CI on all platforms |
 
 ## How this differs from the specification
@@ -222,6 +229,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | Webhooks (§9.3) | Not built |
 | Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |
 | Async server | Synchronous, one request at a time |
+| Single binary, two profiles (local, cloud) | One core with three hosts: native program, container, Cloudflare Worker |
 
 ## Known limits
 

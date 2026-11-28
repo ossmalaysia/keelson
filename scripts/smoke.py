@@ -264,4 +264,50 @@ st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "
 st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "owner", "password": "owner long password", "setup_code": setup_code.lower()}), REMOTE)
 check("owner claims remotely with the console code", st == 201 and "Secure" in h.get("set-cookie", ""))
 srv.terminate()
+
+# --- build flow: dev server (live reload, no sign-in) -> diff -> propose to "production" -> admin approves
+def start(args, **kw):
+    pr = subprocess.Popen([BIN, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(BASE + "/", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.1)
+    return pr
+dev_dir = tempfile.mkdtemp(prefix="keelson-dev-")
+srv = start(["dev", "--port", str(PORT)], cwd=dev_dir)
+DEVC = os.path.join(dev_dir, "contract.yaml")
+st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sign-in", st == 200 and json.loads(body)["entities"] == {})
+st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
+open(DEVC, "w").write(crm_yaml)
+st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "Dev Co"}), {"Content-Type": "application/json"}); check("dev: contract edit is live at once", st == 201)
+open(DEVC, "w").write(crm_yaml.replace("type: money, currency: MYR, required: true", "type: banana"))
+st, h, body = raw("GET", "/api/v1/dev/status"); ds = json.loads(body); check("dev: broken contract reported", ds["contract_ok"] is False and "banana" in ds["contract_errors"][0])
+st, h, body = raw("GET", "/api/v1/records/Company"); check("dev: last good contract keeps serving", st == 200 and len(json.loads(body)["items"]) == 1)
+NEW = crm_yaml.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      source: { type: enum, values: [Referral, Website, Event] }\n")
+check("fixture edited (source)", NEW != crm_yaml)
+open(DEVC, "w").write(NEW)
+st, h, body = raw("GET", "/api/v1/openapi.json"); oa = json.loads(body)
+check("openapi follows the contract", oa["components"]["schemas"]["DealInput"]["properties"]["source"]["enum"] == ["Referral", "Website", "Event"] and "/api/v1/records/Deal/{id}" in oa["paths"] and oa["components"]["schemas"]["Deal"]["properties"]["weighted_amount"]["readOnly"] is True)
+srv.terminate(); srv.wait()
+
+r = cli("claude-skill", dev_dir); check("claude skill installed into a project", r.returncode == 0 and "keelson propose" in open(os.path.join(dev_dir, ".claude/skills/keelson/SKILL.md")).read())
+# "production": the first server's workspace (admin jazz, live CRM contract, key builder-ai)
+srv = start(["serve", "--contract", CONTRACT, "--db", DB, "--port", str(PORT)])
+r = cli("diff", "--url", BASE, "--key", build_key, "--contract", DEVC)
+check("keelson diff against production", r.returncode == 0 and "Add field Deal.source (enum)" in r.stdout, r.stdout + r.stderr)
+r = cli("propose", "--url", BASE, "--key", build_key, "--contract", DEVC)
+check("propose needs a summary", r.returncode == 2)
+r = cli("propose", "--url", BASE, "--key", "kl_wrong", "--contract", DEVC, "--summary", "x")
+check("propose with a bad key fails clearly", r.returncode == 1 and "401" in r.stderr)
+r = cli("propose", "--url", BASE, "--key", build_key, "--contract", DEVC, "--summary", "Track deal source")
+check("keelson propose to production", r.returncode == 0 and "waiting for an admin" in r.stdout, r.stdout + r.stderr)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+cookie = hd["set-cookie"].split(";")[0]
+c, lst = http("GET", "/api/v1/changes"); pend = [x for x in lst["items"] if x["status"] == "proposed" and x["summary"] == "Track deal source"]
+check("production shows the proposal, not yet live", len(pend) == 1 and http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"})[0] == 422)
+c, r = http("POST", f"/api/v1/changes/{pend[0]['id']}/approve", {}); check("admin approves", c == 200)
+c, r = http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"}); check("production now accepts the new field", c == 201 and r["source"] == "Event")
+srv.terminate()
 print(f"\nall {passed} checks passed")

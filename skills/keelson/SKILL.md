@@ -1,0 +1,136 @@
+---
+name: keelson
+description: Build or change an app whose backend is Keelson (a contract-driven backend with REST and MCP). Use when the user wants a backend, data model, business rules or lifecycle for an app, asks to add fields/rules/entities, or wants a front-end (e.g. Next.js) wired to Keelson. Covers the local dev loop, integration, testing, and proposing the tested change to the production server for approval.
+---
+
+# Building with Keelson
+
+Keelson is the backend. One file, `contract.yaml`, defines entities, fields,
+computed values, invariants and lifecycles. The engine enforces them on every
+write and serves REST, MCP and a plain grid/form UI. You do not write backend
+code: you edit the contract.
+
+**The rule that shapes everything:** you may change the contract freely on the
+local dev server, but you can never apply a change to the real server. There
+you only *propose*; a human admin approves in the Keelson UI.
+
+## The loop
+
+1. **Start the dev backend** in the project folder (leave it running in the background):
+
+   ```bash
+   keelson dev --template empty
+   ```
+
+   Use `--template crm` to start from the CRM. This creates `contract.yaml` and
+   `keelson-dev.db`, serves `http://localhost:8080`, reloads the contract every
+   time the file changes, and needs no sign-in for requests from this machine.
+   If `keelson` is not installed, ask the user to download it from the
+   project's GitHub Releases or build it with `cargo build --release -p keelson`.
+
+2. **Edit `contract.yaml`** to add what the app needs (format below).
+
+3. **Check it loaded.** After every edit:
+
+   ```bash
+   curl -s http://localhost:8080/api/v1/dev/status
+   ```
+
+   `contract_ok: false` means the server is still running the last good
+   contract; fix the listed `contract_errors` before going on.
+
+4. **Build the front-end against the dev backend.** Read
+   `http://localhost:8080/api/v1/openapi.json` for exact schemas, or
+   `/api/v1/meta` for the contract as JSON. Call Keelson **from the server
+   side only** (Next.js server components, server actions, route handlers):
+   Keelson refuses browser requests from other origins, and the API key must
+   not reach the browser. Config: `KEELSON_URL` and `KEELSON_API_KEY`
+   (no key needed against `keelson dev`). `examples/nextjs` in the Keelson
+   repository has a working client (`lib/keelson.ts`) and page to copy.
+
+5. **Test the two together**: run the front-end, exercise the real flows, and
+   include at least one case the engine should refuse (a skipped lifecycle
+   stage, a broken invariant) to confirm the UI shows the engine's message.
+
+6. **Propose the tested contract to the real server.** Ask the user for the
+   server URL and a Builder API key (Keelson Settings → API keys) if
+   `KEELSON_URL` / `KEELSON_API_KEY` for production are not already set.
+
+   ```bash
+   keelson diff --url https://keelson.example.com --key "$KEELSON_PROD_KEY"
+   ```
+
+   ```bash
+   keelson propose --url https://keelson.example.com --key "$KEELSON_PROD_KEY" --summary "One sentence: what changes and why"
+   ```
+
+   `diff` prints the plain-language changes and the impact on production data
+   without storing anything. Show that output to the user before proposing.
+   After `propose`, tell the user it is waiting for an admin on the Changes
+   page. Do not deploy a front-end that depends on the new fields until it is
+   approved.
+
+## Contract format
+
+```yaml
+keelson: 1
+app: { name: procurement, title: Procurement, description: "Suppliers and purchase orders" }
+entities:
+  Supplier:
+    fields:
+      name: { type: text, required: true }
+      rating: { type: enum, values: [A, B, C], default: B }
+      active: { type: bool, default: true }
+  PurchaseOrder:
+    fields:
+      number: { type: text, required: true }
+      supplier: { type: ref, entity: Supplier, required: true }
+      amount: { type: money, required: true }
+      tax_rate: { type: number, default: 8 }
+      due: { type: date }
+      status: { type: enum, values: [Draft, Approved, Delivered, Cancelled], default: Draft }
+      cancel_reason: { type: text }
+    computed:
+      total: { type: money, expr: "amount * (1 + tax_rate / 100)" }
+    invariants:
+      - { id: amount_positive, expr: "amount > 0", message: "Amount must be more than zero" }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Approved, Delivered, Cancelled]
+      terminal: [Delivered, Cancelled]
+      transitions:
+        - { name: approve, from: [Draft], to: Approved }
+        - { name: deliver, from: [Approved], to: Delivered }
+        - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "cancel_reason != ''" }
+```
+
+- Field types: `text`, `number`, `money`, `date`, `enum` (+ `values`), `ref` (+ `entity`), `bool`. Options: `required`, `default`.
+- Reserved field names: `id`, `version`, `created_at`, `updated_at`.
+- Expressions: field names, numbers, strings, `+ - * / %`, comparisons, `&& || !`, `in [..]`, and `min max round abs len coalesce lower upper contains starts_with`.
+- A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` holds.
+- Removing a field or entity hides it; stored data is kept.
+
+## REST API
+
+| Call | Purpose |
+|---|---|
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }` |
+| `POST /api/v1/records/{Entity}` | create |
+| `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
+| `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
+| `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON; OpenAPI 3.1 |
+
+Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
+Codes worth handling: `transition_not_allowed`, `guard_failed`,
+`invariant_failed`, `unknown_field`, `conflict` (send the record's `version`
+on PATCH to detect concurrent edits). Show `message` to the user; never
+re-implement the rule in the front-end. Read stages and allowed moves from
+`/api/v1/meta` instead of hard-coding them.
+
+## Do not
+
+- Do not run `keelson dev` against real data or expose it through a tunnel.
+- Do not put the API key in client-side code or `NEXT_PUBLIC_*` variables.
+- Do not edit the production `contract.yaml` or database directly.
+- Do not try to approve your own proposal: the server refuses it by design.

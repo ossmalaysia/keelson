@@ -193,7 +193,7 @@ async function gallery(){side.replaceChildren(head('Keelson'));if(!can('owner'))
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
   c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
+async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
 start();

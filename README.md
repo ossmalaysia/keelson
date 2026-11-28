@@ -66,6 +66,32 @@ under their name.
 Local stdio alternative: `keelson mcp --contract contract.yaml --db keelson.db`.
 The **Connect** page in the UI shows the exact commands for your workspace.
 
+## Build a full app with Claude Code
+
+Claude Code can build a front-end (for example Next.js) and its Keelson
+backend together, test them locally, and then propose the backend change to
+your real server for approval.
+
+1. In the project folder, install the skill so Claude knows the flow:
+
+```bash
+keelson claude-skill
+```
+
+2. Ask Claude Code for the app. It then:
+   - runs `keelson dev` (a local backend that reloads `contract.yaml` on every
+     edit and needs no sign-in from that machine),
+   - edits the contract and builds the front-end against the REST API
+     (`/api/v1/openapi.json` describes it),
+   - tests the two together,
+   - runs `keelson diff` and `keelson propose` against your real server.
+3. You approve the proposal on the server's **Changes** page.
+
+[`examples/nextjs`](examples/nextjs) is a working example;
+[`skills/keelson/SKILL.md`](skills/keelson/SKILL.md) is the skill.
+Front-ends call Keelson from their server side with an API key. One key means
+Keelson sees the front-end, not the individual person, in its audit log.
+
 ## People, roles and sharing it with your company
 
 - **First login is the admin.** On a new server the first account created is
@@ -104,6 +130,8 @@ To publish it through a Cloudflare Tunnel and connect Claude, follow
 | `crates/keelson-contract` | Typed contract model (not yet used by the server) |
 | `templates/` | `crm`, `empty`; any `templates/<id>/contract.yaml` beside the binary joins the gallery |
 | `ui/` | Built-in UI (single HTML file) and image assets |
+| `skills/keelson` | Claude skill: build flow, contract format, API |
+| `examples/nextjs` | Example Next.js front-end on a Keelson backend |
 | `scripts/smoke.py` | End-to-end test of REST, MCP, keys and changes |
 
 ## Not built yet

@@ -2,6 +2,7 @@ mod auth;
 mod changes;
 mod mcp;
 mod oauth;
+mod openapi;
 mod users;
 
 use auth::{Actor, Scope};
@@ -619,7 +620,7 @@ fn err_json(code: &str, msg: &str) -> String {
     json!({"error": {"code": code, "message": msg, "field": null}}).to_string()
 }
 
-fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str) -> i32 {
+fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool) -> i32 {
     let mut app = match open_app(contract_path, db_path) {
         Ok(a) => a,
         Err(e) => {
@@ -643,7 +644,14 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     // the admin. From this machine that needs nothing; from anywhere else it
     // needs the code below, so a public address cannot be claimed by a stranger.
     let setup_code = users::setup_code();
-    if users::count(&app.db) == 0 {
+    // Dev mode: the contract file is reloaded when it changes, and requests made
+    // directly on this machine need no sign-in. For building and testing only.
+    let mut dev_text = std::fs::read_to_string(contract_path).ok();
+    let mut dev_errors: Vec<String> = vec![];
+    if dev {
+        println!("keelson: DEV MODE - {} is reloaded on every change, and requests from this machine need no sign-in.", contract_path);
+        println!("         Do not use dev mode for real data or behind a tunnel.");
+    } else if users::count(&app.db) == 0 {
         println!("keelson: no admin account yet. Open http://localhost:{} on this machine to create it.", port);
         println!("         Creating it from another machine needs this setup code: {}", setup_code);
     }
@@ -672,6 +680,27 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             let proto = header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
             format!("{}://{}", proto, host_hdr)
         };
+        if dev {
+            let now_text = std::fs::read_to_string(contract_path).ok();
+            if now_text != dev_text {
+                dev_text = now_text.clone();
+                match now_text.as_deref().map(changes::parse_and_check) {
+                    Some(Ok(c)) => match ensure_tables(&app.db, &c).and_then(|_| changes::sync_from_disk(&app.db, now_text.as_deref().unwrap_or(""))) {
+                        Ok(()) => {
+                            app.contract = c;
+                            dev_errors.clear();
+                            eprintln!("keelson: contract reloaded (v{})", changes::current_version(&app.db));
+                        }
+                        Err(e) => dev_errors = vec![e],
+                    },
+                    Some(Err(errs)) => dev_errors = errs,
+                    None => dev_errors = vec![format!("cannot read {}", contract_path)],
+                }
+                for e in &dev_errors {
+                    eprintln!("keelson: contract NOT reloaded: {}", e);
+                }
+            }
+        }
         let secure = base.starts_with("https://");
         let session_actor = cookie.as_deref().and_then(|c| users::session(&app.db, c));
         let app_title = app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
@@ -691,7 +720,9 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         } else if protected && cross_site && method != "GET" {
             json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
         } else if method == "GET" && path == "/api/v1/auth/state" {
-            json_out(200, json!({"claimed": users::count(&app.db) > 0, "setup_code_required": !local, "signed_in": session_actor.is_some()}))
+            json_out(200, json!({"claimed": users::count(&app.db) > 0, "setup_code_required": !local, "signed_in": session_actor.is_some(), "dev": dev && local}))
+        } else if method == "GET" && path == "/api/v1/dev/status" {
+            json_out(200, json!({"dev": dev, "contract_version": changes::current_version(&app.db), "contract_ok": dev_errors.is_empty(), "contract_errors": dev_errors}))
         } else if method == "POST" && path == "/api/v1/auth/setup" {
             let b = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
             let name = b["name"].as_str().unwrap_or("").trim().to_string();
@@ -765,6 +796,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
             let actor = match bearer.as_deref() {
                 Some(b) => oauth::lookup(&app.db, b).ok_or(()).or_else(|_| auth::authenticate(&app.db, Some(b))),
+                None if dev && local => Ok(Actor { name: "dev".to_string(), scope: Scope::Owner }),
                 None => session_actor.clone().ok_or(()),
             };
             match actor {
@@ -789,6 +821,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                         }
                     }
                 }
+                Ok(_) if method == "GET" && path == "/api/v1/openapi.json" => json_out(200, openapi::build(&app.contract, &base, changes::current_version(&app.db))),
                 Ok(actor) => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     match route(&mut app, &actor, &method, &path, &body) {
@@ -920,6 +953,63 @@ fn user_cmd(rest: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// `keelson diff` / `keelson propose`: check a locally tested contract against
+/// another Keelson server (e.g. production) and submit it there for approval.
+fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
+    let url = opt(rest, "--url", &std::env::var("KEELSON_URL").unwrap_or_default());
+    let key = opt(rest, "--key", &std::env::var("KEELSON_API_KEY").unwrap_or_default());
+    let path = opt(rest, "--contract", "contract.yaml");
+    let summary = opt(rest, "--summary", "");
+    if url.is_empty() || key.is_empty() {
+        eprintln!("usage: keelson {} --url https://keelson.example.com --key <build key> [--contract contract.yaml]{}", cmd, if cmd == "propose" { " --summary \"what changes and why\"" } else { "" });
+        eprintln!("       (--url and --key default to KEELSON_URL and KEELSON_API_KEY)");
+        return 2;
+    }
+    if cmd == "propose" && summary.trim().is_empty() {
+        eprintln!("error: --summary is required: one sentence the approver will read");
+        return 2;
+    }
+    let yaml = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", path, e);
+            return 1;
+        }
+    };
+    if let Err(errs) = changes::parse_and_check(&yaml) {
+        for e in errs {
+            eprintln!("error: {}", e);
+        }
+        return 1;
+    }
+    let endpoint = format!("{}/api/v1/changes{}", url.trim_end_matches('/'), if cmd == "diff" { "/validate" } else { "" });
+    let resp = ureq::post(&endpoint).set("Authorization", &format!("Bearer {}", key)).send_json(json!({"contract": yaml, "summary": summary}));
+    let body: Value = match resp {
+        Ok(r) => r.into_json().unwrap_or(Value::Null),
+        Err(ureq::Error::Status(code, r)) => {
+            let b: Value = r.into_json().unwrap_or(Value::Null);
+            eprintln!("error: {} refused it (HTTP {}): {}", url, code, b["error"]["message"].as_str().unwrap_or("no details"));
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("error: cannot reach {}: {}", url, e);
+            return 1;
+        }
+    };
+    let report = if cmd == "diff" { &body } else { &body["report"] };
+    for c in report["changes"].as_array().into_iter().flatten() {
+        println!("  {}", c["text"].as_str().unwrap_or(""));
+    }
+    for i in report["impact"].as_array().into_iter().flatten() {
+        println!("  ! {}", i.as_str().unwrap_or(""));
+    }
+    println!("class: {}", report["class"].as_str().unwrap_or("?"));
+    if cmd == "propose" {
+        println!("proposed as {} - waiting for an admin to approve it at {}", body["id"].as_str().unwrap_or("?"), url);
+    }
+    0
 }
 
 fn key_cmd(rest: &[String]) -> i32 {
@@ -1055,7 +1145,41 @@ fn main() {
         }
         Some("serve") => {
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""))
+            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""), rest.iter().any(|a| a == "--dev"))
+        }
+        Some("dev") => {
+            // local build-and-test loop: template on first run, then live reload
+            let contract = opt(rest, "--contract", "contract.yaml");
+            if !std::path::Path::new(&contract).exists() {
+                let tpl = opt(rest, "--template", "empty");
+                match template_text(&tpl) {
+                    Some(t) => {
+                        let _ = std::fs::write(&contract, t);
+                        println!("keelson: created {} from template `{}`", contract, tpl);
+                    }
+                    None => {
+                        eprintln!("error: unknown template `{}` (available: {})", tpl, template_ids().join(", "));
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
+            serve(&contract, &opt(rest, "--db", "keelson-dev.db"), "127.0.0.1", port, "", true)
+        }
+        Some(cmd @ ("propose" | "diff")) => remote_cmd(cmd, rest),
+        Some("claude-skill") => {
+            // install the Keelson skill into a project so Claude Code knows the build flow
+            let dir = std::path::Path::new(&positional(rest).unwrap_or_else(|| ".".to_string())).join(".claude/skills/keelson");
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("SKILL.md"), include_str!("../../../skills/keelson/SKILL.md"))) {
+                Ok(()) => {
+                    println!("wrote {}", dir.join("SKILL.md").display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    1
+                }
+            }
         }
         Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
             Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), scope),
@@ -1067,7 +1191,7 @@ fn main() {
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
+            eprintln!("usage: keelson dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
             2
         }
     };

@@ -10,10 +10,10 @@
   gtag('js', new Date());
 </script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Keelson: the open-source backend for AI-built apps</title>
+<title>Keelson: reliable business apps in minutes, safe for AI to change</title>
 <meta name="description" content="Keelson is the open-source backend for AI-built apps. Your data, rules and workflow live in one contract; AI proposes changes, a person approves, and the engine enforces them on every screen, API call and AI client. No change deletes your data.">
-<meta property="og:title" content="Keelson: the backend for AI-built apps">
-<meta property="og:description" content="AI builds the app in minutes. Keelson keeps its rules and data right: AI proposes, a person approves, the engine enforces.">
+<meta property="og:title" content="Keelson: build a reliable business app in minutes">
+<meta property="og:description" content="Start from a template and get the database, rules, sign-in, roles and audit trail in one open-source program. AI proposes changes, you approve, your data stays safe.">
 
 <meta property="og:url" content="https://keelson.ossmalaysia.com/">
 <link rel="icon" href="/icon.png">
@@ -27,8 +27,8 @@
 <meta property="og:image:height" content="823">
 <meta property="og:image:alt" content="Keelson's Changes page: a proposed change explained in plain language, waiting for an admin to approve it.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Keelson: the backend for AI-built apps">
-<meta name="twitter:description" content="AI builds the app in minutes. Keelson keeps its rules and data right: AI proposes, a person approves, the engine enforces.">
+<meta name="twitter:title" content="Keelson: build a reliable business app in minutes">
+<meta name="twitter:description" content="Start from a template and get the database, rules, sign-in, roles and audit trail in one open-source program. AI proposes changes, you approve, your data stays safe.">
 <meta name="twitter:image" content="https://keelson.ossmalaysia.com/images/05-change-approval.png">
 <link rel="apple-touch-icon" href="/icon.png">
 <script type="application/ld+json">
@@ -80,6 +80,19 @@ nav.links a:hover { color: var(--fg); }
 h1 { font: 600 clamp(32px, 4.6vw, 50px)/1.08 var(--display); margin: 14px 0 18px; text-wrap: balance; letter-spacing: -.01em; }
 .lede { font-size: 18px; color: var(--muted); max-width: 34em; margin: 0 0 26px; }
 .cta { display: flex; gap: 12px; flex-wrap: wrap; }
+.hero-cmd { max-width: 34em; margin: 0 0 18px; }
+.proof { list-style: none; padding: 0; margin: 18px 0 0; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; color: var(--muted); }
+.proof li::before { content: "✓"; color: var(--accent); font-weight: 600; margin-right: 6px; }
+.steps3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 22px 0 0; padding: 0; counter-reset: s; }
+.steps3 li { list-style: none; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 18px; }
+.steps3 li::before { counter-increment: s; content: counter(s); display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font: 600 13px var(--body); margin-bottom: 10px; }
+.steps3 b { display: block; margin-bottom: 4px; }
+.steps3 span { color: var(--muted); font-size: 15px; }
+.band { text-align: center; padding-block: 56px; }
+.band h2 { margin-top: 0; }
+.band .note { margin-inline: auto; }
+.band .cta { justify-content: center; margin-top: 18px; }
+@media (max-width: 760px) { .steps3 { grid-template-columns: minmax(0, 1fr); } }
 .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 8px; font-weight: 600; text-decoration: none; border: 1px solid var(--line); color: var(--fg); background: var(--surface); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .shot { margin: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--surface); box-shadow: 0 18px 40px -24px rgba(16, 32, 64, .35); }
@@ -155,13 +168,19 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
 
   <div class="hero">
     <div>
-      <div class="eyebrow">The backend for AI-built apps · Open source</div>
-      <h1>AI builds the app in minutes. Keelson keeps it right.</h1>
-      <p class="lede">AI can now generate a working app from a prompt. The hard part is what comes after: business rules that drift every time it regenerates, data that can be broken or wiped, and no record of who changed what. Keelson holds your data, rules and workflow in one contract. AI proposes changes, a person approves them, and the engine enforces them on every screen, API call and AI client.</p>
+      <div class="eyebrow">The backend for AI-built apps · Free and open source</div>
+      <h1>Build a reliable business app in minutes. Let AI change it safely.</h1>
+      <p class="lede">Start from a template, and Keelson gives you the database, rules, sign-in, roles and audit trail in one program. When Claude or another AI wants to change the app, it proposes the change, you approve it, and nothing breaks your data.</p>
+      <div class="cmd hero-cmd"><p class="label">Try it now: a working CRM on your machine</p><pre>npx @ossmalaysia/keelson dev --template crm</pre><button class="copy" type="button">Copy</button></div>
       <div class="cta">
-        <a class="btn primary" href="#start">Get started</a>
+        <a class="btn primary" href="#start">Get started in 5 minutes</a>
         <a class="btn" href="https://github.com/ossmalaysia/keelson">View on GitHub</a>
       </div>
+      <ul class="proof">
+        <li>No runtime to install</li>
+        <li>Runs on your PC, your server or Cloudflare</li>
+        <li>Apache-2.0</li>
+      </ul>
     </div>
     <figure class="shot">
       <img src="/images/05-change-approval.png" alt="Keelson's Changes page: a proposed change with a plain-language list of what changes, its impact on existing data, and Approve and Reject buttons." width="1300" height="823">
@@ -169,6 +188,17 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </figure>
   </div>
 </div>
+
+<section id="minutes">
+  <div class="wrap">
+    <h2>From nothing to a working app in three steps</h2>
+    <ol class="steps3">
+      <li><b>Install</b><span>One command on Windows, macOS or Linux. Under a minute on a normal connection.</span></li>
+      <li><b>Pick a template</b><span>Start from the CRM or an empty workspace. Records, forms, rules and roles work straight away.</span></li>
+      <li><b>Connect your AI</b><span>Claude signs in as you. It can use the app and propose changes, and you approve each one.</span></li>
+    </ol>
+  </div>
+</section>
 
 <section id="problem">
   <div class="wrap">
@@ -277,6 +307,17 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
   </div>
 </section>
 
+<section class="band">
+  <div class="wrap">
+    <h2>Your next business app can be running before your coffee is.</h2>
+    <p class="note">Free and open source. Your data stays where you run it.</p>
+    <div class="cta">
+      <a class="btn primary" href="#start">Get started in 5 minutes</a>
+      <a class="btn" href="https://github.com/ossmalaysia/keelson">Star on GitHub</a>
+    </div>
+  </div>
+</section>
+
 <div class="wrap">
   <footer>
     <span>Keelson by <a href="https://ossmalaysia.com">OSS Malaysia</a> · Copyright 2026 Anchor Sprint Sdn Bhd · This site uses Google Analytics to count visits; no personal details are collected.</span>
@@ -290,6 +331,8 @@ document.querySelectorAll('.copy').forEach(function (b) {
     var text = b.parentElement.querySelector('pre').textContent;
     var done = function () { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500); };
     if (navigator.clipboard) { navigator.clipboard.writeText(text).then(done, function () {}); }
+    var label = b.parentElement.querySelector('.label');
+    if (window.gtag) { gtag('event', 'copy_command', { command: label ? label.textContent : text.slice(0, 40) }); }
   });
 });
 </script>

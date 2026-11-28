@@ -1,16 +1,19 @@
 # Keelson brand
 
-`keelson-icon.png` (1024 x 1024, transparent rounded corners) is the one
-official Keelson logo: a hull cross-section with the keelson running down the
-middle. Every other copy is made from it, so change it here first.
+`keelson-logo.svg` is the one official Keelson logo: a K whose upright is a
+ship's keelson, with three ribs; the middle rib is the accent. Every other copy
+is rendered from it, so change the SVG first and render again.
 
 | Copy | Size | Used by |
 |---|---|---|
+| `keelson-icon.png` | 1024 | Anywhere a PNG is needed (social posts, slides) |
 | `ui/assets/icon.png` | 192 | The portal (sidebar, favicon, OAuth sign-in page); built into the program |
 | `site/public/icon.png` | 512 | keelson.ossmalaysia.com (header, favicon, apple-touch-icon) |
 | `site/public/favicon.ico` | 32 | keelson.ossmalaysia.com, for browsers that ask for `/favicon.ico` |
 | `docs/images/icon.png` | 1024 | README and docs |
 
-Colours (sampled from the image): hull `#1848c4`, keelson `#6599fe`.
+Colours: tile `#1848C4`, accent rib `#6599FE`, K and ribs `#FFFFFF`.
 
-Programs released before this logo (v0.0.1) still show the earlier boat icon.
+To render a size, use any SVG renderer; these copies were rendered with resvg.
+
+Programs released before this logo (0.0.1 and 0.0.2) show earlier icons.

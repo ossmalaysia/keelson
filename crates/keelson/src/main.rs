@@ -3,6 +3,7 @@ mod changes;
 mod mcp;
 mod oauth;
 mod openapi;
+mod service;
 mod users;
 
 use auth::{Actor, Scope};
@@ -651,7 +652,15 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     if dev {
         println!("keelson: DEV MODE - {} is reloaded on every change, and requests from this machine need no sign-in.", contract_path);
         println!("         Do not use dev mode for real data or behind a tunnel.");
-    } else if users::count(&app.db) == 0 {
+    }
+    // A service has no console, so the setup code is also kept in a file beside the database.
+    let code_file = std::path::Path::new(db_path).parent().map(|d| d.join("keelson-setup-code.txt")).unwrap_or_else(|| "keelson-setup-code.txt".into());
+    if users::count(&app.db) == 0 && !dev {
+        let _ = std::fs::write(&code_file, format!("{}\n", setup_code));
+    } else {
+        let _ = std::fs::remove_file(&code_file);
+    }
+    if !dev && users::count(&app.db) == 0 {
         println!("keelson: no admin account yet. Open http://localhost:{} on this machine to create it.", port);
         println!("         Creating it from another machine needs this setup code: {}", setup_code);
     }
@@ -736,6 +745,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                     Ok(tok) => {
                         set_ctx(&name, "ui");
                         audit(&app.db, "_user", &name, "create first admin");
+                        let _ = std::fs::remove_file(&code_file);
                         headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));
                         json_out(201, json!({"name": name, "role": "owner"}))
                     }
@@ -1074,6 +1084,12 @@ fn key_cmd(rest: &[String]) -> i32 {
     }
 }
 
+/// `serve` with its command-line options (also the entry point for service mode).
+pub fn serve_from_args(rest: &[String]) -> i32 {
+    let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
+    serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""), rest.iter().any(|a| a == "--dev"))
+}
+
 fn opt(args: &[String], name: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == name)
@@ -1143,10 +1159,10 @@ fn main() {
                 }
             }
         }
-        Some("serve") => {
-            let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""), rest.iter().any(|a| a == "--dev"))
-        }
+        Some("serve") => serve_from_args(rest),
+        Some("service") => service::main(rest),
+        #[cfg(windows)]
+        Some("service-run") => service::run_as_windows_service(rest.first().map(|s| s.as_str()).unwrap_or("keelson")),
         Some("dev") => {
             // local build-and-test loop: template on first run, then live reload
             let contract = opt(rest, "--contract", "contract.yaml");
@@ -1191,7 +1207,7 @@ fn main() {
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
+            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
             2
         }
     };

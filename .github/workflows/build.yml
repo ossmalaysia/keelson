@@ -60,6 +60,11 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release -p keelson --target ${{ matrix.target }}
+      - name: Service mode (install, start, stop, uninstall as a real OS service)
+        run: |
+          EXE="target/${{ matrix.target }}/release/keelson"
+          [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
+          bash scripts/service-test.sh "$EXE"
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

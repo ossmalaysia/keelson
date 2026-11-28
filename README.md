@@ -234,3 +234,5 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 ## Licence
 
 [Apache-2.0](LICENSE). Copyright 2026 Anchor Sprint Sdn Bhd.
+
+Contributions are welcome under the [Developer Certificate of Origin](DCO); see [CONTRIBUTING.md](CONTRIBUTING.md).

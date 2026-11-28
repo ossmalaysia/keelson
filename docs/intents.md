@@ -42,7 +42,7 @@ v1 primary: **P1 + P2 together** (an agency developer sets up, an owner extends 
 7. **Light by default.** Built-in UI is forms and grids only. Rich UI is built outside on API/MCP.
 8. **Extensible by design.** Storage, auth, AI provider, functions and templates are swappable through defined extension points.
 9. **Local-first data residency.** Region, encryption and AI data-sharing are explicit settings (PDPA 2010).
-10. **Open source.** Engine, contract format, CLI, built-in UI and the Claude Skill are open source. The contract format is published as a versioned JSON Schema so any tool or AI can read and write it. Proposed licence: **Apache-2.0** (permissive, explicit patent grant, enterprise-friendly). Anchor Sprint's commercial edge is templates, delivery, hosting and support, not closed code.
+10. **Open source.** Engine, contract format, CLI, built-in UI and the Claude Skill are open source. The contract format is published as a versioned JSON Schema so any tool or AI can read and write it. Licence: **Apache-2.0** (permissive, explicit patent grant, enterprise-friendly), decided 28 Nov 2026. Anchor Sprint's commercial edge is templates, delivery, hosting and support, not closed code.
 
 ## 4. Non-goals (v1)
 
@@ -196,7 +196,7 @@ Add a storage engine, auth provider, AI provider, event sink or (later) a WASM f
 
 ## 9. Open product questions
 
-1. Open source is decided. Confirm licence (Apache-2.0 proposed vs MIT/MPL-2.0), governance (Anchor Sprint-led, CLA or DCO), and whether a hosted Keelson Cloud is offered later.
+1. ~~Licence and governance~~ Decided 28 Nov 2026: Apache-2.0, Anchor Sprint-led, contributions under DCO (no CLA). Still open: whether a hosted Keelson Cloud is offered later.
 2. First template beyond CRM: e-invoicing (MyInvois), inventory, or service desk?
 3. Approval model for small teams where owner = developer = only user: allow self-approval with a cooling-off delay?
 4. Pricing unit for hosted version (per app, per seat, per record volume) — not decided.

@@ -26,4 +26,28 @@ change is merged. Add a check there for any behaviour you add or fix.
 ## Pull requests
 
 Small and focused. Say what changed for a user, and how you tested it.
-Contributions are accepted under the project's [Apache-2.0 licence](LICENSE).
+## Sign your work (DCO)
+
+Keelson uses the [Developer Certificate of Origin](DCO) instead of a
+contributor licence agreement. By signing off a commit you certify that you
+wrote it, or otherwise have the right to submit it, under the project's
+[Apache-2.0 licence](LICENSE).
+
+Add the sign-off with `-s`:
+
+```bash
+git commit -s -m "Describe the change"
+```
+
+That appends `Signed-off-by: Your Name <you@example.com>` using your git
+identity; use your real name. A pull request check fails if any commit lacks
+it. To fix commits you already made:
+
+```bash
+git rebase --signoff main
+```
+
+## Governance
+
+The project is led by Anchor Sprint Sdn Bhd, which decides what is merged and
+released.

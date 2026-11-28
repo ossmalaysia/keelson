@@ -1,5 +1,6 @@
 mod access;
 mod auth;
+mod db;
 mod changes;
 mod mcp;
 mod oauth;
@@ -8,7 +9,7 @@ mod service;
 mod users;
 
 use auth::{Actor, Scope};
-use rusqlite::{params, Connection};
+use db::Db as Connection;
 use std::cell::RefCell;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -100,10 +101,17 @@ fn template_list() -> Value {
 }
 
 fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
-    let mut ddl = String::from("CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);");
+    // PostgreSQL has no implicit row order, so the audit log gets its own counter there
+    let mut ddl = String::from(if db.is_postgres() {
+        "CREATE TABLE IF NOT EXISTS _audit (seq BIGSERIAL PRIMARY KEY, entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);"
+    } else {
+        "CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);"
+    });
     // databases created before actor/surface existed
-    let _ = db.execute("ALTER TABLE _audit ADD COLUMN actor TEXT", []);
-    let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", []);
+    if !db.is_postgres() {
+        let _ = db.execute("ALTER TABLE _audit ADD COLUMN actor TEXT", params![]);
+        let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", params![]);
+    }
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -163,6 +171,9 @@ fn check_contract(c: &Value) -> Vec<String> {
                                 }
                                 _ => {}
                             }
+                            if fname.is_empty() || !fname.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') || fname.chars().next().map(|ch| ch.is_ascii_digit()).unwrap_or(false) {
+                                errs.push(format!("{}.{}: a field name must be letters, digits and '_' and not start with a digit", name, fname));
+                            }
                             if META.contains(&fname.as_str()) {
                                 errs.push(format!("{}.{}: `{}` is a reserved name", name, fname, fname));
                             }
@@ -221,8 +232,8 @@ fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String, Val
         let Some(v) = data.get(name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
         let clash: i64 = db
             .query_row(
-                &format!("SELECT COUNT(*) FROM \"{}\" WHERE json_extract(data, ?1) = json_extract(?2, '$') AND id != ?3", ent),
-                params![format!("$.\"{}\"", name), v.to_string(), own_id.unwrap_or("")],
+                &format!("SELECT COUNT(*) FROM \"{}\" WHERE {} AND id != ?3", ent, db.json_equals("data", 1, 2)),
+                params![db.json_key(name), v.to_string(), own_id.unwrap_or("")],
                 |r| r.get(0),
             )
             .unwrap_or(0);
@@ -349,7 +360,7 @@ fn audit(db: &Connection, ent: &str, id: &str, action: &str) {
     );
 }
 
-fn dberr(e: rusqlite::Error) -> ApiErr {
+fn dberr(e: db::DbErr) -> ApiErr {
     (400, "db_error", e.to_string(), None)
 }
 
@@ -377,9 +388,9 @@ fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value, id:
         let mut values: Vec<f64> = vec![];
         let mut count = 0usize;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
-            let sql = format!("SELECT data FROM \"{}\" WHERE json_extract(data, ?1) = ?2", child);
+            let sql = format!("SELECT data FROM \"{}\" WHERE {} = ?2", child, db.json_text("data", 1));
             if let Ok(mut st) = db.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![format!("$.\"{}\"", via), id], |r| r.get::<_, String>(0)) {
+                if let Ok(rows) = st.query_map(params![db.json_key(via), id], |r| r.get::<_, String>(0)) {
                     for data in rows.flatten() {
                         let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
                         keelson_engine::apply_computed(&cdef_child, &mut c);
@@ -553,7 +564,7 @@ fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: 
     match (method, parts[2], parts.len()) {
         ("GET", "meta", 3) => return Ok((200, access::contract_for(contract, actor))),
         ("GET", "audit", 3) => {
-            let mut st = db.prepare("SELECT entity, record_id, action, at, actor, surface FROM _audit ORDER BY rowid DESC LIMIT 1000").map_err(dberr)?;
+            let mut st = db.prepare(&format!("SELECT entity, record_id, action, at, actor, surface FROM _audit ORDER BY {} DESC LIMIT 1000", db.insertion_order())).map_err(dberr)?;
             let items: Vec<Value> = st
                 .query_map([], |r| {
                     Ok(json!({"entity": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?, "at": r.get::<_, String>(3)?,
@@ -626,7 +637,7 @@ fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: 
         match method {
             "GET" => {
                 let mut st = db
-                    .prepare(&format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" ORDER BY created_at, rowid", ent))
+                    .prepare(&format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" ORDER BY created_at, {}", ent, if db.is_postgres() { "id" } else { "rowid" }))
                     .map_err(dberr)?;
                 let items: Vec<Value> = st
                     .query_map([], |r| {
@@ -745,7 +756,7 @@ fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: 
                                 continue;
                             }
                             let n: i64 = db
-                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE json_extract(data, ?1) = ?2", other), params![format!("$.\"{}\"", fname), id], |r| r.get(0))
+                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?2", other, db.json_text("data", 1)), params![db.json_key(fname), id], |r| r.get(0))
                                 .unwrap_or(0);
                             if n > 0 {
                                 return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, fname), None));
@@ -953,7 +964,44 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     }
 }
 
+/// Where the data lives: `--database-url` / KEELSON_DATABASE_URL / DATABASE_URL
+/// (PostgreSQL), otherwise the SQLite file given by `--db`.
+fn database_target(rest: &[String], default_file: &str) -> String {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let url = opt(rest, "--database-url", &env("KEELSON_DATABASE_URL").or_else(|| env("DATABASE_URL")).unwrap_or_default());
+    if url.is_empty() {
+        opt(rest, "--db", default_file)
+    } else {
+        url
+    }
+}
+
+fn open_db(target: &str) -> Result<Connection, String> {
+    let shown = if Connection::is_postgres_url(target) { "the PostgreSQL database" } else { target };
+    let db = Connection::open(target).map_err(|e| format!("cannot open {}: {}", shown, e))?;
+    auth::ensure(&db)?;
+    oauth::ensure(&db)?;
+    users::ensure(&db)?;
+    changes::ensure(&db)?;
+    Ok(db)
+}
+
 fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
+    let db = open_db(db_path)?;
+    // With PostgreSQL the database is the source of truth for the contract, so a
+    // server with no disk of its own (or a fresh copy of the image) comes back
+    // with the app it had. The file is rewritten to match.
+    if db.is_postgres() {
+        if let Some(yaml) = changes::current_yaml(&db) {
+            if std::fs::read_to_string(contract_path).ok().as_deref() != Some(yaml.as_str()) {
+                if let Some(dir) = std::path::Path::new(contract_path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::write(contract_path, &yaml).map_err(|e| format!("cannot write {}: {}", contract_path, e))?;
+                eprintln!("keelson: contract restored from the database (version {})", changes::current_version(&db));
+            }
+        }
+    }
     // No contract file yet = setup mode: the UI shows the template gallery.
     let (contract, text) = if std::path::Path::new(contract_path).exists() {
         let text = std::fs::read_to_string(contract_path).map_err(|e| format!("cannot read {}: {}", contract_path, e))?;
@@ -961,14 +1009,7 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     } else {
         (Value::Null, None)
     };
-    let db = Connection::open(db_path).map_err(|e| format!("cannot open db {}: {}", db_path, e))?;
-    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
-    let _ = db.pragma_update(None, "journal_mode", "WAL");
     ensure_tables(&db, &contract)?;
-    auth::ensure(&db)?;
-    oauth::ensure(&db)?;
-    users::ensure(&db)?;
-    changes::ensure(&db)?;
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
     }
@@ -1035,6 +1076,14 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+    let mut loaded_version = changes::current_version(&app.db);
+    if app.db.is_postgres() {
+        println!("keelson: using PostgreSQL; {}", db::postgres_security_note(db_path));
+    }
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
     for mut req in server.incoming_requests() {
         let method = req.method().as_str().to_string();
         let url = req.url().to_string();
@@ -1077,6 +1126,19 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 }
             }
         }
+        // PostgreSQL may be shared by several instances, or changed by another
+        // process: follow the contract the database says is live.
+        if app.db.is_postgres() && !dev {
+            let live = changes::current_version(&app.db);
+            if live != loaded_version {
+                if let Some(c) = changes::current_yaml(&app.db).and_then(|y| changes::parse_and_check(&y).ok().map(|c| (c, y))) {
+                    let _ = ensure_tables(&app.db, &c.0);
+                    let _ = std::fs::write(contract_path, &c.1);
+                    app.contract = c.0;
+                }
+                loaded_version = live;
+            }
+        }
         let secure = base.starts_with("https://");
         let session_actor = cookie.as_deref().and_then(|c| users::session(&app.db, c));
         let app_title = app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
@@ -1095,7 +1157,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             (200, ct, bytes.to_vec())
         } else if method == "GET" && path == "/healthz" {
             // for load balancers and container platforms; says nothing about the data
-            let ok = app.db.query_row("SELECT 1", [], |_| Ok(())).is_ok();
+            let ok = app.db.query_row("SELECT 1", params![], |_| Ok(())).is_ok();
             json_out(if ok { 200 } else { 503 }, json!({"ok": ok, "version": env!("CARGO_PKG_VERSION")}))
         } else if protected && cross_site && method != "GET" {
             json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
@@ -1271,11 +1333,11 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
 
 /// Local account administration and lock-out recovery (needs access to the database file).
 fn user_cmd(rest: &[String]) -> i32 {
-    let db_path = opt(rest, "--db", "keelson.db");
-    let db = match Connection::open(&db_path) {
+    let db_path = database_target(rest, "keelson.db");
+    let db = match open_db(&db_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("error: cannot open db {}: {}", db_path, e);
+            eprintln!("error: {}", e);
             return 1;
         }
     };
@@ -1400,11 +1462,11 @@ fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
 }
 
 fn key_cmd(rest: &[String]) -> i32 {
-    let db_path = opt(rest, "--db", "keelson.db");
-    let db = match Connection::open(&db_path) {
+    let db_path = database_target(rest, "keelson.db");
+    let db = match open_db(&db_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("error: cannot open db {}: {}", db_path, e);
+            eprintln!("error: {}", e);
             return 1;
         }
     };
@@ -1475,7 +1537,7 @@ pub fn serve_from_args(rest: &[String]) -> i32 {
     let port = opt(rest, "--port", &env("KEELSON_PORT").or_else(|| env("PORT")).unwrap_or_else(|| "8080".into())).parse().unwrap_or(8080);
     serve(
         &opt(rest, "--contract", &in_dir("contract.yaml")),
-        &opt(rest, "--db", &in_dir("keelson.db")),
+        &database_target(rest, &in_dir("keelson.db")),
         &opt(rest, "--host", &env("KEELSON_HOST").unwrap_or_else(|| "127.0.0.1".into())),
         port,
         &opt(rest, "--public-url", &env("KEELSON_PUBLIC_URL").unwrap_or_default()),
@@ -1577,7 +1639,7 @@ fn main() {
                 }
             }
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&contract, &opt(rest, "--db", "keelson-dev.db"), "127.0.0.1", port, "", true)
+            serve(&contract, &database_target(rest, "keelson-dev.db"), "127.0.0.1", port, "", true)
         }
         Some(cmd @ ("propose" | "diff")) => remote_cmd(cmd, rest),
         Some("pull") => {
@@ -1637,7 +1699,7 @@ fn main() {
             }
         }
         Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
-            Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), scope),
+            Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &database_target(rest, "keelson.db"), scope),
             None => {
                 eprintln!("error: --scope must be use or build (approval stays with a human owner)");
                 2
@@ -1647,7 +1709,7 @@ fn main() {
             // A consistent copy of the database while the server keeps running, plus the contract.
             let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
             let dir = env("KEELSON_DATA_DIR").unwrap_or_else(|| ".".into());
-            let db_path = opt(rest, "--db", &std::path::Path::new(&dir).join("keelson.db").to_string_lossy());
+            let db_path = database_target(rest, &std::path::Path::new(&dir).join("keelson.db").to_string_lossy());
             let contract = opt(rest, "--contract", &std::path::Path::new(&dir).join("contract.yaml").to_string_lossy());
             let out = opt(rest, "--out", "");
             if out.is_empty() {
@@ -1660,8 +1722,9 @@ fn main() {
                 let dest = std::path::Path::new(&out).join("keelson.db");
                 let result = std::fs::create_dir_all(&out)
                     .map_err(|e| e.to_string())
-                    .and_then(|_| Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot open {}: {}", db_path, e)))
-                    .and_then(|db| db.execute("VACUUM INTO ?1", params![dest.to_string_lossy()]).map_err(|e| e.to_string()))
+                    .and_then(|_| if Connection::is_postgres_url(&db_path) || std::path::Path::new(&db_path).exists() { Ok(()) } else { Err(format!("no database at {}", db_path)) })
+                    .and_then(|_| Connection::open(&db_path).map_err(|e| e.to_string()))
+                    .and_then(|db| db.sqlite_backup_to(&dest.to_string_lossy()).map_err(|e| e.to_string()))
                     .and_then(|_| if std::path::Path::new(&contract).exists() { std::fs::copy(&contract, std::path::Path::new(&out).join("contract.yaml")).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) });
                 match result {
                     Ok(()) => {

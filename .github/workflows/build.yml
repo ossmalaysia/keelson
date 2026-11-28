@@ -46,6 +46,13 @@ jobs:
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)
         run: python3 scripts/smoke.py target/debug/keelson
+      - name: The same end-to-end test on PostgreSQL
+        run: |
+          docker run -d --name keelson-pg -p 127.0.0.1:5433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16 >/dev/null
+          command -v psql >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          for _ in $(seq 1 60); do psql postgres://postgres@127.0.0.1:5433/postgres -qc 'select 1' >/dev/null 2>&1 && break; sleep 1; done
+          KEELSON_TEST_POSTGRES=postgres://postgres@127.0.0.1:5433 python3 scripts/smoke.py target/debug/keelson
+          docker rm -f keelson-pg >/dev/null
       - name: Container image (build, first admin, backup, data survives replacement)
         run: bash scripts/docker-test.sh
 

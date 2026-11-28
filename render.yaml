@@ -1,0 +1,33 @@
+# Render Blueprint: Keelson as a web service with a Render PostgreSQL database.
+# No disk is needed: with PostgreSQL the database holds the app and its data.
+#
+# Not yet deployed for real by the Keelson project; field names were checked
+# against Render's Blueprint specification on 28 Nov 2026. Check the plans and
+# prices in the Render dashboard before you confirm.
+#
+# After the first deploy:
+#   1. Set KEELSON_PUBLIC_URL to the service's https address and redeploy.
+#   2. Find the setup code in the service logs ("setup code: XXXX-XXXX") and
+#      use it to create the admin account.
+services:
+  - type: web
+    name: keelson
+    runtime: image
+    image:
+      url: ghcr.io/ossmalaysia/keelson:latest
+    plan: 0.5c-512mb
+    region: singapore
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: KEELSON_DATABASE_URL
+        fromDatabase:
+          name: keelson-db
+          property: connectionString
+      - key: KEELSON_PUBLIC_URL
+        sync: false
+databases:
+  - name: keelson-db
+    plan: 0.1c-256mb
+    region: singapore

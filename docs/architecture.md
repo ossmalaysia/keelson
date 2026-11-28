@@ -9,7 +9,7 @@ where it differs.
 | Layer | Choice | Why |
 |---|---|---|
 | Language | **Rust** (2021 edition), one Cargo workspace | One self-contained program per platform; no runtime to install |
-| Storage | **SQLite** through `rusqlite` 0.32 (SQLite compiled in), WAL mode | Zero setup, one file to back up |
+| Storage | **SQLite** through `rusqlite` 0.32 (compiled in, WAL mode) by default; **PostgreSQL** through `postgres` 0.19 with `rustls` when given a connection string | Zero setup with one file to back up; or a managed database when the host has no disk |
 | HTTP server | `tiny_http` 0.12, synchronous, one request at a time | Small and dependency-light; enough for a small team |
 | Contract format | YAML (`serde_yaml`), held in memory as `serde_json::Value` | Readable, diff-friendly, easy for AI to edit |
 | Passwords | PBKDF2-HMAC-SHA256, 600,000 rounds, per-user salt (`pbkdf2`, `sha2`) | Standard, no native dependency |
@@ -68,6 +68,7 @@ flowchart TB
 | `crates/keelson-expr` | Expression language: lexer, parser, evaluator over a JSON record, and a step-by-step trace used by Explain. No dependencies beyond `serde_json`. |
 | `crates/keelson-engine` | Applies a contract's rules to a record: computed fields, invariants, lifecycle transitions and guards, and the explain report. Pure functions; no I/O. |
 | `crates/keelson/src/main.rs` | CLI, HTTP loop, record CRUD and validation, `route()`, dev mode, templates, embedded assets. |
+| `…/db.rs` | The only code that talks to a database. One `Db` type over SQLite and PostgreSQL: the rest of the server writes SQLite-flavoured SQL with `?1` placeholders, which is rewritten for PostgreSQL; the few real differences (JSON field access, insertion order) are helper methods. Handles TLS modes and reconnects. |
 | `…/users.rs` | Accounts, password hashing, sessions, login throttle, first-admin setup code. |
 | `…/auth.rs` | API keys and the three scopes. |
 | `…/access.rs` | Contract roles: record access rules, hidden and read-only fields, per-caller view of the contract, and the who-can-do-what summary. |
@@ -122,7 +123,8 @@ to the fields the live contract declares.
 
 ## Data model
 
-Everything is in one SQLite file. Tables starting with `_` belong to the engine.
+Everything is in one database: a SQLite file, or a PostgreSQL database. The
+tables are the same on both. Tables starting with `_` belong to the engine.
 
 | Table | Holds |
 |---|---|
@@ -214,7 +216,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 |---|---|
 | Multi-file contract with layers, commands, decision tables, events, automations, views, tests (§4) | Single file: entities, fields, computed, invariants, lifecycle |
 | Command execution pipeline, outbox, scheduler (§6) | Direct record writes with rules; no events |
-| Storage adapter trait, Postgres and SQLite, typed columns, phased migrations (§7) | SQLite only, JSON documents, no migrations needed |
+| Storage adapter trait, Postgres and SQLite, typed columns, phased migrations (§7) | One `Db` wrapper over SQLite and PostgreSQL; records are JSON documents in a text column on both, so no migrations are needed and no typed columns exist |
 | Policy model: record-level and field-level rules (§8.3) | Contract roles with per-entity access rules (`where` on the record and the caller) and per-field read/write lists, checked in memory; no team or manager relationships, no command-level permissions |
 | External identity provider (§8.2) | Built-in accounts and OAuth server |
 | Webhooks (§9.3) | Not built |
@@ -224,6 +226,8 @@ request. See [the skill](../skills/keelson/SKILL.md).
 ## Known limits
 
 - One request at a time; a slow client delays the others.
+- With PostgreSQL, each request re-checks the live contract version and uses
+  one connection without pooling; fine for a small team, not tuned.
 - Lists are filtered in memory (`?field=value`, `?limit=N`); there is no paging or sorting on the server.
 - No file attachments.
 - A rollup loads the child records on every read of the parent (one query per

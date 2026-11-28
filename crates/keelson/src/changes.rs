@@ -3,7 +3,8 @@
 //! the contract is hot-swapped. Every applied contract is kept as a version.
 //! Data is never dropped: removed entities/fields are hidden, not deleted.
 use crate::{now, ApiErr};
-use rusqlite::{params, Connection};
+use crate::db::Db as Connection;
+use crate::params;
 use serde_json::{json, Value};
 
 pub fn ensure(db: &Connection) -> Result<(), String> {
@@ -15,20 +16,20 @@ pub fn ensure(db: &Connection) -> Result<(), String> {
 }
 
 pub fn current_version(db: &Connection) -> i64 {
-    db.query_row("SELECT COALESCE(MAX(version), 0) FROM _contract_versions", [], |r| r.get(0)).unwrap_or(0)
+    db.query_row("SELECT COALESCE(MAX(version), 0) FROM _contract_versions", params![], |r| r.get(0)).unwrap_or(0)
 }
 
-fn current_yaml(db: &Connection) -> Option<String> {
-    db.query_row("SELECT yaml FROM _contract_versions ORDER BY version DESC LIMIT 1", [], |r| r.get(0)).ok()
+pub fn current_yaml(db: &Connection) -> Option<String> {
+    db.query_row("SELECT yaml FROM _contract_versions ORDER BY version DESC LIMIT 1", params![], |r| r.get(0)).ok()
 }
 
 pub fn record_version(db: &Connection, yaml: &str, by: &str, change_id: Option<&str>, note: &str) -> Result<i64, String> {
-    db.execute(
-        "INSERT INTO _contract_versions (yaml, applied_at, applied_by, change_id, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+    db.query_row(
+        "INSERT INTO _contract_versions (yaml, applied_at, applied_by, change_id, note) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING version",
         params![yaml, now(), by, change_id, note],
+        |r| r.get(0),
     )
-    .map_err(|e| e.to_string())?;
-    Ok(db.last_insert_rowid())
+    .map_err(|e| e.to_string())
 }
 
 /// Startup: the contract file is the source of truth; record it if it differs
@@ -133,7 +134,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
 }
 
 fn count_rows(db: &Connection, ent: &str) -> i64 {
-    db.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", ent), [], |r| r.get(0)).unwrap_or(0)
+    db.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", ent), params![], |r| r.get(0)).unwrap_or(0)
 }
 
 fn ftype(f: &Value) -> String {
@@ -289,7 +290,7 @@ pub fn validate(db: &Connection, cur: &Value, yaml: &str) -> Result<Value, ApiEr
     Ok(report(db, cur, &new))
 }
 
-fn row_to_json(r: &rusqlite::Row, with_yaml: bool) -> rusqlite::Result<Value> {
+fn row_to_json(r: &crate::db::Row, with_yaml: bool) -> Result<Value, crate::db::DbErr> {
     let report: Option<String> = r.get(5)?;
     let mut v = json!({
         "id": r.get::<_, String>(0)?,

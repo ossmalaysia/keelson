@@ -1,6 +1,7 @@
 //! API keys and scopes (spec §8.6, minimal): use < build < owner.
 //! Keys are for programs and scripts; people sign in with a user account.
-use rusqlite::{params, Connection};
+use crate::db::Db as Connection;
+use crate::params;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
@@ -52,7 +53,7 @@ pub fn parse_roles(stored: Option<String>) -> Vec<String> {
 pub fn ensure(db: &Connection) -> Result<(), String> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS _keys (name TEXT PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT, roles TEXT);")
         .map_err(|e| e.to_string())?;
-    let _ = db.execute("ALTER TABLE _keys ADD COLUMN roles TEXT", []); // databases from before roles
+    let _ = db.execute("ALTER TABLE _keys ADD COLUMN roles TEXT", params![]); // databases from before roles
     Ok(())
 }
 

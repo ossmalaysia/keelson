@@ -10,7 +10,8 @@
 //! AI client can never approve a change.
 use crate::auth::{Actor, Scope};
 use crate::users::{self, Login, Throttle};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{Db as Connection, OptionalExtension};
+use crate::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -181,7 +182,7 @@ pub fn register(db: &Connection, body: &str) -> (u16, Value) {
         return oauth_err(400, "invalid_redirect_uri", "redirect_uris must be https URLs, or http on localhost");
     }
     let name: String = b.get("client_name").and_then(|n| n.as_str()).unwrap_or("MCP client").chars().take(80).collect();
-    let n: i64 = db.query_row("SELECT COUNT(*) FROM _oauth_clients", [], |r| r.get(0)).unwrap_or(0);
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM _oauth_clients", params![], |r| r.get(0)).unwrap_or(0);
     if n >= 500 {
         // registration is unauthenticated by design; keep the table bounded
         let _ = db.execute("DELETE FROM _oauth_clients WHERE client_id NOT IN (SELECT DISTINCT client_id FROM _oauth_tokens) AND created_at < ?1", params![epoch() - 3600]);

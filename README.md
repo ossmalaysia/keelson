@@ -191,7 +191,7 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 
 | Command | Purpose |
 |---|---|
-| `keelson serve` | Run the server (`--contract`, `--db`, `--host`, `--port`, `--public-url`) |
+| `keelson serve` | Run the server (`--contract`, `--db` or `--database-url`, `--host`, `--port`, `--public-url`) |
 | `keelson service install` | Install as an OS service that starts at boot |
 | `keelson dev` | Local build-and-test backend with live reload |
 | `keelson validate [file]` | Check a contract |
@@ -246,8 +246,9 @@ backups and recovery are in [docs/operations.md](docs/operations.md).
 
 Keelson listens only on the local machine by default.
 
-- **On a cloud server:** one small server, the container image and a
-  Cloudflare Tunnel. See [docs/deploy-cloud.md](docs/deploy-cloud.md).
+- **In the cloud:** choose the database (the built-in SQLite file, or
+  PostgreSQL such as Supabase or Render) and where the program runs. See
+  [docs/deploy-cloud.md](docs/deploy-cloud.md).
 
   ```bash
   docker run -d -p 127.0.0.1:8080:8080 -v keelson-data:/data ghcr.io/ossmalaysia/keelson
@@ -268,8 +269,8 @@ Either way, create the admin account before you publish it.
   re-checked when one of its child records changes.
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
-- PostgreSQL. Storage is SQLite; the server handles one request at a time,
-  which suits a small team.
+- Moving an existing SQLite workspace into PostgreSQL.
+- The server handles one request at a time, which suits a small team.
 - AI chat inside Keelson. AI works through a connected client such as Claude.
 
 ## Security

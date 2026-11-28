@@ -2,7 +2,8 @@
 //! is its admin (owner role). Passwords are stored as salted
 //! PBKDF2-HMAC-SHA256 hashes; sessions as SHA-256 hashes of random tokens.
 use crate::auth::{Actor, Scope};
-use rusqlite::{params, Connection};
+use crate::db::Db as Connection;
+use crate::params;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -14,10 +15,10 @@ const LOCK_SECS: i64 = 60;
 pub fn ensure(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS _users (name TEXT PRIMARY KEY, role TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, rounds INTEGER NOT NULL, created_at TEXT);
-         CREATE TABLE IF NOT EXISTS _sessions (hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS _sessions (hash TEXT PRIMARY KEY, \"user\" TEXT NOT NULL, expires INTEGER NOT NULL);",
     )
     .map_err(|e| e.to_string())?;
-    let _ = db.execute("ALTER TABLE _users ADD COLUMN roles TEXT", []); // databases from before roles
+    let _ = db.execute("ALTER TABLE _users ADD COLUMN roles TEXT", params![]); // databases from before roles
     Ok(())
 }
 
@@ -46,7 +47,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 pub fn count(db: &Connection) -> i64 {
-    db.query_row("SELECT COUNT(*) FROM _users", [], |r| r.get(0)).unwrap_or(0)
+    db.query_row("SELECT COUNT(*) FROM _users", params![], |r| r.get(0)).unwrap_or(0)
 }
 
 pub fn exists(db: &Connection, name: &str) -> bool {
@@ -89,7 +90,7 @@ pub fn create_first_admin(db: &Connection, name: &str, password: &str) -> Result
     let salt = random_hex(16)?;
     let n = db
         .execute(
-            "INSERT INTO _users (name, role, salt, hash, rounds, created_at) SELECT ?1, 'owner', ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM _users)",
+            "INSERT INTO _users (name, role, salt, hash, rounds, created_at) SELECT CAST(?1 AS TEXT), 'owner', CAST(?2 AS TEXT), CAST(?3 AS TEXT), CAST(?4 AS BIGINT), CAST(?5 AS TEXT) WHERE NOT EXISTS (SELECT 1 FROM _users)",
             params![name, salt, derive(password, &salt, ROUNDS), ROUNDS, crate::now()],
         )
         .map_err(|e| e.to_string())?;
@@ -109,12 +110,12 @@ pub fn set_password(db: &Connection, name: &str, password: &str) -> Result<(), S
         return Err(format!("no user named `{}`", name));
     }
     // changing a password signs that user out everywhere
-    let _ = db.execute("DELETE FROM _sessions WHERE user = ?1", params![name]);
+    let _ = db.execute("DELETE FROM _sessions WHERE \"user\" = ?1", params![name]);
     Ok(())
 }
 
 fn owners(db: &Connection) -> i64 {
-    db.query_row("SELECT COUNT(*) FROM _users WHERE role = 'owner'", [], |r| r.get(0)).unwrap_or(0)
+    db.query_row("SELECT COUNT(*) FROM _users WHERE role = 'owner'", params![], |r| r.get(0)).unwrap_or(0)
 }
 
 fn role_of(db: &Connection, name: &str) -> Option<Scope> {
@@ -155,7 +156,7 @@ pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
         return Err("this is the only admin and cannot be removed".into());
     }
     db.execute("DELETE FROM _users WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
-    let _ = db.execute("DELETE FROM _sessions WHERE user = ?1", params![name]);
+    let _ = db.execute("DELETE FROM _sessions WHERE \"user\" = ?1", params![name]);
     Ok(())
 }
 
@@ -221,7 +222,7 @@ pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &s
 pub fn start_session(db: &Connection, user: &str) -> Result<String, String> {
     let token = random_hex(32)?;
     let _ = db.execute("DELETE FROM _sessions WHERE expires < ?1", params![epoch()]);
-    db.execute("INSERT INTO _sessions (hash, user, expires) VALUES (?1, ?2, ?3)", params![hex(&Sha256::digest(token.as_bytes())), user, epoch() + SESSION_TTL])
+    db.execute("INSERT INTO _sessions (hash, \"user\", expires) VALUES (?1, ?2, ?3)", params![hex(&Sha256::digest(token.as_bytes())), user, epoch() + SESSION_TTL])
         .map_err(|e| e.to_string())?;
     Ok(token)
 }
@@ -232,7 +233,7 @@ pub fn end_session(db: &Connection, token: &str) {
 
 pub fn session(db: &Connection, token: &str) -> Option<Actor> {
     let (user, expires): (String, i64) = db
-        .query_row("SELECT user, expires FROM _sessions WHERE hash = ?1", params![hex(&Sha256::digest(token.as_bytes()))], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT \"user\", expires FROM _sessions WHERE hash = ?1", params![hex(&Sha256::digest(token.as_bytes()))], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?;
     if expires < epoch() {
         return None;

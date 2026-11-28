@@ -10,6 +10,19 @@ d = tempfile.mkdtemp(prefix="keelson-smoke-")
 CONTRACT, DB = os.path.join(d, "contract.yaml"), os.path.join(d, "keelson.db")
 passed = 0
 
+# Set KEELSON_TEST_POSTGRES=postgres://user@host:port to run every check against
+# PostgreSQL instead of SQLite. Each workspace in this test gets its own database.
+PG = os.environ.get("KEELSON_TEST_POSTGRES", "").rstrip("/")
+_pg_made = {}
+def dbargs(name, sqlite_file):
+    if not PG:
+        return ["--db", sqlite_file]
+    if name not in _pg_made:
+        dbname = f"keelson_smoke_{name}_{os.getpid()}"
+        subprocess.run(["psql", f"{PG}/postgres", "-q", "-c", f"CREATE DATABASE {dbname}"], check=True, capture_output=True)
+        _pg_made[name] = f"{PG}/{dbname}?sslmode=disable"
+    return ["--database-url", _pg_made[name]]
+
 def check(name, cond, detail=""):
     global passed
     if not cond:
@@ -60,7 +73,7 @@ def cli(*args):
 
 import atexit
 atexit.register(lambda: srv.kill())
-srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, "--db", DB, "--port", str(PORT)], stdout=subprocess.DEVNULL)
+srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)], stdout=subprocess.DEVNULL)
 for _ in range(50):
     try:
         urllib.request.urlopen(BASE + "/", timeout=1)
@@ -154,9 +167,9 @@ c, r = http("POST", f"/api/v1/versions/{prev}/rollback", {}); check("rollback", 
 c, r = http("GET", f"/api/v1/records/Company/{co['id']}"); check("data survived rollback", r.get("website") == "https://acme.example")
 
 # --- keys and scopes
-use_key = cli("key", "create", "--name", "sales-ai", "--scope", "use", "--db", DB).stdout.strip()
-build_key = cli("key", "create", "--name", "builder-ai", "--scope", "build", "--db", DB).stdout.strip()
-owner_key = cli("key", "create", "--name", "owner", "--scope", "owner", "--db", DB).stdout.strip()
+use_key = cli("key", "create", "--name", "sales-ai", "--scope", "use", *dbargs("main", DB)).stdout.strip()
+build_key = cli("key", "create", "--name", "builder-ai", "--scope", "build", *dbargs("main", DB)).stdout.strip()
+owner_key = cli("key", "create", "--name", "owner", "--scope", "owner", *dbargs("main", DB)).stdout.strip()
 check("keys created", all(k.startswith("kl_") for k in (use_key, build_key, owner_key)))
 c, r = http("GET", "/api/v1/meta", anon=True); check("no key -> 401", c == 401)
 c, r = mcp("tools/list", anon=True); check("mcp no key -> 401", c == 401)
@@ -173,7 +186,7 @@ c, r = http("POST", f"/api/v1/changes/{chg3['id']}/approve", {}, key=build_key);
 c, r = http("POST", f"/api/v1/changes/{chg3['id']}/reject", {"note": "no"}, key=owner_key); check("owner rejects", c == 200 and r["status"] == "rejected")
 c, r = http("GET", "/api/v1/audit", key=owner_key)
 check("audit has actor + surface", any(a["actor"] == "builder-ai" and a["surface"] == "mcp" for a in r["items"]))
-check("key revoke", cli("key", "revoke", "sales-ai", "--db", DB).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
+check("key revoke", cli("key", "revoke", "sales-ai", *dbargs("main", DB)).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
 
 # --- people: admin adds users with roles
 c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "aisha long password", "role": "use"}); check("admin adds a person", c == 201)
@@ -251,7 +264,7 @@ check("and their browser session", http("GET", "/api/v1/whoami", session=aisha)[
 msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s", "version": "0"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Company"}}}]
-out = subprocess.run([BIN, "mcp", "--contract", CONTRACT, "--db", DB], input="\n".join(json.dumps(m) for m in msgs) + "\n", capture_output=True, text=True, timeout=20)
+out = subprocess.run([BIN, "mcp", "--contract", CONTRACT, *dbargs("main", DB)], input="\n".join(json.dumps(m) for m in msgs) + "\n", capture_output=True, text=True, timeout=20)
 lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
 check("stdio mcp", len(lines) == 2 and json.loads(lines[1]["result"]["content"][0]["text"])["total"] == 1, out.stderr)
 
@@ -259,7 +272,7 @@ srv.terminate()
 
 # --- a fresh server reached from outside (tunnel) cannot be claimed without the console code
 d2 = tempfile.mkdtemp(prefix="keelson-smoke-")
-srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), "--db", os.path.join(d2, "k.db"), "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
+srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), *dbargs("fresh", os.path.join(d2, "k.db")), "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
 setup_code = ""
 for _ in range(5):
     line = srv.stdout.readline()
@@ -292,7 +305,7 @@ def start(args, **kw):
             time.sleep(0.1)
     return pr
 dev_dir = tempfile.mkdtemp(prefix="keelson-dev-")
-srv = start(["dev", "--port", str(PORT)], cwd=dev_dir)
+srv = start(["dev", "--port", str(PORT), *(dbargs("dev", "") if PG else [])], cwd=dev_dir)
 DEVC = os.path.join(dev_dir, "contract.yaml")
 st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sign-in", st == 200 and json.loads(body)["entities"] == {})
 st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
@@ -369,7 +382,7 @@ srv.terminate(); srv.wait()
 
 r = cli("claude-skill", dev_dir); check("claude skill installed into a project", r.returncode == 0 and "keelson propose" in open(os.path.join(dev_dir, ".claude/skills/keelson/SKILL.md")).read())
 # "production": the first server's workspace (admin jazz, live CRM contract, key builder-ai)
-srv = start(["serve", "--contract", CONTRACT, "--db", DB, "--port", str(PORT)])
+srv = start(["serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)])
 pulled = os.path.join(dev_dir, "pulled.yaml")
 r = cli("pull", "--url", BASE, "--key", build_key, "--contract", pulled); check("keelson pull fetches the live contract", r.returncode == 0 and "Deal" in open(pulled).read(), r.stderr)
 r = cli("pull", "--url", BASE, "--key", build_key, "--contract", pulled); check("pull does not overwrite without --force", r.returncode == 1)
@@ -441,5 +454,35 @@ c, r = http("GET", "/api/v1/access"); sm = r["roles"]["sales"]["entities"]["Deal
 check("access summary answers 'can sales see cost?'", sm["read"] == "only where owner == user.name" and sm["delete"] == "no" and set(sm["hidden_fields"]) == {"cost", "margin"} and r["roles"]["manager"]["entities"]["Deal"]["delete"] == "yes", str(sm))
 c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("  manager: { title: Sales manager, inherits: [sales] }\n", "").replace("      - { roles: [manager], allow: [all] }\n", "").replace(", read: [manager], write: [manager]", "")})
 check("removing a role reports who is affected", c == 200 and any("hold the role manager" in i for i in r["impact"]), str(r))
+
+if PG:
+    # --- PostgreSQL only: the database holds the app, so the server needs no disk of its own
+    srv.terminate(); srv.wait()
+    empty_dir = tempfile.mkdtemp(prefix="keelson-nodisk-")
+    srv = start(["serve", "--contract", os.path.join(empty_dir, "contract.yaml"), *dbargs("main", DB), "--port", str(PORT)])
+    st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"}); cookie = hd["set-cookie"].split(";")[0]
+    c, r = http("GET", "/api/v1/meta"); check("postgres: a server with an empty disk comes back with its app", c == 200 and "Deal" in r["entities"] and "roles" in r)
+    c, r = http("GET", "/api/v1/records/Company"); check("postgres: and its data", c == 200 and len(r["items"]) > 0)
+    # a second instance on the same database follows a change approved on the first
+    second_dir = tempfile.mkdtemp(prefix="keelson-second-")
+    second = subprocess.Popen([BIN, "serve", "--contract", os.path.join(second_dir, "contract.yaml"), *dbargs("main", DB), "--port", str(PORT + 1)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    atexit.register(lambda: second.kill())
+    def second_get(path):
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT + 1}{path}", headers={"Cookie": cookie})
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return {"http_error": e.code}
+            except Exception:
+                time.sleep(0.1)
+    before = second_get("/api/v1/meta")
+    c, live = http("GET", "/api/v1/contract")
+    two = live["contract"].replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      region: { type: text }\n", 1)
+    c, chg = http("POST", "/api/v1/changes", {"contract": two, "summary": "Add region"}); c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
+    after = second_get("/api/v1/meta")
+    check("postgres: a second instance shares sessions and follows an approved change", "region" not in before["entities"]["Deal"]["fields"] and "region" in after["entities"]["Deal"]["fields"], str(after)[:200])
+    second.terminate()
 srv.terminate()
-print(f"\nall {passed} checks passed")
+print(f"\nall {passed} checks passed" + (" on PostgreSQL" if PG else ""))

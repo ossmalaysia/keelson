@@ -2,7 +2,7 @@
 import { useActionState } from "react";
 import { createDeal, type Result } from "./actions";
 
-export function NewDeal({ companies }: { companies: { id: string; name: string }[] }) {
+export function NewDeal({ companies }: Readonly<{ companies: { id: string; name: string }[] }>) {
   const [state, action, pending] = useActionState<Result, FormData>(createDeal, { ok: true });
   return (
     <form action={action} className="panel">

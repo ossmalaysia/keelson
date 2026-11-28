@@ -4,7 +4,7 @@ import { moveDeal, type Result } from "./actions";
 
 export type Move = { name: string; to: string; needsReason: boolean };
 
-export function DealCard(props: { id: string; version: number; title: string; company: string; amount: string; weighted: string; moves: Move[] }) {
+export function DealCard(props: Readonly<{ id: string; version: number; title: string; company: string; amount: string; weighted: string; moves: Move[] }>) {
   const [state, action, pending] = useActionState<Result, FormData>(moveDeal, { ok: true });
   const [losing, setLosing] = useState(false);
   return (

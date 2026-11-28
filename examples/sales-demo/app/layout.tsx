@@ -8,7 +8,7 @@ export const metadata: Metadata = {
   icons: { icon: "/icon.png" },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en">
       <body>
@@ -19,7 +19,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <header className="top">
           <Link href="/" className="brand">
             <img src="/icon.png" alt="" width={30} height={30} />
-            Acme Sales
+            <span>Acme Sales</span>
           </Link>
           <nav>
             <Link href="/">Pipeline</Link>

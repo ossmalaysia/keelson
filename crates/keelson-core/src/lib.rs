@@ -110,6 +110,7 @@ pub fn template_list() -> Value {
                 "id": id,
                 "title": c["app"]["title"].as_str().unwrap_or(id),
                 "description": c["app"]["description"].as_str().unwrap_or(""),
+                "version": c["app"]["version"].as_str().unwrap_or(""),
                 "entities": ents,
                 "empty": ents.is_empty(),
             }))
@@ -189,8 +190,8 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                             let t = fdef.get("type").and_then(|t| t.as_str());
                             match t {
                                 None => errs.push(format!("{}.{}: missing `type`", name, fname)),
-                                Some(t) if !["text", "number", "money", "date", "enum", "ref", "bool", "user"].contains(&t) => {
-                                    errs.push(format!("{}.{}: unknown type `{}` (use text, number, money, date, enum, ref, bool or user)", name, fname, t))
+                                Some(t) if !FIELD_TYPES.contains(&t) => {
+                                    errs.push(format!("{}.{}: unknown type `{}` (use {})", name, fname, t, FIELD_TYPES.join(", ")))
                                 }
                                 _ => {}
                             }
@@ -216,6 +217,36 @@ pub fn check_contract(c: &Value) -> Vec<String> {
         }
     }
     errs
+}
+
+/// Every field type a contract may use. `email`, `phone` and `url` are text
+/// that must also look like what they say.
+pub const FIELD_TYPES: [&str; 11] = ["text", "email", "phone", "url", "number", "money", "date", "enum", "ref", "bool", "user"];
+
+/// One address, `name@domain.tld`, with no spaces.
+pub fn is_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    !local.is_empty() && !s.chars().any(|c| c.is_whitespace()) && !domain.contains('@') && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && domain.rsplit('.').next().map(|t| t.len() >= 2).unwrap_or(false)
+}
+
+/// A phone number as people write it: digits with an optional leading `+`,
+/// spaces, dashes, dots and brackets; 6 to 15 digits in all.
+pub fn is_phone(s: &str) -> bool {
+    let body = s.strip_prefix('+').unwrap_or(s);
+    let digits = body.chars().filter(|c| c.is_ascii_digit()).count();
+    body.chars().all(|c| c.is_ascii_digit() || " -.()".contains(c)) && (6..=15).contains(&digits)
+}
+
+/// A web address starting with http:// or https://, with a host.
+pub fn is_url(s: &str) -> bool {
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://"));
+    match rest {
+        Some(r) => {
+            let host = r.split(['/', '?', '#']).next().unwrap_or("");
+            !host.is_empty() && host.contains('.') && !s.chars().any(|c| c.is_whitespace())
+        }
+        None => false,
+    }
 }
 
 /// What to call a field in a message: its `label` if the contract gives one.
@@ -321,6 +352,21 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
             "text" => {
                 if !val.is_string() {
                     return Err((422, "invalid_text", format!("{} must be text", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "email" => {
+                if !val.as_str().map(|s| is_email(s.trim())).unwrap_or(false) {
+                    return Err((422, "invalid_email", format!("{} must be an email address, such as name@example.com", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "phone" => {
+                if !val.as_str().map(|s| is_phone(s.trim())).unwrap_or(false) {
+                    return Err((422, "invalid_phone", format!("{} must be a phone number, such as +60 12-345 6789", label(k, fdef)), Some(k.clone())));
+                }
+            }
+            "url" => {
+                if !val.as_str().map(|s| is_url(s.trim())).unwrap_or(false) {
+                    return Err((422, "invalid_url", format!("{} must be a web address starting with https://", label(k, fdef)), Some(k.clone())));
                 }
             }
             _ => {}
@@ -1000,3 +1046,40 @@ pub fn err_json(code: &str, msg: &str) -> String {
     json!({"error": {"code": code, "message": msg, "field": null}}).to_string()
 }
 
+
+#[cfg(test)]
+mod field_type_tests {
+    use super::*;
+
+    #[test]
+    fn email_phone_and_url_values() {
+        assert!(is_email("aisha@acme.com.my") && is_email("a.b+c@x.io"));
+        assert!(!is_email("aisha") && !is_email("a@b") && !is_email("a @b.com") && !is_email("@b.com") && !is_email("a@b.c"));
+        assert!(is_phone("+60 12-345 6789") && is_phone("(03) 2141 8888") && is_phone("0123456789"));
+        assert!(!is_phone("12345") && !is_phone("call me") && !is_phone("+60 12 345 6789 ext 2"));
+        assert!(is_url("https://acme.com.my") && is_url("http://example.com/path?q=1"));
+        assert!(!is_url("acme.com") && !is_url("https://") && !is_url("https://no spaces.com") && !is_url("ftp://acme.com"));
+    }
+
+    #[test]
+    fn typed_fields_refuse_bad_values_with_their_label() {
+        let edef = json!({"fields": {"email": {"type": "email", "label": "Email"}, "phone": {"type": "phone"}, "site": {"type": "url"}}});
+        let bad = |k: &str, v: &str| validate(&edef, json!({ k: v }).as_object().unwrap(), None).unwrap_err();
+        let e = bad("email", "not-an-email");
+        assert_eq!((e.0, e.1), (422, "invalid_email"));
+        assert!(e.2.starts_with("Email must be an email address"));
+        assert_eq!(bad("phone", "abc").1, "invalid_phone");
+        assert_eq!(bad("site", "acme.com").1, "invalid_url");
+        let ok = json!({"email": "a@acme.com", "phone": "+60 12-345 6789", "site": "https://acme.com"});
+        assert!(validate(&edef, ok.as_object().unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn crm_template_uses_the_typed_fields_and_has_a_version() {
+        let c: Value = serde_yaml::from_str(&template_text("crm").unwrap()).unwrap();
+        assert!(check_contract(&c).is_empty(), "{:?}", check_contract(&c));
+        assert_eq!(c["entities"]["Contact"]["fields"]["email"]["type"], "email");
+        assert_eq!(c["entities"]["Company"]["fields"]["website"]["type"], "url");
+        assert_eq!(template_list()["items"][0]["version"], "1.1.0");
+    }
+}

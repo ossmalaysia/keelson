@@ -1,5 +1,9 @@
 keelson: 1
-app: { name: crm, title: CRM, description: "Sales CRM: companies, contacts, deals and tasks" }
+app:
+  name: crm
+  title: CRM
+  version: "1.1.0"
+  description: "Sales CRM: companies, contacts, deals and tasks"
 settings:
   currency_default: MYR
   timezone: Asia/Kuala_Lumpur
@@ -7,30 +11,34 @@ entities:
   Company:
     description: An organisation we sell to.
     fields:
-      name: { type: text, required: true, max: 200, searchable: true }
-      industry: { type: enum, values: [Manufacturing, Retail, Services, Technology, Other], default: Other }
-      website: { type: text }
-      employees: { type: number }
-      active: { type: bool, default: true }
+      name: { type: text, label: Company name, required: true, max: 200, searchable: true }
+      industry: { type: enum, label: Industry, values: [Manufacturing, Retail, Services, Technology, Other], default: Other }
+      website: { type: url, label: Website }
+      phone: { type: phone, label: Main phone }
+      email: { type: email, label: General email }
+      employees: { type: number, label: Employees }
+      active: { type: bool, label: Active customer, default: true }
   Contact:
     description: A person at a company.
     fields:
-      name: { type: text, required: true, max: 200, searchable: true }
-      email: { type: text }
-      phone: { type: text }
-      company: { type: ref, entity: Company, required: true }
-      primary: { type: bool, default: false }
+      name: { type: text, label: Full name, required: true, max: 200, searchable: true }
+      job_title: { type: text, label: Job title, max: 120 }
+      email: { type: email, label: Email, unique: true }
+      phone: { type: phone, label: Mobile }
+      linkedin: { type: url, label: LinkedIn profile }
+      company: { type: ref, label: Company, entity: Company, required: true }
+      primary: { type: bool, label: Main contact, default: false }
   Deal:
     description: A sales opportunity with a company.
     fields:
-      title: { type: text, required: true, max: 200, searchable: true }
-      stage: { type: enum, values: [Lead, Qualified, Proposal, Won, Lost], default: Lead }
-      company: { type: ref, entity: Company, required: true }
-      contact: { type: ref, entity: Contact }
-      amount: { type: money, currency: MYR, required: true }
-      probability: { type: number, default: 10 }
-      close_date: { type: date }
-      lost_reason: { type: text }
+      title: { type: text, label: Deal name, required: true, max: 200, searchable: true }
+      stage: { type: enum, label: Stage, values: [Lead, Qualified, Proposal, Won, Lost], default: Lead }
+      company: { type: ref, label: Company, entity: Company, required: true }
+      contact: { type: ref, label: Contact, entity: Contact }
+      amount: { type: money, label: Amount, currency: MYR, required: true }
+      probability: { type: number, label: Probability (%), default: 10 }
+      close_date: { type: date, label: Expected close date }
+      lost_reason: { type: text, label: Lost reason }
     computed:
       weighted_amount: { type: money, expr: "amount * probability / 100" }
     invariants:
@@ -53,9 +61,9 @@ entities:
   Task:
     description: A follow-up action, optionally linked to a deal or contact.
     fields:
-      subject: { type: text, required: true, max: 200 }
-      due_date: { type: date }
-      done: { type: bool, default: false }
-      priority: { type: enum, values: [Low, Normal, High], default: Normal }
-      deal: { type: ref, entity: Deal }
-      contact: { type: ref, entity: Contact }
+      subject: { type: text, label: Subject, required: true, max: 200 }
+      due_date: { type: date, label: Due date }
+      done: { type: bool, label: Done, default: false }
+      priority: { type: enum, label: Priority, values: [Low, Normal, High], default: Normal }
+      deal: { type: ref, label: Deal, entity: Deal }
+      contact: { type: ref, label: Contact, entity: Contact }

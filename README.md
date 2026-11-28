@@ -42,7 +42,7 @@ approves it, and no stored data is deleted by a change.
    ```
 
    Or download the program for your computer from the **Releases** page.
-   If you have Node.js, `npm install -g keelson` works too.
+   If you have Node.js, `npm install -g @ossmalaysia/keelson` works too.
 
 2. **Run it** in an empty folder:
 
@@ -137,7 +137,7 @@ backend together, test them locally, then propose the backend change to your
 real server.
 
 ```bash
-npx keelson claude-skill
+npx @ossmalaysia/keelson claude-skill
 ```
 
 That installs [the Keelson skill](skills/keelson/SKILL.md) into the current
@@ -203,7 +203,7 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 | `keelson claude-skill` | Install the Claude skill into a project |
 | `keelson templates` / `keelson init` | List templates; write one to a folder |
 
-Every command also runs without installing, as `npx keelson <command>`.
+Every command also runs without installing, as `npx @ossmalaysia/keelson <command>`.
 
 ### Build from source
 

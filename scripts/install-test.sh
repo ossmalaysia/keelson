@@ -36,7 +36,7 @@ fi
 # --- npm package: pack, install into a clean project, run through npx
 ( cd "$ROOT/npm" && npm pack --silent --pack-destination "$WORK" >/dev/null )
 mkdir "$WORK/proj" && cd "$WORK/proj" && npm init -y >/dev/null
-HOME="$WORK/home" USERPROFILE="$WORK/home" npm install --silent "$WORK"/keelson-*.tgz
+HOME="$WORK/home" USERPROFILE="$WORK/home" npm install --silent "$WORK"/*keelson-*.tgz
 npx --no-install keelson --version | grep -q '^keelson ' && echo "ok   npm install + npx keelson"
 npx --no-install keelson validate nope.yaml >/dev/null 2>&1 && { echo "FAIL: exit code not passed through"; exit 1; } || echo "ok   exit code passed through"
 

@@ -26,8 +26,8 @@ you only *propose*; a human admin approves in the Keelson UI.
    there is no `contract.yaml` yet; an existing one is never overwritten. This creates `contract.yaml` and
    `keelson-dev.db`, serves `http://localhost:8080`, reloads the contract every
    time the file changes, and needs no sign-in for requests from this machine.
-   If `keelson` is not on the PATH, run every command as `npx keelson …`
-   (for example `npx keelson dev --template empty`); no install is needed.
+   If `keelson` is not on the PATH, run every command as `npx @ossmalaysia/keelson …`
+   (for example `npx @ossmalaysia/keelson dev --template empty`); no install is needed.
 
    **Extending an app that is already live?** Start from what is really
    running instead of a template, then run `keelson dev`:

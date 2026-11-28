@@ -311,7 +311,7 @@ st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sig
 st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
 open(DEVC, "w").write(crm_yaml)
 st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "Dev Co"}), {"Content-Type": "application/json"}); check("dev: contract edit is live at once", st == 201)
-open(DEVC, "w").write(crm_yaml.replace("type: money, currency: MYR, required: true", "type: banana"))
+open(DEVC, "w").write(crm_yaml.replace("type: money, label: Amount, currency: MYR, required: true", "type: banana"))
 st, h, body = raw("GET", "/api/v1/dev/status"); ds = json.loads(body); check("dev: broken contract reported", ds["contract_ok"] is False and "banana" in ds["contract_errors"][0])
 st, h, body = raw("GET", "/api/v1/records/Company"); check("dev: last good contract keeps serving", st == 200 and len(json.loads(body)["items"]) == 1)
 NEW = crm_yaml.replace("      lost_reason: { type: text, label: Lost reason }\n", "      lost_reason: { type: text, label: Lost reason }\n      source: { type: enum, values: [Referral, Website, Event] }\n")

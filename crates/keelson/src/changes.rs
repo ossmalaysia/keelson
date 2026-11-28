@@ -81,9 +81,21 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
                     }
                 }
             }
+            // Everything an expression names must exist, so a typo is caught here
+            // and not when someone tries to save a record.
+            let known = |f: &str| def.get("fields").and_then(|x| x.get(f)).is_some() || def.get("computed").and_then(|x| x.get(f)).is_some() || f == "null" || f == "true" || f == "false";
             for (path, e) in exprs {
-                if let Err(err) = keelson_expr::parse(&e) {
-                    errs.push(format!("{}: expression `{}` does not parse: {}", path, e, err.0));
+                match keelson_expr::parse(&e) {
+                    Err(err) => errs.push(format!("{}: expression `{}` does not parse: {}", path, e, err.0)),
+                    Ok(ast) => {
+                        let (fields, calls) = keelson_expr::references(&ast);
+                        for f in fields.iter().filter(|f| !known(f)) {
+                            errs.push(format!("{}: `{}` is not a field of {}", path, f, name));
+                        }
+                        for c in calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())) {
+                            errs.push(format!("{}: unknown function `{}` (available: {})", path, c, keelson_expr::FUNCTIONS.join(", ")));
+                        }
+                    }
                 }
             }
         }

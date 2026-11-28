@@ -242,6 +242,41 @@ impl<'a> P<'a> {
     }
 }
 
+/// Every function the language provides.
+pub const FUNCTIONS: [&str; 11] = ["abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains"];
+
+/// Names an expression depends on: (first segment of each field path, function names).
+/// Used to reject a contract that refers to something that does not exist.
+pub fn references(e: &Expr) -> (Vec<String>, Vec<String>) {
+    fn walk(e: &Expr, fields: &mut Vec<String>, calls: &mut Vec<String>) {
+        match &e.kind {
+            Kind::Lit(_) => {}
+            Kind::Path(p) => {
+                if let Some(f) = p.first() {
+                    if !fields.contains(f) {
+                        fields.push(f.clone());
+                    }
+                }
+            }
+            Kind::List(items) => items.iter().for_each(|i| walk(i, fields, calls)),
+            Kind::Not(x) | Kind::Neg(x) => walk(x, fields, calls),
+            Kind::Bin(_, l, r) | Kind::In(l, r) => {
+                walk(l, fields, calls);
+                walk(r, fields, calls);
+            }
+            Kind::Call(name, args) => {
+                if !calls.contains(name) {
+                    calls.push(name.clone());
+                }
+                args.iter().for_each(|a| walk(a, fields, calls));
+            }
+        }
+    }
+    let (mut fields, mut calls) = (vec![], vec![]);
+    walk(e, &mut fields, &mut calls);
+    (fields, calls)
+}
+
 pub fn parse(src: &str) -> Result<Expr, ExprError> {
     if src.len() > 4096 {
         return err("expression exceeds 4 KB");
@@ -308,8 +343,14 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
             Ok(cur.clone())
         }
         Kind::List(items) => Ok(Value::Array(items.iter().map(|i| ev(i, b, tr)).collect::<Result<_, _>>()?)),
-        Kind::Not(x) => Ok(Value::Bool(!truthy(&ev(x, b, tr)?)?)),
-        Kind::Neg(x) => Ok(num(-f(&ev(x, b, tr)?)?)),
+        Kind::Not(x) => match ev(x, b, tr)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(Value::Bool(!truthy(&v)?)),
+        },
+        Kind::Neg(x) => match ev(x, b, tr)? {
+            Value::Null => Ok(Value::Null),
+            v => Ok(num(-f(&v)?)),
+        },
         Kind::In(x, l) => {
             let x = ev(x, b, tr)?;
             match ev(l, b, tr)? {
@@ -319,13 +360,27 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
         }
         Kind::Bin(op, l, r) => {
             if op == "&&" || op == "||" {
-                let lv = truthy(&ev(l, b, tr)?)?;
-                if (op == "&&" && !lv) || (op == "||" && lv) {
-                    return Ok(Value::Bool(lv));
+                // Three-valued, as in SQL: null means "no value yet".
+                // false && null = false, true || null = true, otherwise null.
+                let decides = op == "||"; // the value that settles the result on its own
+                let lv = ev(l, b, tr)?;
+                let lb = if lv.is_null() { None } else { Some(truthy(&lv)?) };
+                if lb == Some(decides) {
+                    return Ok(Value::Bool(decides));
                 }
-                return Ok(Value::Bool(truthy(&ev(r, b, tr)?)?));
+                let rv = ev(r, b, tr)?;
+                let rb = if rv.is_null() { None } else { Some(truthy(&rv)?) };
+                return Ok(match (lb, rb) {
+                    (_, Some(x)) if x == decides => Value::Bool(decides),
+                    (Some(_), Some(_)) => Value::Bool(!decides),
+                    _ => Value::Null,
+                });
             }
             let (x, y) = (ev(l, b, tr)?, ev(r, b, tr)?);
+            // Arithmetic and ordering on a missing value give a missing value.
+            if (x.is_null() || y.is_null()) && op != "==" && op != "!=" {
+                return Ok(Value::Null);
+            }
             match op.as_str() {
                 "==" => Ok(Value::Bool(equal(&x, &y))),
                 "!=" => Ok(Value::Bool(!equal(&x, &y))),
@@ -397,6 +452,7 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
             }
         }
         "coalesce" => Ok(a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null)),
+        "trim" => { need(1)?; if a[0].is_null() { Ok(json!("")) } else { Ok(json!(s(0)?.trim())) } }
         "lower" => { need(1)?; Ok(json!(s(0)?.to_lowercase())) }
         "upper" => { need(1)?; Ok(json!(s(0)?.to_uppercase())) }
         "starts_with" => { need(2)?; Ok(json!(s(0)?.starts_with(s(1)?))) }
@@ -453,5 +509,28 @@ mod tests {
         assert_eq!(r.unwrap(), json!(true));
         assert_eq!(t.last().unwrap().source, "deal.amount * 2 > 1000");
         assert!(t.iter().any(|s| s.source == "deal.amount" && s.value == json!(600)));
+    }
+
+    #[test]
+    fn missing_values_propagate() {
+        let b = json!({"a": null, "n": 5, "t": ""});
+        let r = |x: &str| eval(&parse(x).unwrap(), &b).unwrap();
+        assert_eq!(r("a > 0"), Value::Null);
+        assert_eq!(r("a * n"), Value::Null);
+        assert_eq!(r("a > 0 || n > 1"), json!(true));
+        assert_eq!(r("a > 0 && n > 9"), json!(false));
+        assert_eq!(r("a > 0 && n > 1"), Value::Null);
+        assert_eq!(r("!(a > 0)"), Value::Null);
+        assert_eq!(r("a == null"), json!(true));
+        assert_eq!(r("t != ''"), json!(false));
+        assert_eq!(r("trim('  x ') == 'x' && trim(a) == ''"), json!(true));
+    }
+
+    #[test]
+    fn lists_what_it_references() {
+        let (f, c) = references(&parse("status != 'Done' || len(trim(note.text)) > 0").unwrap());
+        assert_eq!(f, vec!["status", "note"]);
+        assert_eq!(c, vec!["len", "trim"]);
+        assert!(c.iter().all(|x| FUNCTIONS.contains(&x.as_str())));
     }
 }

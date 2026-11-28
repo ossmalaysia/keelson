@@ -22,7 +22,8 @@ you only *propose*; a human admin approves in the Keelson UI.
    keelson dev --template empty
    ```
 
-   Use `--template crm` to start from the CRM. This creates `contract.yaml` and
+   Use `--template crm` to start from the CRM. `--template` only applies when
+   there is no `contract.yaml` yet; an existing one is never overwritten. This creates `contract.yaml` and
    `keelson-dev.db`, serves `http://localhost:8080`, reloads the contract every
    time the file changes, and needs no sign-in for requests from this machine.
    If `keelson` is not on the PATH, run every command as `npx keelson …`
@@ -102,20 +103,38 @@ entities:
       transitions:
         - { name: approve, from: [Draft], to: Approved }
         - { name: deliver, from: [Approved], to: Delivered }
-        - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "cancel_reason != ''" }
+        - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "trim(cancel_reason) != ''", message: "Give a reason before cancelling" }
 ```
 
 - Field types: `text`, `number`, `money`, `date`, `enum` (+ `values`), `ref` (+ `entity`), `bool`. Options: `required`, `default`.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
-- Expressions: field names, numbers, strings, `+ - * / %`, comparisons, `&& || !`, `in [..]`, and `min max round abs len coalesce lower upper contains starts_with`.
-- A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` holds.
+- A `ref` value must be the id of an existing record of that entity.
+- A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
 - Removing a field or entity hides it; stored data is kept.
+
+### Expressions
+
+Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
+`== != < <= > >=`, `&& || !`, `in [..]`, and these functions only:
+`abs round min max len coalesce trim lower upper starts_with contains`.
+A misspelt field or an unknown function is rejected when the contract loads.
+
+- **A text field with no value reads as `''`**, so `note != ''` works on
+  optional text. Use `trim(note) != ''` to refuse spaces-only text.
+- **Any other field with no value reads as `null`.** Arithmetic and `< <= > >=`
+  on `null` give `null`. An invariant that comes out `null` passes (the value
+  is not filled in yet); one that comes out `false` fails. To make a value
+  compulsory, mark the field `required`.
+- **A guard must come out exactly `true`.**
+- "X needs Y" is written `status != 'Done' || trim(note) != ''`. Put it in an
+  invariant if it must stay true on later edits, and in a guard as well if you
+  want a specific message for that move.
 
 ## REST API
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }` |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match) and `?limit=N` |
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
@@ -123,8 +142,8 @@ entities:
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
 Codes worth handling: `transition_not_allowed`, `guard_failed`,
-`invariant_failed`, `unknown_field`, `conflict` (send the record's `version`
-on PATCH to detect concurrent edits). Show `message` to the user; never
+`invariant_failed`, `invalid_reference`, `unknown_field`, `conflict` (send the record's `version`
+on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show `message` to the user; never
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
 

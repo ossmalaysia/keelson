@@ -107,7 +107,8 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
 4. **Field validation**: unknown fields, required, enum values, numeric types,
    defaults; optimistic concurrency if the client sent `version`.
 5. **Engine rules**: lifecycle transition and guard, computed fields,
-   invariants. The first violation returns `422` with a code, message and field.
+   invariants, then that each `ref` points at an existing record. Rules fail
+   closed: one that cannot be evaluated refuses the write. The first violation returns `422` with a code, message and field.
 6. **Store** the JSON document, bump its version, **append to the audit log**
    with actor and surface (`ui`, `api`, `mcp`, `oauth`).
 
@@ -212,7 +213,6 @@ request. See [the skill](../skills/keelson/SKILL.md).
 ## Known limits
 
 - One request at a time; a slow client delays the others.
-- Lists are unpaginated and filtered in memory.
-- `ref` fields are not checked against the referenced record.
+- Lists are filtered in memory (`?field=value`, `?limit=N`); there is no paging or sorting on the server.
 - No file attachments.
 - No structured logging or metrics; Windows service mode has no log file.

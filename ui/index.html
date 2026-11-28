@@ -95,7 +95,7 @@ function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur))
   for(const x of r){const tr=$('tr');for(const c of cols())tr.append($('td',0,fmt(c,x[c])));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
  body()}
-function when(v){const n=Number(v);return n>1e9?new Date(n*1000).toLocaleString():String(v==null?'':v)}
+function when(v){if(v==null||v==='')return'';const n=Number(v),d=new Date(n>1e9?n*1000:v);return isNaN(d)?String(v):d.toLocaleString()}
 function reportBox(r){const d=$('div');if(!r)return d;
  if(r.changes&&r.changes.length){const u=$('ul');for(const c of r.changes)u.append($('li',0,c.text));d.append(u)}else d.append($('p',{className:'mut'},'No differences from the live contract.'));
  if(r.impact&&r.impact.length){d.append($('b',0,'Impact on existing data'));const u=$('ul',{className:'warn'});for(const c of r.impact)u.append($('li',0,c));d.append(u)}

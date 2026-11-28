@@ -31,9 +31,22 @@ pub fn set_ctx(actor: &str, surface: &str) {
     CTX.with(|c| *c.borrow_mut() = (actor.to_string(), surface.to_string()));
 }
 
+/// Current time as ISO 8601 UTC with milliseconds, e.g. 2026-11-28T02:41:07.123Z.
 fn now() -> String {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    format!("{}.{:03}", d.as_secs(), d.subsec_millis())
+    let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, month, day, rem / 3600, rem % 3600 / 60, rem % 60, ms)
 }
 
 fn new_id() -> String {
@@ -292,6 +305,7 @@ fn rules(edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<
             "transition_not_allowed" => "transition_not_allowed",
             "guard_failed" => "guard_failed",
             "invariant_failed" => "invariant_failed",
+            "rule_error" => "rule_error",
             _ => "rule_violation",
         };
         return Err((422, code, x.message, x.field));
@@ -302,7 +316,79 @@ fn rules(edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<
     }
 }
 
+/// A `ref` field must point at a record that exists.
+fn check_refs(db: &Connection, edef: &Value, data: &Map<String, Value>) -> Result<(), ApiErr> {
+    let Some(fields) = edef.get("fields").and_then(|f| f.as_object()) else { return Ok(()) };
+    for (name, def) in fields {
+        if def.get("type").and_then(|t| t.as_str()) != Some("ref") {
+            continue;
+        }
+        let target = def.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+        match data.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(id)) => {
+                let found = db.query_row(&format!("SELECT 1 FROM \"{}\" WHERE id = ?1", target), params![id], |_| Ok(())).is_ok();
+                if !found {
+                    return Err((422, "invalid_reference", format!("`{}` must be the id of an existing {}; `{}` is not", name, target, id), Some(name.clone())));
+                }
+            }
+            Some(_) => return Err((422, "invalid_reference", format!("`{}` must be the id of a {}", name, target), Some(name.clone()))),
+        }
+    }
+    Ok(())
+}
+
+fn pct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                Some(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                None => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// List filters from the query string: `?field=value` (exact match, repeatable)
+/// and `?limit=N`. A filter on something that is not a field is an error, so a
+/// typo cannot quietly return everything.
+fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<Vec<Value>, ApiErr> {
+    let mut items = items;
+    let mut limit: Option<usize> = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (k, v) = (pct(k), pct(v));
+        if k == "limit" {
+            limit = Some(v.parse().map_err(|_| (400, "bad_request", "limit must be a number".to_string(), Some("limit".to_string())))?);
+            continue;
+        }
+        if !declared(edef, &k) {
+            return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
+        }
+        items.retain(|r| match r.get(&k) {
+            Some(Value::String(s)) => *s == v,
+            Some(Value::Null) | None => v.is_empty(),
+            Some(other) => other.to_string() == v,
+        });
+    }
+    if let Some(n) = limit {
+        items.truncate(n);
+    }
+    Ok(items)
+}
+
 fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" {
         return Err((404, "not_found", "no such route".to_string(), None));
@@ -357,10 +443,12 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     .filter_map(|x| x.ok())
                     .collect();
                 let items: Vec<Value> = items.into_iter().map(|r| visible(edef, r)).collect();
+                let items = apply_query(edef, query, items)?;
                 Ok((200, json!({ "items": items })))
             }
             "POST" => {
                 let data = rules(edef, None, validate(edef, &parse_body(body)?, None)?)?;
+                check_refs(db, edef, &data)?;
                 let id = new_id();
                 let t = now();
                 db.execute(
@@ -397,6 +485,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 }
                 let old = Value::Object(base.clone());
                 let mut data = rules(edef, Some(&old), validate(edef, &input, Some(base))?)?;
+                check_refs(db, edef, &data)?;
                 // carry over values of fields the contract no longer declares
                 if let Value::Object(m) = &cur {
                     for (k, v) in m {
@@ -433,6 +522,8 @@ fn need(actor: &Actor, scope: Scope) -> Result<(), ApiErr> {
 
 /// Every surface (REST, MCP, UI) goes through here: one place for scopes.
 pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
+    let full = path;
+    let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let p: Vec<&str> = if parts.len() >= 2 && parts[0] == "api" && parts[1] == "v1" { parts[2..].to_vec() } else { vec![] };
     let setup = app.contract.is_null();
@@ -582,7 +673,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             app.contract = changes::rollback(&app.db, &app.contract_path, v, &actor.name)?;
             Ok((200, changes::versions(&app.db)))
         }
-        _ => handle(&app.db, &app.contract, method, path, body),
+        _ => handle(&app.db, &app.contract, method, full, body),
     }
 }
 
@@ -834,7 +925,8 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 Ok(_) if method == "GET" && path == "/api/v1/openapi.json" => json_out(200, openapi::build(&app.contract, &base, changes::current_version(&app.db))),
                 Ok(actor) => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
-                    match route(&mut app, &actor, &method, &path, &body) {
+                    let target = if query.is_empty() { path.clone() } else { format!("{}?{}", path, query) };
+                    match route(&mut app, &actor, &method, &target, &body) {
                         Ok((c, v)) => json_out(c, v),
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }

@@ -49,7 +49,7 @@ entities:
         - { name: qualify, from: [Lead], to: Qualified }
         - { name: propose, from: [Qualified], to: Proposal }
         - { name: win, from: [Proposal], to: Won }
-        - { name: lose, from: [Lead, Qualified, Proposal], to: Lost, guard: "lost_reason != ''" }
+        - { name: lose, from: [Lead, Qualified, Proposal], to: Lost, guard: "trim(lost_reason) != ''", message: "Give a lost reason before marking a deal Lost" }
   Task:
     description: A follow-up action, optionally linked to a deal or contact.
     fields:

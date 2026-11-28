@@ -26,32 +26,49 @@ fn computed_iter(def: &Value) -> Vec<(&String, &str)> {
     }
 }
 
+/// What expressions see. Every declared field is present: a text field with no
+/// value reads as "" (so `note != ''` means what it says), any other field
+/// with no value reads as null, which propagates as "no value yet".
+pub fn bindings(entity_def: &Value, record: &Value) -> Value {
+    let mut b = record.clone();
+    if let (Some(o), Some(fields)) = (b.as_object_mut(), entity_def.get("fields").and_then(|f| f.as_object())) {
+        for (name, def) in fields {
+            if o.get(name).map(|v| v.is_null()).unwrap_or(true) {
+                let text = def.get("type").and_then(|t| t.as_str()) == Some("text");
+                o.insert(name.clone(), if text { json!("") } else { Value::Null });
+            }
+        }
+    }
+    b
+}
+
+/// Sets every computed field. One that cannot be worked out is set to null
+/// rather than left holding a stale value.
 pub fn apply_computed(entity_def: &Value, record: &mut Value) {
     for (name, src) in computed_iter(entity_def) {
-        if let Ok(expr) = parse(src) {
-            if let Ok(v) = eval(&expr, record) {
-                if let Some(o) = record.as_object_mut() {
-                    o.insert(name.clone(), v);
-                }
-            }
+        let v = parse(src).ok().and_then(|expr| eval(&expr, &bindings(entity_def, record)).ok()).unwrap_or(Value::Null);
+        if let Some(o) = record.as_object_mut() {
+            o.insert(name.clone(), v);
         }
     }
 }
 
+/// A rule passes when it is true, or when it cannot be decided because a value
+/// it needs is not filled in yet (null), as with a SQL CHECK. It fails when it
+/// is false, and it also fails when it cannot be evaluated at all: a rule that
+/// errors must never let a write through.
 pub fn check_invariants(entity_def: &Value, record: &Value) -> Vec<Violation> {
     let mut out = vec![];
+    let b = bindings(entity_def, record);
     for inv in arr(entity_def, "invariants") {
-        let Some(src) = inv.get("expr").and_then(|e| e.as_str()) else { continue };
-        let Ok(expr) = parse(src) else { continue };
-        if let Ok(v) = eval(&expr, record) {
-            if v == Value::Bool(false) {
-                let msg = inv
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .or_else(|| inv.get("id").and_then(|m| m.as_str()))
-                    .unwrap_or("invariant failed");
-                out.push(viol("invariant_failed", None, msg.to_string()));
-            }
+        let id = inv.get("id").and_then(|m| m.as_str()).unwrap_or("rule");
+        let msg = inv.get("message").and_then(|m| m.as_str()).unwrap_or(id);
+        let result = inv.get("expr").and_then(|e| e.as_str()).ok_or_else(|| "has no expression".to_string()).and_then(|src| parse(src).and_then(|e| eval(&e, &b)).map_err(|e| e.0));
+        match result {
+            Ok(Value::Bool(true)) | Ok(Value::Null) => {}
+            Ok(Value::Bool(false)) => out.push(viol("invariant_failed", None, msg.to_string())),
+            Ok(other) => out.push(viol("rule_error", None, format!("rule `{}` must give true or false, but gave {}", id, other))),
+            Err(e) => out.push(viol("rule_error", None, format!("rule `{}` could not be checked ({}), so the change is refused", id, e))),
         }
     }
     out
@@ -98,15 +115,15 @@ pub fn check_transition(entity_def: &Value, old: Option<&Value>, new: &Value) ->
         )];
     };
     if let Some(g) = t.get("guard").and_then(|g| g.as_str()) {
-        if let Ok(expr) = parse(g) {
-            if eval(&expr, new).map(|v| v != Value::Bool(true)).unwrap_or(true) {
-                let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                return vec![viol(
-                    "guard_failed",
-                    Some(field),
-                    format!("guard failed for transition {}: {}", name, g),
-                )];
-            }
+        // only an explicit `true` lets the move through
+        let ok = parse(g).and_then(|expr| eval(&expr, &bindings(entity_def, new))).map(|v| v == Value::Bool(true)).unwrap_or(false);
+        if !ok {
+            let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let message = match t.get("message").and_then(|m| m.as_str()) {
+                Some(m) => m.to_string(),
+                None => format!("cannot {} yet: this must hold first: {}", if name.is_empty() { "make this move" } else { name }, g),
+            };
+            return vec![viol("guard_failed", Some(field), message)];
         }
     }
     vec![]
@@ -128,6 +145,7 @@ fn trace(src: &str, record: &Value) -> Value {
 }
 
 pub fn explain(entity_def: &Value, record: &Value) -> Value {
+    let record = &bindings(entity_def, record);
     let mut comp = Map::new();
     for (name, src) in computed_iter(entity_def) {
         comp.insert(name.clone(), trace(src, record));
@@ -200,5 +218,49 @@ mod tests {
         let e = explain(&deal(), &json!({"amount": 10, "probability": 50}));
         assert_eq!(e["computed"]["weighted_amount"]["result"].as_f64(), Some(5.0));
         assert!(e["invariants"][0]["trace"].is_array());
+    }
+
+    fn work_order() -> Value {
+        json!({
+            "fields": {"status": {"type": "enum"}, "note": {"type": "text"}, "hours": {"type": "number"}, "rate": {"type": "money"}},
+            "computed": {"cost": {"type": "money", "expr": "hours * rate"}},
+            "invariants": [
+                {"id": "done_needs_note", "expr": "status != 'Done' || note != ''", "message": "note required"},
+                {"id": "hours_positive", "expr": "hours > 0", "message": "hours must be positive"}
+            ],
+            "lifecycle": {"field": "status", "initial": "Open", "states": ["Open", "Done"],
+                "transitions": [{"name": "complete", "from": ["Open"], "to": "Done", "guard": "note != ''", "message": "Add a completion note first"}]}
+        })
+    }
+
+    #[test]
+    fn missing_optional_text_does_not_let_a_rule_pass() {
+        // `note` was never set: the rule must still refuse Done
+        let v = check_invariants(&work_order(), &json!({"status": "Done", "hours": 2}));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].message, "note required");
+    }
+
+    #[test]
+    fn missing_number_leaves_a_rule_undecided_not_failed() {
+        assert!(check_invariants(&work_order(), &json!({"status": "Open"})).is_empty());
+        let mut r = json!({"status": "Open", "rate": 80});
+        apply_computed(&work_order(), &mut r);
+        assert_eq!(r["cost"], Value::Null);
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_evaluated_refuses_the_write() {
+        let def = json!({"fields": {"note": {"type": "text"}}, "invariants": [{"id": "bad", "expr": "nosuchfn(note) != ''"}]});
+        let v = check_invariants(&def, &json!({"note": "x"}));
+        assert_eq!(v[0].code, "rule_error");
+    }
+
+    #[test]
+    fn guard_uses_its_message_and_sees_missing_text_as_empty() {
+        let v = check_transition(&work_order(), Some(&json!({"status": "Open"})), &json!({"status": "Done"}));
+        assert_eq!(v[0].code, "guard_failed");
+        assert_eq!(v[0].message, "Add a completion note first");
+        assert!(check_transition(&work_order(), Some(&json!({"status": "Open"})), &json!({"status": "Done", "note": "fixed"})).is_empty());
     }
 }

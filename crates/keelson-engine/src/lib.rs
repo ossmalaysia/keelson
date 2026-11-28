@@ -34,7 +34,7 @@ pub fn bindings(entity_def: &Value, record: &Value) -> Value {
     if let (Some(o), Some(fields)) = (b.as_object_mut(), entity_def.get("fields").and_then(|f| f.as_object())) {
         for (name, def) in fields {
             if o.get(name).map(|v| v.is_null()).unwrap_or(true) {
-                let text = def.get("type").and_then(|t| t.as_str()) == Some("text");
+                let text = matches!(def.get("type").and_then(|t| t.as_str()), Some("text" | "email" | "phone" | "url"));
                 o.insert(name.clone(), if text { json!("") } else { Value::Null });
             }
         }

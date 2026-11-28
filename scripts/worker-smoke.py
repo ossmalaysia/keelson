@@ -88,7 +88,7 @@ err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"st
 # change flow: totals, locking, roles
 c, live = http("GET", "/api/v1/contract"); base_yaml = live["contract"]
 NEW = "roles:\n  sales: { title: Sales }\n  manager: { title: Sales manager, inherits: [sales] }\n" + base_yaml
-NEW = NEW.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
+NEW = NEW.replace("      lost_reason: { type: text, label: Lost reason }\n", "      lost_reason: { type: text, label: Lost reason }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
 NEW = NEW.replace("    computed:\n      weighted_amount:", "    access:\n      - { roles: [sales], allow: [read, create, update], where: \"owner == user.name\" }\n      - { roles: [manager], allow: [all] }\n    computed:\n      quote_total: { type: money, rollup: { entity: Quote, via: deal, op: sum, field: amount } }\n      margin: { type: money, expr: \"amount - cost\" }\n      weighted_amount:", 1)
 NEW += """  Quote:
     fields:

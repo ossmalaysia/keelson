@@ -153,7 +153,7 @@ err, r = tool("delete_record", {"entity": "Deal", "id": deal["id"], "confirm": F
 c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"probability": 50, "version": 1}); check("stale version -> 409", c == 409)
 
 # --- impact report + rollback: no data lost
-smaller = crm_yaml.replace("      website: { type: text }\n", "")
+smaller = crm_yaml.replace("      website: { type: url, label: Website }\n", "")
 check("fixture edited", smaller != crm_yaml)
 http("PATCH", f"/api/v1/records/Company/{co['id']}", {"website": "https://acme.example"})
 c, rep = http("POST", "/api/v1/changes/validate", {"contract": smaller})
@@ -311,11 +311,11 @@ st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sig
 st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
 open(DEVC, "w").write(crm_yaml)
 st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "Dev Co"}), {"Content-Type": "application/json"}); check("dev: contract edit is live at once", st == 201)
-open(DEVC, "w").write(crm_yaml.replace("type: money, currency: MYR, required: true", "type: banana"))
+open(DEVC, "w").write(crm_yaml.replace("type: money, label: Amount, currency: MYR, required: true", "type: banana"))
 st, h, body = raw("GET", "/api/v1/dev/status"); ds = json.loads(body); check("dev: broken contract reported", ds["contract_ok"] is False and "banana" in ds["contract_errors"][0])
 st, h, body = raw("GET", "/api/v1/records/Company"); check("dev: last good contract keeps serving", st == 200 and len(json.loads(body)["items"]) == 1)
-NEW = crm_yaml.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      source: { type: enum, values: [Referral, Website, Event] }\n")
-NEW = NEW.replace("      website: { type: text }", "      website: { type: text }\n      reg_no: { type: text, unique: true, label: \"Registration number\" }")
+NEW = crm_yaml.replace("      lost_reason: { type: text, label: Lost reason }\n", "      lost_reason: { type: text, label: Lost reason }\n      source: { type: enum, values: [Referral, Website, Event] }\n")
+NEW = NEW.replace("      website: { type: url, label: Website }", "      website: { type: url, label: Website }\n      reg_no: { type: text, unique: true, label: \"Registration number\" }")
 check("fixture edited (source)", NEW != crm_yaml)
 open(DEVC, "w").write(NEW)
 st, h, body = raw("GET", "/api/v1/openapi.json"); oa = json.loads(body)
@@ -404,7 +404,7 @@ c, r = http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], 
 # --- contract-defined roles: who sees which records and which fields
 c, live = http("GET", "/api/v1/contract"); base_yaml = live["contract"]
 ROLES = "roles:\n  sales: { title: Sales }\n  manager: { title: Sales manager, inherits: [sales] }\n" + base_yaml
-ROLES = ROLES.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
+ROLES = ROLES.replace("      lost_reason: { type: text, label: Lost reason }\n", "      lost_reason: { type: text, label: Lost reason }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
 ROLES = ROLES.replace("    computed:\n      weighted_amount:", "    access:\n      - { roles: [sales], allow: [read, create, update], where: \"owner == user.name\" }\n      - { roles: [manager], allow: [all] }\n    computed:\n      margin: { type: money, expr: \"amount - cost\" }\n      weighted_amount:", 1)
 check("fixture edited (roles)", "owner: { type: user" in ROLES and "access:" in ROLES and "margin:" in ROLES)
 c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("roles: [manager], allow: [all]", "roles: [boss], allow: [all]")}); check("access rule naming an unknown role is rejected", c == 422 and "is not a role" in r["error"]["message"])
@@ -479,7 +479,7 @@ if PG:
                 time.sleep(0.1)
     before = second_get("/api/v1/meta")
     c, live = http("GET", "/api/v1/contract")
-    two = live["contract"].replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      region: { type: text }\n", 1)
+    two = live["contract"].replace("      lost_reason: { type: text, label: Lost reason }\n", "      lost_reason: { type: text, label: Lost reason }\n      region: { type: text }\n", 1)
     c, chg = http("POST", "/api/v1/changes", {"contract": two, "summary": "Add region"}); c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
     after = second_get("/api/v1/meta")
     check("postgres: a second instance shares sessions and follows an approved change", "region" not in before["entities"]["Deal"]["fields"] and "region" in after["entities"]["Deal"]["fields"], str(after)[:200])

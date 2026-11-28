@@ -79,6 +79,10 @@ async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',
  try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
  catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
+function colName(c){const f=cur!=='Audit'&&meta.entities[cur].fields[c];return f&&f.label?f.label:c}
+// A web address, email or phone opens as a link; clicking it does not open the record.
+function cell(c,v){const td=$('td');const f=cur!=='Audit'&&c!=='id'&&meta.entities[cur].fields[c];const s=fmt(c,v);const href=f&&s?{url:/^https?:\/\//.test(s)?s:'',email:'mailto:'+s,phone:'tel:'+s.replace(/[^+\d]/g,'')}[f.type]:'';
+ if(href){const a=$('a',{href,target:f.type==='url'?'_blank':'',rel:'noopener'},s);a.onclick=e=>e.stopPropagation();td.append(a)}else td.textContent=s;return td}
 function cols(){if(cur==='Audit')return['at','actor','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
 function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
  if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}}
@@ -87,12 +91,12 @@ function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur))
  const fi=$('input',{placeholder:'Filter...',value:filt});fi.oninput=()=>{filt=fi.value;body()};bar.append(fi);
  if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
  const t=$('table'),th=$('thead'),tr=$('tr');
- for(const c of cols()){const h=$('th',0,c+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};render()};tr.append(h)}
+ for(const c of cols()){const h=$('th',0,colName(c)+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};render()};tr.append(h)}
  th.append(tr);const tb=$('tbody');t.append(th,tb);main.replaceChildren(bar,t);
  function body(){tb.replaceChildren();let r=rows.slice();const q=filt.toLowerCase();
   if(q)r=r.filter(x=>cols().some(c=>fmt(c,x[c]).toLowerCase().includes(q)));
   if(sort)r.sort((a,b)=>{let x=a[sort.c],y=b[sort.c];if(x==null)return 1;if(y==null)return-1;return(typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y)))*sort.d});
-  for(const x of r){const tr=$('tr');for(const c of cols())tr.append($('td',0,fmt(c,x[c])));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
+  for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
  body()}
 function when(v){if(v==null||v==='')return'';const n=Number(v),d=new Date(n>1e9?n*1000:v);return isNaN(d)?String(v):d.toLocaleString()}
@@ -175,14 +179,14 @@ async function form(rec){const fields=meta.entities[cur].fields,cando=meta.entit
  if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
  for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
  const fm=$('form'),inp={},errs={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
- for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,k+(f.required?' *':''));let i;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
+ for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,(f.label||k)+(f.required?' *':''));let i;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
   if(f.type==='enum'){i=$('select');if(!f.required||!f.default)i.append($('option',{value:''},''));for(const o of f.values||[])i.append($('option',{value:o},o));i.value=v==null?'':v}
   else if(f.type==='ref'){i=$('select');i.append($('option',{value:''},''));for(const r of refs[f.entity]||[])i.append($('option',{value:r.id},String(r.title||r.name||r.id)));i.value=v==null?'':v}
   else if(f.type==='user'){i=$('select');i.append($('option',{value:''},''));for(const n of people||[])i.append($('option',{value:n},n));i.value=v==null?(f.default==='current_user'&&!rec?me.actor:''):v}
   else if(f.type==='bool'){i=$('input',{type:'checkbox',checked:!!v})}
   else if(f.type==='date'){i=$('input',{type:'date',value:v||''})}
   else if(f.type==='number'||f.type==='money'){i=$('input',{type:'number',step:'any',value:v==null?'':v})}
-  else i=$('input',{type:'text',value:v==null?'':v});
+  else i=$('input',{type:{email:'email',phone:'tel',url:'url'}[f.type]||'text',value:v==null?'':v,placeholder:{email:'name@example.com',phone:'+60 12-345 6789',url:'https://'}[f.type]||''});
   if(f.computed||f.readonly||f.read_only||(rec&&!cando.update))i.disabled=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,i,errs[k]);fm.append(w)}
  const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
@@ -202,7 +206,7 @@ ov.onclick=e=>{if(e.target===ov&&!locked)ov.className=''};
 async function gallery(){side.replaceChildren(head('Keelson'));if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
  const g=$('div',{className:'gal'});
- for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});if(x.id==='crm'||x.empty)c.append($('img',{src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));
+ for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});if(x.id==='crm'||x.empty)c.append($('img',{src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));if(x.version&&!x.empty)c.append($('span',{className:'mut'},'Version '+x.version));
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
   c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}

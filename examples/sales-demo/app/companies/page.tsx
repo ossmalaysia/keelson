@@ -1,10 +1,12 @@
-import { keelson, type KRecord } from "@/lib/keelson";
+import type { KRecord } from "@/lib/keelson";
+import { session } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 type Company = KRecord & { name: string; industry?: string; website?: string; employees?: number; active?: boolean };
 type Deal = KRecord & { company: string; stage: string };
 
 export default async function Companies() {
+  const keelson = await session();
   const [companies, deals] = await Promise.all([keelson.list<Company>("Company"), keelson.list<Deal>("Deal")]);
   return (
     <>

@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { keelsonAs, type Me } from "@/lib/keelson";
+import { currentToken } from "@/lib/session";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -8,7 +10,20 @@ export const metadata: Metadata = {
   icons: { icon: "/icon.png" },
 };
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+const ROLE_NAMES: Record<string, string> = { sales: "Sales", manager: "Sales manager" };
+
+async function whoIsSignedIn(): Promise<Me | null> {
+  const token = await currentToken();
+  if (!token) return null;
+  try {
+    return await keelsonAs(token).whoami();
+  } catch {
+    return null;
+  }
+}
+
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  const me = await whoIsSignedIn();
   return (
     <html lang="en">
       <body>
@@ -27,6 +42,15 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
             <Link href="/contacts">Contacts</Link>
             <Link href="/how">How it was built</Link>
           </nav>
+          {me && (
+            <form action="/auth/logout" method="post" className="who">
+              <span>
+                {me.actor}
+                {me.roles.length > 0 && <span className="pill">{me.roles.map((r) => ROLE_NAMES[r] ?? r).join(", ")}</span>}
+              </span>
+              <button type="submit">Sign out</button>
+            </form>
+          )}
         </header>
         <main>{children}</main>
         <footer>

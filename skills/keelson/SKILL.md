@@ -248,6 +248,30 @@ on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show 
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
 
+## Apps where people sign in
+
+An API key acts as a key, not a person: roles and `where: owner == user.name`
+rules cannot apply, and a field with `default: current_user` refuses writes made
+with it. When each person should see only what their role allows, sign them in
+on Keelson instead (OAuth 2.1 with PKCE, the same way AI clients connect):
+
+1. Register the app once: `POST /oauth/register` with
+   `{"client_name": "...", "redirect_uris": ["https://app.example.com/auth/callback", "http://localhost:3000/auth/callback"]}`.
+   Keep the returned `client_id` as config (`KEELSON_CLIENT_ID`); there is no secret.
+2. Sign-in route: make a PKCE verifier and `state`, keep both in httpOnly cookies,
+   redirect to `/oauth/authorize?response_type=code&client_id=...&redirect_uri=...&state=...&code_challenge=...&code_challenge_method=S256`.
+   The person signs in on Keelson's page; the app never sees the password.
+3. Callback route: check `state`, then `POST /oauth/token` (form-encoded:
+   `grant_type=authorization_code`, `code`, `code_verifier`, `redirect_uri`,
+   `client_id`). Store `access_token` (1 hour) and `refresh_token` (30 days)
+   in httpOnly cookies; refresh with `grant_type=refresh_token`.
+4. Call the REST API from the server with `Authorization: Bearer <access_token>`.
+   `GET /api/v1/whoami` gives the person's name and roles. On a 401, clear the
+   cookies and sign in again.
+
+`examples/sales-demo` in the Keelson repository does exactly this in Next.js
+(`lib/session.ts` and `app/auth/*`).
+
 ## Not possible yet (say so rather than work around silently)
 
 - Locking the child records of a locked parent (lines of an accepted

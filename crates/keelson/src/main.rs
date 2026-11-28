@@ -1159,6 +1159,10 @@ fn main() {
                 }
             }
         }
+        Some("--version" | "-V" | "version") => {
+            println!("keelson {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         Some("serve") => serve_from_args(rest),
         Some("service") => service::main(rest),
         #[cfg(windows)]

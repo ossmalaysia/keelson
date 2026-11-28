@@ -1,0 +1,218 @@
+# Keelson technical design
+
+How the current build works. For where the product is heading, see the
+[specification](spec.md); this document describes what exists today and says
+where it differs.
+
+## Tech stack
+
+| Layer | Choice | Why |
+|---|---|---|
+| Language | **Rust** (2021 edition), one Cargo workspace | One self-contained program per platform; no runtime to install |
+| Storage | **SQLite** through `rusqlite` 0.32 (SQLite compiled in), WAL mode | Zero setup, one file to back up |
+| HTTP server | `tiny_http` 0.12, synchronous, one request at a time | Small and dependency-light; enough for a small team |
+| Contract format | YAML (`serde_yaml`), held in memory as `serde_json::Value` | Readable, diff-friendly, easy for AI to edit |
+| Passwords | PBKDF2-HMAC-SHA256, 600,000 rounds, per-user salt (`pbkdf2`, `sha2`) | Standard, no native dependency |
+| Tokens and keys | 192–256 bits from the OS random source (`getrandom`); only SHA-256 hashes stored | A database leak does not leak credentials |
+| Outbound HTTP | `ureq` 2 (used only by `keelson diff` / `propose`) | Blocking client with TLS built in |
+| Windows service | `windows-service` 0.7 | Speaks the Service Control Manager protocol |
+| Built-in UI | One HTML file, plain JavaScript, no build step, embedded in the program | Nothing to deploy; deliberately limited to grids and forms |
+| Packaging | Static musl build on Linux; native builds on macOS and Windows; npm wrapper; install scripts | One download, any distribution |
+| Example front-end | Next.js (App Router), TypeScript | Shows the intended way to build rich UI outside Keelson |
+| Tests | Rust unit tests; `scripts/smoke.py` end-to-end; real service and installer tests in CI on all platforms | See [Testing](#testing) |
+
+There is no async runtime, no ORM, no web framework and no JavaScript
+toolchain in the server.
+
+## Components
+
+```mermaid
+flowchart TB
+  subgraph Clients
+    UI[Built-in UI<br/>grid and forms]
+    AI[AI client<br/>Claude via MCP]
+    FE[Custom front-end<br/>e.g. Next.js server]
+    CLI[keelson CLI<br/>diff / propose]
+  end
+  subgraph keelson["keelson program (crates/keelson)"]
+    HTTP[HTTP loop<br/>main.rs serve]
+    AUTH[Identity<br/>users.rs · auth.rs · oauth.rs]
+    ROUTE["route()<br/>one place for scopes"]
+    MCP[mcp.rs<br/>tools → routes]
+    REC[Records<br/>validate · rules · audit]
+    CHG[changes.rs<br/>propose · report · approve · rollback]
+    OAS[openapi.rs]
+  end
+  ENG[keelson-engine<br/>computed · invariants · lifecycle · explain]
+  EXPR[keelson-expr<br/>parser · evaluator · trace]
+  DB[(SQLite<br/>keelson.db)]
+  FILE[contract.yaml]
+
+  UI --> HTTP
+  AI --> HTTP
+  FE --> HTTP
+  CLI --> HTTP
+  HTTP --> AUTH --> ROUTE
+  HTTP --> MCP --> ROUTE
+  ROUTE --> REC --> ENG --> EXPR
+  ROUTE --> CHG
+  ROUTE --> OAS
+  REC --> DB
+  CHG --> DB
+  CHG --> FILE
+  AUTH --> DB
+```
+
+| Crate / file | Responsibility |
+|---|---|
+| `crates/keelson-expr` | Expression language: lexer, parser, evaluator over a JSON record, and a step-by-step trace used by Explain. No dependencies beyond `serde_json`. |
+| `crates/keelson-engine` | Applies a contract's rules to a record: computed fields, invariants, lifecycle transitions and guards, and the explain report. Pure functions; no I/O. |
+| `crates/keelson/src/main.rs` | CLI, HTTP loop, record CRUD and validation, `route()`, dev mode, templates, embedded assets. |
+| `…/users.rs` | Accounts, password hashing, sessions, login throttle, first-admin setup code. |
+| `…/auth.rs` | API keys and the three scopes. |
+| `…/oauth.rs` | OAuth 2.1 authorization server for MCP clients: dynamic client registration, authorization code + PKCE S256, refresh rotation, discovery metadata, consent page. |
+| `…/mcp.rs` | MCP JSON-RPC over HTTP (`POST /mcp`, stateless) and stdio. Each tool maps to a REST route. |
+| `…/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
+| `…/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
+| `…/service.rs` | Service mode: systemd, launchd, Windows SCM. |
+| `crates/keelson-contract` | Typed contract structs and a validator. **Not used by the server yet**; the server reads the contract generically. |
+
+## Design rules
+
+1. **The contract is the only source of behaviour.** The UI, OpenAPI and MCP
+   tool descriptions are all generated from it at request time.
+2. **One path for every surface.** REST, the UI and MCP all end in `route()`,
+   which checks the caller's scope, then the record path that runs validation,
+   engine rules and audit. An MCP tool is a synthetic REST call, so the rules
+   cannot differ between surfaces.
+3. **AI proposes, a human approves.** Tokens issued to AI clients are capped
+   at Builder scope, and approval needs Admin, so there is no call an AI
+   client can make that applies a change.
+4. **No change deletes data.** Records are stored as JSON documents, so
+   removing a field from the contract only stops showing it; the stored value
+   stays and reappears if the field is restored.
+5. **Fail closed.** No request is served before sign-in; a database error
+   during authentication denies access.
+
+## Request flow
+
+A write, for example `PATCH /api/v1/records/Deal/{id}`:
+
+1. **Identify the caller.** A bearer credential (OAuth access token, then API
+   key) wins; otherwise the session cookie. In dev mode only, a direct
+   loopback request with no credentials acts as a local owner.
+2. **Refuse cross-site browsers.** A non-GET request whose `Origin` differs
+   from `Host` is rejected.
+3. **Scope check** in `route()`.
+4. **Field validation**: unknown fields, required, enum values, numeric types,
+   defaults; optimistic concurrency if the client sent `version`.
+5. **Engine rules**: lifecycle transition and guard, computed fields,
+   invariants. The first violation returns `422` with a code, message and field.
+6. **Store** the JSON document, bump its version, **append to the audit log**
+   with actor and surface (`ui`, `api`, `mcp`, `oauth`).
+
+Reads project stored documents down to the fields the live contract declares.
+
+## Data model
+
+Everything is in one SQLite file. Tables starting with `_` belong to the engine.
+
+| Table | Holds |
+|---|---|
+| `<Entity>` (one per entity) | `id`, `data` (JSON document), `version`, `created_at`, `updated_at` |
+| `_audit` | entity, record id, action, time, actor, surface |
+| `_users`, `_sessions` | accounts with salted password hashes; session token hashes with expiry |
+| `_keys` | API key name, scope, SHA-256 hash |
+| `_oauth_clients`, `_oauth_codes`, `_oauth_tokens` | registered MCP clients; single-use codes; access and refresh token hashes |
+| `_changes` | change requests with their report and status |
+| `_contract_versions` | every contract that has been live, in order |
+
+Storing records as JSON documents is what makes contract changes cheap and
+non-destructive: adding a field needs no migration, and removing one loses
+nothing. The cost is no SQL-level typing, indexing or filtering yet; lists are
+read whole and filtered in memory.
+
+## Contract changes
+
+```mermaid
+sequenceDiagram
+  participant P as Proposer (AI, UI, or keelson propose)
+  participant K as Keelson
+  participant A as Admin
+  P->>K: proposed contract + summary
+  K->>K: parse, check structure and every expression
+  K->>K: diff against live contract, dry-run invariants on existing records
+  K-->>P: change request (status: proposed)
+  A->>K: approve
+  K->>K: still based on the live version? else mark stale
+  K->>K: create tables, write contract.yaml, record version
+  K-->>A: applied — live on the next request
+```
+
+A change is classed `additive` or `breaking` (a field or entity removed, or a
+type changed). Rollback re-applies an earlier version as a new version; data
+is not touched.
+
+## Identity and access
+
+- **People** sign in with user name and password and get an HttpOnly,
+  SameSite=Lax session cookie. Roles map to scopes: Staff = `use`,
+  Builder = `build`, Admin = `owner`.
+- **First admin.** A new database has no users. The first account created is
+  the admin. A request that did not come directly over loopback (for example
+  through a tunnel) must also present a setup code the server prints at start
+  and writes beside the database.
+- **AI clients** use OAuth: they register themselves, the person signs in on
+  Keelson's consent page and picks a scope, and the client receives a one-hour
+  access token and a rotating 30-day refresh token bound to that person.
+  Removing the person invalidates them.
+- **Programs** use API keys with a fixed scope.
+
+## Build flow for developers
+
+`keelson dev` is the same server with two differences: it re-reads
+`contract.yaml` whenever the file changes (keeping the last good contract if
+the new one is invalid), and it trusts direct loopback requests. A developer
+or an AI coding tool edits the contract and a front-end together, tests them,
+then `keelson propose` posts the contract to the real server as a change
+request. See [the skill](../skills/keelson/SKILL.md).
+
+## Packaging and release
+
+- A `v<version>` tag builds four programs (Linux x64 static, Windows x64,
+  macOS arm64 and x64), attaches each to a GitHub Release as an archive and as
+  a raw file with a `.sha256` beside it, and publishes the npm package when
+  the `NPM_TOKEN` secret is set.
+- `npm/` is a thin launcher: it downloads the raw program for the platform
+  from the release matching its version, verifies the checksum, and runs it.
+- `install.sh` and `install.ps1` do the same without Node.
+
+## Testing
+
+| Layer | What it covers |
+|---|---|
+| Rust unit tests | Expression parsing and evaluation, engine rules, contract validation |
+| `scripts/smoke.py` | Starts real servers and drives ~115 checks: first admin, sessions, roles, records and rules, MCP, OAuth with PKCE, change approval and rollback, dev mode, `diff`/`propose`, a server claimed from a remote address |
+| `scripts/service-test.sh` | Installs, stops, starts and removes a real OS service; run in CI on Linux, macOS (both chips) and Windows |
+| `scripts/install-test.sh` | Runs the installer and the npm launcher against a local copy of a release, including a tampered download; run in CI on all platforms |
+
+## How this differs from the specification
+
+| Specification | This build |
+|---|---|
+| Multi-file contract with layers, commands, decision tables, events, automations, views, tests (§4) | Single file: entities, fields, computed, invariants, lifecycle |
+| Command execution pipeline, outbox, scheduler (§6) | Direct record writes with rules; no events |
+| Storage adapter trait, Postgres and SQLite, typed columns, phased migrations (§7) | SQLite only, JSON documents, no migrations needed |
+| Policy model: record-level and field-level rules (§8.3) | Three roles only; everyone who can sign in sees all records |
+| External identity provider (§8.2) | Built-in accounts and OAuth server |
+| Webhooks (§9.3) | Not built |
+| Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |
+| Async server | Synchronous, one request at a time |
+
+## Known limits
+
+- One request at a time; a slow client delays the others.
+- Lists are unpaginated and filtered in memory.
+- `ref` fields are not checked against the referenced record.
+- No file attachments.
+- No structured logging or metrics; Windows service mode has no log file.

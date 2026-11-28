@@ -29,18 +29,25 @@ approves it, and no stored data is deleted by a change.
 
 ## Start in five minutes (no coding)
 
-1. **Download** the program for your computer from this repository's
-   **Releases** page and unzip it.
-2. **Run it** in an empty folder. On Windows, open a terminal in that folder:
+1. **Install it.** On Windows, in PowerShell:
 
-   ```bash
-   keelson.exe serve
+   ```powershell
+   irm https://raw.githubusercontent.com/ossmalaysia/keelson/main/install.ps1 | iex
    ```
 
    On macOS or Linux:
 
    ```bash
-   ./keelson serve
+   curl -fsSL https://raw.githubusercontent.com/ossmalaysia/keelson/main/install.sh | sh
+   ```
+
+   Or download the program for your computer from the **Releases** page.
+   If you have Node.js, `npm install -g keelson` works too.
+
+2. **Run it** in an empty folder:
+
+   ```bash
+   keelson serve
    ```
 
 3. **Open** `http://localhost:8080`. The first person in creates the admin
@@ -109,7 +116,7 @@ backend together, test them locally, then propose the backend change to your
 real server.
 
 ```bash
-keelson claude-skill
+npx keelson claude-skill
 ```
 
 That installs [the Keelson skill](skills/keelson/SKILL.md) into the current
@@ -173,6 +180,8 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 | `keelson claude-skill` | Install the Claude skill into a project |
 | `keelson templates` / `keelson init` | List templates; write one to a folder |
 
+Every command also runs without installing, as `npx keelson <command>`.
+
 ### Build from source
 
 ```bash
@@ -194,7 +203,8 @@ change approval and the dev/propose flow end to end.
 | `crates/keelson-contract` | Typed contract model (not yet used by the server) |
 | `templates/`, `ui/` | Built-in templates; the single-file UI and its images |
 | `skills/keelson`, `examples/nextjs` | Claude skill; example front-end |
-| `docs/` | [Operations](docs/operations.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
+| `npm/`, `install.sh`, `install.ps1` | npm launcher and install scripts |
+| `docs/` | [Technical design](docs/architecture.md), [operations](docs/operations.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
 
 ## Run it as a service
 

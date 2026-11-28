@@ -25,8 +25,8 @@ you only *propose*; a human admin approves in the Keelson UI.
    Use `--template crm` to start from the CRM. This creates `contract.yaml` and
    `keelson-dev.db`, serves `http://localhost:8080`, reloads the contract every
    time the file changes, and needs no sign-in for requests from this machine.
-   If `keelson` is not installed, ask the user to download it from the
-   project's GitHub Releases or build it with `cargo build --release -p keelson`.
+   If `keelson` is not on the PATH, run every command as `npx keelson …`
+   (for example `npx keelson dev --template empty`); no install is needed.
 
 2. **Edit `contract.yaml`** to add what the app needs (format below).
 

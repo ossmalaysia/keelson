@@ -2,9 +2,10 @@ name: build
 
 # This organisation's Actions policy does not allow `uses:` steps (even
 # actions/checkout fails at startup), so every step is a plain `run`.
-# Binaries are published by pushing a `v*` tag, which attaches them to a
-# GitHub Release. If the policy is relaxed, switch to actions/checkout,
-# actions/cache and actions/upload-artifact.
+#
+# Releasing: set the version in Cargo.toml and npm/package.json, then push a
+# `v<version>` tag. That attaches the programs to a GitHub Release and, when
+# the NPM_TOKEN secret exists, publishes the npm package.
 
 on:
   push:
@@ -33,21 +34,29 @@ jobs:
           git init -q .
           git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+      - name: Versions agree (Cargo, npm, tag)
+        run: |
+          cargo_v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          npm_v=$(node -p "require('./npm/package.json').version")
+          echo "Cargo $cargo_v, npm $npm_v, ref $GITHUB_REF"
+          [ "$cargo_v" = "$npm_v" ] || { echo "Cargo.toml and npm/package.json versions differ"; exit 1; }
+          case "$GITHUB_REF" in refs/tags/v*) [ "$GITHUB_REF_NAME" = "v$cargo_v" ] || { echo "tag does not match version $cargo_v"; exit 1; } ;; esac
       - run: cargo test --workspace
       - run: cargo build -p keelson
-      - name: End-to-end smoke test (REST, MCP, keys, changes)
+      - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)
         run: python3 scripts/smoke.py target/debug/keelson
 
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write # only used on v* tags, to attach binaries to the release
+      contents: write # only used on v* tags, to attach programs to the release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          # musl: one static Linux program that runs on any distribution
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
@@ -58,6 +67,9 @@ jobs:
           git init -q .
           git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+      - name: Linux static build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release -p keelson --target ${{ matrix.target }}
       - name: Service mode (install, start, stop, uninstall as a real OS service)
@@ -65,14 +77,44 @@ jobs:
           EXE="target/${{ matrix.target }}/release/keelson"
           [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
           bash scripts/service-test.sh "$EXE"
+      - name: Installers and npm package (against a local copy of a release)
+        run: |
+          EXE="target/${{ matrix.target }}/release/keelson"
+          [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
+          bash scripts/install-test.sh "$EXE" "${{ matrix.target }}"
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cd "target/${{ matrix.target }}/release"
+          T="${{ matrix.target }}"
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi > "$1.sha256"; }
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a "keelson-${{ matrix.target }}.zip" keelson.exe
+            cp keelson.exe "keelson-$T.exe"; sum "keelson-$T.exe"
+            7z a "keelson-$T.zip" keelson.exe
           else
-            tar -czf "keelson-${{ matrix.target }}.tar.gz" keelson
+            cp keelson "keelson-$T"; sum "keelson-$T"
+            tar -czf "keelson-$T.tar.gz" keelson
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" keelson-${{ matrix.target }}.* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$GITHUB_REF_NAME" keelson-$T* --repo "$GITHUB_REPOSITORY" --clobber
+
+  npm:
+    name: publish npm package
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build] # the release must hold every program before the package points at it
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN secret is not set: skipping npm publish"; exit 0; fi
+          cd npm
+          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > .npmrc
+          npm publish --access public

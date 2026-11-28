@@ -1,5 +1,5 @@
 {
-  "name": "keelson",
+  "name": "@ossmalaysia/keelson",
   "version": "0.0.1",
   "description": "Contract-driven backend for business apps that AI can extend safely: REST, MCP and a grid/form UI from one contract file.",
   "license": "Apache-2.0",

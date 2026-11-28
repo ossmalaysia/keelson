@@ -4,9 +4,9 @@ name: build
 # actions/checkout fails at startup), so every step is a plain `run`.
 #
 # Releasing: set the version in Cargo.toml and npm/package.json, then push a
-# `v<version>` tag. That attaches the programs to a GitHub Release, pushes the
-# container image to ghcr.io and, when the NPM_TOKEN secret exists, publishes
-# the npm package (see docs/releasing.md).
+# `v<version>` tag. That attaches the programs and the Cloudflare Worker bundle to a
+# GitHub Release, pushes the container image and publishes the npm package
+# through npm trusted publishing (see docs/releasing.md).
 
 on:
   push:
@@ -113,6 +113,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, build] # the release must hold every program before the package points at it
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing
     steps:
       - name: Checkout
         run: |
@@ -120,18 +123,22 @@ jobs:
           git init -q .
           git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish with npm trusted publishing (no stored token)
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN secret is not set: skipping npm publish"; exit 0; fi
+          # npmjs.com trusts this workflow (ossmalaysia/keelson, build.yml) for
+          # @ossmalaysia/keelson and exchanges the job's OIDC token for a one-time
+          # publish credential. Needs npm 11.5.1 or later.
+          node --version
+          sudo npm install -g --silent npm@11
+          npm --version
           cd npm
-          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > .npmrc
           npm publish --access public
 
   worker:
     name: Cloudflare Worker (build to WebAssembly, run in workerd)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # only used on v* tags, to attach the Worker bundle to the release
     steps:
       - name: Checkout
         run: |
@@ -158,6 +165,30 @@ jobs:
           CODE=$(grep -ao 'Setup code: [A-Z0-9-]*' "$RUNNER_TEMP/wrangler.log" | head -1 | awk '{print $3}')
           [ -n "$CODE" ] || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
           python3 ../../scripts/worker-smoke.py http://127.0.0.1:8787 "$CODE"
+      - name: Package for deployment without Rust
+        working-directory: crates/keelson-worker
+        run: |
+          # The bundle's wrangler.toml has no [build] step, so `npx wrangler deploy`
+          # works on any machine with Node.js; the repository's copy keeps it for developers.
+          D="$RUNNER_TEMP/keelson-worker"
+          mkdir -p "$D"
+          cp -r build "$D/build"
+          sed '/^\[build\]/,/^$/d' wrangler.toml > "$D/wrangler.toml"
+          if grep -q '^\[build\]' "$D/wrangler.toml"; then echo "bundle wrangler.toml still has [build]"; exit 1; fi
+          printf '%s\n' "Keelson ${GITHUB_REF_NAME:-dev} as a Cloudflare Worker." "" \
+            "1. npx wrangler login" \
+            "2. npx wrangler secret put KEELSON_SETUP_CODE   (type the code at the prompt)" \
+            "3. npx wrangler deploy" "" \
+            "Full guide: https://github.com/ossmalaysia/keelson/blob/main/docs/deploy-cloudflare-worker.md" > "$D/README.txt"
+          tar -czf "$RUNNER_TEMP/keelson-worker.tar.gz" -C "$RUNNER_TEMP" keelson-worker
+          (cd "$RUNNER_TEMP" && zip -qr keelson-worker.zip keelson-worker)
+          (cd "$RUNNER_TEMP" && sha256sum keelson-worker.tar.gz > keelson-worker.tar.gz.sha256 && sha256sum keelson-worker.zip > keelson-worker.zip.sha256)
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" keelson-worker.tar.gz keelson-worker.tar.gz.sha256 keelson-worker.zip keelson-worker.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   image:
     name: publish container image

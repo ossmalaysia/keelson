@@ -4,9 +4,10 @@ The same Keelson logic, compiled from Rust to WebAssembly, running on
 Cloudflare with no server or container of your own. The data lives in the
 SQLite database built into a Cloudflare Durable Object.
 
-**Status: runs and passes its end-to-end test in Cloudflare's local runtime
-(`wrangler dev`). It has not yet been deployed to a real Cloudflare account by
-this project.** Treat the first real deployment as a trial.
+**Status: deployed to a real Cloudflare account on 2026-11-28 and passed all 56
+checks of `scripts/worker-smoke.py` against it** (first admin, CRM template,
+rules, MCP, OAuth sign-in for AI clients, roles, change approval, rollback,
+audit). It is still an early release; treat a production deployment as a trial.
 
 ## How it differs from the program
 
@@ -22,47 +23,62 @@ this project.** Treat the first real deployment as a trial.
 One Durable Object is one workspace: a single, always-consistent instance, the
 same model as the program with its SQLite file.
 
-## Deploy
+## Deploy from a release (no Rust needed)
 
-You need a Cloudflare account, Node.js and Rust.
+You need a Cloudflare account and Node.js.
 
-```bash
-rustup target add wasm32-unknown-unknown
-```
+1. Download `keelson-worker.zip` (or `.tar.gz`) from the
+   [latest release](https://github.com/ossmalaysia/keelson/releases/latest)
+   and unpack it. It holds the built Worker and a `wrangler.toml`.
+2. In that folder, sign in to Cloudflare:
 
-```bash
-cargo install worker-build --version 0.9.0 --locked
-```
+   ```bash
+   npx wrangler login
+   ```
 
-```bash
-cd crates/keelson-worker
-```
+3. Choose the code that will be needed to create the admin account (any
+   text) and store it as a secret. Type it at the prompt:
 
-Choose the code that will be needed to create the admin account, and store it
-as a secret (any text; you type it once when you create the admin):
+   ```bash
+   npx wrangler secret put KEELSON_SETUP_CODE
+   ```
 
-```bash
-npx wrangler secret put KEELSON_SETUP_CODE
-```
+   On Windows PowerShell 5.1, do not pipe the code into this command
+   (`"code" | npx wrangler ...`): PowerShell adds an invisible byte-order mark.
+   Keelson 0.0.2 and later ignore it, earlier versions reject the code.
 
-Deploy:
+4. Deploy:
 
-```bash
-npx wrangler deploy
-```
+   ```bash
+   npx wrangler deploy
+   ```
 
-Then set the public address in `wrangler.toml` so AI clients can sign in, and
-deploy again:
+5. Set the public address in `wrangler.toml` so AI clients can sign in, and
+   deploy again:
 
-```toml
-[vars]
-KEELSON_PUBLIC_URL = "https://keelson.<your-subdomain>.workers.dev"
-```
+   ```toml
+   [vars]
+   KEELSON_PUBLIC_URL = "https://keelson.<your-subdomain>.workers.dev"
+   ```
 
 Open the address, create the admin with your setup code, and pick a template.
 
 If you do not set `KEELSON_SETUP_CODE`, Keelson generates a code and writes it
 to the Worker's log (`npx wrangler tail`).
+
+## Build it yourself
+
+You need Node.js and Rust.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+cd crates/keelson-worker
+npx wrangler deploy
+```
+
+The repository's `wrangler.toml` runs `worker-build --release` before each
+deploy or `wrangler dev`, so `worker-build` must be installed.
 
 ## Run it locally
 
@@ -77,9 +93,10 @@ terminal.
 ## Things to know
 
 - **Plan.** Signing in hashes the password, which takes a few hundred
-  milliseconds of processor time. Cloudflare's free plan allows about 10 ms per
-  request, so sign-in is expected to fail there; use the paid Workers plan.
-  This has not been measured on Cloudflare itself.
+  milliseconds of processor time. In the 2026-11-28 test, creating the admin
+  took 1.2 s including hashing and every sign-in worked. Whether the free
+  Workers plan's processor-time limit allows this was not measured; if sign-in
+  fails on the free plan, use the paid Workers plan.
 - **Region.** A Durable Object is created near its first request and stays
   there. Cloudflare decides the location; you can hint a region but cannot pin
   the data to Malaysia. If residency is a requirement, use the program with a

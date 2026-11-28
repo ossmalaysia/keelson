@@ -107,7 +107,7 @@ impl Server {
             let name = b["name"].as_str().unwrap_or("").trim().to_string();
             if users::count(&self.app.db) > 0 {
                 json_out(409, json!({"error": {"code": "already_claimed", "message": "this server already has an admin; sign in instead", "field": null}}))
-            } else if !local && b["setup_code"].as_str().map(|c| c.trim().to_uppercase()) != Some(self.setup_code.clone()) {
+            } else if !local && b["setup_code"].as_str().map(users::normalize_setup_code) != Some(users::normalize_setup_code(&self.setup_code)) {
                 json_out(403, json!({"error": {"code": "setup_code_required", "field": "setup_code",
                     "message": "Enter the setup code shown in the Keelson server console. It is needed when creating the admin account from another machine."}}))
             } else {

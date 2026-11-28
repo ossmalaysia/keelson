@@ -48,3 +48,33 @@ export async function createDeal(_: Result, form: FormData): Promise<Result> {
   revalidatePath("/");
   return { ok: true, message: "Deal added." };
 }
+
+/**
+ * Create a record of any entity from a form built by <RecordForm>. Values are
+ * converted by each field's type in the live contract; whether the record is
+ * valid (required fields, email format, unique values, rules) is Keelson's call.
+ */
+export async function createRecord(_: Result, form: FormData): Promise<Result> {
+  const entity = text(form.get("__entity"));
+  const token = await currentToken();
+  if (!token) return signedOut;
+  const k = keelsonAs(token);
+  try {
+    const fields: Record<string, { type?: string }> = (await k.meta()).entities?.[entity]?.fields ?? {};
+    const data: Record<string, unknown> = {};
+    for (const [name, def] of Object.entries(fields)) {
+      if (def.type === "bool") {
+        if (form.has(`${name}__present`)) data[name] = form.get(name) === "on";
+        continue;
+      }
+      const v = text(form.get(name)).trim();
+      if (v === "") continue;
+      data[name] = def.type === "number" || def.type === "money" ? Number(v) : v;
+    }
+    await k.create(entity, data);
+  } catch (e) {
+    return refusal(e);
+  }
+  revalidatePath("/", "layout");
+  return { ok: true, message: `${entity} added.` };
+}

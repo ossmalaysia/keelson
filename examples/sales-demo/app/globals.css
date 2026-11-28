@@ -54,3 +54,8 @@ th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: v
 .accounts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 16px 0; }
 .accounts code { background: var(--accent-soft); color: var(--accent); padding: 1px 6px; border-radius: 6px; font-size: 13px; }
 a.btn.primary.signin { display: inline-block; text-decoration: none; background: var(--accent); color: #fff; border-color: var(--accent); padding: 10px 18px; font-size: 15px; }
+.record-form .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.record-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+.record-form label.check { display: flex; align-items: center; gap: 8px; align-self: end; padding-bottom: 8px; }
+.record-form label.check input { width: auto; }
+.form-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }

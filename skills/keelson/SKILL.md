@@ -124,6 +124,48 @@ entities:
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
 - Removing a field or entity hides it; stored data is kept.
 
+### Totals across child records (rollups)
+
+A computed field can total the records that point at this one. Give each line
+a `ref` to its parent, then:
+
+```yaml
+  Quotation:
+    fields:
+      number: { type: text, required: true, unique: true }
+      status: { type: enum, values: [Draft, Sent, Accepted], default: Draft }
+    computed:
+      subtotal: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }
+      line_count: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count } }
+      total: { type: money, expr: "round(subtotal * 1.08, 2)" }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Sent, Accepted]
+      terminal: [Accepted]
+      lock_terminal: true
+      transitions:
+        - { name: send, from: [Draft], to: Sent, guard: "line_count > 0", message: "Add at least one line before sending" }
+        - { name: accept, from: [Sent], to: Accepted }
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true }
+      quantity: { type: number, required: true }
+      unit_price: { type: money, required: true }
+    computed:
+      line_total: { type: money, expr: "quantity * unit_price" }
+```
+
+- `op` is `sum`, `count`, `min`, `max` or `avg`; `via` is the child's `ref`
+  field; `field` may be a computed field of the child.
+- Rollups are worked out before other computed fields, guards and invariants,
+  so all of those can use them. They are always current when a record is read.
+- A parent's invariants are checked when the parent is saved, not when a
+  child changes.
+- **`lock_terminal: true`** makes a record read-only once it reaches a
+  terminal state: any edit or delete is refused with `409 record_locked`.
+  Without it, `terminal` only stops the lifecycle field from changing.
+
 ### Expressions
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
@@ -154,15 +196,16 @@ A misspelt field or an unknown function is rejected when the contract loads.
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
 Codes worth handling: `transition_not_allowed`, `guard_failed`,
-`invariant_failed`, `invalid_reference`, `unknown_field`, `conflict` (send the record's `version`
+`invariant_failed`, `invalid_reference`, `not_unique`, `record_locked`,
+`in_use`, `unknown_field`, `conflict` (send the record's `version`
 on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show `message` to the user; never
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
 
 ## Not possible yet (say so rather than work around silently)
 
-- Locking a whole record once it reaches a final state: `terminal` only stops
-  the lifecycle field from changing; other fields can still be edited.
+- Locking the child records of a locked parent (lines of an accepted
+  quotation can still be edited unless the line has its own rule).
 - Per-person permissions on records or fields.
 - File attachments.
 

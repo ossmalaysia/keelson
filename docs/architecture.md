@@ -17,7 +17,7 @@ where it differs.
 | Outbound HTTP | `ureq` 2 (used only by `keelson diff` / `propose`) | Blocking client with TLS built in |
 | Windows service | `windows-service` 0.7 | Speaks the Service Control Manager protocol |
 | Built-in UI | One HTML file, plain JavaScript, no build step, embedded in the program | Nothing to deploy; deliberately limited to grids and forms |
-| Packaging | Static musl build on Linux; native builds on macOS and Windows; npm wrapper; install scripts | One download, any distribution |
+| Packaging | Static musl build on Linux; native builds on macOS and Windows; npm wrapper; install scripts; container image | One download, any distribution |
 | Example front-end | Next.js (App Router), TypeScript | Shows the intended way to build rich UI outside Keelson |
 | Tests | Rust unit tests; `scripts/smoke.py` end-to-end; real service and installer tests in CI on all platforms | See [Testing](#testing) |
 
@@ -106,13 +106,16 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
 3. **Scope check** in `route()`.
 4. **Field validation**: unknown fields, required, enum values, numeric types,
    defaults; optimistic concurrency if the client sent `version`.
-5. **Engine rules**: lifecycle transition and guard, computed fields,
+5. **Totals**: rollups over child records are recalculated from the children
+   as they are now.
+6. **Engine rules**: lifecycle transition and guard, computed fields,
    invariants, then that each `ref` points at an existing record. Rules fail
    closed: one that cannot be evaluated refuses the write. The first violation returns `422` with a code, message and field.
-6. **Store** the JSON document, bump its version, **append to the audit log**
+7. **Store** the JSON document, bump its version, **append to the audit log**
    with actor and surface (`ui`, `api`, `mcp`, `oauth`).
 
-Reads project stored documents down to the fields the live contract declares.
+Reads recalculate rollups and computed fields, then project the document down
+to the fields the live contract declares.
 
 ## Data model
 
@@ -215,4 +218,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 - One request at a time; a slow client delays the others.
 - Lists are filtered in memory (`?field=value`, `?limit=N`); there is no paging or sorting on the server.
 - No file attachments.
+- A rollup loads the child records on every read of the parent (one query per
+  parent per rollup); fine for small data, slow for long lists.
+- A parent's rules are not re-checked when a child record changes.
 - No structured logging or metrics; Windows service mode has no log file.

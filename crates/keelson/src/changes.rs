@@ -49,9 +49,33 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
             let mut exprs: Vec<(String, String)> = vec![];
             if let Some(m) = def.get("computed").and_then(|x| x.as_object()) {
                 for (k, v) in m {
-                    match v.get("expr").and_then(|e| e.as_str()) {
-                        Some(e) => exprs.push((format!("{}.computed.{}", name, k), e.to_string())),
-                        None => errs.push(format!("{}.computed.{}: missing `expr`", name, k)),
+                    match (v.get("expr").and_then(|e| e.as_str()), v.get("rollup")) {
+                        (Some(e), None) => exprs.push((format!("{}.computed.{}", name, k), e.to_string())),
+                        (None, Some(r)) => {
+                            // a rollup totals child records that point at this entity
+                            let at = format!("{}.computed.{}.rollup", name, k);
+                            let child = r.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+                            let via = r.get("via").and_then(|e| e.as_str()).unwrap_or("");
+                            let op = r.get("op").and_then(|e| e.as_str()).unwrap_or("");
+                            let field = r.get("field").and_then(|e| e.as_str()).unwrap_or("");
+                            match ents.get(child) {
+                                None => errs.push(format!("{}: `entity` must name an entity; `{}` is not one", at, child)),
+                                Some(cd) => {
+                                    let v = cd.get("fields").and_then(|f| f.get(via));
+                                    if v.and_then(|v| v.get("type")).and_then(|t| t.as_str()) != Some("ref") || v.and_then(|v| v.get("entity")).and_then(|t| t.as_str()) != Some(name.as_str()) {
+                                        errs.push(format!("{}: `via` must be a ref field on {} that points to {}", at, child, name));
+                                    }
+                                    let has = cd.get("fields").and_then(|f| f.get(field)).is_some() || cd.get("computed").and_then(|f| f.get(field)).is_some();
+                                    if op != "count" && !has {
+                                        errs.push(format!("{}: `field` must be a field of {}; `{}` is not", at, child, field));
+                                    }
+                                }
+                            }
+                            if !["sum", "count", "min", "max", "avg"].contains(&op) {
+                                errs.push(format!("{}: `op` must be sum, count, min, max or avg", at));
+                            }
+                        }
+                        _ => errs.push(format!("{}.computed.{}: needs exactly one of `expr` or `rollup`", name, k)),
                     }
                     if def.get("fields").and_then(|f| f.get(k)).is_some() {
                         errs.push(format!("{}.computed.{}: name clashes with a field", name, k));

@@ -1,0 +1,33 @@
+# Keelson on one machine, with an optional Cloudflare Tunnel in front.
+#
+#   docker compose up -d                       # Keelson only, on http://localhost:8080
+#   docker compose --profile tunnel up -d      # plus the tunnel (set TUNNEL_TOKEN and KEELSON_PUBLIC_URL in .env)
+#
+# First start: the setup code for creating the admin account is in
+#   docker compose logs keelson
+services:
+  keelson:
+    image: ghcr.io/ossmalaysia/keelson:latest
+    build: .
+    restart: unless-stopped
+    environment:
+      # The address people and AI clients will use, e.g. https://keelson.example.com
+      KEELSON_PUBLIC_URL: ${KEELSON_PUBLIC_URL:-}
+    volumes:
+      - keelson-data:/data
+    ports:
+      # Only this machine can reach it directly; publish it through the tunnel.
+      - "127.0.0.1:8080:8080"
+
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      - keelson
+
+volumes:
+  keelson-data:

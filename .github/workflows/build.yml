@@ -4,8 +4,9 @@ name: build
 # actions/checkout fails at startup), so every step is a plain `run`.
 #
 # Releasing: set the version in Cargo.toml and npm/package.json, then push a
-# `v<version>` tag. That attaches the programs to a GitHub Release and, when
-# the NPM_TOKEN secret exists, publishes the npm package.
+# `v<version>` tag. That attaches the programs to a GitHub Release, pushes the
+# container image to ghcr.io and, when the NPM_TOKEN secret exists, publishes
+# the npm package.
 
 on:
   push:
@@ -45,6 +46,8 @@ jobs:
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)
         run: python3 scripts/smoke.py target/debug/keelson
+      - name: Container image (build, first admin, backup, data survives replacement)
+        run: bash scripts/docker-test.sh
 
   build:
     name: build (${{ matrix.target }})
@@ -118,3 +121,27 @@ jobs:
           cd npm
           echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > .npmrc
           npm publish --access public
+
+  image:
+    name: publish container image
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Build and push to GitHub Container Registry
+        run: |
+          IMAGE="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"

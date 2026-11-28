@@ -177,6 +177,7 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 | `keelson pull` | Fetch another server's live contract to start a change from |
 | `keelson diff` / `keelson propose` | Compare a contract with another server; submit it for approval |
 | `keelson mcp` | MCP over stdio for a local AI client |
+| `keelson backup --out <folder>` | Consistent copy of the database and contract while running |
 | `keelson user …` / `keelson key …` | Manage accounts and API keys from the server machine |
 | `keelson claude-skill` | Install the Claude skill into a project |
 | `keelson templates` / `keelson init` | List templates; write one to a folder |
@@ -205,7 +206,8 @@ change approval and the dev/propose flow end to end.
 | `templates/`, `ui/` | Built-in templates; the single-file UI and its images |
 | `skills/keelson`, `examples/nextjs` | Claude skill; example front-end |
 | `npm/`, `install.sh`, `install.ps1` | npm launcher and install scripts |
-| `docs/` | [Technical design](docs/architecture.md), [operations](docs/operations.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
+| `Dockerfile`, `docker-compose.yml` | Container image; Keelson with an optional Cloudflare Tunnel |
+| `docs/` | [Technical design](docs/architecture.md), [cloud deployment](docs/deploy-cloud.md), [operations](docs/operations.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
 
 ## Run it as a service
 
@@ -221,10 +223,19 @@ backups and recovery are in [docs/operations.md](docs/operations.md).
 
 ## Sharing it with your company
 
-Keelson listens only on the local machine by default. To publish it through a
-Cloudflare Tunnel on your own domain and connect Claude, follow
-[docs/deploy-cloudflare.md](docs/deploy-cloudflare.md). Create the admin
-account before you publish it.
+Keelson listens only on the local machine by default.
+
+- **On a cloud server:** one small server, the container image and a
+  Cloudflare Tunnel. See [docs/deploy-cloud.md](docs/deploy-cloud.md).
+
+  ```bash
+  docker run -d -p 127.0.0.1:8080:8080 -v keelson-data:/data ghcr.io/ossmalaysia/keelson
+  ```
+
+- **From a machine in your office:** publish it through a Cloudflare Tunnel on
+  your own domain. See [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md).
+
+Either way, create the admin account before you publish it.
 
 ## Not built yet
 
@@ -232,6 +243,8 @@ account before you publish it.
   records. Roles only separate using, building and approving.
 - Single sign-on, email password reset, two-factor sign-in.
 - File and image attachments.
+- Totals are recalculated when a record is read; a parent's rules are not
+  re-checked when one of its child records changes.
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
 - PostgreSQL. Storage is SQLite; the server handles one request at a time,

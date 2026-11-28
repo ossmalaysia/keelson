@@ -360,10 +360,82 @@ fn parse_body(body: &str) -> Result<Map<String, Value>, ApiErr> {
 }
 
 /// Engine rules on every write: lifecycle transition, computed fields, invariants.
-fn rules(edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<Map<String, Value>, ApiErr> {
-    let mut rec = Value::Object(data);
-    let mut v = keelson_engine::check_transition(edef, old, &rec);
+/// Rollups: computed fields that total up child records, for example
+/// `total: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }`.
+/// They are worked out from the children as they are now (each child's own
+/// computed fields included), never from a stored copy.
+fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value) {
+    let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
+    for (name, cdef) in computed {
+        let Some(r) = cdef.get("rollup") else { continue };
+        let child = r.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+        let via = r.get("via").and_then(|e| e.as_str()).unwrap_or("");
+        let op = r.get("op").and_then(|e| e.as_str()).unwrap_or("count");
+        let field = r.get("field").and_then(|e| e.as_str()).unwrap_or("");
+        let cdef_child = contract.get("entities").and_then(|e| e.get(child)).cloned().unwrap_or(Value::Null);
+        let mut values: Vec<f64> = vec![];
+        let mut count = 0usize;
+        if let (Some(id), false) = (id, cdef_child.is_null()) {
+            let sql = format!("SELECT data FROM \"{}\" WHERE json_extract(data, ?1) = ?2", child);
+            if let Ok(mut st) = db.prepare(&sql) {
+                if let Ok(rows) = st.query_map(params![format!("$.\"{}\"", via), id], |r| r.get::<_, String>(0)) {
+                    for data in rows.flatten() {
+                        let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
+                        keelson_engine::apply_computed(&cdef_child, &mut c);
+                        count += 1;
+                        if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
+                            values.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ent;
+        let out = match op {
+            "count" => json!(count),
+            "sum" => json!(values.iter().sum::<f64>()),
+            "min" => values.iter().cloned().reduce(f64::min).map(|v| json!(v)).unwrap_or(Value::Null),
+            "max" => values.iter().cloned().reduce(f64::max).map(|v| json!(v)).unwrap_or(Value::Null),
+            "avg" if !values.is_empty() => json!(values.iter().sum::<f64>() / values.len() as f64),
+            _ => Value::Null,
+        };
+        if let Some(o) = rec.as_object_mut() {
+            o.insert(name.clone(), out);
+        }
+    }
+}
+
+/// A stored record as a caller should see it: rollups and computed fields
+/// recalculated, and only the fields the live contract declares.
+fn fresh(db: &Connection, contract: &Value, ent: &str, edef: &Value, mut rec: Value) -> Value {
+    let id = rec.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
+    apply_rollups(db, contract, ent, edef, id.as_deref(), &mut rec);
     keelson_engine::apply_computed(edef, &mut rec);
+    visible(edef, rec)
+}
+
+/// With `lock_terminal: true` on a lifecycle, a record that has reached a
+/// terminal state can no longer be edited or deleted.
+fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> {
+    let Some(lc) = edef.get("lifecycle").filter(|l| l.is_object()) else { return Ok(()) };
+    if lc.get("lock_terminal").and_then(|l| l.as_bool()) != Some(true) {
+        return Ok(());
+    }
+    let field = lc.get("field").and_then(|f| f.as_str()).unwrap_or("");
+    let state = cur.get(field).cloned().unwrap_or(Value::Null);
+    if lc.get("terminal").and_then(|t| t.as_array()).map(|t| t.contains(&state)).unwrap_or(false) {
+        return Err((409, "record_locked", format!("this {} is {} and can no longer be changed", ent, state.as_str().unwrap_or("final")), Some(field.to_string())));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<Map<String, Value>, ApiErr> {
+    let mut rec = Value::Object(data);
+    // totals first, so guards and invariants can use them
+    apply_rollups(db, contract, ent, edef, id, &mut rec);
+    keelson_engine::apply_computed(edef, &mut rec);
+    let mut v = keelson_engine::check_transition(edef, old, &rec);
     v.extend(keelson_engine::check_invariants(edef, &rec));
     if let Some(x) = v.into_iter().next() {
         let code = match x.code.as_str() {
@@ -478,7 +550,18 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 .and_then(|e| e.get(parts[3]))
                 .ok_or((404, "unknown_entity", format!("unknown entity `{}`", parts[3]), None))?;
             let rec = get_one(db, parts[3], parts[4])?;
-            return Ok((200, keelson_engine::explain(edef, &rec)));
+            let mut rec = rec;
+            apply_rollups(db, contract, parts[3], edef, Some(parts[4]), &mut rec);
+            keelson_engine::apply_computed(edef, &mut rec);
+            let mut out = keelson_engine::explain(edef, &rec);
+            // say where each total comes from
+            if let Some(c) = edef.get("computed").and_then(|c| c.as_object()) {
+                let rollups: Map<String, Value> = c.iter().filter(|(_, d)| d.get("rollup").is_some()).map(|(k, d)| (k.clone(), json!({"rollup": d["rollup"], "result": rec.get(k)}))).collect();
+                if !rollups.is_empty() {
+                    out["rollups"] = Value::Object(rollups);
+                }
+            }
+            return Ok((200, out));
         }
         (_, "records", 4) | (_, "records", 5) => {}
         _ => return Err((404, "not_found", "no such route".to_string(), None)),
@@ -507,12 +590,12 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     .map_err(dberr)?
                     .filter_map(|x| x.ok())
                     .collect();
-                let items: Vec<Value> = items.into_iter().map(|r| visible(edef, r)).collect();
+                let items: Vec<Value> = items.into_iter().map(|r| fresh(db, contract, ent, edef, r)).collect();
                 let items = apply_query(edef, query, items)?;
                 Ok((200, json!({ "items": items })))
             }
             "POST" => {
-                let data = rules(edef, None, validate(edef, &parse_body(body)?, None)?)?;
+                let data = rules(db, contract, ent, None, edef, None, validate(edef, &parse_body(body)?, None)?)?;
                 check_refs(db, edef, &data)?;
                 check_unique(db, ent, edef, &data, None)?;
                 let id = new_id();
@@ -523,7 +606,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 )
                 .map_err(dberr)?;
                 audit(db, ent, &id, "create");
-                Ok((201, visible(edef, get_one(db, ent, &id)?)))
+                Ok((201, fresh(db, contract, ent, edef, get_one(db, ent, &id)?)))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
         }
@@ -531,8 +614,9 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
         let id = parts[4];
         let cur = get_one(db, ent, id)?;
         match method {
-            "GET" => Ok((200, visible(edef, cur))),
+            "GET" => Ok((200, fresh(db, contract, ent, edef, cur))),
             "PATCH" | "PUT" => {
+                check_locked(ent, edef, &cur)?;
                 let empty = Map::new();
                 let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
                 let mut base = Map::new();
@@ -550,7 +634,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     }
                 }
                 let old = Value::Object(base.clone());
-                let mut data = rules(edef, Some(&old), validate(edef, &input, Some(base))?)?;
+                let mut data = rules(db, contract, ent, Some(id), edef, Some(&old), validate(edef, &input, Some(base))?)?;
                 check_refs(db, edef, &data)?;
                 check_unique(db, ent, edef, &data, Some(id))?;
                 // carry over values of fields the contract no longer declares
@@ -567,9 +651,10 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 )
                 .map_err(dberr)?;
                 audit(db, ent, id, "update");
-                Ok((200, visible(edef, get_one(db, ent, id)?)))
+                Ok((200, fresh(db, contract, ent, edef, get_one(db, ent, id)?)))
             }
             "DELETE" => {
+                check_locked(ent, edef, &cur)?;
                 // Refuse to delete a record other records still point at.
                 if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
                     for (other, odef) in ents {
@@ -901,6 +986,10 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         } else if let (true, Some((ct, bytes))) = (method == "GET", asset(&path)) {
             headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
             (200, ct, bytes.to_vec())
+        } else if method == "GET" && path == "/healthz" {
+            // for load balancers and container platforms; says nothing about the data
+            let ok = app.db.query_row("SELECT 1", [], |_| Ok(())).is_ok();
+            json_out(if ok { 200 } else { 503 }, json!({"ok": ok, "version": env!("CARGO_PKG_VERSION")}))
         } else if protected && cross_site && method != "GET" {
             json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
         } else if method == "GET" && path == "/api/v1/auth/state" {
@@ -1262,8 +1351,23 @@ fn key_cmd(rest: &[String]) -> i32 {
 
 /// `serve` with its command-line options (also the entry point for service mode).
 pub fn serve_from_args(rest: &[String]) -> i32 {
-    let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-    serve(&opt(rest, "--contract", "contract.yaml"), &opt(rest, "--db", "keelson.db"), &opt(rest, "--host", "127.0.0.1"), port, &opt(rest, "--public-url", ""), rest.iter().any(|a| a == "--dev"))
+    // Flags win; environment variables are the fallback, for containers and
+    // hosting platforms. PORT is the convention most platforms use.
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let dir = env("KEELSON_DATA_DIR").map(std::path::PathBuf::from);
+    let in_dir = |file: &str| dir.as_ref().map(|d| d.join(file).to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    if let Some(d) = &dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let port = opt(rest, "--port", &env("KEELSON_PORT").or_else(|| env("PORT")).unwrap_or_else(|| "8080".into())).parse().unwrap_or(8080);
+    serve(
+        &opt(rest, "--contract", &in_dir("contract.yaml")),
+        &opt(rest, "--db", &in_dir("keelson.db")),
+        &opt(rest, "--host", &env("KEELSON_HOST").unwrap_or_else(|| "127.0.0.1".into())),
+        port,
+        &opt(rest, "--public-url", &env("KEELSON_PUBLIC_URL").unwrap_or_default()),
+        rest.iter().any(|a| a == "--dev"),
+    )
 }
 
 fn opt(args: &[String], name: &str, default: &str) -> String {
@@ -1426,10 +1530,42 @@ fn main() {
                 2
             }
         },
+        Some("backup") => {
+            // A consistent copy of the database while the server keeps running, plus the contract.
+            let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let dir = env("KEELSON_DATA_DIR").unwrap_or_else(|| ".".into());
+            let db_path = opt(rest, "--db", &std::path::Path::new(&dir).join("keelson.db").to_string_lossy());
+            let contract = opt(rest, "--contract", &std::path::Path::new(&dir).join("contract.yaml").to_string_lossy());
+            let out = opt(rest, "--out", "");
+            if out.is_empty() {
+                eprintln!("usage: keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]");
+                2
+            } else if std::path::Path::new(&out).join("keelson.db").exists() {
+                eprintln!("error: {} already holds a backup; choose a new folder", out);
+                1
+            } else {
+                let dest = std::path::Path::new(&out).join("keelson.db");
+                let result = std::fs::create_dir_all(&out)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot open {}: {}", db_path, e)))
+                    .and_then(|db| db.execute("VACUUM INTO ?1", params![dest.to_string_lossy()]).map_err(|e| e.to_string()))
+                    .and_then(|_| if std::path::Path::new(&contract).exists() { std::fs::copy(&contract, std::path::Path::new(&out).join("contract.yaml")).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) });
+                match result {
+                    Ok(()) => {
+                        println!("backup written to {}", out);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        1
+                    }
+                }
+            }
+        }
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | key create|list|revoke | user add|list|reset-password|remove");
+            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove");
             2
         }
     };

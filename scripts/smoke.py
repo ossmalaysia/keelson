@@ -312,6 +312,59 @@ st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "U1", "
 st2, h, body2 = raw("POST", "/api/v1/records/Company", json.dumps({"name": "U2", "reg_no": "123456-A"}), J)
 check("unique field refuses a duplicate, using its label", st == 201 and st2 == 422 and json.loads(body2)["error"]["code"] == "not_unique" and "Registration number" in json.loads(body2)["error"]["message"], body2)
 st, h, body = raw("PATCH", f"/api/v1/records/Company/{u1['id']}", json.dumps({"name": "U1 renamed"}), J); check("a record does not clash with itself", st == 200, body)
+# --- totals across child records (rollups) and locking of final records
+QUOTE = """keelson: 1
+app: { name: quotes, title: Quotes }
+entities:
+  Quotation:
+    fields:
+      number: { type: text, required: true, unique: true }
+      status: { type: enum, values: [Draft, Sent, Accepted], default: Draft }
+    computed:
+      subtotal: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }
+      line_count: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count } }
+      largest_line: { type: money, rollup: { entity: QuotationLine, via: quotation, op: max, field: line_total } }
+      total: { type: money, expr: "round(subtotal * 1.08, 2)" }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Sent, Accepted]
+      terminal: [Accepted]
+      lock_terminal: true
+      transitions:
+        - { name: send, from: [Draft], to: Sent, guard: "line_count > 0", message: "Add at least one line before sending" }
+        - { name: accept, from: [Sent], to: Accepted }
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true }
+      description: { type: text, required: true }
+      quantity: { type: number, required: true }
+      unit_price: { type: money, required: true }
+    computed:
+      line_total: { type: money, expr: "quantity * unit_price" }
+"""
+open(DEVC, "w").write(QUOTE)
+def dj(method, path, body=None):
+    st, h, text = raw(method, path, json.dumps(body) if body is not None else None, J)
+    return st, json.loads(text) if text else None
+c, q = dj("POST", "/api/v1/records/Quotation", {"number": "Q-001"}); check("rollup: empty parent totals zero", c == 201 and q["subtotal"] == 0 and q["line_count"] == 0 and q["largest_line"] is None, str(q))
+QP = f"/api/v1/records/Quotation/{q['id']}"
+c, r = dj("PATCH", QP, {"status": "Sent"}); check("rollup usable in a guard", c == 422 and r["error"]["message"] == "Add at least one line before sending")
+dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Laptop", "quantity": 2, "unit_price": 3500})
+c, l2 = dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Setup", "quantity": 1, "unit_price": 500})
+c, r = dj("GET", QP); check("rollup: parent total follows its lines", r["subtotal"] == 7500 and r["line_count"] == 2 and r["largest_line"] == 7000 and r["total"] == 8100, str(r))
+dj("PATCH", f"/api/v1/records/QuotationLine/{l2['id']}", {"unit_price": 1000})
+c, r = dj("GET", "/api/v1/records/Quotation"); check("rollup: list view is current after a line changes", r["items"][0]["subtotal"] == 8000)
+c, r = dj("GET", f"/api/v1/explain/Quotation/{q['id']}"); check("explain says where a total comes from", r["rollups"]["subtotal"]["result"] == 8000 and r["computed"]["total"]["result"] == 8640)
+c, r = dj("PATCH", QP, {"status": "Sent"}); check("guard passes once there are lines", c == 200)
+c, r = dj("PATCH", QP, {"status": "Accepted"}); check("accept", c == 200 and r["status"] == "Accepted")
+c, r = dj("PATCH", QP, {"number": "Q-999"}); check("final record is locked against edits", c == 409 and r["error"]["code"] == "record_locked")
+c, r = dj("DELETE", QP); check("final record is locked against delete", c == 409)
+bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
+r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+st, h, text = raw("GET", "/healthz"); check("health endpoint", st == 200 and json.loads(text)["ok"] is True)
+open(DEVC, "w").write(NEW)
+raw("GET", "/api/v1/meta")
 srv.terminate(); srv.wait()
 
 r = cli("claude-skill", dev_dir); check("claude skill installed into a project", r.returncode == 0 and "keelson propose" in open(os.path.join(dev_dir, ".claude/skills/keelson/SKILL.md")).read())

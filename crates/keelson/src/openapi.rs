@@ -8,6 +8,7 @@ fn field_schema(f: &Value) -> Value {
         "bool" => json!({"type": "boolean"}),
         "date" => json!({"type": "string", "format": "date"}),
         "enum" => json!({"type": "string", "enum": f.get("values").cloned().unwrap_or(json!([]))}),
+        "user" => json!({"type": "string", "description": "user name of an account; `default: current_user` fills in the caller"}),
         "ref" => json!({"type": "string", "description": format!("id of a {} record", f.get("entity").and_then(|e| e.as_str()).unwrap_or("?"))}),
         _ => json!({"type": "string"}),
     };

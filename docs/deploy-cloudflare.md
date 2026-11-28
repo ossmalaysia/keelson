@@ -5,7 +5,7 @@ Checked against Cloudflare and Claude documentation on 2026-11-27. Source URLs a
 ## Security position (read first)
 
 - **Create the admin account before starting any tunnel.** The first account on a new server is its admin. Created on the server machine it needs nothing extra; from any other address Keelson also demands the setup code printed in its console, so a stranger who finds the URL first cannot claim it. Do it locally first anyway.
-- **Roles separate actions, not data.** Staff, Builder and Admin differ in what they may do. Everyone who can sign in sees all records; record-level and field-level policies are not built yet.
+- **Decide who sees what before you publish.** Without `roles` and `access` rules in the contract, everyone who can sign in sees all records. See the README section on roles.
 - A published tunnel hostname is public by default: "Anyone on the Internet can reach a published application" unless an Access application restricts it ([Cloudflare: create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)). Keelson's own sign-in is then the only gate, so use strong passwords. There is no two-factor sign-in yet; five wrong passwords lock that user name for a minute.
 - One account per person, so access can be removed individually. API keys are for scripts only; never put a key in a URL.
 

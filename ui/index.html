@@ -72,7 +72,7 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  const add=n=>{const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)};
  for(const n of Object.keys(meta.entities))add(n);add('Audit');
  side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect');
- side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)));add('Settings');
+ side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):'')));add('Settings');
  const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o)}
 async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
@@ -85,7 +85,7 @@ function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No
  return typeof v==='object'?JSON.stringify(v):String(v)}
 function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
  const fi=$('input',{placeholder:'Filter...',value:filt});fi.oninput=()=>{filt=fi.value;body()};bar.append(fi);
- if(cur!=='Audit'){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
+ if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
  const t=$('table'),th=$('thead'),tr=$('tr');
  for(const c of cols()){const h=$('th',0,c+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};render()};tr.append(h)}
  th.append(tr);const tb=$('tbody');t.append(th,tb);main.replaceChildren(bar,t);
@@ -132,23 +132,33 @@ async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($(
  if(me.is_user)main.append(pw);
  if(!can('owner')){main.append($('p',{className:'mut'},'People and API keys are managed by an admin.'));return}
  const us=await api('GET','/users'),ks=await api('GET','/keys');
+ const croles=Object.keys(meta.roles||{});
  const ub=$('div',{className:'box'});ub.append($('h3',0,'People'),$('p',{className:'mut'},'Everyone signs in with their own account. The same sign-in is used when they connect Claude or another AI client.'));
  const t=$('table'),tb=$('tbody');t.append(tb);
  for(const u of us.items){const tr=$('tr');tr.style.cursor='default';const rs=sel(roles.map(([k])=>[k,ROLE[k]]),u.role);rs.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/role',{role:rs.value}));
   const rp=$('button',0,'Reset password'),rm=$('button',{className:'d'},'Remove'),td1=$('td'),td2=$('td');td1.append(rs);
   rp.onclick=()=>{const p=prompt('New temporary password for '+u.name+' (10+ characters). Tell them to change it after signing in.');if(p)run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/password',{password:p}))};
   rm.onclick=()=>{if(confirm('Remove '+u.name+'? Their sign-in and any AI client they connected stop working at once.'))run(()=>api('DELETE','/users/'+encodeURIComponent(u.name)))};
-  td2.append(rp,' ',u.name===me.actor?'':rm);tr.append($('td',0,u.name+(u.name===me.actor?' (you)':'')),td1,td2);tb.append(tr)}
+  const td3=$('td');for(const r of croles){const l=$('label'),cb=$('input',{type:'checkbox',checked:(u.roles||[]).includes(r)});l.style.marginRight='10px';l.style.whiteSpace='nowrap';
+   cb.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/roles',{roles:croles.filter(x=>x===r?cb.checked:(u.roles||[]).includes(x))}));l.append(cb,' '+((meta.roles[r]||{}).title||r));td3.append(l)}
+  td2.append(rp,' ',u.name===me.actor?'':rm);tr.append($('td',0,u.name+(u.name===me.actor?' (you)':'')),td1);if(croles.length)tr.append(td3);tr.append(td2);tb.append(tr)}
  const r1=$('div',{className:'row'}),un=$('input',{placeholder:'User name'}),up=$('input',{type:'password',placeholder:'Temporary password (10+ characters)',autocomplete:'new-password'}),ur=sel(roles,'use'),ua=$('button',{className:'p'},'Add person');
- ua.onclick=()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.value}));r1.append(un,up,ur,ua);ub.append(t,r1);main.append(ub);
+ ua.onclick=()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.value}));r1.append(un,up,ur,ua);ub.append(t,r1);
+ if(croles.length)ub.append($('p',{className:'mut'},'The tick boxes are the roles defined in this app\'s contract. They decide which records and fields a person can see and change. Admins see everything.'));main.append(ub);
+ if(croles.length){const ab=$('div',{className:'box'});ab.append($('h3',0,'Who can do what'));try{const a=await api('GET','/access');
+   for(const[r,d]of Object.entries(a.roles)){ab.append($('b',0,(d.title||r)+(d.includes.length>1?' (includes '+d.includes.filter(x=>x!==r).join(', ')+')':'')));const u=$('ul');
+    for(const[e,x]of Object.entries(d.entities)){const parts=['read','create','update','delete'].map(k=>k+': '+x[k]);if(x.hidden_fields.length)parts.push('hidden: '+x.hidden_fields.join(', '));if(x.read_only_fields.length)parts.push('read-only: '+x.read_only_fields.join(', '));
+     if(['read','create','update','delete'].every(k=>String(x[k]).startsWith('yes (no'))&&!x.hidden_fields.length)continue;u.append($('li',0,e+' — '+parts.join(' · ')))}
+    if(!u.children.length)u.append($('li',{className:'mut'},'No restrictions beyond the open entities.'));ab.append(u)}
+   ab.append($('p',{className:'mut'},a.note))}catch(e){ab.append($('p',{className:'er'},e.message))}main.append(ab)}
  const kb=$('div',{className:'box'});kb.append($('h3',0,'API keys'),$('p',{className:'mut'},'For scripts and integrations that cannot sign in. A key is shown once, when it is created.'));
  const t2=$('table'),tb2=$('tbody');t2.append(tb2);
  for(const k of ks.items){const tr=$('tr');tr.style.cursor='default';const rv=$('button',{className:'d'},'Revoke'),td=$('td');rv.onclick=()=>{if(confirm('Revoke key '+k.name+'?'))run(()=>api('DELETE','/keys/'+encodeURIComponent(k.name)))};td.append(rv);
-  tr.append($('td',0,k.name),$('td',0,ROLE[k.scope]||k.scope),td);tb2.append(tr)}
+  tr.append($('td',0,k.name),$('td',0,(ROLE[k.scope]||k.scope)+((k.roles||[]).length?' · '+k.roles.join(', '):'')),td);tb2.append(tr)}
  if(!ks.items.length){const tr=$('tr');tr.append($('td',{className:'mut'},'No API keys'));tb2.append(tr)}
- const r2=$('div',{className:'row'}),kn=$('input',{placeholder:'Key name, e.g. erp-sync'}),ksc=sel(roles.slice(0,2),'use'),ka=$('button',0,'Create key'),shown=$('div');
- ka.onclick=async()=>{er.textContent='';try{const k=await api('POST','/keys',{name:kn.value.trim(),scope:ksc.value});shown.replaceChildren($('p',{className:'warn'},'Copy this key now. It is not shown again.'),$('pre',0,k.key))}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
- r2.append(kn,ksc,ka);kb.append(t2,r2,shown);main.append(kb)}
+ const r2=$('div',{className:'row'}),kn=$('input',{placeholder:'Key name, e.g. erp-sync'}),ksc=sel(roles.slice(0,2),'use'),kr=$('input',{placeholder:croles.length?'Contract roles, e.g. '+croles[0]:'',hidden:!croles.length}),ka=$('button',0,'Create key'),shown=$('div');
+ ka.onclick=async()=>{er.textContent='';try{const k=await api('POST','/keys',{name:kn.value.trim(),scope:ksc.value,roles:kr.value.split(',').map(x=>x.trim()).filter(Boolean)});shown.replaceChildren($('p',{className:'warn'},'Copy this key now. It is not shown again.'),$('pre',0,k.key))}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
+ r2.append(kn,ksc,kr,ka);kb.append(t2,r2,shown);main.append(kb)}
 function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{className:'bar'});bar.append($('h2',0,'Connect an AI client'));
  main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen, and acts as the person who connected it.'),
   $('h3',0,'MCP endpoint'),$('pre',0,u),
@@ -160,21 +170,24 @@ async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+
   for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
-async function form(rec){const fields=meta.entities[cur].fields;
+let people=null;
+async function form(rec){const fields=meta.entities[cur].fields,cando=meta.entities[cur].can||{create:true,update:true,delete:true};
+ if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
  for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
  const fm=$('form'),inp={},errs={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
  for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,k+(f.required?' *':''));let i;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
   if(f.type==='enum'){i=$('select');if(!f.required||!f.default)i.append($('option',{value:''},''));for(const o of f.values||[])i.append($('option',{value:o},o));i.value=v==null?'':v}
   else if(f.type==='ref'){i=$('select');i.append($('option',{value:''},''));for(const r of refs[f.entity]||[])i.append($('option',{value:r.id},String(r.title||r.name||r.id)));i.value=v==null?'':v}
+  else if(f.type==='user'){i=$('select');i.append($('option',{value:''},''));for(const n of people||[])i.append($('option',{value:n},n));i.value=v==null?(f.default==='current_user'&&!rec?me.actor:''):v}
   else if(f.type==='bool'){i=$('input',{type:'checkbox',checked:!!v})}
   else if(f.type==='date'){i=$('input',{type:'date',value:v||''})}
   else if(f.type==='number'||f.type==='money'){i=$('input',{type:'number',step:'any',value:v==null?'':v})}
   else i=$('input',{type:'text',value:v==null?'':v});
-  if(f.computed||f.readonly||f.read_only)i.disabled=true;
+  if(f.computed||f.readonly||f.read_only||(rec&&!cando.update))i.disabled=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,i,errs[k]);fm.append(w)}
  const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
  const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
- acts.append(sv);if(rec){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
+ if(rec?cando.update:cando.create)acts.append(sv);if(rec&&cando.delete){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
   try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
  const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
  acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);

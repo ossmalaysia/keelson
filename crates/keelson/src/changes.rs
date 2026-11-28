@@ -44,6 +44,7 @@ pub fn sync_from_disk(db: &Connection, yaml: &str) -> Result<(), String> {
 pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     let c = serde_yaml::from_str::<Value>(yaml).map_err(|e| vec![format!("YAML parse error: {}", e)])?;
     let mut errs = crate::check_contract(&c);
+    errs.extend(crate::access::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
             let mut exprs: Vec<(String, String)> = vec![];
@@ -204,6 +205,15 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                         push("rules_changed", format!("Change {} rules of {}", part, name), &mut lines);
                     }
                 }
+                if odef.get("access").unwrap_or(&Value::Null) != def.get("access").unwrap_or(&Value::Null) {
+                    push("access_changed", format!("Change who can see and change {} records", name), &mut lines);
+                    if odef.get("access").is_none() {
+                        impact.push(format!("{} becomes restricted: from now on only the roles listed in its access rules (and admins) can use it", name));
+                    }
+                    if def.get("access").is_none() {
+                        impact.push(format!("{} becomes open to everyone who can sign in", name));
+                    }
+                }
             }
         }
         // Dry run: how many existing records break the proposed invariants?
@@ -234,6 +244,21 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
             if rows > 0 {
                 impact.push(format!("{} {} records are hidden from the app; the data is kept and returns if the entity is restored", rows, name));
             }
+        }
+    }
+    // roles
+    let (or, nr) = (old.get("roles").and_then(|r| r.as_object()).unwrap_or(&empty), new.get("roles").and_then(|r| r.as_object()).unwrap_or(&empty));
+    for r in nr.keys().filter(|r| !or.contains_key(*r)) {
+        push("role_added", format!("Add role {}", r), &mut lines);
+    }
+    for r in nr.keys().filter(|r| or.contains_key(*r) && or[*r] != nr[*r]) {
+        push("role_changed", format!("Change role {}", r), &mut lines);
+    }
+    for r in or.keys().filter(|r| !nr.contains_key(*r)) {
+        push("role_removed", format!("Remove role {}", r), &mut lines);
+        let holders = crate::users::list(db).into_iter().filter(|u| u.3.contains(r)).count();
+        if holders > 0 {
+            impact.push(format!("{} person(s) hold the role {} and will lose whatever it allowed", holders, r));
         }
     }
     if old.get("app") != new.get("app") && !old.is_null() {

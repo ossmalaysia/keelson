@@ -1,3 +1,4 @@
+mod access;
 mod auth;
 mod changes;
 mod mcp;
@@ -157,8 +158,8 @@ fn check_contract(c: &Value) -> Vec<String> {
                             let t = fdef.get("type").and_then(|t| t.as_str());
                             match t {
                                 None => errs.push(format!("{}.{}: missing `type`", name, fname)),
-                                Some(t) if !["text", "number", "money", "date", "enum", "ref", "bool"].contains(&t) => {
-                                    errs.push(format!("{}.{}: unknown type `{}` (use text, number, money, date, enum, ref or bool)", name, fname, t))
+                                Some(t) if !["text", "number", "money", "date", "enum", "ref", "bool", "user"].contains(&t) => {
+                                    errs.push(format!("{}.{}: unknown type `{}` (use text, number, money, date, enum, ref, bool or user)", name, fname, t))
                                 }
                                 _ => {}
                             }
@@ -524,14 +525,33 @@ fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<Vec<Value
     Ok(items)
 }
 
-fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
+fn denied(what: &str) -> ApiErr {
+    (403, "not_allowed", format!("your role does not allow you to {}", what), None)
+}
+
+/// `type: user` fields must name a real account; `default: current_user` fills in whoever is acting.
+fn check_users(db: &Connection, edef: &Value, data: &Map<String, Value>) -> Result<(), ApiErr> {
+    for (name, def) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
+        if def.get("type").and_then(|t| t.as_str()) != Some("user") {
+            continue;
+        }
+        match data.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(u)) if u.is_empty() || users::exists(db, u) => {}
+            Some(v) => return Err((422, "invalid_user", format!("{} must be the user name of someone with an account; {} is not", label(name, def), v), Some(name.clone()))),
+        }
+    }
+    Ok(())
+}
+
+fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" {
         return Err((404, "not_found", "no such route".to_string(), None));
     }
     match (method, parts[2], parts.len()) {
-        ("GET", "meta", 3) => return Ok((200, contract.clone())),
+        ("GET", "meta", 3) => return Ok((200, access::contract_for(contract, actor))),
         ("GET", "audit", 3) => {
             let mut st = db.prepare("SELECT entity, record_id, action, at, actor, surface FROM _audit ORDER BY rowid DESC LIMIT 1000").map_err(dberr)?;
             let items: Vec<Value> = st
@@ -550,6 +570,9 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 .and_then(|e| e.get(parts[3]))
                 .ok_or((404, "unknown_entity", format!("unknown entity `{}`", parts[3]), None))?;
             let rec = get_one(db, parts[3], parts[4])?;
+            if !access::can(contract, edef, actor, "read", &rec) {
+                return Err((404, "not_found", format!("{} `{}` not found", parts[3], parts[4]), None));
+            }
             let mut rec = rec;
             apply_rollups(db, contract, parts[3], edef, Some(parts[4]), &mut rec);
             keelson_engine::apply_computed(edef, &mut rec);
@@ -559,6 +582,20 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 let rollups: Map<String, Value> = c.iter().filter(|(_, d)| d.get("rollup").is_some()).map(|(k, d)| (k.clone(), json!({"rollup": d["rollup"], "result": rec.get(k)}))).collect();
                 if !rollups.is_empty() {
                     out["rollups"] = Value::Object(rollups);
+                }
+            }
+            // never explain with a value this person may not see
+            let hide = access::hidden(contract, edef, actor);
+            if !hide.is_empty() {
+                let reveals = |entry: &Value| entry.get("expr").and_then(|e| e.as_str()).and_then(|e| keelson_expr::parse(e).ok()).map(|x| keelson_expr::references(&x).0.iter().any(|f| hide.contains(f))).unwrap_or(true);
+                if let Some(c) = out.get_mut("computed").and_then(|c| c.as_object_mut()) {
+                    c.retain(|k, v| !hide.contains(k) && !reveals(v));
+                }
+                if let Some(i) = out.get_mut("invariants").and_then(|c| c.as_array_mut()) {
+                    i.retain(|v| !reveals(v));
+                }
+                if let Some(r) = out.get_mut("rollups").and_then(|c| c.as_object_mut()) {
+                    r.retain(|k, _| !hide.contains(k));
                 }
             }
             return Ok((200, out));
@@ -571,6 +608,20 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
         .get("entities")
         .and_then(|e| e.get(ent))
         .ok_or((404, "unknown_entity", format!("unknown entity `{}`", ent), None))?;
+    let hide = access::hidden(contract, edef, actor);
+    let no_write = access::unwritable(contract, edef, actor);
+    // what a caller gets back: current totals, declared fields only, minus what they may not see
+    let shown = |rec: Value| -> Value {
+        let mut r = fresh(db, contract, ent, edef, rec);
+        access::strip(&mut r, &hide);
+        r
+    };
+    let writes_blocked = |input: &Map<String, Value>| -> Result<(), ApiErr> {
+        match input.keys().find(|k| no_write.contains(*k)) {
+            Some(k) => Err((403, "field_not_allowed", format!("your role does not allow you to set `{}`", k), Some(k.clone()))),
+            None => Ok(()),
+        }
+    };
     if parts.len() == 4 {
         match method {
             "GET" => {
@@ -590,12 +641,26 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     .map_err(dberr)?
                     .filter_map(|x| x.ok())
                     .collect();
-                let items: Vec<Value> = items.into_iter().map(|r| fresh(db, contract, ent, edef, r)).collect();
+                if let Some(k) = query.split('&').filter_map(|p| p.split('=').next()).map(pct).find(|k| hide.contains(k)) {
+                    return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
+                }
+                let items: Vec<Value> = items.into_iter().filter(|r| access::can(contract, edef, actor, "read", r)).map(&shown).collect();
                 let items = apply_query(edef, query, items)?;
                 Ok((200, json!({ "items": items })))
             }
             "POST" => {
-                let data = rules(db, contract, ent, None, edef, None, validate(edef, &parse_body(body)?, None)?)?;
+                let mut input = parse_body(body)?;
+                writes_blocked(&input)?;
+                for (k, d) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
+                    if d.get("default").and_then(|x| x.as_str()) == Some("current_user") && !input.contains_key(k) {
+                        input.insert(k.clone(), json!(actor.name));
+                    }
+                }
+                let data = rules(db, contract, ent, None, edef, None, validate(edef, &input, None)?)?;
+                if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
+                    return Err(denied(&format!("create this {}", ent)));
+                }
+                check_users(db, edef, &data)?;
                 check_refs(db, edef, &data)?;
                 check_unique(db, ent, edef, &data, None)?;
                 let id = new_id();
@@ -606,16 +671,23 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 )
                 .map_err(dberr)?;
                 audit(db, ent, &id, "create");
-                Ok((201, fresh(db, contract, ent, edef, get_one(db, ent, &id)?)))
+                Ok((201, shown(get_one(db, ent, &id)?)))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
         }
     } else {
         let id = parts[4];
         let cur = get_one(db, ent, id)?;
+        // a record you may not read does not exist, as far as you can tell
+        if !access::can(contract, edef, actor, "read", &cur) {
+            return Err((404, "not_found", format!("{} `{}` not found", ent, id), None));
+        }
         match method {
-            "GET" => Ok((200, fresh(db, contract, ent, edef, cur))),
+            "GET" => Ok((200, shown(cur))),
             "PATCH" | "PUT" => {
+                if !access::can(contract, edef, actor, "update", &cur) {
+                    return Err(denied(&format!("change this {}", ent)));
+                }
                 check_locked(ent, edef, &cur)?;
                 let empty = Map::new();
                 let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -628,6 +700,7 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                     }
                 }
                 let input = parse_body(body)?;
+                writes_blocked(&input)?;
                 if let Some(v) = input.get("version").and_then(|v| v.as_i64()) {
                     if Some(v) != cur.get("version").and_then(|x| x.as_i64()) {
                         return Err((409, "conflict", "this record was changed by someone else; reload and try again".to_string(), None));
@@ -635,6 +708,11 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 }
                 let old = Value::Object(base.clone());
                 let mut data = rules(db, contract, ent, Some(id), edef, Some(&old), validate(edef, &input, Some(base))?)?;
+                // the result must still be something this person is allowed to hold
+                if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
+                    return Err(denied(&format!("make this change to the {}", ent)));
+                }
+                check_users(db, edef, &data)?;
                 check_refs(db, edef, &data)?;
                 check_unique(db, ent, edef, &data, Some(id))?;
                 // carry over values of fields the contract no longer declares
@@ -651,9 +729,12 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 )
                 .map_err(dberr)?;
                 audit(db, ent, id, "update");
-                Ok((200, fresh(db, contract, ent, edef, get_one(db, ent, id)?)))
+                Ok((200, shown(get_one(db, ent, id)?)))
             }
             "DELETE" => {
+                if !access::can(contract, edef, actor, "delete", &cur) {
+                    return Err(denied(&format!("delete this {}", ent)));
+                }
                 check_locked(ent, edef, &cur)?;
                 // Refuse to delete a record other records still point at.
                 if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
@@ -681,6 +762,17 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
     }
 }
 
+/// `roles` from a request body, checked against the roles the contract defines.
+fn roles_from(contract: &Value, body: &Map<String, Value>) -> Result<Vec<String>, ApiErr> {
+    let roles: Vec<String> = body.get("roles").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    for r in &roles {
+        if contract.get("roles").and_then(|d| d.get(r)).is_none() {
+            return Err((422, "unknown_role", format!("`{}` is not a role in the contract", r), Some("roles".to_string())));
+        }
+    }
+    Ok(roles)
+}
+
 fn need(actor: &Actor, scope: Scope) -> Result<(), ApiErr> {
     if actor.scope >= scope {
         Ok(())
@@ -699,13 +791,14 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     match (method, p.as_slice()) {
         ("GET", ["whoami"]) => Ok((200, json!({
             "actor": actor.name, "scope": actor.scope.as_str(), "is_user": users::exists(&app.db, &actor.name),
+            "roles": access::effective(&app.contract, &actor.roles), "sees_all_data": actor.all_data,
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
         // ---- admin: people and API keys
         ("GET", ["users"]) => {
             need(actor, Scope::Owner)?;
-            let items: Vec<Value> = users::list(&app.db).into_iter().map(|(n, r, c)| json!({"name": n, "role": r, "created_at": c})).collect();
+            let items: Vec<Value> = users::list(&app.db).into_iter().map(|(n, r, c, roles)| json!({"name": n, "role": r, "created_at": c, "roles": roles})).collect();
             Ok((200, json!({ "items": items })))
         }
         ("POST", ["users"]) => {
@@ -731,6 +824,19 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             audit(&app.db, "_user", name, &format!("set role {}", role.as_str()));
             Ok((200, json!({"name": name, "role": role.as_str()})))
         }
+        ("POST", ["users", name, "roles"]) => {
+            need(actor, Scope::Owner)?;
+            let roles = roles_from(&app.contract, &parse_body(body)?)?;
+            users::set_roles(&app.db, name, &roles).map_err(|e| (404, "not_found", e, None))?;
+            audit(&app.db, "_user", name, &format!("set roles [{}]", roles.join(", ")));
+            Ok((200, json!({"name": name, "roles": roles})))
+        }
+        // names only, so a person field can offer a list of colleagues
+        ("GET", ["people"]) => Ok((200, json!({"items": users::list(&app.db).into_iter().map(|u| json!({"name": u.0})).collect::<Vec<_>>()}))),
+        ("GET", ["access"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, access::summary(&app.contract)))
+        }
         ("POST", ["users", name, "password"]) => {
             need(actor, Scope::Owner)?;
             let b = parse_body(body)?;
@@ -752,7 +858,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("GET", ["keys"]) => {
             need(actor, Scope::Owner)?;
-            let items: Vec<Value> = auth::list(&app.db).into_iter().map(|(n, s, c)| json!({"name": n, "scope": s, "created_at": c})).collect();
+            let items: Vec<Value> = auth::list(&app.db).into_iter().map(|(n, s, c, roles)| json!({"name": n, "scope": s, "created_at": c, "roles": roles})).collect();
             Ok((200, json!({ "items": items })))
         }
         ("POST", ["keys"]) => {
@@ -760,7 +866,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             let b = parse_body(body)?;
             let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             let scope = Scope::parse(b.get("scope").and_then(|v| v.as_str()).unwrap_or("use")).ok_or((422, "invalid_scope", "scope must be use, build or owner".to_string(), Some("scope".to_string())))?;
-            let key = auth::create(&app.db, name, scope).map_err(|e| (422, "invalid_key", e, Some("name".to_string())))?;
+            let roles = roles_from(&app.contract, &b)?;
+            let key = auth::create(&app.db, name, scope, &roles).map_err(|e| (422, "invalid_key", e, Some("name".to_string())))?;
             audit(&app.db, "_key", name, &format!("create with scope {}", scope.as_str()));
             Ok((201, json!({"name": name, "scope": scope.as_str(), "key": key})))
         }
@@ -774,7 +881,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
         ("GET", ["meta"]) => {
-            let mut m = app.contract.clone();
+            let mut m = access::contract_for(&app.contract, actor);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
         }
@@ -842,7 +949,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             app.contract = changes::rollback(&app.db, &app.contract_path, v, &actor.name)?;
             Ok((200, changes::versions(&app.db)))
         }
-        _ => handle(&app.db, &app.contract, method, full, body),
+        _ => handle(&app.db, &app.contract, actor, method, full, body),
     }
 }
 
@@ -1070,7 +1177,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
             let actor = match bearer.as_deref() {
                 Some(b) => oauth::lookup(&app.db, b).ok_or(()).or_else(|_| auth::authenticate(&app.db, Some(b))),
-                None if dev && local => Ok(Actor { name: "dev".to_string(), scope: Scope::Owner }),
+                None if dev && local => Ok(Actor { name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
                 None => session_actor.clone().ok_or(()),
             };
             match actor {
@@ -1095,7 +1202,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                         }
                     }
                 }
-                Ok(_) if method == "GET" && path == "/api/v1/openapi.json" => json_out(200, openapi::build(&app.contract, &base, changes::current_version(&app.db))),
+                Ok(actor) if method == "GET" && path == "/api/v1/openapi.json" => json_out(200, openapi::build(&access::contract_for(&app.contract, &actor), &base, changes::current_version(&app.db))),
                 Ok(actor) => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     let target = if query.is_empty() { path.clone() } else { format!("{}?{}", path, query) };
@@ -1131,7 +1238,8 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
             return 1;
         }
     };
-    let actor = Actor { name: "stdio".to_string(), scope };
+    // a local tool on the server machine is trusted with the data, but still cannot approve
+    let actor = Actor { name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -1217,14 +1325,18 @@ fn user_cmd(rest: &[String]) -> i32 {
             done(users::set_password(&db, &name, &pw), &pw, generated, "reset password for")
         }
         Some("list") => {
-            for (n, role, _) in users::list(&db) {
-                println!("{:<24} {}", n, if role == "owner" { "owner (admin)" } else { &role });
+            for (n, role, _, roles) in users::list(&db) {
+                println!("{:<24} {:<14} {}", n, if role == "owner" { "owner (admin)" } else { &role }, roles.join(","));
             }
             0
         }
+        Some("set-roles") => {
+            let roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            done(users::set_roles(&db, &name, &roles), "", false, "set roles for")
+        }
         Some("remove") => done(users::remove(&db, &name), "", false, "removed user"),
         _ => {
-            eprintln!("usage: keelson user add --name <name> --role use|build|owner [--password <pw>] [--db keelson.db] | user list | user reset-password --name <name> | user remove --name <name>");
+            eprintln!("usage: keelson user add --name <name> --role use|build|owner [--password <pw>] [--db keelson.db] | user list | user set-roles --name <name> --roles a,b | user reset-password --name <name> | user remove --name <name>");
             2
         }
     }
@@ -1310,7 +1422,8 @@ fn key_cmd(rest: &[String]) -> i32 {
                     return 2;
                 }
             };
-            match auth::create(&db, &name, scope) {
+            let roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            match auth::create(&db, &name, scope, &roles) {
                 Ok(key) => {
                     println!("{}", key);
                     eprintln!("created key `{}` with scope `{}`. Store it now: it is not shown again.", name, scope.as_str());
@@ -1327,8 +1440,8 @@ fn key_cmd(rest: &[String]) -> i32 {
             if keys.is_empty() {
                 println!("no API keys");
             }
-            for (name, scope, _) in keys {
-                println!("{:<24} {}", name, scope);
+            for (name, scope, _, roles) in keys {
+                println!("{:<24} {:<8} {}", name, scope, roles.join(","));
             }
             0
         }

@@ -16,7 +16,9 @@ pub fn ensure(db: &Connection) -> Result<(), String> {
         "CREATE TABLE IF NOT EXISTS _users (name TEXT PRIMARY KEY, role TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, rounds INTEGER NOT NULL, created_at TEXT);
          CREATE TABLE IF NOT EXISTS _sessions (hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let _ = db.execute("ALTER TABLE _users ADD COLUMN roles TEXT", []); // databases from before roles
+    Ok(())
 }
 
 fn epoch() -> i64 {
@@ -128,6 +130,25 @@ pub fn set_role(db: &Connection, name: &str, role: Scope) -> Result<(), String> 
     Ok(())
 }
 
+/// Contract roles assigned to a person.
+pub fn roles_of(db: &Connection, name: &str) -> Vec<String> {
+    crate::auth::parse_roles(db.query_row("SELECT roles FROM _users WHERE name = ?1", params![name], |r| r.get::<_, Option<String>>(0)).ok().flatten())
+}
+
+pub fn set_roles(db: &Connection, name: &str, roles: &[String]) -> Result<(), String> {
+    let n = db
+        .execute("UPDATE _users SET roles = ?2 WHERE name = ?1", params![name, serde_json::to_string(roles).unwrap_or_default()])
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("no user named `{}`", name));
+    }
+    Ok(())
+}
+
+fn actor(db: &Connection, name: &str, scope: Scope) -> Actor {
+    Actor { name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
+}
+
 pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
     let cur = role_of(db, name).ok_or(format!("no user named `{}`", name))?;
     if cur == Scope::Owner && owners(db) <= 1 {
@@ -138,10 +159,10 @@ pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn list(db: &Connection) -> Vec<(String, String, String)> {
+pub fn list(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
     let mut out = vec![];
-    if let Ok(mut st) = db.prepare("SELECT name, role, created_at FROM _users ORDER BY created_at") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))) {
+    if let Ok(mut st) = db.prepare("SELECT name, role, created_at, roles FROM _users ORDER BY created_at") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, crate::auth::parse_roles(r.get(3)?)))) {
             out.extend(rows.flatten());
         }
     }
@@ -182,7 +203,7 @@ pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &s
     if ok {
         throttle.fails.remove(&key);
         let role = row.and_then(|r| Scope::parse(&r.0)).unwrap_or(Scope::Use);
-        return Login::Ok(Actor { name: name.to_string(), scope: role });
+        return Login::Ok(actor(db, name, role));
     }
     if throttle.fails.len() > 10_000 {
         throttle.fails.clear();
@@ -216,7 +237,7 @@ pub fn session(db: &Connection, token: &str) -> Option<Actor> {
     if expires < epoch() {
         return None;
     }
-    Some(Actor { name: user.clone(), scope: role_of(db, &user)? })
+    Some(actor(db, &user, role_of(db, &user)?))
 }
 
 pub const COOKIE: &str = "keelson_session";

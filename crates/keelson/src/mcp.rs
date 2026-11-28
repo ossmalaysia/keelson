@@ -42,6 +42,7 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"contract": contract}), &["contract"], true, false));
         t.push(tool("propose_change", "Submit a proposed contract as a change request for a human owner to approve in the Keelson UI. This does NOT apply it; nothing goes live without approval.",
             json!({"contract": contract, "summary": {"type": "string", "description": "One plain-language sentence on what changes and why."}}), &["contract", "summary"], false, false));
+        t.push(tool("check_access", "Who can do what: for each role in the contract, which entities it can read, create, update and delete (and under what condition), and which fields are hidden or read-only. Use it to answer questions like 'can sales see cost?' and to check a contract before proposing it.", json!({}), &[], true, false));
         t.push(tool("list_changes", "List change requests and their status (proposed, applied, rejected, stale).", json!({}), &[], true, false));
     }
     t
@@ -75,6 +76,7 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         "validate_change" => ("POST", "/api/v1/changes/validate".to_string(), json!({"contract": s("contract")}).to_string()),
         "propose_change" => ("POST", "/api/v1/changes".to_string(), json!({"contract": s("contract"), "summary": s("summary")}).to_string()),
         "list_changes" => ("GET", "/api/v1/changes".to_string(), String::new()),
+        "check_access" => ("GET", "/api/v1/access".to_string(), String::new()),
         _ => return Err(format!("unknown tool `{}`", name)),
     };
     let mut out = match crate::route(app, actor, method, &path, &body) {

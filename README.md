@@ -85,6 +85,27 @@ The first account on a new server is the admin. An AI client acts as the
 person who connected it and is capped at Builder: it can propose a change but
 never approve one.
 
+Those three decide what a person may do to the app. **Who sees which records
+and fields** is set in the contract, with roles of your own:
+
+```yaml
+roles:
+  sales:   { title: Sales }
+  manager: { title: Sales manager, inherits: [sales] }
+entities:
+  Deal:
+    fields:
+      owner: { type: user, default: current_user }
+      cost: { type: money, read: [manager], write: [manager] }
+    access:
+      - { roles: [sales], allow: [read, create, update], where: "owner == user.name" }
+      - { roles: [manager], allow: [all] }
+```
+
+Sales people then see only their own deals and never the cost; managers see
+everything. The same rules apply on the screen, through the API and to any AI
+client. Settings shows a plain "who can do what" summary.
+
 ## Changing the app
 
 1. **Propose** a new contract: from the **Contract** page, from an AI client,
@@ -239,8 +260,8 @@ Either way, create the admin account before you publish it.
 
 ## Not built yet
 
-- Record-level and field-level permissions: everyone who can sign in sees all
-  records. Roles only separate using, building and approving.
+- Access rules based on teams or reporting lines ("my team's deals"). Rules
+  can use the person's own name and roles.
 - Single sign-on, email password reset, two-factor sign-in.
 - File and image attachments.
 - Totals are recalculated when a record is read; a parent's rules are not

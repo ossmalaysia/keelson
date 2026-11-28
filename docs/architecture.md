@@ -70,6 +70,7 @@ flowchart TB
 | `crates/keelson/src/main.rs` | CLI, HTTP loop, record CRUD and validation, `route()`, dev mode, templates, embedded assets. |
 | `…/users.rs` | Accounts, password hashing, sessions, login throttle, first-admin setup code. |
 | `…/auth.rs` | API keys and the three scopes. |
+| `…/access.rs` | Contract roles: record access rules, hidden and read-only fields, per-caller view of the contract, and the who-can-do-what summary. |
 | `…/oauth.rs` | OAuth 2.1 authorization server for MCP clients: dynamic client registration, authorization code + PKCE S256, refresh rotation, discovery metadata, consent page. |
 | `…/mcp.rs` | MCP JSON-RPC over HTTP (`POST /mcp`, stateless) and stdio. Each tool maps to a REST route. |
 | `…/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
@@ -103,7 +104,9 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
    loopback request with no credentials acts as a local owner.
 2. **Refuse cross-site browsers.** A non-GET request whose `Origin` differs
    from `Host` is rejected.
-3. **Scope check** in `route()`.
+3. **Scope check** in `route()`, then **access rules** for the entity: a record
+   the caller may not read is reported as not found; an action their roles do
+   not allow is refused; fields they may not see or set are removed or refused.
 4. **Field validation**: unknown fields, required, enum values, numeric types,
    defaults; optimistic concurrency if the client sent `version`.
 5. **Totals**: rollups over child records are recalculated from the children
@@ -170,7 +173,12 @@ is not touched.
   Keelson's consent page and picks a scope, and the client receives a one-hour
   access token and a rotating 30-day refresh token bound to that person.
   Removing the person invalidates them.
-- **Programs** use API keys with a fixed scope.
+- **Programs** use API keys with a fixed scope and, optionally, contract roles.
+- **Data access** is separate from those scopes. The contract may define roles,
+  per-entity `access` rules and per-field `read`/`write` lists (`access.rs`).
+  Admins and local tools on the server bypass them; everyone else, including
+  AI clients acting for a person, is filtered on every read and write. A
+  computed field derived from a hidden field is hidden too.
 
 ## Build flow for developers
 
@@ -207,7 +215,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | Multi-file contract with layers, commands, decision tables, events, automations, views, tests (§4) | Single file: entities, fields, computed, invariants, lifecycle |
 | Command execution pipeline, outbox, scheduler (§6) | Direct record writes with rules; no events |
 | Storage adapter trait, Postgres and SQLite, typed columns, phased migrations (§7) | SQLite only, JSON documents, no migrations needed |
-| Policy model: record-level and field-level rules (§8.3) | Three roles only; everyone who can sign in sees all records |
+| Policy model: record-level and field-level rules (§8.3) | Contract roles with per-entity access rules (`where` on the record and the caller) and per-field read/write lists, checked in memory; no team or manager relationships, no command-level permissions |
 | External identity provider (§8.2) | Built-in accounts and OAuth server |
 | Webhooks (§9.3) | Not built |
 | Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |

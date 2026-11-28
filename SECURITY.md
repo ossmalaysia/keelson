@@ -11,8 +11,8 @@ Include what you did, what happened, and the version or commit.
 - Create the admin account on the server machine before publishing it. From
   any other machine, creating the first admin needs the setup code from the
   server console or `keelson-setup-code.txt`.
-- Everyone who can sign in sees all records. Roles separate using, building
-  and approving; they do not restrict data.
+- Unless the contract defines `roles` and `access` rules, everyone who can
+  sign in sees all records.
 - There is no two-factor sign-in. Five wrong passwords lock that user name
   for a minute.
 - `keelson dev` skips sign-in for requests made directly on that machine. Do

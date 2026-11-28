@@ -387,5 +387,59 @@ c, lst = http("GET", "/api/v1/changes"); pend = [x for x in lst["items"] if x["s
 check("production shows the proposal, not yet live", len(pend) == 1 and http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"})[0] == 422)
 c, r = http("POST", f"/api/v1/changes/{pend[0]['id']}/approve", {}); check("admin approves", c == 200)
 c, r = http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"}); check("production now accepts the new field", c == 201 and r["source"] == "Event")
+
+# --- contract-defined roles: who sees which records and which fields
+c, live = http("GET", "/api/v1/contract"); base_yaml = live["contract"]
+ROLES = "roles:\n  sales: { title: Sales }\n  manager: { title: Sales manager, inherits: [sales] }\n" + base_yaml
+ROLES = ROLES.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
+ROLES = ROLES.replace("    computed:\n      weighted_amount:", "    access:\n      - { roles: [sales], allow: [read, create, update], where: \"owner == user.name\" }\n      - { roles: [manager], allow: [all] }\n    computed:\n      margin: { type: money, expr: \"amount - cost\" }\n      weighted_amount:", 1)
+check("fixture edited (roles)", "owner: { type: user" in ROLES and "access:" in ROLES and "margin:" in ROLES)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("roles: [manager], allow: [all]", "roles: [boss], allow: [all]")}); check("access rule naming an unknown role is rejected", c == 422 and "is not a role" in r["error"]["message"])
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("owner == user.name", "ownr == user.name")}); check("access rule with a misspelt field is rejected", c == 422)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES}); check("report says the entity becomes restricted", c == 200 and any("becomes restricted" in i for i in r["impact"]) and any(x["text"] == "Add role sales" for x in r["changes"]), str(r))
+c, chg = http("POST", "/api/v1/changes", {"contract": ROLES, "summary": "Sales see their own deals; managers see all and the cost"})
+c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("roles contract applied", c == 200, str(r))
+def person(name, roles):
+    http("POST", "/api/v1/users", {"name": name, "password": name + " long password", "role": "use"})
+    c, r = http("POST", f"/api/v1/users/{name}/roles", {"roles": roles}); assert c == 200, r
+    st, hd, _ = raw("POST", "/api/v1/auth/login", json.dumps({"name": name, "password": name + " long password"}), {"Content-Type": "application/json"})
+    return hd["set-cookie"].split(";")[0]
+c, r = http("POST", "/api/v1/users/jazz/roles", {"roles": ["nonsense"]}); check("unknown role cannot be assigned", c == 422)
+sam, siti, mei, fin = person("sam", ["sales"]), person("siti", ["sales"]), person("mei", ["manager"]), person("fin", [])
+c, r = http("GET", "/api/v1/whoami", session=mei); check("manager inherits sales", set(r["roles"]) == {"manager", "sales"} and r["sees_all_data"] is False)
+DEALS = "/api/v1/records/Deal"
+c, d = http("POST", DEALS, {"title": "Sam deal", "company": co["id"], "amount": 1000, "source": "Event"}, session=sam)
+check("owner is filled in with the person creating", c == 201 and d["owner"] == "sam", str(d))
+c, r = http("GET", DEALS, session=sam); check("sales sees only own deals", [x["title"] for x in r["items"]] == ["Sam deal"])
+c, r = http("GET", DEALS, session=siti); check("another sales person sees none of them", r["items"] == [])
+c, r = http("GET", DEALS, session=mei); check("manager sees every deal", len(r["items"]) > 1)
+c, r = http("GET", DEALS, session=fin); check("someone with no role sees no deals", r["items"] == [])
+c, r = http("GET", "/api/v1/records/Company", session=fin); check("an entity without access rules stays open", c == 200 and len(r["items"]) > 0)
+c, r = http("GET", f"{DEALS}/{d['id']}", session=siti); check("a record you may not read looks like it does not exist", c == 404)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "hijack"}, session=siti); check("and cannot be changed", c == 404)
+c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=siti); check("or explained", c == 404)
+c, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event"}, session=fin); check("no role, no create", c == 403 and r["error"]["code"] == "not_allowed")
+c, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event", "owner": "siti"}, session=sam); check("sales cannot create a deal owned by someone else", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"owner": "siti"}, session=sam); check("sales cannot hand a deal to someone else", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"owner": "nobody"}, session=mei); check("owner must be a real account", c == 422 and r["error"]["code"] == "invalid_user")
+c, r = http("DELETE", f"{DEALS}/{d['id']}", session=sam); check("sales cannot delete (not in their rule)", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"cost": 400}, session=sam); check("sales cannot set a field reserved for managers", c == 403 and r["error"]["code"] == "field_not_allowed")
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"cost": 400}, session=mei); check("manager sets cost and sees the margin", c == 200 and r["cost"] == 400 and r["margin"] == 600)
+c, r = http("GET", f"{DEALS}/{d['id']}", session=sam); check("hidden field, and the value worked out from it, are not sent to sales", c == 200 and "cost" not in r and "margin" not in r and r["weighted_amount"] is not None, str(r))
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "Sam deal 2"}, session=sam); check("editing other fields keeps the hidden value", c == 200 and http("GET", f"{DEALS}/{d['id']}", session=mei)[1]["cost"] == 400)
+c, r = http("GET", f"{DEALS}?cost=400", session=sam); check("cannot probe a hidden field through a filter", c == 400)
+c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=sam); check("explain does not reveal the hidden value", c == 200 and "margin" not in r["computed"] and "400" not in json.dumps(r))
+c, r = http("GET", "/api/v1/meta", session=sam); df = r["entities"]["Deal"]
+check("hidden fields are not even described to sales", "cost" not in df["fields"] and "margin" not in df["computed"] and df["can"] == {"create": True, "update": True, "delete": False})
+c, r = http("GET", "/api/v1/openapi.json", session=sam); check("nor in the API description", "cost" not in json.dumps(r["components"]["schemas"]["Deal"]))
+c, r = http("GET", "/api/v1/meta", session=fin); check("an entity you can never read is not described", "Deal" not in r["entities"] and "Company" in r["entities"])
+c, r = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Deal"}}}, session=siti)
+check("same rules through MCP", json.loads(r["result"]["content"][0]["text"])["total"] == 0)
+c, r = http("POST", "/api/v1/keys", {"name": "bi-export", "scope": "use", "roles": ["manager"]}); bi = r["key"]
+c, r = http("GET", DEALS, key=bi); check("an API key carries roles too", c == 200 and len(r["items"]) > 1 and any("cost" in x for x in r["items"]))
+c, r = http("GET", "/api/v1/access"); sm = r["roles"]["sales"]["entities"]["Deal"]
+check("access summary answers 'can sales see cost?'", sm["read"] == "only where owner == user.name" and sm["delete"] == "no" and set(sm["hidden_fields"]) == {"cost", "margin"} and r["roles"]["manager"]["entities"]["Deal"]["delete"] == "yes", str(sm))
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("  manager: { title: Sales manager, inherits: [sales] }\n", "").replace("      - { roles: [manager], allow: [all] }\n", "").replace(", read: [manager], write: [manager]", "")})
+check("removing a role reports who is affected", c == 200 and any("hold the role manager" in i for i in r["impact"]), str(r))
 srv.terminate()
 print(f"\nall {passed} checks passed")

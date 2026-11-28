@@ -39,11 +39,21 @@ impl Scope {
 pub struct Actor {
     pub name: String,
     pub scope: Scope,
+    /// Roles from the contract's `roles` section assigned to this person or key.
+    pub roles: Vec<String>,
+    /// Admins and trusted local tools are not limited by access rules.
+    pub all_data: bool,
+}
+
+pub fn parse_roles(stored: Option<String>) -> Vec<String> {
+    stored.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default()
 }
 
 pub fn ensure(db: &Connection) -> Result<(), String> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS _keys (name TEXT PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT);")
-        .map_err(|e| e.to_string())
+    db.execute_batch("CREATE TABLE IF NOT EXISTS _keys (name TEXT PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT, roles TEXT);")
+        .map_err(|e| e.to_string())?;
+    let _ = db.execute("ALTER TABLE _keys ADD COLUMN roles TEXT", []); // databases from before roles
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -55,7 +65,7 @@ fn hash(key: &str) -> String {
 }
 
 /// Creates a key and returns the secret. Only its SHA-256 hash is stored.
-pub fn create(db: &Connection, name: &str, scope: Scope) -> Result<String, String> {
+pub fn create(db: &Connection, name: &str, scope: Scope, roles: &[String]) -> Result<String, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
         return Err("key name must be letters, digits, '-', '_' or '.'".into());
     }
@@ -63,17 +73,17 @@ pub fn create(db: &Connection, name: &str, scope: Scope) -> Result<String, Strin
     getrandom::getrandom(&mut buf).map_err(|e| format!("no secure random source: {}", e))?;
     let key = format!("kl_{}", hex(&buf));
     db.execute(
-        "INSERT INTO _keys (name, scope, hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![name, scope.as_str(), hash(&key), crate::now()],
+        "INSERT INTO _keys (name, scope, hash, created_at, roles) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, scope.as_str(), hash(&key), crate::now(), serde_json::to_string(roles).unwrap_or_default()],
     )
     .map_err(|e| format!("cannot create key `{}`: {}", name, e))?;
     Ok(key)
 }
 
-pub fn list(db: &Connection) -> Vec<(String, String, String)> {
+pub fn list(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
     let mut out = vec![];
-    if let Ok(mut st) = db.prepare("SELECT name, scope, created_at FROM _keys ORDER BY created_at") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))) {
+    if let Ok(mut st) = db.prepare("SELECT name, scope, created_at, roles FROM _keys ORDER BY created_at") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, parse_roles(r.get(3)?)))) {
             out.extend(rows.flatten());
         }
     }
@@ -87,8 +97,9 @@ pub fn revoke(db: &Connection, name: &str) -> usize {
 /// Resolve an API key. `Err(())` = missing or wrong.
 pub fn authenticate(db: &Connection, bearer: Option<&str>) -> Result<Actor, ()> {
     let key = bearer.ok_or(())?;
-    let (name, scope): (String, String) = db
-        .query_row("SELECT name, scope FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?)))
+    let (name, scope, roles): (String, String, Option<String>) = db
+        .query_row("SELECT name, scope, roles FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(|_| ())?;
-    Ok(Actor { name, scope: Scope::parse(&scope).ok_or(())? })
+    let scope = Scope::parse(&scope).ok_or(())?;
+    Ok(Actor { name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner })
 }

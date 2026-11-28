@@ -166,6 +166,52 @@ a `ref` to its parent, then:
   terminal state: any edit or delete is refused with `409 record_locked`.
   Without it, `terminal` only stops the lifecycle field from changing.
 
+### Roles: who sees which records and fields
+
+Without a `roles` section, everyone who can sign in sees everything. To
+restrict, define roles and give an entity `access` rules:
+
+```yaml
+roles:
+  sales:   { title: Sales }
+  manager: { title: Sales manager, inherits: [sales] }
+entities:
+  Deal:
+    fields:
+      title: { type: text, required: true }
+      amount: { type: money, required: true }
+      owner: { type: user, default: current_user }
+      cost: { type: money, read: [manager], write: [manager] }
+    access:
+      - { roles: [sales], allow: [read, create, update], where: "owner == user.name" }
+      - { roles: [manager], allow: [all] }
+    computed:
+      margin: { type: money, expr: "amount - cost" }
+```
+
+- **An entity with `access` is closed by default.** A person may act only if
+  one of their roles has a rule allowing the action (`read`, `create`,
+  `update`, `delete`, or `all`) whose `where` is true for the record. An
+  entity without `access` stays open to everyone who can sign in.
+- **`where`** sees the record's fields plus `user.name` and `user.roles`.
+  On an update it must hold before and after the change, so "own records
+  only" also stops handing a record to someone else.
+- **`type: user`** holds an account's user name; `default: current_user` fills
+  in whoever creates the record.
+- **Field `read` / `write`** list the roles allowed. A field a person cannot
+  read is left out of every response, of `/meta` and of the OpenAPI
+  description, and so is any computed field worked out from it.
+- **Admins see and do everything.** An admin assigns roles to people in
+  Settings → People, and to API keys when creating them. A front-end's API key
+  needs the roles for whatever it must read.
+- A record a person may not read answers `404`, as if it did not exist; an
+  action their role does not allow answers `403 not_allowed`.
+- `/meta` gives each entity a `can: { create, update, delete }` for the caller:
+  use it to decide which buttons to show.
+- `GET /api/v1/access` (Builder) summarises who can do what, role by role.
+  Read it before proposing a change to access rules, and tell the admin what
+  each role gains or loses.
+
 ### Expressions
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
@@ -206,7 +252,8 @@ re-implement the rule in the front-end. Read stages and allowed moves from
 
 - Locking the child records of a locked parent (lines of an accepted
   quotation can still be edited unless the line has its own rule).
-- Per-person permissions on records or fields.
+- Rules that depend on a team or reporting line ("my team's records"); only
+  the person's own name and roles are available in `where`.
 - File attachments.
 
 ## Do not

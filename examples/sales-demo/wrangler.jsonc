@@ -1,0 +1,13 @@
+{
+  // The demo front-end. KEELSON_API_KEY is a Worker secret:
+  //   npx wrangler secret put KEELSON_API_KEY
+  "name": "keelson-sales-demo",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+  "account_id": "d10123ae33a533932d129c18b35f1b8d",
+  "workers_dev": false,
+  "routes": [{ "pattern": "demo.keelson.ossmalaysia.com", "custom_domain": true }],
+  "vars": { "KEELSON_URL": "https://keelson-e2e.jazz-tong.workers.dev", "DEMO_OWNER": "demo" }
+}

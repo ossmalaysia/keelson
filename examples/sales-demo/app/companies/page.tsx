@@ -1,0 +1,30 @@
+import { keelson, type KRecord } from "@/lib/keelson";
+
+export const dynamic = "force-dynamic";
+type Company = KRecord & { name: string; industry?: string; website?: string; employees?: number; active?: boolean };
+type Deal = KRecord & { company: string; stage: string };
+
+export default async function Companies() {
+  const [companies, deals] = await Promise.all([keelson.list<Company>("Company"), keelson.list<Deal>("Deal")]);
+  return (
+    <>
+      <h1>Companies</h1>
+      <p className="sub">{companies.length} companies, read from Keelson&apos;s REST API.</p>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Name</th><th>Industry</th><th>Website</th><th>Employees</th><th>Deals</th><th>Status</th></tr></thead>
+        <tbody>
+          {companies.map((c) => (
+            <tr key={c.id}>
+              <td><b>{c.name}</b></td>
+              <td>{c.industry ?? "-"}</td>
+              <td>{c.website ? <a href={c.website} target="_blank" rel="noopener">{c.website.replace(/^https?:\/\//, "")}</a> : "-"}</td>
+              <td>{c.employees ?? "-"}</td>
+              <td>{deals.filter((d) => d.company === c.id).length}</td>
+              <td>{c.active === false ? "Inactive" : <span className="pill">Active</span>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table></div>
+    </>
+  );
+}

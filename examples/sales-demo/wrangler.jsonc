@@ -1,6 +1,7 @@
 {
   // The demo front-end. People sign in on Keelson (OAuth with PKCE); KEELSON_CLIENT_ID
-  // is this app's public client id there, from POST /oauth/register.
+  // is this app's public client id there, from POST /oauth/register. DEMO_ACCOUNTS lists
+  // the public demo logins shown on /signin; leave it out for a real app.
   "name": "keelson-sales-demo",
   "main": ".open-next/worker.js",
   "compatibility_date": "2026-06-01",
@@ -9,5 +10,7 @@
   "account_id": "d10123ae33a533932d129c18b35f1b8d",
   "workers_dev": false,
   "routes": [{ "pattern": "demo.keelson.ossmalaysia.com", "custom_domain": true }],
-  "vars": { "KEELSON_URL": "https://keelson-e2e.jazz-tong.workers.dev", "KEELSON_CLIENT_ID": "kc_qmLliD3aXZ5j7I3tvDr1RGsE4YXOStNj_T4fPU5boyI" }
+  "vars": { "KEELSON_URL": "https://keelson-e2e.jazz-tong.workers.dev", "KEELSON_CLIENT_ID": "kc_qmLliD3aXZ5j7I3tvDr1RGsE4YXOStNj_T4fPU5boyI",
+    "DEMO_ACCOUNTS": "[{\"name\":\"sales.demo\",\"secret\":\"keelson-demo-sales\",\"role\":\"Sales\",\"sees\":\"Only the deals they own. Cost and margin are hidden.\"},{\"name\":\"manager.demo\",\"secret\":\"keelson-demo-manager\",\"role\":\"Sales manager\",\"sees\":\"Every deal, including cost and margin.\"}]"
+  }
 }

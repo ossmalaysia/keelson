@@ -2,7 +2,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { clearTokens } from "../tokens";
 
-export async function GET(req: NextRequest) {
+export function GET(req: NextRequest) {
   const res = NextResponse.redirect(new URL("/signin", req.url));
   clearTokens(res);
   return res;

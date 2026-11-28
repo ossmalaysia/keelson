@@ -4,10 +4,16 @@ import { currentToken } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-const ACCOUNTS = [
-  { name: "sales.demo", password: "keelson-demo-sales", role: "Sales", sees: "Only the deals they own. Cost and margin are hidden." },
-  { name: "manager.demo", password: "keelson-demo-manager", role: "Sales manager", sees: "Every deal, including cost and margin." },
-];
+/** Public demo accounts to show on this page, from the DEMO_ACCOUNTS setting (JSON). Empty outside the demo. */
+type DemoAccount = { name: string; secret: string; role: string; sees: string };
+function demoAccounts(): DemoAccount[] {
+  try {
+    const list = JSON.parse(process.env.DEMO_ACCOUNTS ?? "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
 
 export default async function SignIn({ searchParams }: Readonly<{ searchParams: Promise<{ error?: string }> }>) {
   const token = await currentToken();
@@ -22,12 +28,12 @@ export default async function SignIn({ searchParams }: Readonly<{ searchParams: 
       </p>
       {error && <div className="refusal" role="alert"><b>Sign-in did not finish</b>Please try again.</div>}
       <div className="accounts">
-        {ACCOUNTS.map((a) => (
+        {demoAccounts().map((a) => (
           <div className="panel" key={a.name}>
             <span className="pill">{a.role}</span>
             <p style={{ margin: "10px 0 6px" }}>{a.sees}</p>
             <p className="sub" style={{ margin: 0 }}>
-              User name <code>{a.name}</code> · password <code>{a.password}</code>
+              User name <code>{a.name}</code> · password <code>{a.secret}</code>
             </p>
           </div>
         ))}

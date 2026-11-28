@@ -3,8 +3,12 @@ import { NextResponse, type NextRequest } from "next/server";
 import { CLIENT_ID, COOKIE, secure } from "@/lib/session";
 import { KEELSON_URL } from "@/lib/keelson";
 
-const b64url = (b: ArrayBuffer | Uint8Array) =>
-  btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+/** Base64url without padding, as PKCE wants it. */
+const b64url = (b: ArrayBuffer | Uint8Array) => {
+  let s = btoa(String.fromCodePoint(...new Uint8Array(b))).replaceAll("+", "-").replaceAll("/", "_");
+  while (s.endsWith("=")) s = s.slice(0, -1);
+  return s;
+};
 
 export async function GET(req: NextRequest) {
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));

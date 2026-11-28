@@ -1,0 +1,10 @@
+name = "keelson-site"
+compatibility_date = "2026-06-01"
+account_id = "d10123ae33a533932d129c18b35f1b8d"
+workers_dev = false
+routes = [
+  { pattern = "keelson.ossmalaysia.com", custom_domain = true }
+]
+
+[assets]
+directory = "./public"

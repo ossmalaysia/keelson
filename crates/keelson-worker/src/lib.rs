@@ -132,7 +132,7 @@ impl Workspace {
         let fixed = self.env.secret("KEELSON_SETUP_CODE").map(|s| s.to_string()).ok().filter(|s| !s.trim().is_empty());
         let stored = server.app.db.query_row("SELECT value FROM _worker_meta WHERE key = 'setup_code'", params![], |r| r.get::<_, String>(0)).ok();
         server.setup_code = match (fixed, stored) {
-            (Some(code), _) => code.trim().to_uppercase(),
+            (Some(code), _) => users::normalize_setup_code(&code),
             (None, Some(code)) => code,
             (None, None) => {
                 let code = server.setup_code.clone();

@@ -257,8 +257,8 @@ Keelson listens only on the local machine by default.
   ```
 
 - **On Cloudflare, with no server of your own:** the same logic compiled to
-  WebAssembly, with the data in Cloudflare's built-in SQLite. Runs locally in
-  Cloudflare's runtime; not yet deployed to a real account. See
+  WebAssembly, with the data in Cloudflare's built-in SQLite. Each release
+  includes the built Worker, so deploying needs only Node.js. See
   [docs/deploy-cloudflare-worker.md](docs/deploy-cloudflare-worker.md).
 
 - **From a machine in your office:** publish it through a Cloudflare Tunnel on

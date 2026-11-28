@@ -261,3 +261,24 @@ pub fn setup_code() -> String {
     let h = random_hex(4).unwrap_or_else(|_| "00000000".into()).to_uppercase();
     format!("{}-{}", &h[..4], &h[4..])
 }
+
+/// The form a setup code is compared in: surrounding spaces, letter case and
+/// stray marks (such as the byte-order mark Windows PowerShell adds when a
+/// code is piped into `wrangler secret put`) make no difference.
+pub fn normalize_setup_code(code: &str) -> String {
+    code.trim().trim_start_matches(|c| matches!(c, '\u{feff}' | '\u{ef}' | '\u{bb}' | '\u{bf}')).trim().to_uppercase()
+}
+
+#[cfg(test)]
+mod setup_code_tests {
+    use super::normalize_setup_code;
+
+    #[test]
+    fn setup_code_ignores_case_spaces_and_byte_order_marks() {
+        assert_eq!(normalize_setup_code(" ab12-cd34\r\n"), "AB12-CD34");
+        assert_eq!(normalize_setup_code("\u{feff}AB12-CD34"), "AB12-CD34");
+        // A byte-order mark read as Latin-1, as Windows PowerShell 5.1 pipes it.
+        assert_eq!(normalize_setup_code("\u{ef}\u{bb}\u{bf}AB12-CD34"), "AB12-CD34");
+        assert_eq!(normalize_setup_code("my-own-code"), "MY-OWN-CODE");
+    }
+}

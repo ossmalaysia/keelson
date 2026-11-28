@@ -8,6 +8,8 @@ use keelson_core::db::Db as Connection;
 use keelson_core::{changes, ensure_tables, mcp, oauth, set_ctx, template_ids, template_list, template_text, users, App};
 use serde_json::{json, Value};
 
+const USAGE: &str = "usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove";
+
 /// Where the data lives: `--database-url` / KEELSON_DATABASE_URL / DATABASE_URL
 /// (PostgreSQL), otherwise the SQLite file given by `--db`.
 fn database_target(rest: &[String], default_file: &str) -> String {
@@ -484,6 +486,10 @@ fn main() {
                 }
             }
         }
+        Some("--help" | "-h" | "help") => {
+            println!("{}", USAGE);
+            0
+        }
         Some("--version" | "-V" | "version") => {
             println!("keelson {}", env!("CARGO_PKG_VERSION"));
             0
@@ -611,7 +617,7 @@ fn main() {
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove");
+            eprintln!("{}", USAGE);
             2
         }
     };

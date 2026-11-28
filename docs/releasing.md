@@ -10,25 +10,21 @@ The `build` workflow then:
 
 - builds the program for Linux, Windows and macOS and attaches the files, with
   checksums, to a GitHub Release;
+- attaches `keelson-worker.tar.gz` and `keelson-worker.zip`: the Cloudflare
+  Worker, already built, so it can be deployed without Rust;
 - pushes the container image to `ghcr.io/ossmalaysia/keelson`;
-- publishes the `keelson` package to npm, if the `NPM_TOKEN` secret is set.
+- publishes `@ossmalaysia/keelson` to npm.
 
 The workflow refuses to run a release if the tag, Cargo and npm versions differ.
 
-## The npm token (one time, then on expiry)
+## npm publishing
 
-1. On npmjs.com, signed in as the account that owns the package:
-   profile picture → **Access Tokens** → **Generate New Token** →
-   **Granular Access Token**.
-2. Permissions for packages and scopes: **Read and write**. Packages:
-   **All packages** for the first release, because `keelson` does not exist yet.
-3. Copy the token. It is shown once.
-4. In GitHub: `ossmalaysia/keelson` → **Settings** → **Secrets and variables**
-   → **Actions** → **New repository secret**, named `NPM_TOKEN`.
+npm publishing uses npm trusted publishing: no token is stored in GitHub. On
+npmjs.com, the package `@ossmalaysia/keelson` → **Settings** → **Trusted
+publishing** names the GitHub repository `ossmalaysia/keelson` and the workflow
+`build.yml`. The `npm` job asks GitHub for a short-lived OIDC token
+(`id-token: write`) and npm exchanges it for a one-time publish credential.
 
-After the first release, replace it with a token limited to the `keelson`
-package only.
-
-npm write tokens expire. When this one does, the npm step of a release fails
-until the secret is replaced; the GitHub Release and the container image do
-not depend on it. Without the secret, the npm step is skipped.
+If the repository or workflow file is renamed, update the trusted publisher on
+npmjs.com first, or the npm step of the next release fails. The GitHub Release
+and the container image do not depend on it.

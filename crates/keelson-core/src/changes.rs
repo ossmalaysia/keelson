@@ -343,7 +343,12 @@ pub fn propose(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor: &
     get(db, &id)
 }
 
+/// Where there is a disk the live contract is also kept as a file. The database
+/// always has it, so a platform without a disk simply skips this.
 fn write_contract(path: &str, yaml: &str) -> Result<(), ApiErr> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
     let tmp = format!("{}.tmp", path);
     std::fs::write(&tmp, yaml)
         .and_then(|_| std::fs::rename(&tmp, path))

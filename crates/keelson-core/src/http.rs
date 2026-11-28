@@ -1,0 +1,221 @@
+//! One HTTP request in, one response out. The native program feeds this from
+//! its socket loop and the Cloudflare Worker feeds it from a fetch event, so
+//! sign-in, the API, MCP and the built-in screens are the same code on both.
+use crate::auth::{self, Actor, Scope};
+use crate::{access, asset, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, route, set_ctx, users, App};
+use serde_json::{json, Value};
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+    /// True only for a connection made directly from the same machine.
+    pub peer_loopback: bool,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub struct Server {
+    pub app: App,
+    pub public_url: String,
+    /// Dev mode: direct requests from this machine need no sign-in.
+    pub dev: bool,
+    pub dev_errors: Vec<String>,
+    /// Needed to create the first admin from anywhere but this machine.
+    pub setup_code: String,
+    pub setup_code_file: Option<String>,
+    /// The database, not a file, says which contract is live (PostgreSQL, Workers).
+    pub follow_database: bool,
+    loaded_version: i64,
+}
+
+impl Server {
+    pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
+        let loaded_version = changes::current_version(&app.db);
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, loaded_version }
+    }
+
+    pub fn handle(&mut self, req: &Request) -> Response {
+        let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
+        let host_hdr = req.header("Host").unwrap_or_default();
+        let origin = req.header("Origin");
+        let cookie = users::cookie_from(req.header("Cookie").as_deref());
+        // "This machine" = a direct loopback connection, not one relayed by a tunnel or proxy.
+        let forwarded = req.header("X-Forwarded-For").is_some() || req.header("Cf-Connecting-Ip").is_some() || req.header("Forwarded").is_some();
+        let local = req.peer_loopback && !forwarded && oauth::is_loopback_host(&host_hdr);
+        // Public base URL: explicit --public-url, else what the proxy/tunnel reports.
+        let base = if !self.public_url.is_empty() {
+            self.public_url.trim_end_matches('/').to_string()
+        } else {
+            let proto = req.header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
+            format!("{}://{}", proto, host_hdr)
+        };
+        // PostgreSQL may be shared by several instances, or changed by another
+        // process: follow the contract the database says is live.
+        if self.follow_database && !self.dev {
+            let live = changes::current_version(&self.app.db);
+            if live != self.loaded_version {
+                if let Some(c) = changes::current_yaml(&self.app.db).and_then(|y| changes::parse_and_check(&y).ok().map(|c| (c, y))) {
+                    let _ = ensure_tables(&self.app.db, &c.0);
+                    let _ = std::fs::write(&self.app.contract_path, &c.1);
+                    self.app.contract = c.0;
+                }
+                self.loaded_version = live;
+            }
+        }
+        let secure = base.starts_with("https://");
+        let session_actor = cookie.as_deref().and_then(|c| users::session(&self.app.db, c));
+        let app_title = self.app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
+
+        let mut headers: Vec<(String, String)> = vec![];
+        let json_out = |c: u16, v: Value| (c, "application/json", v.to_string().into_bytes());
+        let protected = req.path == "/mcp" || req.path.starts_with("/api/") || req.path.starts_with("/oauth/");
+        // A browser on another site must not drive this server (CSRF / DNS rebinding).
+        let cross_site = origin.as_deref().map(|o| o != "null" && o.split("://").nth(1).unwrap_or("") != host_hdr).unwrap_or(false);
+
+        let (code, ctype, out): (u16, &str, Vec<u8>) = if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+            let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
+            (200, "text/html; charset=utf-8", html.into_bytes())
+        } else if let (true, Some((ct, bytes))) = (req.method == "GET", asset(&req.path)) {
+            headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
+            (200, ct, bytes.to_vec())
+        } else if req.method == "GET" && req.path == "/healthz" {
+            // for load balancers and container platforms; says nothing about the data
+            let ok = self.app.db.query_row("SELECT 1", params![], |_| Ok(())).is_ok();
+            json_out(if ok { 200 } else { 503 }, json!({"ok": ok, "version": env!("CARGO_PKG_VERSION")}))
+        } else if protected && cross_site && req.method != "GET" {
+            json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
+        } else if req.method == "GET" && req.path == "/api/v1/auth/state" {
+            json_out(200, json!({"claimed": users::count(&self.app.db) > 0, "setup_code_required": !local, "signed_in": session_actor.is_some(), "dev": self.dev && local}))
+        } else if req.method == "GET" && req.path == "/api/v1/dev/status" {
+            json_out(200, json!({"dev": self.dev, "contract_version": changes::current_version(&self.app.db), "contract_ok": self.dev_errors.is_empty(), "contract_errors": self.dev_errors}))
+        } else if req.method == "POST" && req.path == "/api/v1/auth/setup" {
+            let b = serde_json::from_str::<Value>(&req.body).unwrap_or(Value::Null);
+            let name = b["name"].as_str().unwrap_or("").trim().to_string();
+            if users::count(&self.app.db) > 0 {
+                json_out(409, json!({"error": {"code": "already_claimed", "message": "this server already has an admin; sign in instead", "field": null}}))
+            } else if !local && b["setup_code"].as_str().map(|c| c.trim().to_uppercase()) != Some(self.setup_code.clone()) {
+                json_out(403, json!({"error": {"code": "setup_code_required", "field": "setup_code",
+                    "message": "Enter the setup code shown in the Keelson server console. It is needed when creating the admin account from another machine."}}))
+            } else {
+                match users::create_first_admin(&self.app.db, &name, b["password"].as_str().unwrap_or("")).and_then(|_| users::start_session(&self.app.db, &name)) {
+                    Ok(tok) => {
+                        set_ctx(&name, "ui");
+                        audit(&self.app.db, "_user", &name, "create first admin");
+                        if let Some(f) = &self.setup_code_file {
+                            let _ = std::fs::remove_file(f);
+                        }
+                        headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));
+                        json_out(201, json!({"name": name, "role": "owner"}))
+                    }
+                    Err(e) => json_out(422, json!({"error": {"code": "invalid_user", "message": e, "field": null}})),
+                }
+            }
+        } else if req.method == "POST" && req.path == "/api/v1/auth/login" {
+            let b = serde_json::from_str::<Value>(&req.body).unwrap_or(Value::Null);
+            let name = b["name"].as_str().unwrap_or("").trim().to_string();
+            match users::verify(&self.app.db, &mut self.app.throttle, &name, b["password"].as_str().unwrap_or("")) {
+                users::Login::Ok(a) => match users::start_session(&self.app.db, &a.name) {
+                    Ok(tok) => {
+                        headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));
+                        json_out(200, json!({"name": a.name, "role": a.scope.as_str()}))
+                    }
+                    Err(e) => json_out(500, json!({"error": {"code": "server_error", "message": e, "field": null}})),
+                },
+                users::Login::Wrong => json_out(401, json!({"error": {"code": "wrong_credentials", "message": "That user name and password were not accepted.", "field": null}})),
+                users::Login::Locked(secs) => json_out(429, json!({"error": {"code": "locked", "message": format!("Too many wrong attempts. Try again in {} seconds.", secs), "field": null}})),
+            }
+        } else if req.method == "POST" && req.path == "/api/v1/auth/logout" {
+            if let Some(c) = cookie.as_deref() {
+                users::end_session(&self.app.db, c);
+            }
+            headers.push(("Set-Cookie".into(), users::clear_cookie()));
+            json_out(200, json!({"signed_out": true}))
+        } else if req.method == "GET" && (req.path == "/.well-known/oauth-protected-resource" || req.path == "/.well-known/oauth-protected-resource/mcp") {
+            json_out(200, oauth::resource_metadata(&base))
+        } else if req.method == "GET" && (req.path == "/.well-known/oauth-authorization-server" || req.path == "/.well-known/oauth-authorization-server/mcp") {
+            json_out(200, oauth::server_metadata(&base))
+        } else if req.method == "POST" && req.path == "/oauth/register" {
+            let (c, v) = oauth::register(&self.app.db, &req.body);
+            json_out(c, v)
+        } else if req.method == "POST" && req.path == "/oauth/token" {
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            let (c, v) = oauth::token(&self.app.db, &oauth::parse_form(&req.body));
+            json_out(c, v)
+        } else if req.path == "/oauth/authorize" && (req.method == "GET" || req.method == "POST") {
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            headers.push(("X-Frame-Options".into(), "DENY".into()));
+            headers.push(("Content-Security-Policy".into(), "frame-ancestors 'none'".into()));
+            headers.push(("Referrer-Policy".into(), "no-referrer".into()));
+            if req.method == "GET" {
+                let (c, html) = oauth::authorize_page(&self.app.db, &app_title, &oauth::parse_form(&req.query), None, session_actor.as_ref());
+                (c, "text/html; charset=utf-8", html.into_bytes())
+            } else if cross_site {
+                (403, "text/html; charset=utf-8", b"cross-site request refused".to_vec())
+            } else {
+                match oauth::authorize_submit(&self.app.db, &mut self.app.throttle, &app_title, &oauth::parse_form(&req.body), session_actor.as_ref()) {
+                    Ok(location) => {
+                        headers.push(("Location".into(), location));
+                        (302, "text/html; charset=utf-8", Vec::new())
+                    }
+                    Err((c, html)) => (c, "text/html; charset=utf-8", html.into_bytes()),
+                }
+            }
+        } else if req.path == "/mcp" || req.path.starts_with("/api/") {
+            // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
+            let actor = match bearer.as_deref() {
+                Some(b) => oauth::lookup(&self.app.db, b).ok_or(()).or_else(|_| auth::authenticate(&self.app.db, Some(b))),
+                None if self.dev && local => Ok(Actor { name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
+                None => session_actor.clone().ok_or(()),
+            };
+            match actor {
+                _ if cross_site => json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}})),
+                Err(()) => {
+                    // RFC 9728: tell MCP clients where to start the OAuth flow
+                    headers.push(("WWW-Authenticate".into(), format!("Bearer realm=\"keelson\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", base)));
+                    (401, "application/json", err_json("unauthorized", "sign in, or send `Authorization: Bearer <key or token>`").into_bytes())
+                }
+                Ok(actor) if req.path == "/mcp" => {
+                    set_ctx(&actor.name, "mcp");
+                    if req.method != "POST" {
+                        headers.push(("Allow".into(), "POST".into()));
+                        (405, "application/json", err_json("method_not_allowed", "this MCP endpoint is stateless: POST JSON-RPC messages only").into_bytes())
+                    } else {
+                        match serde_json::from_str::<Value>(&req.body) {
+                            Ok(msg) if msg.is_object() => match mcp::handle(&mut self.app, &actor, &msg) {
+                                Some(resp) => json_out(200, resp),
+                                None => (202, "application/json", Vec::new()),
+                            },
+                            _ => json_out(400, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "expected one JSON-RPC message object"}})),
+                        }
+                    }
+                }
+                Ok(actor) if req.method == "GET" && req.path == "/api/v1/openapi.json" => json_out(200, openapi::build(&access::contract_for(&self.app.contract, &actor), &base, changes::current_version(&self.app.db))),
+                Ok(actor) => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
+                    match route(&mut self.app, &actor, &req.method, &target, &req.body) {
+                        Ok((c, v)) => json_out(c, v),
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
+            }
+        } else {
+            (404, "application/json", err_json("not_found", "no such route").into_bytes())
+        };
+        Response { status: code, content_type: ctype, headers, body: out }
+    }
+}

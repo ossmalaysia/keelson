@@ -9,11 +9,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
-keelson-engine = { path = "../keelson-engine" }
-sha2 = "0.10"
-getrandom = "0.2"
-keelson-expr = { path = "../keelson-expr" }
-pbkdf2 = "0.12"
+keelson-core = { path = "../keelson-core" }
 ureq = { version = "2", features = ["json"] }
 postgres = "0.19"
 tokio-postgres-rustls = "0.13"

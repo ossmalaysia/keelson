@@ -213,6 +213,18 @@ impl Db {
             format!("json_extract({}, ?{}) = json_extract(?{}, '$')", column, n, m)
         }
     }
+    /// The text of a field of the `data` column, with the field name written
+    /// into the SQL so that an index on the same expression (`ensure_indexes`)
+    /// can serve the query. Only for names the contract allows: letters,
+    /// digits and `_`, which `check_contract` enforces; anything else is dropped.
+    pub fn data_field(&self, field: &str) -> String {
+        let f: String = field.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if self.is_postgres() {
+            format!("(data::jsonb ->> '{}')", f)
+        } else {
+            format!("json_extract(data, '$.\"{}\"')", f)
+        }
+    }
     pub fn json_key(&self, field: &str) -> String {
         if self.is_postgres() {
             field.to_string()

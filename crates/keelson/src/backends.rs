@@ -288,4 +288,42 @@ mod tests {
         assert_eq!(sslmode("postgres://u:p@h/db?sslmode=require"), "require");
         assert_eq!(sslmode("postgres://u:p@h/db"), "prefer");
     }
+
+    fn index_names(db: &Db, table: &str) -> Vec<String> {
+        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND name LIKE 'kx_%' ORDER BY name").unwrap();
+        st.query_map(params![table], |r| r.get::<_, String>(0)).unwrap().flatten().collect()
+    }
+
+    fn plan(db: &Db, sql: &str) -> String {
+        let mut st = db.prepare(&format!("EXPLAIN QUERY PLAN {}", sql)).unwrap();
+        st.query_map(params![], |r| r.get::<_, String>(3)).unwrap().flatten().collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn indexes_follow_the_contract_and_serve_lookups() {
+        let db = open(":memory:").unwrap();
+        let v1: serde_json::Value = serde_yaml::from_str(
+            "entities:\n  Company:\n    fields:\n      name: { type: text, searchable: true }\n      note: { type: text }\n  Contact:\n    fields:\n      email: { type: email, unique: true }\n      company: { type: ref, entity: Company }\n      region: { type: text, index: true }\n  Deal:\n    fields:\n      stage: { type: enum, values: [A, B] }\n    lifecycle: { field: stage, initial: A, states: [A, B], transitions: [] }\n",
+        )
+        .unwrap();
+        keelson_core::ensure_tables(&db, &v1).unwrap();
+        assert_eq!(index_names(&db, "Company"), vec!["kx_Company_name"]);
+        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email", "kx_Contact_region"]);
+        assert_eq!(index_names(&db, "Deal"), vec!["kx_Deal_stage"]);
+
+        // The lookups Keelson makes use the index rather than reading every row.
+        let by = |f: &str| format!("SELECT COUNT(*) FROM \"Contact\" WHERE {} = 'x'", db.data_field(f));
+        assert!(plan(&db, &by("email")).contains("kx_Contact_email"), "{}", plan(&db, &by("email")));
+        assert!(plan(&db, &by("company")).contains("kx_Contact_company"), "{}", plan(&db, &by("company")));
+
+        // A field that stops being indexed loses its index; data is untouched.
+        let v2: serde_json::Value = serde_yaml::from_str(
+            "entities:\n  Company:\n    fields:\n      name: { type: text }\n  Contact:\n    fields:\n      email: { type: email, unique: true }\n      company: { type: ref, entity: Company }\n  Deal:\n    fields:\n      stage: { type: enum, values: [A, B] }\n",
+        )
+        .unwrap();
+        keelson_core::ensure_tables(&db, &v2).unwrap();
+        assert!(index_names(&db, "Company").is_empty());
+        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email"]);
+        assert!(index_names(&db, "Deal").is_empty());
+    }
 }

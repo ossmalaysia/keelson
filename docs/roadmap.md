@@ -6,6 +6,9 @@ matters most to you.
 
 ## Next
 
+0. **Faster lists on bigger data** (in progress for 0.0.4). Indexes generated
+   from the contract for links, unique, searchable and lifecycle fields (and any
+   field marked `index: true`), filters that use them, and sorted, paged lists.
 1. **Easier contract editing.** Pick a field type from a list instead of
    typing it, autocomplete for entities, fields, roles and lifecycle states as
    you type, and errors shown on the line before you propose the change.

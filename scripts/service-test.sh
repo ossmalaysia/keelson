@@ -16,7 +16,13 @@ wait_for() { # wait_for up|down
     if up >/dev/null; then [ "$1" = up ] && return 0; else [ "$1" = down ] && return 0; fi
     sleep 1
   done
-  echo "FAIL: service did not go $1"; return 1
+  echo "FAIL: service did not go $1"
+  $SUDO "$BIN" service status --name "$NAME" || true
+  case "$(uname -s)" in
+    Linux) $SUDO systemctl status "$NAME" --no-pager -l | tail -20 || true; $SUDO journalctl -u "$NAME" --no-pager | tail -20 || true ;;
+    Darwin) $SUDO launchctl print "system/com.keelson.$NAME" | head -40 || true; $SUDO tail -20 "$DIR/keelson.log" || true ;;
+  esac
+  return 1
 }
 cleanup() { $SUDO "$BIN" service uninstall --name "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT

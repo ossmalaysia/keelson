@@ -27,7 +27,18 @@ fn spec(args: &[String]) -> Result<Spec, String> {
         return Err("--name must be letters, digits, '-' or '_'".into());
     }
     let dir = PathBuf::from(opt(args, "--dir", "."));
+    let created = !dir.exists();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    // Under sudo a new folder would belong to root, and the service (which runs
+    // as the person who ran sudo) could not write its database there.
+    #[cfg(unix)]
+    if created {
+        if let Some(user) = run_as() {
+            run("chown", &[&user, &dir.to_string_lossy()])?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created;
     let dir = std::fs::canonicalize(&dir).map_err(|e| format!("cannot resolve {}: {}", dir.display(), e))?;
     let dir = strip_verbatim(dir);
     let exe = strip_verbatim(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -304,10 +315,12 @@ pub fn run_as_windows_service(name: &str) -> i32 {
         let argv: Vec<String> = std::env::args().collect();
         let name = argv.get(2).cloned().unwrap_or_else(|| "keelson".into());
         let serve_args: Vec<String> = argv.iter().skip(3).cloned().collect();
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        let stop_tx = tx.clone();
         let handle = match service_control_handler::register(&name, move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                // SQLite commits are durable per write, so stopping is just exiting.
-                std::process::exit(0);
+                let _ = stop_tx.send(0);
+                ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
@@ -316,7 +329,13 @@ pub fn run_as_windows_service(name: &str) -> i32 {
             Err(_) => return,
         };
         let _ = handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN));
-        let code = crate::serve_from_args(&serve_args);
+        // The server blocks, so it runs on its own thread; this thread waits for
+        // Windows to ask for a stop (or for the server to exit by itself).
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::serve_from_args(&serve_args));
+        });
+        let code = rx.recv().unwrap_or(1);
+        // SQLite commits are durable per write, so stopping is just exiting.
         let _ = handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()));
         std::process::exit(code);
     }

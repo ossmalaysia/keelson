@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""End-to-end smoke test: starts a real server in a temp dir and drives the
+REST API and the MCP endpoint. Usage: python3 scripts/smoke.py [path/to/keelson]"""
+import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
+
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/debug/keelson")
+PORT = int(os.environ.get("KEELSON_SMOKE_PORT", "8931"))
+BASE = f"http://127.0.0.1:{PORT}"
+d = tempfile.mkdtemp(prefix="keelson-smoke-")
+CONTRACT, DB = os.path.join(d, "contract.yaml"), os.path.join(d, "keelson.db")
+passed = 0
+
+# Set KEELSON_TEST_POSTGRES=postgres://user@host:port to run every check against
+# PostgreSQL instead of SQLite. Each workspace in this test gets its own database.
+PG = os.environ.get("KEELSON_TEST_POSTGRES", "").rstrip("/")
+_pg_made = {}
+def dbargs(name, sqlite_file):
+    if not PG:
+        return ["--db", sqlite_file]
+    if name not in _pg_made:
+        dbname = f"keelson_smoke_{name}_{os.getpid()}"
+        subprocess.run(["psql", f"{PG}/postgres", "-q", "-c", f"CREATE DATABASE {dbname}"], check=True, capture_output=True)
+        _pg_made[name] = f"{PG}/{dbname}?sslmode=disable"
+    return ["--database-url", _pg_made[name]]
+
+def check(name, cond, detail=""):
+    global passed
+    if not cond:
+        print(f"FAIL {name} {detail}")
+        srv.kill()
+        sys.exit(1)
+    passed += 1
+    print(f"ok   {name}")
+
+from http.client import HTTPConnection
+cookie = None  # admin browser session
+
+def raw(method, path, body=None, headers=None):
+    c = HTTPConnection("127.0.0.1", PORT, timeout=20)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read().decode("latin-1")
+
+def http(method, path, body=None, key=None, anon=False, session=None):
+    h = {"Content-Type": "application/json"}
+    if key:
+        h["Authorization"] = "Bearer " + key
+    elif not anon and (session or cookie):
+        h["Cookie"] = session or cookie
+    st, hd, text = raw(method, path, json.dumps(body) if body is not None else None, h)
+    if "json" in hd.get("content-type", "") and text:
+        return st, json.loads(text)
+    return st, text.encode("latin-1", "replace") if text else None
+
+_id = 0
+def mcp(method, params=None, key=None, anon=False):
+    global _id
+    _id += 1
+    return http("POST", "/mcp", {"jsonrpc": "2.0", "id": _id, "method": method, "params": params or {}}, key, anon)
+
+def tool(name, args=None, key=None):
+    c, r = mcp("tools/call", {"name": name, "arguments": args or {}}, key)
+    res = r["result"]
+    text = res["content"][0]["text"]
+    try:
+        text = json.loads(text)
+    except ValueError:
+        pass
+    return res["isError"], text
+
+def cli(*args):
+    return subprocess.run([BIN, *args], capture_output=True, text=True)
+
+import atexit
+atexit.register(lambda: srv.kill())
+srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)], stdout=subprocess.DEVNULL)
+for _ in range(50):
+    try:
+        urllib.request.urlopen(BASE + "/", timeout=1)
+        break
+    except Exception:
+        time.sleep(0.1)
+
+# --- first login is the admin
+c, r = http("GET", "/api/v1/auth/state"); check("fresh server is unclaimed", c == 200 and r["claimed"] is False and r["setup_code_required"] is False)
+c, r = http("GET", "/api/v1/meta"); check("nothing is readable before sign-in", c == 401)
+c, r = mcp("tools/list"); check("mcp closed before sign-in", c == 401)
+c, r = http("POST", "/api/v1/auth/setup", {"name": "jazz", "password": "short"}); check("weak password refused", c == 422)
+ADMIN_PW = "correct horse battery"
+st, hd, text = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+check("first account becomes admin", st == 201 and json.loads(text)["role"] == "owner" and "HttpOnly" in hd.get("set-cookie", ""))
+cookie = hd["set-cookie"].split(";")[0]
+c, r = http("POST", "/api/v1/auth/setup", {"name": "mallory", "password": "another long password"}, anon=True); check("second claim refused", c == 409)
+c, r = http("GET", "/api/v1/whoami"); check("admin session", c == 200 and r["actor"] == "jazz" and r["scope"] == "owner")
+c, r = http("POST", "/api/v1/auth/login", {"name": "jazz", "password": "wrong password!"}, anon=True); check("wrong password refused", c == 401)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+check("login gives a session", st == 200 and "keelson_session=" in hd.get("set-cookie", ""))
+
+# --- setup mode: gallery, start from EMPTY workspace
+c, r = http("GET", "/api/v1/meta"); check("setup mode", c == 200 and r.get("setup") is True)
+c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty"})
+c, r = http("GET", "/assets/icon.png"); check("icon served", c == 200 and r[1:4] == b"PNG")
+c, r = http("POST", "/api/v1/workspace", {"template": "empty"}); check("empty workspace created", c == 201)
+c, r = http("POST", "/api/v1/workspace", {"template": "crm"}); check("workspace not overwritten", c == 409)
+
+# --- MCP handshake
+c, r = mcp("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}})
+check("mcp initialize", c == 200 and r["result"]["protocolVersion"] == "2025-06-18" and "tools" in r["result"]["capabilities"])
+c, r = http("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}); check("mcp notification -> 202", c == 202)
+c, r = mcp("tools/list"); names = {t["name"] for t in r["result"]["tools"]}
+check("mcp tools", {"describe_app", "create_record", "propose_change", "explain_record"} <= names)
+
+# --- build the app through MCP: propose -> human approves -> live, no restart
+crm = cli("init", "--template", "crm", os.path.join(d, "tpl")); check("cli init", crm.returncode == 0)
+crm_yaml = open(os.path.join(d, "tpl", "contract.yaml")).read()
+err, r = tool("validate_change", {"contract": "entities: {A: {fields: {x: {type: nope_missing}}}}\n"})
+check("unknown type refused", err and "unknown type" in json.dumps(r))
+err2, r2 = tool("validate_change", {"contract": "entities: {A: {fields: {x: {type: ref, entity: Zed}}}}"})
+check("invalid contract refused", err2 and "unknown entity" in json.dumps(r2))
+err, r = tool("validate_change", {"contract": crm_yaml}); check("validate reports diff", not err and r["class"] == "additive" and len(r["changes"]) >= 4)
+err, chg = tool("propose_change", {"contract": crm_yaml, "summary": "Start the CRM: companies, contacts, deals, tasks"})
+check("propose via mcp", not err and chg["status"] == "proposed")
+err, r = tool("create_record", {"entity": "Company", "data": {"name": "Acme"}}); check("not live before approval", err)
+c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("owner approves", c == 200 and r["status"] == "applied")
+err, co = tool("create_record", {"entity": "Company", "data": {"name": "Acme Sdn Bhd"}}); check("live after approval, no restart", not err and co["id"])
+check("contract file written", "Deal" in open(CONTRACT).read())
+
+# --- engine rules identical through MCP
+err, deal = tool("create_record", {"entity": "Deal", "data": {"title": "Server refresh", "company": co["id"], "amount": 60000, "probability": 40}})
+check("computed field", not err and deal["weighted_amount"] == 24000 and deal["stage"] == "Lead")
+err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"stage": "Won"}}); check("lifecycle enforced", err and r["code"] == "transition_not_allowed")
+err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"stage": "Qualified"}}); check("valid transition", not err and r["stage"] == "Qualified")
+err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"amount": -1}}); check("invariant enforced", err and r["code"] == "invariant_failed")
+err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"stage": "Lost"}}); check("guard refuses with its own message", err and r["code"] == "guard_failed" and r["message"] == "Give a lost reason before marking a deal Lost")
+err, r = tool("update_record", {"entity": "Deal", "id": deal["id"], "data": {"stage": "Lost", "lost_reason": "   "}}); check("spaces-only text does not satisfy a guard", err and r["code"] == "guard_failed")
+err, r = tool("create_record", {"entity": "Deal", "data": {"title": "x", "company": "nope", "amount": 1}}); check("reference must exist", err and r["code"] == "invalid_reference")
+c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"close_date": "31/12/2026"}); check("date must be YYYY-MM-DD", c == 422 and r["error"]["code"] == "invalid_date")
+c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"close_date": "2026-02-30"}); check("impossible date refused", c == 422)
+c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"close_date": "2026-12-31"}); check("valid date accepted", c == 200)
+c, r = http("GET", "/api/v1/records/Deal?stage=Qualified&limit=5"); check("list filter by query string", c == 200 and len(r["items"]) == 1)
+c, r = http("GET", "/api/v1/records/Deal?stage=Won"); check("list filter excludes non-matches", c == 200 and r["items"] == [])
+c, r = http("GET", "/api/v1/records/Deal?stagee=Won"); check("filter on an unknown field is an error", c == 400)
+import re as _re
+check("timestamps are ISO 8601", bool(_re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", deal["created_at"])), deal["created_at"])
+bad_fn = crm_yaml.replace('expr: "amount >= 0"', 'expr: "nosuchfn(amount) >= 0"'); bad_field = crm_yaml.replace('expr: "amount >= 0"', 'expr: "amont >= 0"')
+check("fixtures edited (bad exprs)", bad_fn != crm_yaml and bad_field != crm_yaml)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_fn}); check("unknown function rejected when the contract is checked", c == 422 and "unknown function" in r["error"]["message"])
+c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_field}); check("misspelt field rejected when the contract is checked", c == 422 and "is not a field" in r["error"]["message"])
+err, r = tool("list_records", {"entity": "Deal", "filter": {"stage": "Qualified"}}); check("list with filter", not err and r["total"] == 1)
+err, r = tool("explain_record", {"entity": "Deal", "id": deal["id"]}); check("explain trace", not err and r["computed"]["weighted_amount"]["trace"])
+c, r = http("DELETE", f"/api/v1/records/Company/{co['id']}"); check("a record others refer to cannot be deleted", c == 409 and r["error"]["code"] == "in_use")
+err, r = tool("delete_record", {"entity": "Deal", "id": deal["id"], "confirm": False}); check("delete needs confirm", err)
+c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"probability": 50, "version": 1}); check("stale version -> 409", c == 409)
+
+# --- impact report + rollback: no data lost
+smaller = crm_yaml.replace("      website: { type: text }\n", "")
+check("fixture edited", smaller != crm_yaml)
+http("PATCH", f"/api/v1/records/Company/{co['id']}", {"website": "https://acme.example"})
+c, rep = http("POST", "/api/v1/changes/validate", {"contract": smaller})
+check("breaking change + impact", rep["class"] == "breaking" and any("website" in i for i in rep["impact"]) and rep["data_loss"] is False)
+c, chg2 = http("POST", "/api/v1/changes", {"contract": smaller, "summary": "Drop website"})
+c, r = http("POST", f"/api/v1/changes/{chg2['id']}/approve", {}); check("apply breaking change", c == 200)
+c, r = http("POST", "/api/v1/records/Company", {"name": "B", "website": "x"}); check("removed field rejected", c == 422)
+c, r = http("PATCH", f"/api/v1/records/Company/{co['id']}", {"employees": 12}); check("hidden field not shown", c == 200 and "website" not in r)
+c, vs = http("GET", "/api/v1/versions"); prev = vs["current"] - 1
+c, r = http("POST", f"/api/v1/versions/{prev}/rollback", {}); check("rollback", c == 200)
+c, r = http("GET", f"/api/v1/records/Company/{co['id']}"); check("data survived rollback", r.get("website") == "https://acme.example")
+
+# --- keys and scopes
+use_key = cli("key", "create", "--name", "sales-ai", "--scope", "use", *dbargs("main", DB)).stdout.strip()
+build_key = cli("key", "create", "--name", "builder-ai", "--scope", "build", *dbargs("main", DB)).stdout.strip()
+owner_key = cli("key", "create", "--name", "owner", "--scope", "owner", *dbargs("main", DB)).stdout.strip()
+check("keys created", all(k.startswith("kl_") for k in (use_key, build_key, owner_key)))
+c, r = http("GET", "/api/v1/meta", anon=True); check("no key -> 401", c == 401)
+c, r = mcp("tools/list", anon=True); check("mcp no key -> 401", c == 401)
+c, r = http("GET", "/api/v1/meta", key="kl_wrong"); check("wrong key -> 401", c == 401)
+c, r = http("GET", "/", anon=True); check("ui shell still loads", c == 200)
+c, r = http("POST", "/api/v1/keys", {"name": "erp-sync", "scope": "use"}); check("admin creates key in UI", c == 201 and r["key"].startswith("kl_"))
+c, r = http("GET", "/api/v1/keys", key=use_key); check("non-admin cannot list keys", c == 403)
+c, r = mcp("tools/list", key=use_key); names = {t["name"] for t in r["result"]["tools"]}
+check("use scope hides build tools", "propose_change" not in names and "create_record" in names)
+c, r = mcp("tools/call", {"name": "propose_change", "arguments": {"contract": smaller, "summary": "x"}}, key=use_key); check("use key cannot call build tool", "error" in r)
+c, r = http("GET", "/api/v1/contract", key=use_key); check("use key cannot read contract", c == 403)
+err, chg3 = tool("propose_change", {"contract": smaller, "summary": "AI proposes dropping website"}, key=build_key); check("build key proposes", not err)
+c, r = http("POST", f"/api/v1/changes/{chg3['id']}/approve", {}, key=build_key); check("build key cannot approve", c == 403)
+c, r = http("POST", f"/api/v1/changes/{chg3['id']}/reject", {"note": "no"}, key=owner_key); check("owner rejects", c == 200 and r["status"] == "rejected")
+c, r = http("GET", "/api/v1/audit", key=owner_key)
+check("audit has actor + surface", any(a["actor"] == "builder-ai" and a["surface"] == "mcp" for a in r["items"]))
+check("key revoke", cli("key", "revoke", "sales-ai", *dbargs("main", DB)).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
+
+# --- people: admin adds users with roles
+c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "aisha long password", "role": "use"}); check("admin adds a person", c == 201)
+c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "aisha long password", "role": "use"}); check("duplicate user refused", c == 422)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "aisha", "password": "aisha long password"}), {"Content-Type": "application/json"})
+aisha = hd["set-cookie"].split(";")[0]
+c, r = http("GET", "/api/v1/records/Company", session=aisha); check("staff can use records", c == 200)
+c, r = http("GET", "/api/v1/users", session=aisha); check("staff cannot manage people", c == 403)
+c, r = http("GET", "/api/v1/contract", session=aisha); check("staff cannot read contract", c == 403)
+c, r = http("DELETE", "/api/v1/users/jazz"); check("last admin cannot be removed", c == 422)
+c, r = http("POST", "/api/v1/users/jazz/role", {"role": "use"}); check("last admin cannot be demoted", c == 422)
+c, r = http("POST", "/api/v1/account/password", {"current": "nope nope nope", "new": "a brand new password"}, session=aisha); check("change password needs current", c == 422)
+for _ in range(5):
+    http("POST", "/api/v1/auth/login", {"name": "ghost", "password": "wrong wrong wrong"}, anon=True)
+c, r = http("POST", "/api/v1/auth/login", {"name": "ghost", "password": "wrong wrong wrong"}, anon=True); check("repeated wrong logins are locked out", c == 429)
+st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "application/json", "Cookie": cookie, "Origin": "https://evil.example"})
+check("cross-site request with session cookie refused", st == 403)
+
+# --- OAuth for MCP: dynamic registration + PKCE; people sign in with their account
+import base64, hashlib, urllib.parse
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+st, h, _ = raw("POST", "/mcp", "{}", {"Content-Type": "application/json"})
+check("401 points to oauth metadata", st == 401 and "resource_metadata=" in h.get("www-authenticate", ""))
+c, prm = http("GET", "/.well-known/oauth-protected-resource", anon=True); check("protected resource metadata", prm["resource"].endswith("/mcp"))
+c, asm = http("GET", "/.well-known/oauth-authorization-server", anon=True); check("authorization server metadata", "S256" in asm["code_challenge_methods_supported"] and asm["registration_endpoint"].endswith("/oauth/register"))
+c, bad = http("POST", "/oauth/register", {"redirect_uris": ["http://evil.example/cb"]}, anon=True); check("non-https redirect refused", c == 400)
+CB = "https://claude.ai/api/mcp/auth_callback"
+c, cl = http("POST", "/oauth/register", {"client_name": "Claude <test>", "redirect_uris": [CB]}, anon=True); check("dynamic client registration", c == 201 and cl["client_id"])
+verifier = "v" * 50
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+q = {"response_type": "code", "client_id": cl["client_id"], "redirect_uri": CB, "state": "st 1&x", "code_challenge": challenge, "code_challenge_method": "S256"}
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))
+check("sign-in page", st == 200 and "Claude &lt;test&gt;" in page and "<test>" not in page and 'name="password"' in page and h.get("x-frame-options") == "DENY")
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q), headers={"Cookie": aisha})
+check("already signed in: no password asked", st == 200 and 'name="password"' not in page and "aisha" in page)
+st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode({**q, "redirect_uri": "https://evil.example/cb"}))
+check("unregistered redirect refused, no redirect", st == 400 and "location" not in h)
+def authorize(user, pw, scope, action="allow"):
+    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": user, "password": pw, "grant_scope": scope, "action": action}), FORM)
+st, h, page = authorize("aisha", "not her password", "use"); check("wrong password on sign-in page", st == 400 and "not accepted" in page)
+st, h, page = authorize("aisha", "aisha long password", "use", "deny"); check("deny returns error to client", st == 302 and "error=access_denied" in h["location"])
+st, h, page = authorize("aisha", "aisha long password", "build"); check("cannot grant more than the role allows", st == 400)
+st, h, _ = authorize("aisha", "aisha long password", "use"); loc = urllib.parse.urlparse(h.get("location", "")); got = urllib.parse.parse_qs(loc.query)
+check("approve redirects with code + state", st == 302 and h["location"].startswith(CB) and got["state"] == ["st 1&x"])
+def token(**kw):
+    st, h, body = raw("POST", "/oauth/token", urllib.parse.urlencode(kw), FORM)
+    return st, json.loads(body)
+code = got["code"][0]
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier="w" * 50)
+check("wrong PKCE verifier refused", st == 400 and t["error"] == "invalid_grant")
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("code is single use", st == 400)
+st, h, _ = authorize("aisha", "aisha long password", "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, t = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("token exchange", st == 200 and t["access_token"].startswith("kat_") and t["refresh_token"] and t["scope"] == "use")
+err, r = tool("list_records", {"entity": "Company"}, key=t["access_token"]); check("mcp works with oauth token", not err and r["total"] == 1)
+c, r = mcp("tools/list", key=t["access_token"]); check("oauth token scope applies", "propose_change" not in {x["name"] for x in r["result"]["tools"]})
+err, r = tool("create_record", {"entity": "Task", "data": {"subject": "Call Acme"}}, key=t["access_token"])
+c, r = http("GET", "/api/v1/audit"); check("audit names the person behind the AI client", any(a["actor"] == "aisha" and a["surface"] == "mcp" and a["entity"] == "Task" for a in r["items"]))
+# admin consents via existing browser session, asks for build
+st, h, _ = raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "grant_scope": "build", "action": "allow"}), {**FORM, "Cookie": cookie})
+code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, ta = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier)
+check("admin connects AI client with build", st == 200 and ta["scope"] == "build")
+err, chg4 = tool("propose_change", {"contract": smaller, "summary": "AI proposal via oauth"}, key=ta["access_token"]); check("ai client can propose", not err)
+c, r = http("POST", f"/api/v1/changes/{chg4['id']}/approve", {}, key=ta["access_token"]); check("ai client can never approve, even for an admin", c == 403)
+c, r = http("POST", f"/api/v1/changes/{chg4['id']}/reject", {}); check("admin decides in the UI", c == 200)
+st, t2 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh", st == 200 and t2["access_token"] != t["access_token"])
+st, t3 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh token rotates", st == 400)
+c, r = http("DELETE", "/api/v1/users/aisha"); check("admin removes a person", c == 200)
+check("removing the person kills their AI client access", mcp("tools/list", key=t2["access_token"])[0] == 401 and token(grant_type="refresh_token", refresh_token=t2["refresh_token"], client_id=cl["client_id"])[0] == 400)
+check("and their browser session", http("GET", "/api/v1/whoami", session=aisha)[0] == 401)
+
+# --- stdio MCP against the same workspace
+msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Company"}}}]
+out = subprocess.run([BIN, "mcp", "--contract", CONTRACT, *dbargs("main", DB)], input="\n".join(json.dumps(m) for m in msgs) + "\n", capture_output=True, text=True, timeout=20)
+lines = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
+check("stdio mcp", len(lines) == 2 and json.loads(lines[1]["result"]["content"][0]["text"])["total"] == 1, out.stderr)
+
+srv.terminate()
+
+# --- a fresh server reached from outside (tunnel) cannot be claimed without the console code
+d2 = tempfile.mkdtemp(prefix="keelson-smoke-")
+srv = subprocess.Popen([BIN, "serve", "--contract", os.path.join(d2, "c.yaml"), *dbargs("fresh", os.path.join(d2, "k.db")), "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
+setup_code = ""
+for _ in range(5):
+    line = srv.stdout.readline()
+    if "setup code:" in line:
+        setup_code = line.strip().split()[-1]
+        break
+check("console prints a setup code", len(setup_code) == 9)
+for _ in range(50):
+    try:
+        urllib.request.urlopen(BASE + "/", timeout=1)
+        break
+    except Exception:
+        time.sleep(0.1)
+REMOTE = {"Content-Type": "application/json", "Host": "keelson.example.com", "X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"}
+st, h, body = raw("GET", "/api/v1/auth/state", headers=REMOTE); check("remote visitor is told a setup code is needed", json.loads(body)["setup_code_required"] is True)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1"}), REMOTE); check("stranger cannot claim a public server", st == 403)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1", "setup_code": "AAAA-BBBB"}), REMOTE); check("wrong setup code refused", st == 403)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "owner", "password": "owner long password", "setup_code": setup_code.lower()}), REMOTE)
+check("owner claims remotely with the console code", st == 201 and "Secure" in h.get("set-cookie", ""))
+srv.terminate()
+
+# --- build flow: dev server (live reload, no sign-in) -> diff -> propose to "production" -> admin approves
+def start(args, **kw):
+    pr = subprocess.Popen([BIN, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(BASE + "/", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.1)
+    return pr
+dev_dir = tempfile.mkdtemp(prefix="keelson-dev-")
+srv = start(["dev", "--port", str(PORT), *(dbargs("dev", "") if PG else [])], cwd=dev_dir)
+DEVC = os.path.join(dev_dir, "contract.yaml")
+st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sign-in", st == 200 and json.loads(body)["entities"] == {})
+st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
+open(DEVC, "w").write(crm_yaml)
+st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "Dev Co"}), {"Content-Type": "application/json"}); check("dev: contract edit is live at once", st == 201)
+open(DEVC, "w").write(crm_yaml.replace("type: money, currency: MYR, required: true", "type: banana"))
+st, h, body = raw("GET", "/api/v1/dev/status"); ds = json.loads(body); check("dev: broken contract reported", ds["contract_ok"] is False and "banana" in ds["contract_errors"][0])
+st, h, body = raw("GET", "/api/v1/records/Company"); check("dev: last good contract keeps serving", st == 200 and len(json.loads(body)["items"]) == 1)
+NEW = crm_yaml.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      source: { type: enum, values: [Referral, Website, Event] }\n")
+NEW = NEW.replace("      website: { type: text }", "      website: { type: text }\n      reg_no: { type: text, unique: true, label: \"Registration number\" }")
+check("fixture edited (source)", NEW != crm_yaml)
+open(DEVC, "w").write(NEW)
+st, h, body = raw("GET", "/api/v1/openapi.json"); oa = json.loads(body)
+check("openapi follows the contract", oa["components"]["schemas"]["DealInput"]["properties"]["source"]["enum"] == ["Referral", "Website", "Event"] and "/api/v1/records/Deal/{id}" in oa["paths"] and oa["components"]["schemas"]["Deal"]["properties"]["weighted_amount"]["readOnly"] is True)
+J = {"Content-Type": "application/json"}
+st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "U1", "reg_no": "123456-A"}), J); u1 = json.loads(body)
+st2, h, body2 = raw("POST", "/api/v1/records/Company", json.dumps({"name": "U2", "reg_no": "123456-A"}), J)
+check("unique field refuses a duplicate, using its label", st == 201 and st2 == 422 and json.loads(body2)["error"]["code"] == "not_unique" and "Registration number" in json.loads(body2)["error"]["message"], body2)
+st, h, body = raw("PATCH", f"/api/v1/records/Company/{u1['id']}", json.dumps({"name": "U1 renamed"}), J); check("a record does not clash with itself", st == 200, body)
+# --- totals across child records (rollups) and locking of final records
+QUOTE = """keelson: 1
+app: { name: quotes, title: Quotes }
+entities:
+  Quotation:
+    fields:
+      number: { type: text, required: true, unique: true }
+      status: { type: enum, values: [Draft, Sent, Accepted], default: Draft }
+    computed:
+      subtotal: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }
+      line_count: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count } }
+      largest_line: { type: money, rollup: { entity: QuotationLine, via: quotation, op: max, field: line_total } }
+      total: { type: money, expr: "round(subtotal * 1.08, 2)" }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Sent, Accepted]
+      terminal: [Accepted]
+      lock_terminal: true
+      transitions:
+        - { name: send, from: [Draft], to: Sent, guard: "line_count > 0", message: "Add at least one line before sending" }
+        - { name: accept, from: [Sent], to: Accepted }
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true }
+      description: { type: text, required: true }
+      quantity: { type: number, required: true }
+      unit_price: { type: money, required: true }
+    computed:
+      line_total: { type: money, expr: "quantity * unit_price" }
+"""
+open(DEVC, "w").write(QUOTE)
+def dj(method, path, body=None):
+    st, h, text = raw(method, path, json.dumps(body) if body is not None else None, J)
+    return st, json.loads(text) if text else None
+c, q = dj("POST", "/api/v1/records/Quotation", {"number": "Q-001"}); check("rollup: empty parent totals zero", c == 201 and q["subtotal"] == 0 and q["line_count"] == 0 and q["largest_line"] is None, str(q))
+QP = f"/api/v1/records/Quotation/{q['id']}"
+c, r = dj("PATCH", QP, {"status": "Sent"}); check("rollup usable in a guard", c == 422 and r["error"]["message"] == "Add at least one line before sending")
+dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Laptop", "quantity": 2, "unit_price": 3500})
+c, l2 = dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Setup", "quantity": 1, "unit_price": 500})
+c, r = dj("GET", QP); check("rollup: parent total follows its lines", r["subtotal"] == 7500 and r["line_count"] == 2 and r["largest_line"] == 7000 and r["total"] == 8100, str(r))
+dj("PATCH", f"/api/v1/records/QuotationLine/{l2['id']}", {"unit_price": 1000})
+c, r = dj("GET", "/api/v1/records/Quotation"); check("rollup: list view is current after a line changes", r["items"][0]["subtotal"] == 8000)
+c, r = dj("GET", f"/api/v1/explain/Quotation/{q['id']}"); check("explain says where a total comes from", r["rollups"]["subtotal"]["result"] == 8000 and r["computed"]["total"]["result"] == 8640)
+c, r = dj("PATCH", QP, {"status": "Sent"}); check("guard passes once there are lines", c == 200)
+c, r = dj("PATCH", QP, {"status": "Accepted"}); check("accept", c == 200 and r["status"] == "Accepted")
+c, r = dj("PATCH", QP, {"number": "Q-999"}); check("final record is locked against edits", c == 409 and r["error"]["code"] == "record_locked")
+c, r = dj("DELETE", QP); check("final record is locked against delete", c == 409)
+bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
+r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+st, h, text = raw("GET", "/healthz"); check("health endpoint", st == 200 and json.loads(text)["ok"] is True)
+open(DEVC, "w").write(NEW)
+raw("GET", "/api/v1/meta")
+srv.terminate(); srv.wait()
+
+r = cli("claude-skill", dev_dir); check("claude skill installed into a project", r.returncode == 0 and "keelson propose" in open(os.path.join(dev_dir, ".claude/skills/keelson/SKILL.md")).read())
+# "production": the first server's workspace (admin jazz, live CRM contract, key builder-ai)
+srv = start(["serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)])
+pulled = os.path.join(dev_dir, "pulled.yaml")
+r = cli("pull", "--url", BASE, "--key", build_key, "--contract", pulled); check("keelson pull fetches the live contract", r.returncode == 0 and "Deal" in open(pulled).read(), r.stderr)
+r = cli("pull", "--url", BASE, "--key", build_key, "--contract", pulled); check("pull does not overwrite without --force", r.returncode == 1)
+r = cli("diff", "--url", BASE, "--key", build_key, "--contract", DEVC)
+check("keelson diff against production", r.returncode == 0 and "Add field Deal.source (enum)" in r.stdout, r.stdout + r.stderr)
+r = cli("propose", "--url", BASE, "--key", build_key, "--contract", DEVC)
+check("propose needs a summary", r.returncode == 2)
+r = cli("propose", "--url", BASE, "--key", "kl_wrong", "--contract", DEVC, "--summary", "x")
+check("propose with a bad key fails clearly", r.returncode == 1 and "401" in r.stderr)
+r = cli("propose", "--url", BASE, "--key", build_key, "--contract", DEVC, "--summary", "Track deal source")
+check("keelson propose to production", r.returncode == 0 and "waiting for an admin" in r.stdout, r.stdout + r.stderr)
+st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"})
+cookie = hd["set-cookie"].split(";")[0]
+c, lst = http("GET", "/api/v1/changes"); pend = [x for x in lst["items"] if x["status"] == "proposed" and x["summary"] == "Track deal source"]
+check("production shows the proposal, not yet live", len(pend) == 1 and http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"})[0] == 422)
+c, r = http("POST", f"/api/v1/changes/{pend[0]['id']}/approve", {}); check("admin approves", c == 200)
+c, r = http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"}); check("production now accepts the new field", c == 201 and r["source"] == "Event")
+
+# --- contract-defined roles: who sees which records and which fields
+c, live = http("GET", "/api/v1/contract"); base_yaml = live["contract"]
+ROLES = "roles:\n  sales: { title: Sales }\n  manager: { title: Sales manager, inherits: [sales] }\n" + base_yaml
+ROLES = ROLES.replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      owner: { type: user, default: current_user }\n      cost: { type: money, read: [manager], write: [manager] }\n", 1)
+ROLES = ROLES.replace("    computed:\n      weighted_amount:", "    access:\n      - { roles: [sales], allow: [read, create, update], where: \"owner == user.name\" }\n      - { roles: [manager], allow: [all] }\n    computed:\n      margin: { type: money, expr: \"amount - cost\" }\n      weighted_amount:", 1)
+check("fixture edited (roles)", "owner: { type: user" in ROLES and "access:" in ROLES and "margin:" in ROLES)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("roles: [manager], allow: [all]", "roles: [boss], allow: [all]")}); check("access rule naming an unknown role is rejected", c == 422 and "is not a role" in r["error"]["message"])
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("owner == user.name", "ownr == user.name")}); check("access rule with a misspelt field is rejected", c == 422)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES}); check("report says the entity becomes restricted", c == 200 and any("becomes restricted" in i for i in r["impact"]) and any(x["text"] == "Add role sales" for x in r["changes"]), str(r))
+c, chg = http("POST", "/api/v1/changes", {"contract": ROLES, "summary": "Sales see their own deals; managers see all and the cost"})
+c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("roles contract applied", c == 200, str(r))
+def person(name, roles):
+    http("POST", "/api/v1/users", {"name": name, "password": name + " long password", "role": "use"})
+    c, r = http("POST", f"/api/v1/users/{name}/roles", {"roles": roles}); assert c == 200, r
+    st, hd, _ = raw("POST", "/api/v1/auth/login", json.dumps({"name": name, "password": name + " long password"}), {"Content-Type": "application/json"})
+    return hd["set-cookie"].split(";")[0]
+c, r = http("POST", "/api/v1/users/jazz/roles", {"roles": ["nonsense"]}); check("unknown role cannot be assigned", c == 422)
+sam, siti, mei, fin = person("sam", ["sales"]), person("siti", ["sales"]), person("mei", ["manager"]), person("fin", [])
+c, r = http("GET", "/api/v1/whoami", session=mei); check("manager inherits sales", set(r["roles"]) == {"manager", "sales"} and r["sees_all_data"] is False)
+DEALS = "/api/v1/records/Deal"
+c, d = http("POST", DEALS, {"title": "Sam deal", "company": co["id"], "amount": 1000, "source": "Event"}, session=sam)
+check("owner is filled in with the person creating", c == 201 and d["owner"] == "sam", str(d))
+c, r = http("GET", DEALS, session=sam); check("sales sees only own deals", [x["title"] for x in r["items"]] == ["Sam deal"])
+c, r = http("GET", DEALS, session=siti); check("another sales person sees none of them", r["items"] == [])
+c, r = http("GET", DEALS, session=mei); check("manager sees every deal", len(r["items"]) > 1)
+c, r = http("GET", DEALS, session=fin); check("someone with no role sees no deals", r["items"] == [])
+c, r = http("GET", "/api/v1/records/Company", session=fin); check("an entity without access rules stays open", c == 200 and len(r["items"]) > 0)
+c, r = http("GET", f"{DEALS}/{d['id']}", session=siti); check("a record you may not read looks like it does not exist", c == 404)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "hijack"}, session=siti); check("and cannot be changed", c == 404)
+c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=siti); check("or explained", c == 404)
+c, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event"}, session=fin); check("no role, no create", c == 403 and r["error"]["code"] == "not_allowed")
+c, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event", "owner": "siti"}, session=sam); check("sales cannot create a deal owned by someone else", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"owner": "siti"}, session=sam); check("sales cannot hand a deal to someone else", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"owner": "nobody"}, session=mei); check("owner must be a real account", c == 422 and r["error"]["code"] == "invalid_user")
+c, r = http("DELETE", f"{DEALS}/{d['id']}", session=sam); check("sales cannot delete (not in their rule)", c == 403)
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"cost": 400}, session=sam); check("sales cannot set a field reserved for managers", c == 403 and r["error"]["code"] == "field_not_allowed")
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"cost": 400}, session=mei); check("manager sets cost and sees the margin", c == 200 and r["cost"] == 400 and r["margin"] == 600)
+c, r = http("GET", f"{DEALS}/{d['id']}", session=sam); check("hidden field, and the value worked out from it, are not sent to sales", c == 200 and "cost" not in r and "margin" not in r and r["weighted_amount"] is not None, str(r))
+c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "Sam deal 2"}, session=sam); check("editing other fields keeps the hidden value", c == 200 and http("GET", f"{DEALS}/{d['id']}", session=mei)[1]["cost"] == 400)
+c, r = http("GET", f"{DEALS}?cost=400", session=sam); check("cannot probe a hidden field through a filter", c == 400)
+c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=sam); check("explain does not reveal the hidden value", c == 200 and "margin" not in r["computed"] and "400" not in json.dumps(r))
+c, r = http("GET", "/api/v1/meta", session=sam); df = r["entities"]["Deal"]
+check("hidden fields are not even described to sales", "cost" not in df["fields"] and "margin" not in df["computed"] and df["can"] == {"create": True, "update": True, "delete": False})
+c, r = http("GET", "/api/v1/openapi.json", session=sam); check("nor in the API description", "cost" not in json.dumps(r["components"]["schemas"]["Deal"]))
+c, r = http("GET", "/api/v1/meta", session=fin); check("an entity you can never read is not described", "Deal" not in r["entities"] and "Company" in r["entities"])
+c, r = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Deal"}}}, session=siti)
+check("same rules through MCP", json.loads(r["result"]["content"][0]["text"])["total"] == 0)
+c, r = http("POST", "/api/v1/keys", {"name": "bi-export", "scope": "use", "roles": ["manager"]}); bi = r["key"]
+c, r = http("GET", DEALS, key=bi); check("an API key carries roles too", c == 200 and len(r["items"]) > 1 and any("cost" in x for x in r["items"]))
+c, r = http("GET", "/api/v1/access"); sm = r["roles"]["sales"]["entities"]["Deal"]
+check("access summary answers 'can sales see cost?'", sm["read"] == "only where owner == user.name" and sm["delete"] == "no" and set(sm["hidden_fields"]) == {"cost", "margin"} and r["roles"]["manager"]["entities"]["Deal"]["delete"] == "yes", str(sm))
+c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("  manager: { title: Sales manager, inherits: [sales] }\n", "").replace("      - { roles: [manager], allow: [all] }\n", "").replace(", read: [manager], write: [manager]", "")})
+check("removing a role reports who is affected", c == 200 and any("hold the role manager" in i for i in r["impact"]), str(r))
+
+if PG:
+    # --- PostgreSQL only: the database holds the app, so the server needs no disk of its own
+    srv.terminate(); srv.wait()
+    empty_dir = tempfile.mkdtemp(prefix="keelson-nodisk-")
+    srv = start(["serve", "--contract", os.path.join(empty_dir, "contract.yaml"), *dbargs("main", DB), "--port", str(PORT)])
+    st, hd, text = raw("POST", "/api/v1/auth/login", json.dumps({"name": "jazz", "password": ADMIN_PW}), {"Content-Type": "application/json"}); cookie = hd["set-cookie"].split(";")[0]
+    c, r = http("GET", "/api/v1/meta"); check("postgres: a server with an empty disk comes back with its app", c == 200 and "Deal" in r["entities"] and "roles" in r)
+    c, r = http("GET", "/api/v1/records/Company"); check("postgres: and its data", c == 200 and len(r["items"]) > 0)
+    # a second instance on the same database follows a change approved on the first
+    second_dir = tempfile.mkdtemp(prefix="keelson-second-")
+    second = subprocess.Popen([BIN, "serve", "--contract", os.path.join(second_dir, "contract.yaml"), *dbargs("main", DB), "--port", str(PORT + 1)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    atexit.register(lambda: second.kill())
+    def second_get(path):
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT + 1}{path}", headers={"Cookie": cookie})
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return {"http_error": e.code}
+            except Exception:
+                time.sleep(0.1)
+    before = second_get("/api/v1/meta")
+    c, live = http("GET", "/api/v1/contract")
+    two = live["contract"].replace("      lost_reason: { type: text }\n", "      lost_reason: { type: text }\n      region: { type: text }\n", 1)
+    c, chg = http("POST", "/api/v1/changes", {"contract": two, "summary": "Add region"}); c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
+    after = second_get("/api/v1/meta")
+    check("postgres: a second instance shares sessions and follows an approved change", "region" not in before["entities"]["Deal"]["fields"] and "region" in after["entities"]["Deal"]["fields"], str(after)[:200])
+    second.terminate()
+srv.terminate()
+print(f"\nall {passed} checks passed" + (" on PostgreSQL" if PG else ""))

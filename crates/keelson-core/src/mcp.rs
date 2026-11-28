@@ -1,0 +1,139 @@
+//! MCP server (spec §9.2, minimal): JSON-RPC over Streamable HTTP (`POST /mcp`,
+//! plain JSON responses, stateless) and stdio (`keelson mcp`).
+//! Tools are only a thin skin over the same routes the REST API uses, so
+//! validation, rules, scopes and audit are identical on every surface.
+use crate::auth::{Actor, Scope};
+use crate::App;
+use serde_json::{json, Value};
+
+const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool, destructive: bool) -> Value {
+    json!({
+        "name": name,
+        "description": desc,
+        "inputSchema": { "type": "object", "properties": props, "required": required },
+        "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": false },
+    })
+}
+
+fn tools(scope: Scope) -> Vec<Value> {
+    let ent = json!({"type": "string", "description": "Entity name, e.g. Deal. See describe_app."});
+    let id = json!({"type": "string", "description": "Record id"});
+    let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record."});
+    let mut t = vec![
+        tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
+        tool("list_records", "List records of an entity. Optional exact-match filter on field values and a limit (default 50, max 500).",
+            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}}), &["entity"], true, false),
+        tool("get_record", "Get one record by id.", json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+        tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
+            json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
+        tool("update_record", "Update fields of a record (partial). Lifecycle transitions and guards are enforced, e.g. a Deal cannot skip stages.",
+            json!({"entity": ent, "id": id, "data": data}), &["entity", "id", "data"], false, false),
+        tool("delete_record", "Permanently delete a record. Ask the user to confirm first, then pass confirm=true.",
+            json!({"entity": ent, "id": id, "confirm": {"type": "boolean"}}), &["entity", "id", "confirm"], false, true),
+        tool("explain_record", "Explain a record from engine facts: each computed value and invariant with its expression, result and evaluation trace. Use this to answer 'why'.",
+            json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+    ];
+    if scope >= Scope::Build {
+        let contract = json!({"type": "string", "description": "The complete new contract as YAML (start from get_contract and edit it)."});
+        t.push(tool("get_contract", "Get the live contract (YAML) and its version. Start here before proposing a change.", json!({}), &[], true, false));
+        t.push(tool("validate_change", "Dry run a proposed contract: validates it and reports the plain-language diff and the impact on existing data. Stores nothing.",
+            json!({"contract": contract}), &["contract"], true, false));
+        t.push(tool("propose_change", "Submit a proposed contract as a change request for a human owner to approve in the Keelson UI. This does NOT apply it; nothing goes live without approval.",
+            json!({"contract": contract, "summary": {"type": "string", "description": "One plain-language sentence on what changes and why."}}), &["contract", "summary"], false, false));
+        t.push(tool("check_access", "Who can do what: for each role in the contract, which entities it can read, create, update and delete (and under what condition), and which fields are hidden or read-only. Use it to answer questions like 'can sales see cost?' and to check a contract before proposing it.", json!({}), &[], true, false));
+        t.push(tool("list_changes", "List change requests and their status (proposed, applied, rejected, stale).", json!({}), &[], true, false));
+    }
+    t
+}
+
+fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, String> {
+    let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let seg = |k: &str| -> Result<String, String> {
+        let v = s(k);
+        if v.is_empty() || v.contains('/') || v.contains('?') {
+            Err(format!("`{}` is required", k))
+        } else {
+            Ok(v)
+        }
+    };
+    let body = |k: &str| a.get(k).cloned().unwrap_or(json!({})).to_string();
+    let (method, path, body) = match name {
+        "describe_app" => ("GET", "/api/v1/meta".to_string(), String::new()),
+        "list_records" => ("GET", format!("/api/v1/records/{}", seg("entity")?), String::new()),
+        "get_record" => ("GET", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "create_record" => ("POST", format!("/api/v1/records/{}", seg("entity")?), body("data")),
+        "update_record" => ("PATCH", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), body("data")),
+        "delete_record" => {
+            if a.get("confirm").and_then(|c| c.as_bool()) != Some(true) {
+                return Err("not deleted: ask the user to confirm, then call again with confirm=true".into());
+            }
+            ("DELETE", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new())
+        }
+        "explain_record" => ("GET", format!("/api/v1/explain/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "get_contract" => ("GET", "/api/v1/contract".to_string(), String::new()),
+        "validate_change" => ("POST", "/api/v1/changes/validate".to_string(), json!({"contract": s("contract")}).to_string()),
+        "propose_change" => ("POST", "/api/v1/changes".to_string(), json!({"contract": s("contract"), "summary": s("summary")}).to_string()),
+        "list_changes" => ("GET", "/api/v1/changes".to_string(), String::new()),
+        "check_access" => ("GET", "/api/v1/access".to_string(), String::new()),
+        _ => return Err(format!("unknown tool `{}`", name)),
+    };
+    let mut out = match crate::route(app, actor, method, &path, &body) {
+        Ok((_, v)) => v,
+        Err((_, code, msg, field)) => return Err(json!({"code": code, "message": msg, "field": field}).to_string()),
+    };
+    if name == "list_records" {
+        let mut items = out["items"].as_array().cloned().unwrap_or_default();
+        if let Some(f) = a.get("filter").and_then(|f| f.as_object()) {
+            items.retain(|r| f.iter().all(|(k, v)| r.get(k) == Some(v)));
+        }
+        let total = items.len();
+        let limit = a.get("limit").and_then(|l| l.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
+        items.truncate(limit);
+        out = json!({"total": total, "returned": items.len(), "items": items});
+    }
+    Ok(out)
+}
+
+/// Handle one JSON-RPC message. `None` = notification, nothing to send back.
+pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let id = match id {
+        Some(i) if !i.is_null() => i,
+        _ => return None, // notifications (e.g. notifications/initialized) and responses
+    };
+    let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    let err = |code: i64, message: &str| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
+    match method {
+        "initialize" => {
+            let want = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
+            let version = if PROTOCOLS.contains(&want) { want } else { PROTOCOLS[0] };
+            let title = app.contract["app"]["title"].as_str().unwrap_or("Keelson");
+            ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "keelson", "title": format!("Keelson - {}", title), "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Keelson is a governed business app backend. Call describe_app first to learn the entities and rules. All writes are validated by the engine (required fields, enums, lifecycle transitions, invariants); when a write is refused, read the error and fix the input rather than retrying. Use explain_record to answer 'why' from engine facts. To change the app itself (fields, rules), use get_contract, validate_change and propose_change: a human owner must approve in the Keelson UI before anything goes live.",
+            }))
+        }
+        "ping" => ok(json!({})),
+        "tools/list" => ok(json!({ "tools": tools(actor.scope) })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if !tools(actor.scope).iter().any(|t| t["name"] == name) {
+                return err(-32602, &format!("unknown tool `{}`", name));
+            }
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call(app, actor, name, &args) {
+                Ok(v) => ok(json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": false })),
+                Err(e) => ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true })),
+            }
+        }
+        "resources/list" => ok(json!({ "resources": [] })),
+        "prompts/list" => ok(json!({ "prompts": [] })),
+        _ => err(-32601, &format!("method `{}` not found", method)),
+    }
+}

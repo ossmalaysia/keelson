@@ -1,0 +1,97 @@
+//! OpenAPI 3.1 description of the REST API, generated from the live contract,
+//! so front-ends (and AI coding tools) can generate typed clients.
+use serde_json::{json, Map, Value};
+
+fn field_schema(f: &Value) -> Value {
+    let mut s = match f.get("type").and_then(|t| t.as_str()).unwrap_or("text") {
+        "number" | "money" => json!({"type": "number"}),
+        "bool" => json!({"type": "boolean"}),
+        "date" => json!({"type": "string", "format": "date"}),
+        "enum" => json!({"type": "string", "enum": f.get("values").cloned().unwrap_or(json!([]))}),
+        "user" => json!({"type": "string", "description": "user name of an account; `default: current_user` fills in the caller"}),
+        "ref" => json!({"type": "string", "description": format!("id of a {} record", f.get("entity").and_then(|e| e.as_str()).unwrap_or("?"))}),
+        _ => json!({"type": "string"}),
+    };
+    if let Some(d) = f.get("default") {
+        s["default"] = d.clone();
+    }
+    s
+}
+
+pub fn build(contract: &Value, base: &str, version: i64) -> Value {
+    let empty = Map::new();
+    let ents = contract.get("entities").and_then(|e| e.as_object()).unwrap_or(&empty);
+    let mut schemas = Map::new();
+    let mut paths = Map::new();
+    let err = json!({"description": "Error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}});
+    schemas.insert(
+        "Error".into(),
+        json!({"type": "object", "properties": {"error": {"type": "object", "properties": {
+            "code": {"type": "string", "description": "e.g. transition_not_allowed, invariant_failed, guard_failed, unknown_field, conflict"},
+            "message": {"type": "string"}, "field": {"type": ["string", "null"]}}}}}),
+    );
+    for (name, def) in ents {
+        let fields = def.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
+        let mut input = Map::new();
+        let mut required = vec![];
+        for (k, f) in fields {
+            input.insert(k.clone(), field_schema(f));
+            if f.get("required").and_then(|r| r.as_bool()).unwrap_or(false) && f.get("default").is_none() {
+                required.push(json!(k));
+            }
+        }
+        let mut output = input.clone();
+        for k in ["id", "created_at", "updated_at"] {
+            output.insert(k.into(), json!({"type": "string", "readOnly": true}));
+        }
+        output.insert("version".into(), json!({"type": "integer", "readOnly": true, "description": "send back on PATCH for optimistic concurrency"}));
+        if let Some(c) = def.get("computed").and_then(|c| c.as_object()) {
+            for (k, f) in c {
+                let mut s = field_schema(f);
+                s["readOnly"] = json!(true);
+                s["description"] = json!(format!("computed: {}", f.get("expr").and_then(|e| e.as_str()).unwrap_or("")));
+                output.insert(k.clone(), s);
+            }
+        }
+        let mut desc = def.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+        if let Some(lc) = def.get("lifecycle").filter(|l| l.is_object()) {
+            let ts: Vec<String> = lc.get("transitions").and_then(|t| t.as_array()).map(|a| {
+                a.iter().map(|t| format!("{} -> {}", t.get("from").map(|f| f.to_string()).unwrap_or_default(), t.get("to").and_then(|x| x.as_str()).unwrap_or("?"))).collect()
+            }).unwrap_or_default();
+            desc.push_str(&format!(" Lifecycle on `{}`: {}.", lc.get("field").and_then(|f| f.as_str()).unwrap_or("?"), ts.join("; ")));
+        }
+        schemas.insert(name.clone(), json!({"type": "object", "description": desc.trim(), "properties": output}));
+        schemas.insert(format!("{}Input", name), json!({"type": "object", "properties": input, "required": required, "additionalProperties": false}));
+        let rec = json!({"$ref": format!("#/components/schemas/{}", name)});
+        let inp = json!({"content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{}Input", name)}}}});
+        let ok = |schema: Value| json!({"description": "OK", "content": {"application/json": {"schema": schema}}});
+        let id = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+        paths.insert(format!("/api/v1/records/{}", name), json!({
+            "get": {"operationId": format!("list{}", name), "tags": [name], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}}}))}},
+            "post": {"operationId": format!("create{}", name), "tags": [name], "requestBody": inp, "responses": {"201": ok(rec.clone()), "422": err}},
+        }));
+        paths.insert(format!("/api/v1/records/{}/{{id}}", name), json!({
+            "parameters": id,
+            "get": {"operationId": format!("get{}", name), "tags": [name], "responses": {"200": ok(rec.clone()), "404": err}},
+            "patch": {"operationId": format!("update{}", name), "tags": [name], "description": "Partial update. Lifecycle transitions, guards and invariants are enforced.",
+                "requestBody": inp, "responses": {"200": ok(rec.clone()), "404": err, "409": err, "422": err}},
+            "delete": {"operationId": format!("delete{}", name), "tags": [name], "responses": {"200": {"description": "Deleted"}, "404": err}},
+        }));
+        paths.insert(format!("/api/v1/explain/{}/{{id}}", name), json!({
+            "parameters": id,
+            "get": {"operationId": format!("explain{}", name), "tags": [name], "description": "Computed values and invariants with their evaluation trace.", "responses": {"200": {"description": "OK"}}},
+        }));
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": contract["app"]["title"].as_str().unwrap_or("Keelson"),
+            "version": format!("contract-v{}", version),
+            "description": "Generated from the live Keelson contract. Call it from your server with `Authorization: Bearer <API key>`; browsers on other origins are refused.",
+        },
+        "servers": [{"url": base}],
+        "security": [{"bearer": []}],
+        "paths": paths,
+        "components": {"schemas": schemas, "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}},
+    })
+}

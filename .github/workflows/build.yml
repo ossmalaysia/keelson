@@ -1,0 +1,184 @@
+name: build
+
+# This organisation's Actions policy does not allow `uses:` steps (even
+# actions/checkout fails at startup), so every step is a plain `run`.
+#
+# Releasing: set the version in Cargo.toml and npm/package.json, then push a
+# `v<version>` tag. That attaches the programs to a GitHub Release, pushes the
+# container image to ghcr.io and, when the NPM_TOKEN secret exists, publishes
+# the npm package (see docs/releasing.md).
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Versions agree (Cargo, npm, tag)
+        run: |
+          cargo_v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          npm_v=$(node -p "require('./npm/package.json').version")
+          echo "Cargo $cargo_v, npm $npm_v, ref $GITHUB_REF"
+          [ "$cargo_v" = "$npm_v" ] || { echo "Cargo.toml and npm/package.json versions differ"; exit 1; }
+          case "$GITHUB_REF" in refs/tags/v*) [ "$GITHUB_REF_NAME" = "v$cargo_v" ] || { echo "tag does not match version $cargo_v"; exit 1; } ;; esac
+      - run: cargo test --workspace
+      - run: cargo build -p keelson
+      - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)
+        run: python3 scripts/smoke.py target/debug/keelson
+      - name: The same end-to-end test on PostgreSQL
+        run: |
+          docker run -d --name keelson-pg -p 127.0.0.1:5433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16 >/dev/null
+          command -v psql >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          for _ in $(seq 1 60); do psql postgres://postgres@127.0.0.1:5433/postgres -qc 'select 1' >/dev/null 2>&1 && break; sleep 1; done
+          KEELSON_TEST_POSTGRES=postgres://postgres@127.0.0.1:5433 python3 scripts/smoke.py target/debug/keelson
+          docker rm -f keelson-pg >/dev/null
+      - name: Container image (build, first admin, backup, data survives replacement)
+        run: bash scripts/docker-test.sh
+
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # only used on v* tags, to attach programs to the release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: one static Linux program that runs on any distribution
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Linux static build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release -p keelson --target ${{ matrix.target }}
+      - name: Service mode (install, start, stop, uninstall as a real OS service)
+        run: |
+          EXE="target/${{ matrix.target }}/release/keelson"
+          [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
+          bash scripts/service-test.sh "$EXE"
+      - name: Installers and npm package (against a local copy of a release)
+        run: |
+          EXE="target/${{ matrix.target }}/release/keelson"
+          [ "$RUNNER_OS" = "Windows" ] && EXE="$EXE.exe"
+          bash scripts/install-test.sh "$EXE" "${{ matrix.target }}"
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          T="${{ matrix.target }}"
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi > "$1.sha256"; }
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp keelson.exe "keelson-$T.exe"; sum "keelson-$T.exe"
+            7z a "keelson-$T.zip" keelson.exe
+          else
+            cp keelson "keelson-$T"; sum "keelson-$T"
+            tar -czf "keelson-$T.tar.gz" keelson
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" keelson-$T* --repo "$GITHUB_REPOSITORY" --clobber
+
+  npm:
+    name: publish npm package
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build] # the release must hold every program before the package points at it
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN secret is not set: skipping npm publish"; exit 0; fi
+          cd npm
+          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > .npmrc
+          npm publish --access public
+
+  worker:
+    name: Cloudflare Worker (build to WebAssembly, run in workerd)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Tools
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install -q worker-build --version 0.9.0 --locked
+          npm install --silent --prefix "$RUNNER_TEMP/wrangler" wrangler@4
+      - name: Build
+        working-directory: crates/keelson-worker
+        run: worker-build --release
+      - name: End-to-end test in Cloudflare's local runtime
+        working-directory: crates/keelson-worker
+        env:
+          CI: "1"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          "$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" dev --port 8787 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          for _ in $(seq 1 90); do curl -fsS -m 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1 && break; sleep 2; done
+          CODE=$(grep -ao 'Setup code: [A-Z0-9-]*' "$RUNNER_TEMP/wrangler.log" | head -1 | awk '{print $3}')
+          [ -n "$CODE" ] || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          python3 ../../scripts/worker-smoke.py http://127.0.0.1:8787 "$CODE"
+
+  image:
+    name: publish container image
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        run: |
+          gh auth setup-git
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Build and push to GitHub Container Registry
+        run: |
+          IMAGE="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"

@@ -1,0 +1,619 @@
+//! The native Keelson program: command line, socket loop, service mode and the
+//! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
+mod backends;
+mod service;
+
+use keelson_core::auth::{self, Actor, Scope};
+use keelson_core::db::Db as Connection;
+use keelson_core::{changes, ensure_tables, mcp, oauth, set_ctx, template_ids, template_list, template_text, users, App};
+use serde_json::{json, Value};
+
+/// Where the data lives: `--database-url` / KEELSON_DATABASE_URL / DATABASE_URL
+/// (PostgreSQL), otherwise the SQLite file given by `--db`.
+fn database_target(rest: &[String], default_file: &str) -> String {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let url = opt(rest, "--database-url", &env("KEELSON_DATABASE_URL").or_else(|| env("DATABASE_URL")).unwrap_or_default());
+    if url.is_empty() {
+        opt(rest, "--db", default_file)
+    } else {
+        url
+    }
+}
+
+fn open_db(target: &str) -> Result<Connection, String> {
+    let shown = if backends::is_postgres_url(target) { "the PostgreSQL database" } else { target };
+    let db = backends::open(target).map_err(|e| format!("cannot open {}: {}", shown, e))?;
+    auth::ensure(&db)?;
+    oauth::ensure(&db)?;
+    users::ensure(&db)?;
+    changes::ensure(&db)?;
+    Ok(db)
+}
+
+fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
+    let db = open_db(db_path)?;
+    // With PostgreSQL the database is the source of truth for the contract, so a
+    // server with no disk of its own (or a fresh copy of the image) comes back
+    // with the app it had. The file is rewritten to match.
+    if db.is_postgres() {
+        if let Some(yaml) = changes::current_yaml(&db) {
+            if std::fs::read_to_string(contract_path).ok().as_deref() != Some(yaml.as_str()) {
+                if let Some(dir) = std::path::Path::new(contract_path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::write(contract_path, &yaml).map_err(|e| format!("cannot write {}: {}", contract_path, e))?;
+                eprintln!("keelson: contract restored from the database (version {})", changes::current_version(&db));
+            }
+        }
+    }
+    // No contract file yet = setup mode: the UI shows the template gallery.
+    let (contract, text) = if std::path::Path::new(contract_path).exists() {
+        let text = std::fs::read_to_string(contract_path).map_err(|e| format!("cannot read {}: {}", contract_path, e))?;
+        (changes::parse_and_check(&text).map_err(|e| e.join("\n"))?, Some(text))
+    } else {
+        (Value::Null, None)
+    };
+    ensure_tables(&db, &contract)?;
+    if let Some(t) = text {
+        changes::sync_from_disk(&db, &t)?;
+    }
+    Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default() })
+}
+
+fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool) -> i32 {
+    let app = match open_app(contract_path, db_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let server = match tiny_http::Server::http((host, port)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot bind {}:{}: {}", host, port, e);
+            return 1;
+        }
+    };
+    if app.contract.is_null() {
+        println!("keelson: no contract at {} - open http://localhost:{} to choose a template or start empty", contract_path, port);
+    } else {
+        println!("keelson serving {} on http://localhost:{}  (MCP: http://localhost:{}/mcp)", contract_path, port, port);
+    }
+    let postgres = app.db.is_postgres();
+    let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres);
+    // Dev mode: the contract file is reloaded when it changes, and requests made
+    // directly on this machine need no sign-in. For building and testing only.
+    let mut dev_text = std::fs::read_to_string(contract_path).ok();
+    if dev {
+        println!("keelson: DEV MODE - {} is reloaded on every change, and requests from this machine need no sign-in.", contract_path);
+        println!("         Do not use dev mode for real data or behind a tunnel.");
+    }
+    // Until the first account exists, the next person to open the UI creates
+    // the admin. From this machine that needs nothing; from anywhere else it
+    // needs the setup code, so a public address cannot be claimed by a stranger.
+    // A service has no console, so the code is also kept in a file beside the database.
+    let code_file = if backends::is_postgres_url(db_path) { std::path::Path::new(contract_path).parent() } else { std::path::Path::new(db_path).parent() }
+        .map(|d| d.join("keelson-setup-code.txt"))
+        .unwrap_or_else(|| "keelson-setup-code.txt".into());
+    if users::count(&core.app.db) == 0 && !dev {
+        let _ = std::fs::write(&code_file, format!("{}\n", core.setup_code));
+        core.setup_code_file = Some(code_file.to_string_lossy().to_string());
+        println!("keelson: no admin account yet. Open http://localhost:{} on this machine to create it.", port);
+        println!("         Creating it from another machine needs this setup code: {}", core.setup_code);
+    } else {
+        let _ = std::fs::remove_file(&code_file);
+    }
+    if postgres {
+        println!("keelson: using PostgreSQL; {}", backends::postgres_security_note(db_path));
+    }
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+    for mut req in server.incoming_requests() {
+        if dev {
+            let now_text = std::fs::read_to_string(contract_path).ok();
+            if now_text != dev_text {
+                dev_text = now_text.clone();
+                match now_text.as_deref().map(changes::parse_and_check) {
+                    Some(Ok(c)) => match ensure_tables(&core.app.db, &c).and_then(|_| changes::sync_from_disk(&core.app.db, now_text.as_deref().unwrap_or(""))) {
+                        Ok(()) => {
+                            core.app.contract = c;
+                            core.dev_errors.clear();
+                            eprintln!("keelson: contract reloaded (v{})", changes::current_version(&core.app.db));
+                        }
+                        Err(e) => core.dev_errors = vec![e],
+                    },
+                    Some(Err(errs)) => core.dev_errors = errs,
+                    None => core.dev_errors = vec![format!("cannot read {}", contract_path)],
+                }
+                for e in &core.dev_errors {
+                    eprintln!("keelson: contract NOT reloaded: {}", e);
+                }
+            }
+        }
+        let url = req.url().to_string();
+        let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
+        let mut body = String::new();
+        let _ = req.as_reader().read_to_string(&mut body);
+        let request = keelson_core::http::Request {
+            method: req.method().as_str().to_string(),
+            path,
+            query,
+            body,
+            headers: req.headers().iter().map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string())).collect(),
+            // "this machine" = a direct loopback connection, not one relayed by a tunnel or proxy
+            peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
+        };
+        let out = core.handle(&request);
+        let mut resp = tiny_http::Response::from_data(out.body)
+            .with_status_code(out.status)
+            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap());
+        for (k, v) in out.headers {
+            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                resp = resp.with_header(h);
+            }
+        }
+        let _ = req.respond(resp);
+    }
+    0
+}
+
+/// stdio MCP server for local clients (Claude Desktop, Claude Code).
+fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
+    use std::io::{BufRead, Write};
+    let mut app = match open_app(contract_path, db_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    // a local tool on the server machine is trusted with the data, but still cannot approve
+    let actor = Actor { name: "stdio".to_string(), scope, roles: vec![], all_data: true };
+    set_ctx("stdio", "mcp-stdio");
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        // another process (keelson serve) may have applied a change: reload
+        if let Ok(text) = std::fs::read_to_string(contract_path) {
+            if let Ok(c) = changes::parse_and_check(&text) {
+                app.contract = c;
+            }
+        }
+        let resp = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => mcp::handle(&mut app, &actor, &msg),
+            Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
+        };
+        if let Some(r) = resp {
+            let _ = writeln!(stdout, "{}", r);
+            let _ = stdout.flush();
+        }
+    }
+    0
+}
+
+/// Local account administration and lock-out recovery (needs access to the database file).
+fn user_cmd(rest: &[String]) -> i32 {
+    let db_path = database_target(rest, "keelson.db");
+    let db = match open_db(&db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    if let Err(e) = users::ensure(&db) {
+        eprintln!("error: {}", e);
+        return 1;
+    }
+    let name = opt(rest, "--name", "");
+    let password = |given: String| -> (String, bool) {
+        if given.is_empty() {
+            (format!("{}-{}", users::setup_code(), users::setup_code()), true)
+        } else {
+            (given, false)
+        }
+    };
+    let done = |r: Result<(), String>, pw: &str, generated: bool, what: &str| -> i32 {
+        match r {
+            Ok(()) => {
+                if generated {
+                    println!("{}", pw);
+                    eprintln!("{} `{}`. Temporary password printed above; change it after signing in.", what, name);
+                } else {
+                    eprintln!("{} `{}`.", what, name);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        }
+    };
+    match rest.first().map(|s| s.as_str()) {
+        Some("add") => {
+            let role = match Scope::parse(&opt(rest, "--role", "use")) {
+                Some(s) => s,
+                None => {
+                    eprintln!("error: --role must be use, build or owner");
+                    return 2;
+                }
+            };
+            let (pw, generated) = password(opt(rest, "--password", ""));
+            done(users::create(&db, &name, &pw, role), &pw, generated, "created user")
+        }
+        Some("reset-password") => {
+            let (pw, generated) = password(opt(rest, "--password", ""));
+            done(users::set_password(&db, &name, &pw), &pw, generated, "reset password for")
+        }
+        Some("list") => {
+            for (n, role, _, roles) in users::list(&db) {
+                println!("{:<24} {:<14} {}", n, if role == "owner" { "owner (admin)" } else { &role }, roles.join(","));
+            }
+            0
+        }
+        Some("set-roles") => {
+            let roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            done(users::set_roles(&db, &name, &roles), "", false, "set roles for")
+        }
+        Some("remove") => done(users::remove(&db, &name), "", false, "removed user"),
+        _ => {
+            eprintln!("usage: keelson user add --name <name> --role use|build|owner [--password <pw>] [--db keelson.db] | user list | user set-roles --name <name> --roles a,b | user reset-password --name <name> | user remove --name <name>");
+            2
+        }
+    }
+}
+
+/// `keelson diff` / `keelson propose`: check a locally tested contract against
+/// another Keelson server (e.g. production) and submit it there for approval.
+fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
+    let url = opt(rest, "--url", &std::env::var("KEELSON_URL").unwrap_or_default());
+    let key = opt(rest, "--key", &std::env::var("KEELSON_API_KEY").unwrap_or_default());
+    let path = opt(rest, "--contract", "contract.yaml");
+    let summary = opt(rest, "--summary", "");
+    if url.is_empty() || key.is_empty() {
+        eprintln!("usage: keelson {} --url https://keelson.example.com --key <build key> [--contract contract.yaml]{}", cmd, if cmd == "propose" { " --summary \"what changes and why\"" } else { "" });
+        eprintln!("       (--url and --key default to KEELSON_URL and KEELSON_API_KEY)");
+        return 2;
+    }
+    if cmd == "propose" && summary.trim().is_empty() {
+        eprintln!("error: --summary is required: one sentence the approver will read");
+        return 2;
+    }
+    let yaml = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", path, e);
+            return 1;
+        }
+    };
+    if let Err(errs) = changes::parse_and_check(&yaml) {
+        for e in errs {
+            eprintln!("error: {}", e);
+        }
+        return 1;
+    }
+    let endpoint = format!("{}/api/v1/changes{}", url.trim_end_matches('/'), if cmd == "diff" { "/validate" } else { "" });
+    let resp = ureq::post(&endpoint).set("Authorization", &format!("Bearer {}", key)).send_json(json!({"contract": yaml, "summary": summary}));
+    let body: Value = match resp {
+        Ok(r) => r.into_json().unwrap_or(Value::Null),
+        Err(ureq::Error::Status(code, r)) => {
+            let b: Value = r.into_json().unwrap_or(Value::Null);
+            eprintln!("error: {} refused it (HTTP {}): {}", url, code, b["error"]["message"].as_str().unwrap_or("no details"));
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("error: cannot reach {}: {}", url, e);
+            return 1;
+        }
+    };
+    let report = if cmd == "diff" { &body } else { &body["report"] };
+    for c in report["changes"].as_array().into_iter().flatten() {
+        println!("  {}", c["text"].as_str().unwrap_or(""));
+    }
+    for i in report["impact"].as_array().into_iter().flatten() {
+        println!("  ! {}", i.as_str().unwrap_or(""));
+    }
+    println!("class: {}", report["class"].as_str().unwrap_or("?"));
+    if cmd == "propose" {
+        println!("proposed as {} - waiting for an admin to approve it at {}", body["id"].as_str().unwrap_or("?"), url);
+    }
+    0
+}
+
+fn key_cmd(rest: &[String]) -> i32 {
+    let db_path = database_target(rest, "keelson.db");
+    let db = match open_db(&db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    if let Err(e) = auth::ensure(&db) {
+        eprintln!("error: {}", e);
+        return 1;
+    }
+    match rest.first().map(|s| s.as_str()) {
+        Some("create") => {
+            let name = opt(rest, "--name", "");
+            let scope = match Scope::parse(&opt(rest, "--scope", "use")) {
+                Some(s) => s,
+                None => {
+                    eprintln!("error: --scope must be use, build or owner");
+                    return 2;
+                }
+            };
+            let roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            match auth::create(&db, &name, scope, &roles) {
+                Ok(key) => {
+                    println!("{}", key);
+                    eprintln!("created key `{}` with scope `{}`. Store it now: it is not shown again.", name, scope.as_str());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    1
+                }
+            }
+        }
+        Some("list") => {
+            let keys = auth::list(&db);
+            if keys.is_empty() {
+                println!("no API keys");
+            }
+            for (name, scope, _, roles) in keys {
+                println!("{:<24} {:<8} {}", name, scope, roles.join(","));
+            }
+            0
+        }
+        Some("revoke") => {
+            let name = rest.get(1).cloned().unwrap_or_default();
+            if auth::revoke(&db, &name) > 0 {
+                println!("revoked `{}`", name);
+                0
+            } else {
+                eprintln!("error: no key named `{}`", name);
+                1
+            }
+        }
+        _ => {
+            eprintln!("usage: keelson key create --name <name> --scope use|build|owner [--db keelson.db] | key list | key revoke <name>");
+            2
+        }
+    }
+}
+
+/// `serve` with its command-line options (also the entry point for service mode).
+pub fn serve_from_args(rest: &[String]) -> i32 {
+    // Flags win; environment variables are the fallback, for containers and
+    // hosting platforms. PORT is the convention most platforms use.
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let dir = env("KEELSON_DATA_DIR").map(std::path::PathBuf::from);
+    let in_dir = |file: &str| dir.as_ref().map(|d| d.join(file).to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    if let Some(d) = &dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let port = opt(rest, "--port", &env("KEELSON_PORT").or_else(|| env("PORT")).unwrap_or_else(|| "8080".into())).parse().unwrap_or(8080);
+    serve(
+        &opt(rest, "--contract", &in_dir("contract.yaml")),
+        &database_target(rest, &in_dir("keelson.db")),
+        &opt(rest, "--host", &env("KEELSON_HOST").unwrap_or_else(|| "127.0.0.1".into())),
+        port,
+        &opt(rest, "--public-url", &env("KEELSON_PUBLIC_URL").unwrap_or_default()),
+        rest.iter().any(|a| a == "--dev"),
+    )
+}
+
+fn opt(args: &[String], name: &str, default: &str) -> String {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn positional(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2;
+        } else {
+            return Some(args[i].clone());
+        }
+    }
+    None
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = if args.is_empty() { &args[..] } else { &args[1..] };
+    let code = match args.first().map(|s| s.as_str()) {
+        Some("init") => {
+            let tpl = opt(rest, "--template", "crm");
+            let dir = positional(rest).unwrap_or_else(|| ".".to_string());
+            let text = template_text(&tpl);
+            match text {
+                None => {
+                    eprintln!("error: unknown template `{}` (available: {})", tpl, template_ids().join(", "));
+                    1
+                }
+                Some(t) => {
+                    let dest = std::path::Path::new(&dir).join("contract.yaml");
+                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&dest, t)) {
+                        Ok(_) => {
+                            println!("created {}", dest.display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {}", e);
+                            1
+                        }
+                    }
+                }
+            }
+        }
+        Some("templates") => {
+            for t in template_list()["items"].as_array().unwrap() {
+                println!("{:<10} {} - {}", t["id"].as_str().unwrap(), t["title"].as_str().unwrap(), t["description"].as_str().unwrap());
+            }
+            0
+        }
+        Some("validate") => {
+            let p = positional(rest).unwrap_or_else(|| "contract.yaml".to_string());
+            match std::fs::read_to_string(&p).map_err(|e| vec![format!("cannot read {}: {}", p, e)]).and_then(|t| changes::parse_and_check(&t)) {
+                Ok(_) => {
+                    println!("OK {}", p);
+                    0
+                }
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("error: {}", e);
+                    }
+                    1
+                }
+            }
+        }
+        Some("--version" | "-V" | "version") => {
+            println!("keelson {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("serve") => serve_from_args(rest),
+        Some("service") => service::main(rest),
+        #[cfg(windows)]
+        Some("service-run") => service::run_as_windows_service(rest.first().map(|s| s.as_str()).unwrap_or("keelson")),
+        Some("dev") => {
+            // local build-and-test loop: template on first run, then live reload
+            let contract = opt(rest, "--contract", "contract.yaml");
+            if !std::path::Path::new(&contract).exists() {
+                let tpl = opt(rest, "--template", "empty");
+                match template_text(&tpl) {
+                    Some(t) => {
+                        let _ = std::fs::write(&contract, t);
+                        println!("keelson: created {} from template `{}`", contract, tpl);
+                    }
+                    None => {
+                        eprintln!("error: unknown template `{}` (available: {})", tpl, template_ids().join(", "));
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
+            serve(&contract, &database_target(rest, "keelson-dev.db"), "127.0.0.1", port, "", true)
+        }
+        Some(cmd @ ("propose" | "diff")) => remote_cmd(cmd, rest),
+        Some("pull") => {
+            // fetch another server's live contract, to start a change from what is really running
+            let url = opt(rest, "--url", &std::env::var("KEELSON_URL").unwrap_or_default());
+            let key = opt(rest, "--key", &std::env::var("KEELSON_API_KEY").unwrap_or_default());
+            let out = opt(rest, "--contract", "contract.yaml");
+            if url.is_empty() || key.is_empty() {
+                eprintln!("usage: keelson pull --url https://keelson.example.com --key <build key> [--contract contract.yaml] [--force]");
+                2
+            } else if std::path::Path::new(&out).exists() && !rest.iter().any(|a| a == "--force") {
+                eprintln!("error: {} already exists; pass --force to replace it", out);
+                1
+            } else {
+                match ureq::get(&format!("{}/api/v1/contract", url.trim_end_matches('/'))).set("Authorization", &format!("Bearer {}", key)).call() {
+                    Ok(r) => {
+                        let b: Value = r.into_json().unwrap_or(Value::Null);
+                        match b["contract"].as_str().filter(|c| !c.is_empty()).map(|c| std::fs::write(&out, c)) {
+                            Some(Ok(())) => {
+                                println!("wrote {} (live contract version {} from {})", out, b["version"], url);
+                                0
+                            }
+                            Some(Err(e)) => {
+                                eprintln!("error: cannot write {}: {}", out, e);
+                                1
+                            }
+                            None => {
+                                eprintln!("error: {} has no contract yet", url);
+                                1
+                            }
+                        }
+                    }
+                    Err(ureq::Error::Status(code, r)) => {
+                        let b: Value = r.into_json().unwrap_or(Value::Null);
+                        eprintln!("error: {} refused it (HTTP {}): {}", url, code, b["error"]["message"].as_str().unwrap_or("no details"));
+                        1
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot reach {}: {}", url, e);
+                        1
+                    }
+                }
+            }
+        }
+        Some("claude-skill") => {
+            // install the Keelson skill into a project so Claude Code knows the build flow
+            let dir = std::path::Path::new(&positional(rest).unwrap_or_else(|| ".".to_string())).join(".claude/skills/keelson");
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("SKILL.md"), include_str!("../../../skills/keelson/SKILL.md"))) {
+                Ok(()) => {
+                    println!("wrote {}", dir.join("SKILL.md").display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    1
+                }
+            }
+        }
+        Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
+            Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &database_target(rest, "keelson.db"), scope),
+            None => {
+                eprintln!("error: --scope must be use or build (approval stays with a human owner)");
+                2
+            }
+        },
+        Some("backup") => {
+            // A consistent copy of the database while the server keeps running, plus the contract.
+            let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let dir = env("KEELSON_DATA_DIR").unwrap_or_else(|| ".".into());
+            let db_path = database_target(rest, &std::path::Path::new(&dir).join("keelson.db").to_string_lossy());
+            let contract = opt(rest, "--contract", &std::path::Path::new(&dir).join("contract.yaml").to_string_lossy());
+            let out = opt(rest, "--out", "");
+            if out.is_empty() {
+                eprintln!("usage: keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]");
+                2
+            } else if std::path::Path::new(&out).join("keelson.db").exists() {
+                eprintln!("error: {} already holds a backup; choose a new folder", out);
+                1
+            } else {
+                let dest = std::path::Path::new(&out).join("keelson.db");
+                let result = std::fs::create_dir_all(&out)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| if backends::is_postgres_url(&db_path) || std::path::Path::new(&db_path).exists() { Ok(()) } else { Err(format!("no database at {}", db_path)) })
+                    .and_then(|_| backends::open(&db_path).map_err(|e| e.to_string()))
+                    .and_then(|db| db.backup_to(&dest.to_string_lossy()).map_err(|e| e.to_string()))
+                    .and_then(|_| if std::path::Path::new(&contract).exists() { std::fs::copy(&contract, std::path::Path::new(&out).join("contract.yaml")).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) });
+                match result {
+                    Ok(()) => {
+                        println!("backup written to {}", out);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        1
+                    }
+                }
+            }
+        }
+        Some("key") => key_cmd(rest),
+        Some("user") => user_cmd(rest),
+        _ => {
+            eprintln!("usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove");
+            2
+        }
+    };
+    std::process::exit(code);
+}

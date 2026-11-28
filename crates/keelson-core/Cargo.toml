@@ -1,0 +1,20 @@
+[package]
+name = "keelson-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keelson's platform-independent logic: rules, access, changes, sign-in, REST and MCP"
+
+[dependencies]
+serde_json.workspace = true
+serde_yaml.workspace = true
+keelson-engine = { path = "../keelson-engine" }
+keelson-expr = { path = "../keelson-expr" }
+sha2 = "0.10"
+pbkdf2 = "0.12"
+getrandom = "0.2"
+
+# WebAssembly has no system clock or random source of its own: both come from the host.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"

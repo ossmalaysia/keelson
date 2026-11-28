@@ -1,0 +1,14 @@
+[package]
+name = "keelson-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keelson as a Cloudflare Worker: the portable core on Durable Object SQLite"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+keelson-core = { path = "../keelson-core" }
+worker = "0.9.0"
+serde_json.workspace = true

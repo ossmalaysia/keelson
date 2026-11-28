@@ -1,0 +1,61 @@
+keelson: 1
+app: { name: crm, title: CRM, description: "Sales CRM: companies, contacts, deals and tasks" }
+settings:
+  currency_default: MYR
+  timezone: Asia/Kuala_Lumpur
+entities:
+  Company:
+    description: An organisation we sell to.
+    fields:
+      name: { type: text, required: true, max: 200, searchable: true }
+      industry: { type: enum, values: [Manufacturing, Retail, Services, Technology, Other], default: Other }
+      website: { type: text }
+      employees: { type: number }
+      active: { type: bool, default: true }
+  Contact:
+    description: A person at a company.
+    fields:
+      name: { type: text, required: true, max: 200, searchable: true }
+      email: { type: text }
+      phone: { type: text }
+      company: { type: ref, entity: Company, required: true }
+      primary: { type: bool, default: false }
+  Deal:
+    description: A sales opportunity with a company.
+    fields:
+      title: { type: text, required: true, max: 200, searchable: true }
+      stage: { type: enum, values: [Lead, Qualified, Proposal, Won, Lost], default: Lead }
+      company: { type: ref, entity: Company, required: true }
+      contact: { type: ref, entity: Contact }
+      amount: { type: money, currency: MYR, required: true }
+      probability: { type: number, default: 10 }
+      close_date: { type: date }
+      lost_reason: { type: text }
+    computed:
+      weighted_amount: { type: money, expr: "amount * probability / 100" }
+    invariants:
+      - id: amount_non_negative
+        expr: "amount >= 0"
+        message: "Deal amount cannot be negative"
+      - id: probability_range
+        expr: "probability >= 0 && probability <= 100"
+        message: "Probability must be between 0 and 100"
+    lifecycle:
+      field: stage
+      initial: Lead
+      states: [Lead, Qualified, Proposal, Won, Lost]
+      terminal: [Won, Lost]
+      transitions:
+        - { name: qualify, from: [Lead], to: Qualified }
+        - { name: propose, from: [Qualified], to: Proposal }
+        - { name: win, from: [Proposal], to: Won }
+        - { name: lose, from: [Lead, Qualified, Proposal], to: Lost, guard: "trim(lost_reason) != ''", message: "Give a lost reason before marking a deal Lost" }
+  Task:
+    description: A follow-up action, optionally linked to a deal or contact.
+    fields:
+      subject: { type: text, required: true, max: 200 }
+      due_date: { type: date }
+      done: { type: bool, default: false }
+      priority: { type: enum, values: [Low, Normal, High], default: Normal }
+      deal: { type: ref, entity: Deal }
+      contact: { type: ref, entity: Contact }

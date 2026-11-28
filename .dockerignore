@@ -1,0 +1,7 @@
+target
+.git
+**/node_modules
+**/.next
+*.db
+*.db-*
+docs/images

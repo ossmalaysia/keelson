@@ -1,3 +1,8 @@
 target/
 *.db
 *.db-*
+keelson-setup-code.txt
+.env
+.env.local
+node_modules/
+.DS_Store

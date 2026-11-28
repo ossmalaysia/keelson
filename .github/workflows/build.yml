@@ -5,8 +5,8 @@ name: build
 #
 # Releasing: set the version in Cargo.toml and npm/package.json, then push a
 # `v<version>` tag. That attaches the programs to a GitHub Release, pushes the
-# container image to ghcr.io and publishes the npm package through npm trusted
-# publishing (no stored token; see docs/releasing.md).
+# container image to ghcr.io and, when the NPM_TOKEN secret exists, publishes
+# the npm package (see docs/releasing.md).
 
 on:
   push:
@@ -113,9 +113,6 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, build] # the release must hold every program before the package points at it
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm trusted publishing: GitHub proves which workflow is publishing, so no token is stored
     steps:
       - name: Checkout
         run: |
@@ -125,20 +122,11 @@ jobs:
           git checkout -q FETCH_HEAD
       - name: Publish
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          # Trusted publishing needs Node 22.14+ and npm 11.5.1+. Use the newest Node on the runner.
-          NODE_DIR=$(ls -d /opt/hostedtoolcache/node/*/x64 2>/dev/null | sort -V | tail -1)
-          [ -n "$NODE_DIR" ] && export PATH="$NODE_DIR/bin:$PATH"
-          npm install -g npm@latest >/dev/null
-          echo "node $(node -v), npm $(npm -v)"
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN secret is not set: skipping npm publish"; exit 0; fi
           cd npm
-          if [ -n "$NPM_TOKEN" ]; then
-            # optional fallback: a stored token, if the repository has one
-            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
-          fi
-          # With no token, npm authenticates through the trusted publisher set
-          # up for this package on npmjs.com (workflow file: build.yml).
+          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > .npmrc
           npm publish --access public
 
   worker:

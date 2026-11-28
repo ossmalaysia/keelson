@@ -213,7 +213,12 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
         }
     }
     if old.get("app") != new.get("app") && !old.is_null() {
-        push("app_changed", "Change app name or description".to_string(), &mut lines);
+        for key in ["title", "name", "description"] {
+            let (o, n) = (old["app"][key].as_str().unwrap_or(""), new["app"][key].as_str().unwrap_or(""));
+            if o != n {
+                push("app_changed", format!("Change app {} from \"{}\" to \"{}\"", key, o, n), &mut lines);
+            }
+        }
     }
     let class = if lines.is_empty() {
         "none"

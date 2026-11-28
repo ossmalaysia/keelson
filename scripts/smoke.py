@@ -132,6 +132,7 @@ c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_fn}); check("un
 c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_field}); check("misspelt field rejected when the contract is checked", c == 422 and "is not a field" in r["error"]["message"])
 err, r = tool("list_records", {"entity": "Deal", "filter": {"stage": "Qualified"}}); check("list with filter", not err and r["total"] == 1)
 err, r = tool("explain_record", {"entity": "Deal", "id": deal["id"]}); check("explain trace", not err and r["computed"]["weighted_amount"]["trace"])
+c, r = http("DELETE", f"/api/v1/records/Company/{co['id']}"); check("a record others refer to cannot be deleted", c == 409 and r["error"]["code"] == "in_use")
 err, r = tool("delete_record", {"entity": "Deal", "id": deal["id"], "confirm": False}); check("delete needs confirm", err)
 c, r = http("PATCH", f"/api/v1/records/Deal/{deal['id']}", {"probability": 50, "version": 1}); check("stale version -> 409", c == 409)
 

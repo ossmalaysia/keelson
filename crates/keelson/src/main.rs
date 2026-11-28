@@ -503,6 +503,23 @@ fn handle(db: &Connection, contract: &Value, method: &str, path: &str, body: &st
                 Ok((200, visible(edef, get_one(db, ent, id)?)))
             }
             "DELETE" => {
+                // Refuse to delete a record other records still point at.
+                if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
+                    for (other, odef) in ents {
+                        let Some(fields) = odef.get("fields").and_then(|f| f.as_object()) else { continue };
+                        for (fname, fdef) in fields {
+                            if fdef.get("type").and_then(|t| t.as_str()) != Some("ref") || fdef.get("entity").and_then(|e| e.as_str()) != Some(ent) {
+                                continue;
+                            }
+                            let n: i64 = db
+                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE json_extract(data, ?1) = ?2", other), params![format!("$.\"{}\"", fname), id], |r| r.get(0))
+                                .unwrap_or(0);
+                            if n > 0 {
+                                return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, fname), None));
+                            }
+                        }
+                    }
+                }
                 db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
                 audit(db, ent, id, "delete");
                 Ok((200, json!({"deleted": true, "id": id})))

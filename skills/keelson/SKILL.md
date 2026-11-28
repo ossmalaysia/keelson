@@ -46,8 +46,9 @@ you only *propose*; a human admin approves in the Keelson UI.
    side only** (Next.js server components, server actions, route handlers):
    Keelson refuses browser requests from other origins, and the API key must
    not reach the browser. Config: `KEELSON_URL` and `KEELSON_API_KEY`
-   (no key needed against `keelson dev`). `examples/nextjs` in the Keelson
-   repository has a working client (`lib/keelson.ts`) and page to copy.
+   (no key needed against `keelson dev`). A working client (`lib/keelson.ts`),
+   page and server action to copy are at
+   https://github.com/ossmalaysia/keelson/tree/main/examples/nextjs
 
 5. **Test the two together**: run the front-end, exercise the real flows, and
    include at least one case the engine should refuse (a skipped lifecycle
@@ -108,7 +109,7 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date`, `enum` (+ `values`), `ref` (+ `entity`), `bool`. Options: `required`, `default`.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
-- A `ref` value must be the id of an existing record of that entity.
+- A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
 - Removing a field or entity hides it; stored data is kept.
 

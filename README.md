@@ -233,5 +233,4 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## Licence
 
-Not yet decided. Apache-2.0 is proposed ([intents §9](docs/intents.md)); until
-a `LICENSE` file is added, no licence is granted.
+[Apache-2.0](LICENSE). Copyright 2026 Anchor Sprint Sdn Bhd.

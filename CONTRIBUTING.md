@@ -26,5 +26,4 @@ change is merged. Add a check there for any behaviour you add or fix.
 ## Pull requests
 
 Small and focused. Say what changed for a user, and how you tested it.
-The licence is not yet decided (see README), so contribution terms are not
-final either; raise an issue before sending substantial work.
+Contributions are accepted under the project's [Apache-2.0 licence](LICENSE).

@@ -4,7 +4,7 @@ import { moveDeal, type Result } from "./actions";
 
 export type Move = { name: string; to: string; needsReason: boolean };
 
-export function DealCard(props: Readonly<{ id: string; version: number; title: string; company: string; amount: string; weighted: string; moves: Move[] }>) {
+export function DealCard(props: Readonly<{ id: string; version: number; title: string; company: string; amount: string; weighted: string; moves: Move[]; owner?: string; margin?: string }>) {
   const [state, action, pending] = useActionState<Result, FormData>(moveDeal, { ok: true });
   const [losing, setLosing] = useState(false);
   return (
@@ -12,7 +12,8 @@ export function DealCard(props: Readonly<{ id: string; version: number; title: s
       <h3>{props.title}</h3>
       <div className="meta">{props.company}</div>
       <div className="amt">{props.amount}</div>
-      <div className="meta">Weighted {props.weighted}</div>
+      <div className="meta">Weighted {props.weighted}{props.margin && <> · Margin {props.margin}</>}</div>
+      {props.owner && <div className="meta">Owner {props.owner}</div>}
       <div className="moves">
         {props.moves.filter((m) => !m.needsReason).map((m) => (
           <form action={action} key={m.name}>

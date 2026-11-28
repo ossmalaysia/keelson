@@ -1,4 +1,4 @@
-import { keelson } from "@/lib/keelson";
+import { session } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +9,7 @@ a form to add a deal, and pages for companies and contacts. Put no business
 rules in the front-end: when Keelson refuses something, show its message.`;
 
 export default async function How() {
+  const keelson = await session();
   const meta = await keelson.meta();
   const life = meta.entities.Deal.lifecycle;
   const rules = (meta.entities.Deal.invariants ?? []).map((i: any) => `${i.expr}   (${i.message})`);

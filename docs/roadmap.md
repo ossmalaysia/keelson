@@ -23,6 +23,7 @@ matters most to you.
 
 ## Recently done
 
+- 0.0.3: email, phone and url field types; CRM template 1.1.0 with labels; field labels in the portal.
 - 0.0.2: deploy to Cloudflare from the release with only Node.js; npm
   publishing through trusted publishing.
 - 0.0.1: first release. Program for Windows, macOS and Linux, container image,

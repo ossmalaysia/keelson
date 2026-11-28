@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Keelson</title>
+  <!-- The K's upright is a ship's keelson with three ribs; the middle rib is the accent. -->
+  <rect width="1024" height="1024" rx="228" fill="#1848C4"/>
+  <g fill="none" stroke-width="60" stroke-linecap="butt">
+    <path d="M212 334 Q296 374 384 374" stroke="#FFFFFF"/>
+    <path d="M212 474 Q296 514 384 514" stroke="#6599FE"/>
+    <path d="M212 614 Q296 654 384 654" stroke="#FFFFFF"/>
+  </g>
+  <rect x="380" y="248" width="96" height="528" fill="#FFFFFF"/>
+  <path d="M476 470 L700 248 H812 L556 512 L812 776 H700 L476 554 Z" fill="#FFFFFF"/>
+</svg>

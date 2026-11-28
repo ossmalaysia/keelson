@@ -88,6 +88,25 @@ h1 { font: 600 clamp(32px, 4.6vw, 50px)/1.08 var(--display); margin: 14px 0 18px
 .steps3 li::before { counter-increment: s; content: counter(s); display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font: 600 13px var(--body); margin-bottom: 10px; }
 .steps3 b { display: block; margin-bottom: 4px; }
 .steps3 span { color: var(--muted); font-size: 15px; }
+.contact { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 44px; align-items: start; }
+.contact h2 { margin-top: 0; }
+.offer { list-style: none; padding: 0; margin: 14px 0 18px; display: grid; gap: 10px; }
+.offer li { display: grid; gap: 2px; padding-left: 26px; position: relative; }
+.offer li::before { content: "✓"; position: absolute; left: 0; color: var(--accent); font-weight: 600; }
+.offer span { color: var(--muted); font-size: 15px; }
+.contact-form { display: grid; gap: 14px; padding: 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.contact-form label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+.contact-form .opt { font-weight: 400; color: var(--muted); }
+.contact-form input, .contact-form select, .contact-form textarea { font: 15px/1.4 var(--body); color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; width: 100%; }
+.contact-form input:focus-visible, .contact-form select:focus-visible, .contact-form textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.contact-form .check { display: flex; gap: 10px; align-items: flex-start; font-weight: 400; color: var(--muted); }
+.contact-form .check input { width: auto; margin-top: 3px; }
+.contact-form .hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+.contact-form button { justify-self: start; cursor: pointer; font: inherit; font-weight: 600; }
+.form-status { margin: 0; font-size: 14px; min-height: 1.4em; }
+.form-status.error { color: #c2410c; }
+.form-status.ok { color: var(--accent); font-weight: 600; }
+@media (max-width: 760px) { .contact { grid-template-columns: minmax(0, 1fr); } }
 .band { text-align: center; padding-block: 56px; }
 .band h2 { margin-top: 0; }
 .band .note { margin-inline: auto; }
@@ -161,6 +180,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
       <a href="#problem">Why Keelson</a>
       <a href="#how">How it works</a>
       <a href="#start">Get started</a>
+      <a href="#contact">Support</a>
       <a href="https://github.com/ossmalaysia/keelson/blob/main/docs/architecture.md">Technical design</a>
       <a href="https://github.com/ossmalaysia/keelson">GitHub</a>
     </nav>
@@ -303,7 +323,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
       <div><b>SQLite or PostgreSQL</b><span>Supabase, Render, any PostgreSQL</span></div>
       <div><b>Apache-2.0</b><span>Contributions under the DCO</span></div>
     </div>
-    <p class="note" style="margin-top:28px">Keelson is an early release (v0.0.1), suited to trials and small teams. The <a href="https://github.com/ossmalaysia/keelson#not-built-yet">README lists what is not built yet</a>.</p>
+    <p class="note" style="margin-top:28px">Keelson is an early release (v0.0.2), suited to trials and small teams. The <a href="https://github.com/ossmalaysia/keelson#not-built-yet">README lists what is not built yet</a>.</p>
   </div>
 </section>
 
@@ -318,10 +338,38 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
   </div>
 </section>
 
+<section id="contact">
+  <div class="wrap contact">
+    <div>
+      <h2>Completely open source. Help when you want it.</h2>
+      <p>Keelson is free under the Apache-2.0 licence: use it, change it and run it anywhere, with no fee and no account. Every feature is in the open-source program.</p>
+      <p>If your team would rather not do it alone, Anchor Sprint, the team behind Keelson, can help with:</p>
+      <ul class="offer">
+        <li><b>Premium support</b><span>A team to call on when something needs fixing or explaining</span></li>
+        <li><b>Setting it up</b><span>Your first app, your data moved in, your people signed in</span></li>
+        <li><b>Custom development</b><span>Screens, integrations and AI workflows on top of Keelson</span></li>
+      </ul>
+      <p class="note">Send a note and we will reply by email to arrange an online meeting.</p>
+    </div>
+    <form class="contact-form" id="contact-form" novalidate>
+      <label for="cf-name">Your name<input id="cf-name" name="name" autocomplete="name" required maxlength="100"></label>
+      <label for="cf-company">Company <span class="opt">(optional)</span><input id="cf-company" name="company" autocomplete="organization" maxlength="120"></label>
+      <label for="cf-email">Work email<input id="cf-email" name="email" type="email" autocomplete="email" required maxlength="200"></label>
+      <label for="cf-topic">I'm interested in<select id="cf-topic" name="topic">
+        <option>Premium support</option><option>Help setting it up</option><option>Custom development</option><option>Something else</option></select></label>
+      <label for="cf-message">What do you need?<textarea id="cf-message" name="message" rows="4" required maxlength="4000" placeholder="Your app, your team size, and what you would like help with"></textarea></label>
+      <label class="hp" aria-hidden="true">Leave this empty<input name="botcheck" type="checkbox" tabindex="-1" autocomplete="off"></label>
+      <label class="check" for="cf-consent"><input id="cf-consent" name="consent" type="checkbox" required> Anchor Sprint may use these details to reply to this enquiry.</label>
+      <button class="btn primary" type="submit">Send</button>
+      <p class="form-status" id="cf-status" role="status" aria-live="polite"></p>
+    </form>
+  </div>
+</section>
+
 <div class="wrap">
   <footer>
     <span>Keelson by <a href="https://ossmalaysia.com">OSS Malaysia</a> · Copyright 2026 Anchor Sprint Sdn Bhd · This site uses Google Analytics to count visits; no personal details are collected.</span>
-    <span><a href="https://github.com/ossmalaysia/keelson">GitHub</a> · <a href="https://www.npmjs.com/package/@ossmalaysia/keelson">npm</a> · <a href="https://github.com/ossmalaysia/keelson/blob/main/SECURITY.md">Security</a></span>
+    <span><a href="https://github.com/ossmalaysia/keelson">GitHub</a> · <a href="https://www.npmjs.com/package/@ossmalaysia/keelson">npm</a> · <a href="https://github.com/ossmalaysia/keelson/blob/main/SECURITY.md">Security</a> · <a href="#contact">Support</a></span>
   </footer>
 </div>
 
@@ -335,6 +383,40 @@ document.querySelectorAll('.copy').forEach(function (b) {
     if (window.gtag) { gtag('event', 'copy_command', { command: label ? label.textContent : text.slice(0, 40) }); }
   });
 });
+
+(function () {
+  var form = document.getElementById('contact-form'), status = document.getElementById('cf-status');
+  if (!form) return;
+  // Web3Forms delivers each enquiry by email. Its access key is a Cloudflare secret, added to the form when the page is served (src/worker.js).
+  var ACCESS_KEY = form.getAttribute('data-key') || '';
+  var fail = function (msg, field) { status.className = 'form-status error'; status.textContent = msg; if (field) field.focus(); };
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var f = form.elements, button = form.querySelector('button');
+    if (!f.name.value.trim()) return fail('Please enter your name.', f.name);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(f.email.value.trim())) return fail('Please enter an email address we can reply to.', f.email);
+    if (f.message.value.trim().length < 10) return fail('Please tell us a little about what you need.', f.message);
+    if (!f.consent.checked) return fail('Please tick the box so we may use your details to reply.', f.consent);
+    var body = {
+      access_key: ACCESS_KEY, subject: 'Keelson enquiry: ' + f.topic.value + ' (' + f.name.value.trim() + ')', from_name: 'Keelson website',
+      name: f.name.value.trim(), company: f.company.value.trim() || '-', email: f.email.value.trim(), interested_in: f.topic.value,
+      message: f.message.value.trim(), botcheck: f.botcheck.checked
+    };
+    status.className = 'form-status'; status.textContent = 'Sending...'; button.disabled = true;
+    fetch('https://api.web3forms.com/submit', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j.success) {
+          status.className = 'form-status ok'; status.textContent = 'Thanks. Your message was sent, and we will reply by email.';
+          form.reset(); if (window.gtag) { gtag('event', 'contact_submit', { topic: body.interested_in }); }
+        } else {
+          fail('Your message could not be sent just now. Please try again in a few minutes.');
+        }
+      })
+      .catch(function () { status.className = 'form-status error'; status.textContent = 'Your message could not be sent. Check your connection and try again.'; })
+      .then(function () { button.disabled = false; });
+  });
+})();
 </script>
 </body>
 </html>

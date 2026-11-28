@@ -268,6 +268,8 @@ Either way, create the admin account before you publish it.
 
 ## Not built yet
 
+What we may build next is in the [roadmap](docs/roadmap.md).
+
 - Access rules based on teams or reporting lines ("my team's deals"). Rules
   can use the person's own name and roles.
 - Single sign-on, email password reset, two-factor sign-in.

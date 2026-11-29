@@ -233,7 +233,7 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                 }
             }
             for (msg, n) in failing {
-                impact.push(format!("{} of {} existing {} records do not satisfy \"{}\"; they stay as they are but cannot be saved until fixed", n, rows, name, msg));
+                impact.push(format!("{} of {} existing {} records do not satisfy \"{}\"{}", n, rows, name, msg, DRY_RUN_TAIL));
             }
         }
     }
@@ -282,6 +282,39 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
 
 fn invalid(errs: Vec<String>) -> ApiErr {
     (422, "invalid_contract", errs.join("; "), Some("contract".to_string()))
+}
+
+/// Ends every dry-run line, so a report can be redacted for whoever views it.
+const DRY_RUN_TAIL: &str = "; they stay as they are but cannot be saved until fixed";
+
+/// The invariant dry run reads every stored record, whatever the proposer may
+/// see, and a proposed rule can be written to give stored values away (in its
+/// counts, or in the rule's own error). Only someone who may read all data sees
+/// those lines; everyone else is told the check runs when an admin reviews.
+pub fn report_for(mut rep: Value, all_data: bool) -> Value {
+    if all_data {
+        return rep;
+    }
+    if let Some(impact) = rep.get_mut("impact").and_then(|i| i.as_array_mut()) {
+        let before = impact.len();
+        impact.retain(|l| !l.as_str().map(|s| s.ends_with(DRY_RUN_TAIL)).unwrap_or(false));
+        if impact.len() != before {
+            impact.push(json!("Existing records were checked against the new rules; the results are shown to admins only"));
+        }
+    }
+    rep
+}
+
+/// A stored change (or a list of them), with its report redacted for the viewer.
+pub fn change_for(mut chg: Value, all_data: bool) -> Value {
+    if let Some(items) = chg.get_mut("items").and_then(|i| i.as_array_mut()) {
+        for c in items.iter_mut() {
+            *c = change_for(c.take(), all_data);
+        }
+    } else if let Some(r) = chg.get_mut("report") {
+        *r = report_for(r.take(), all_data);
+    }
+    chg
 }
 
 /// Validate + report without storing anything (simulate before deciding).

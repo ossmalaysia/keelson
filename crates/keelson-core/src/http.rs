@@ -87,7 +87,11 @@ impl Server {
         let json_out = |c: u16, v: Value| (c, "application/json", v.to_string().into_bytes());
         let protected = req.path == "/mcp" || req.path.starts_with("/api/") || req.path.starts_with("/oauth/");
         // A browser on another site must not drive this server (CSRF / DNS rebinding).
-        let cross_site = origin.as_deref().map(|o| o != "null" && o.split("://").nth(1).unwrap_or("") != host_hdr).unwrap_or(false);
+        // `Origin: null` is what a sandboxed iframe or a data: page on any site
+        // sends, so it counts as another site. Sec-Fetch-Site covers browsers
+        // that leave Origin out of a write; a link followed from elsewhere stays fine.
+        let cross_site = origin.as_deref().map(|o| o == "null" || o.split("://").nth(1).unwrap_or("") != host_hdr).unwrap_or(false)
+            || (req.method != "GET" && req.method != "HEAD" && req.header("Sec-Fetch-Site").map(|s| s.eq_ignore_ascii_case("cross-site")).unwrap_or(false));
 
         // Only an upload may carry bytes; everything else is JSON or a form, so text.
         let utf8 = std::str::from_utf8(&req.body).ok();

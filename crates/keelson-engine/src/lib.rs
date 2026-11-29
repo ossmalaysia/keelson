@@ -84,6 +84,16 @@ impl Computed {
 /// it needs is not filled in yet (null), as with a SQL CHECK. It fails when it
 /// is false, and it also fails when it cannot be evaluated at all: a rule that
 /// errors must never let a write through.
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+        _ => "something else",
+    }
+}
+
 pub fn check_invariants(entity_def: &Value, record: &Value) -> Vec<Violation> {
     let mut out = vec![];
     let b = bindings(entity_def, record);
@@ -94,7 +104,8 @@ pub fn check_invariants(entity_def: &Value, record: &Value) -> Vec<Violation> {
         match result {
             Ok(Value::Bool(true)) | Ok(Value::Null) => {}
             Ok(Value::Bool(false)) => out.push(viol("invariant_failed", None, msg.to_string())),
-            Ok(other) => out.push(viol("rule_error", None, format!("rule `{}` must give true or false, but gave {}", id, other))),
+            // name the kind of value, never the value: it may come from a field the reader cannot see
+            Ok(other) => out.push(viol("rule_error", None, format!("rule `{}` must give true or false, but gave {}", id, kind_of(&other)))),
             Err(e) => out.push(viol("rule_error", None, format!("rule `{}` could not be checked ({}), so the change is refused", id, e))),
         }
     }

@@ -110,8 +110,18 @@ pub fn set_password(db: &Connection, name: &str, password: &str) -> Result<(), S
         return Err(format!("no user named `{}`", name));
     }
     // changing a password signs that user out everywhere
-    let _ = db.execute("DELETE FROM _sessions WHERE \"user\" = ?1", params![name]);
+    sign_out_everywhere(db, name);
     Ok(())
+}
+
+/// Ends every sign-in of this user: browser sessions and the OAuth grants AI
+/// clients hold. Tokens are tied to the name only, so they must go too, or a
+/// leaked password keeps working after a reset, and a re-created user of the
+/// same name would inherit them.
+fn sign_out_everywhere(db: &Connection, name: &str) {
+    let _ = db.execute("DELETE FROM _sessions WHERE \"user\" = ?1", params![name]);
+    let _ = db.execute("DELETE FROM _oauth_tokens WHERE actor = ?1", params![name]);
+    let _ = db.execute("DELETE FROM _oauth_codes WHERE actor = ?1", params![name]);
 }
 
 fn owners(db: &Connection) -> i64 {
@@ -156,7 +166,7 @@ pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
         return Err("this is the only admin and cannot be removed".into());
     }
     db.execute("DELETE FROM _users WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
-    let _ = db.execute("DELETE FROM _sessions WHERE \"user\" = ?1", params![name]);
+    sign_out_everywhere(db, name);
     Ok(())
 }
 

@@ -19,8 +19,11 @@ H = {"Authorization": "Bearer " + KEY, "Content-Type": "application/json"}
 class Client:
     def __init__(self):
         self.c = HTTPConnection(U.hostname, U.port, timeout=60)
+        self.reconnects = 0
+        self.last_reconnected = False
 
     def req(self, method, path, body=None):
+        self.last_reconnected = False
         for attempt in range(2):
             try:
                 self.c.request(method, path, json.dumps(body) if body is not None else None, H)
@@ -28,8 +31,11 @@ class Client:
                 data = r.read()
                 return r.status, data
             except (ConnectionError, OSError):
+                # the server dropped the kept-alive connection: count it, open a new one, send again
                 self.c.close()
                 self.c = HTTPConnection(U.hostname, U.port, timeout=60)
+                self.reconnects += 1
+                self.last_reconnected = True
         raise RuntimeError("connection failed")
 
 
@@ -53,6 +59,7 @@ def seed(n_companies, n_deals, start=0):
 def run(name, conc, total, make):
     """make(i) -> (method, path, body). Returns stats dict."""
     lat, errs, lock = [], [0], threading.Lock()
+    reconnects, slow = [0], []
     per = total // conc
 
     def worker(w):
@@ -61,12 +68,17 @@ def run(name, conc, total, make):
             m, p, b = make(w * per + i)
             t = time.perf_counter()
             st, _ = c.req(m, p, b)
-            mine.append((time.perf_counter() - t) * 1000)
+            ms = (time.perf_counter() - t) * 1000
+            mine.append(ms)
+            if ms > 2000:
+                with lock:
+                    slow.append({"ms": round(ms), "client": w, "request": i, "reconnected": c.last_reconnected})
             if st >= 400:
                 with lock:
                     errs[0] += 1
         with lock:
             lat.extend(mine)
+            reconnects[0] += c.reconnects
 
     ths = [threading.Thread(target=worker, args=(w,)) for w in range(conc)]
     t0 = time.perf_counter()
@@ -77,7 +89,7 @@ def run(name, conc, total, make):
     wall = time.perf_counter() - t0
     lat.sort()
     q = lambda p: lat[min(len(lat) - 1, int(len(lat) * p))]
-    return {"scenario": name, "conc": conc, "n": len(lat), "rps": round(len(lat) / wall), "p50": round(q(.50), 2), "p95": round(q(.95), 2), "p99": round(q(.99), 2), "max": round(lat[-1], 2), "errors": errs[0]}
+    return {"scenario": name, "conc": conc, "n": len(lat), "rps": round(len(lat) / wall), "p50": round(q(.50), 2), "p95": round(q(.95), 2), "p99": round(q(.99), 2), "max": round(lat[-1], 2), "errors": errs[0], "reconnects": reconnects[0], "over_2s": slow}
 
 
 def suite(label, deals, results):
@@ -98,7 +110,9 @@ def suite(label, deals, results):
             r = run(name, conc, max(total, conc), make)
             r["data"] = label
             results.append(r)
-            print(f"{label:>12} | {name:<28} | c={conc:<2} | {r['rps']:>6} req/s | p50 {r['p50']:>8} ms | p95 {r['p95']:>8} ms | p99 {r['p99']:>8} ms | err {r['errors']}", flush=True)
+            print(f"{label:>12} | {name:<28} | c={conc:<2} | {r['rps']:>6} req/s | p50 {r['p50']:>8} ms | p95 {r['p95']:>8} ms | p99 {r['p99']:>8} ms | max {r['max']:>8} ms | err {r['errors']} | reconnects {r['reconnects']}", flush=True)
+            for s in r["over_2s"]:
+                print(f"{'':>12}   slow: {s['ms']} ms (client {s['client']}, request {s['request']}, reconnected {s['reconnected']})", flush=True)
 
 
 if __name__ == "__main__":

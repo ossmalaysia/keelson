@@ -1,2 +1,8 @@
 Keelson
 Copyright 2026 Anchor Sprint Sdn Bhd
+
+This product includes a modified copy of tiny_http 0.12.0
+(https://github.com/tiny-http/tiny-http), in vendor/tiny_http, licensed
+under the MIT License or the Apache License 2.0 (see vendor/tiny_http/LICENSE-MIT
+and vendor/tiny_http/LICENSE-APACHE). The change is marked "Keelson patch" in
+vendor/tiny_http/src/util/task_pool.rs.

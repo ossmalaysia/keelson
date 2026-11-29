@@ -81,7 +81,6 @@ flowchart TB
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
 | `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
 | `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
-| `crates/keelson-contract` | Typed contract structs and a validator. **Not used by the server yet**; the server reads the contract generically. |
 
 ## Design rules
 

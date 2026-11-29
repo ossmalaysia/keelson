@@ -56,27 +56,43 @@ fn holds(mine: &BTreeSet<String>, wanted: &[&str]) -> bool {
     wanted.iter().any(|w| mine.contains(*w))
 }
 
+/// The access rules of an entity that give someone holding `mine` the right to
+/// `action` (each may still have a `where`). `None` means the entity has no
+/// access rules, so it is open to everyone who can sign in.
+fn granting<'a>(edef: &'a Value, mine: &BTreeSet<String>, action: &str) -> Option<Vec<&'a Value>> {
+    let rules = edef.get("access")?.as_array()?;
+    Some(
+        rules
+            .iter()
+            .filter(|rule| {
+                let allow = names(rule.get("allow"));
+                holds(mine, &names(rule.get("roles"))) && (allow.contains(&action) || allow.contains(&"all"))
+            })
+            .collect(),
+    )
+}
+
+/// Would showing this expression, or a value worked out from it, give away one
+/// of the `hidden` fields? An expression that cannot be read is assumed to.
+pub fn expr_reveals(src: &str, hidden: &BTreeSet<String>) -> bool {
+    keelson_expr::parse(src).map(|x| keelson_expr::references(&x).0.iter().any(|f| hidden.contains(f))).unwrap_or(true)
+}
+
 /// May this person perform `action` on this record?
 pub fn can(contract: &Value, edef: &Value, actor: &Actor, action: &str, record: &Value) -> bool {
     if actor.all_data {
         return true;
     }
-    let Some(rules) = edef.get("access").and_then(|a| a.as_array()) else { return true };
     let mine = effective(contract, &actor.roles);
+    let Some(rules) = granting(edef, &mine, action) else { return true };
     let mut bindings = keelson_engine::bindings(edef, record);
     if let Some(o) = bindings.as_object_mut() {
         o.insert("user".into(), json!({"name": actor.name, "roles": mine.iter().collect::<Vec<_>>()}));
     }
-    rules.iter().any(|rule| {
-        let allow = names(rule.get("allow"));
-        if !holds(&mine, &names(rule.get("roles"))) || !(allow.contains(&action) || allow.contains(&"all")) {
-            return false;
-        }
-        match rule.get("where").and_then(|w| w.as_str()) {
-            None => true,
-            // only an explicit `true` grants access
-            Some(w) => keelson_expr::parse(w).and_then(|e| keelson_expr::eval(&e, &bindings)).map(|v| v == Value::Bool(true)).unwrap_or(false),
-        }
+    rules.iter().any(|rule| match rule.get("where") {
+        None => true,
+        // only an explicit `true` grants access; a `where` that is not text denies
+        Some(w) => w.as_str().and_then(|w| keelson_expr::parse(w).and_then(|e| keelson_expr::eval(&e, &bindings)).ok()) == Some(Value::Bool(true)),
     })
 }
 
@@ -85,12 +101,7 @@ pub fn may_ever(contract: &Value, edef: &Value, actor: &Actor, action: &str) -> 
     if actor.all_data {
         return true;
     }
-    let Some(rules) = edef.get("access").and_then(|a| a.as_array()) else { return true };
-    let mine = effective(contract, &actor.roles);
-    rules.iter().any(|rule| {
-        let allow = names(rule.get("allow"));
-        holds(&mine, &names(rule.get("roles"))) && (allow.contains(&action) || allow.contains(&"all"))
-    })
+    granting(edef, &effective(contract, &actor.roles), action).map(|r| !r.is_empty()).unwrap_or(true)
 }
 
 fn field_blocked(contract: &Value, fdef: &Value, actor: &Actor, key: &str) -> bool {
@@ -108,12 +119,7 @@ pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String>
 
 /// Can this person read every record of the entity, whatever it holds?
 fn reads_all(contract: &Value, edef: &Value, actor: &Actor) -> bool {
-    let Some(rules) = edef.get("access").and_then(|a| a.as_array()) else { return true };
-    let mine = effective(contract, &actor.roles);
-    rules.iter().any(|rule| {
-        let allow = names(rule.get("allow"));
-        holds(&mine, &names(rule.get("roles"))) && (allow.contains(&"read") || allow.contains(&"all")) && rule.get("where").is_none()
-    })
+    granting(edef, &effective(contract, &actor.roles), "read").map(|r| r.iter().any(|rule| rule.get("where").is_none())).unwrap_or(true)
 }
 
 /// A rollup totals child records the server reads in full. It gives values
@@ -158,7 +164,7 @@ fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTr
             }
             let depends = match cdef.get("expr").and_then(|e| e.as_str()) {
                 // an expression that cannot be read is treated as revealing
-                Some(src) => keelson_expr::parse(src).map(|x| keelson_expr::references(&x).0.iter().any(|f| out.contains(f))).unwrap_or(true),
+                Some(src) => expr_reveals(src, &out),
                 None => false,
             };
             if depends {
@@ -218,12 +224,26 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
             }
         }
         // rules that mention a hidden field would reveal it
-        let mentions_hidden = |src: Option<&str>| src.and_then(|s| keelson_expr::parse(s).ok()).map(|x| keelson_expr::references(&x).0.iter().any(|f| hide.contains(f))).unwrap_or(false);
+        let reveals = |src: Option<&Value>| src.and_then(|s| s.as_str()).map(|s| expr_reveals(s, &hide)).unwrap_or(false);
         if let Some(c) = e.get_mut("computed").and_then(|f| f.as_object_mut()) {
-            c.retain(|_, d| !mentions_hidden(d.get("expr").and_then(|x| x.as_str())));
+            c.retain(|_, d| !reveals(d.get("expr")));
         }
         if let Some(i) = e.get_mut("invariants").and_then(|f| f.as_array_mut()) {
-            i.retain(|d| !mentions_hidden(d.get("expr").and_then(|x| x.as_str())));
+            i.retain(|d| !reveals(d.get("expr")));
+        }
+        // a transition stays (it is still a move the person can make), but not
+        // the wording of a guard or an access condition that names a hidden field
+        for t in e.pointer_mut("/lifecycle/transitions").and_then(|t| t.as_array_mut()).into_iter().flatten() {
+            if reveals(t.get("guard")) {
+                if let Some(o) = t.as_object_mut() {
+                    o.remove("guard");
+                }
+            }
+        }
+        for rule in e.get_mut("access").and_then(|a| a.as_array_mut()).into_iter().flatten() {
+            if reveals(rule.get("where")) {
+                rule["where"] = json!("(a condition on a field you cannot see)");
+            }
         }
         e["can"] = json!({
             "create": may_ever(contract, &edef, actor, "create"),
@@ -332,13 +352,9 @@ pub fn summary(contract: &Value) -> Value {
         for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
             let mut actions = Map::new();
             for action in ACTIONS {
-                let grant = match edef.get("access").and_then(|a| a.as_array()) {
+                let grant = match granting(edef, &mine, action) {
                     None => json!("yes (no access rules on this entity)"),
-                    Some(rules) => {
-                        let matching: Vec<&Value> = rules.iter().filter(|r| {
-                            let allow = names(r.get("allow"));
-                            holds(&mine, &names(r.get("roles"))) && (allow.contains(&action) || allow.contains(&"all"))
-                        }).collect();
+                    Some(matching) => {
                         if matching.is_empty() {
                             json!("no")
                         } else if matching.iter().any(|r| r.get("where").is_none()) {
@@ -358,4 +374,159 @@ pub fn summary(contract: &Value) -> Value {
         roles.insert(role.clone(), json!({"title": def.get("title"), "includes": mine, "entities": ents}));
     }
     json!({"roles": roles, "note": "Admins can see and do everything. An entity with no access rules is open to everyone who can sign in."})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Scope;
+
+    fn contract() -> Value {
+        json!({
+            "roles": {"sales": {"title": "Sales"}, "manager": {"title": "Manager", "inherits": ["sales"]}},
+            "entities": {
+                "Company": {"fields": {"name": {"type": "text"}},
+                    "computed": {
+                        "deal_cost": {"type": "money", "rollup": {"entity": "Deal", "via": "company", "op": "sum", "field": "cost"}},
+                        "deal_amount": {"type": "money", "rollup": {"entity": "Deal", "via": "company", "op": "sum", "field": "amount"}},
+                        "note_count": {"type": "number", "rollup": {"entity": "Note", "via": "company", "op": "count"}}
+                    }},
+                "Note": {"fields": {"company": {"type": "ref", "entity": "Company"}}},
+                "Deal": {
+                    "fields": {
+                        "company": {"type": "ref", "entity": "Company"},
+                        "owner": {"type": "user"},
+                        "amount": {"type": "money"},
+                        "cost": {"type": "money", "read": ["manager"], "write": ["manager"]},
+                        "stage": {"type": "enum", "values": ["Open", "Won"]}
+                    },
+                    "computed": {
+                        "margin": {"type": "money", "expr": "amount - cost"},
+                        "margin_pct": {"type": "number", "expr": "margin / amount"},
+                        "double": {"type": "money", "expr": "amount * 2"}
+                    },
+                    "invariants": [{"id": "cost_ok", "expr": "cost >= 0"}, {"id": "amount_ok", "expr": "amount >= 0"}],
+                    "lifecycle": {"field": "stage", "initial": "Open", "transitions": [
+                        {"name": "win", "from": ["Open"], "to": "Won", "guard": "cost > 0"},
+                        {"name": "reopen", "from": ["Won"], "to": "Open", "guard": "amount > 0"}
+                    ]},
+                    "access": [
+                        {"roles": ["sales"], "allow": ["read", "create", "update"], "where": "owner == user.name"},
+                        {"roles": ["manager"], "allow": ["all"]},
+                        {"roles": ["sales"], "allow": ["read"], "where": "cost > 1000000"}
+                    ]
+                }
+            }
+        })
+    }
+
+    fn who(name: &str, roles: &[&str]) -> Actor {
+        Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+    }
+
+    fn deal(c: &Value) -> &Value {
+        &c["entities"]["Deal"]
+    }
+
+    #[test]
+    fn roles_include_what_they_inherit_and_ignore_unknown_ones() {
+        let c = contract();
+        assert_eq!(effective(&c, &["manager".into()]).into_iter().collect::<Vec<_>>(), ["manager", "sales"]);
+        assert!(effective(&c, &["nonsense".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_where_rule_grants_only_when_it_is_true_for_the_record() {
+        let c = contract();
+        let (sam, mei, fin) = (who("sam", &["sales"]), who("mei", &["manager"]), who("fin", &[]));
+        let own = json!({"owner": "sam", "amount": 5});
+        let other = json!({"owner": "siti", "amount": 5});
+        assert!(can(&c, deal(&c), &sam, "read", &own));
+        assert!(!can(&c, deal(&c), &sam, "read", &other));
+        assert!(!can(&c, deal(&c), &sam, "delete", &own), "sales has no delete rule");
+        assert!(can(&c, deal(&c), &mei, "delete", &other), "`all` covers every action");
+        assert!(!can(&c, deal(&c), &fin, "read", &own), "no role, no access");
+        assert!(can(&c, &c["entities"]["Note"], &fin, "delete", &json!({})), "no access rules: open");
+        let admin = Actor { all_data: true, ..who("root", &[]) };
+        assert!(can(&c, deal(&c), &admin, "delete", &other));
+    }
+
+    #[test]
+    fn a_where_that_cannot_be_evaluated_denies() {
+        let mut c = contract();
+        c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "owner =="}]);
+        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})));
+        c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": true}]);
+        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "a where that is not an expression denies");
+        c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "owner"}]);
+        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "only an explicit true grants");
+    }
+
+    #[test]
+    fn may_ever_ignores_where() {
+        let c = contract();
+        let sam = who("sam", &["sales"]);
+        assert!(may_ever(&c, deal(&c), &sam, "update"));
+        assert!(!may_ever(&c, deal(&c), &sam, "delete"));
+        assert!(!may_ever(&c, deal(&c), &who("fin", &[]), "read"));
+        assert!(may_ever(&c, &c["entities"]["Note"], &who("fin", &[]), "delete"));
+    }
+
+    #[test]
+    fn hidden_covers_fields_and_everything_worked_out_from_them() {
+        let c = contract();
+        let sam = who("sam", &["sales"]);
+        let h = hidden(&c, deal(&c), &sam);
+        assert_eq!(h.iter().map(String::as_str).collect::<Vec<_>>(), ["cost", "margin", "margin_pct"], "margin_pct depends on cost through margin");
+        assert!(hidden(&c, deal(&c), &who("mei", &["manager"])).is_empty());
+        assert!(unwritable(&c, deal(&c), &sam).contains("cost"));
+    }
+
+    #[test]
+    fn a_rollup_is_hidden_unless_every_child_and_the_totalled_field_are_readable() {
+        let c = contract();
+        let company = &c["entities"]["Company"];
+        let h = hidden(&c, company, &who("sam", &["sales"]));
+        assert!(h.contains("deal_cost"), "totals a hidden field");
+        assert!(h.contains("deal_amount"), "sales may read only some deals");
+        assert!(!h.contains("note_count"), "Note is open to everyone");
+        assert!(hidden(&c, company, &who("mei", &["manager"])).is_empty());
+    }
+
+    #[test]
+    fn an_expression_reveals_a_hidden_field_it_names_or_one_it_cannot_be_read_for() {
+        let h: BTreeSet<String> = ["cost".to_string()].into();
+        assert!(expr_reveals("cost > 0", &h));
+        assert!(!expr_reveals("amount > 0", &h));
+        assert!(expr_reveals("amount >", &h), "unreadable: assume it does");
+    }
+
+    #[test]
+    fn the_contract_a_person_sees_names_no_hidden_field_anywhere() {
+        let c = contract();
+        let seen = contract_for(&c, &who("sam", &["sales"]));
+        let d = &seen["entities"]["Deal"];
+        assert!(d["fields"].get("cost").is_none() && d["computed"].get("margin").is_none());
+        assert!(d["computed"].get("double").is_some());
+        assert_eq!(d["invariants"].as_array().unwrap().len(), 1);
+        let ts = d["lifecycle"]["transitions"].as_array().unwrap();
+        assert!(ts[0].get("guard").is_none() && ts[0]["name"] == "win", "the move stays, its guard text goes");
+        assert_eq!(ts[1]["guard"], "amount > 0");
+        assert!(!d["access"].to_string().contains("cost"), "{}", d["access"]);
+        assert_eq!(d["access"][0]["where"], "owner == user.name");
+        assert_eq!(d["can"], json!({"create": true, "update": true, "delete": false}));
+        assert!(!seen.to_string().contains("deal_cost") && seen["entities"]["Company"]["computed"].get("note_count").is_some());
+        assert!(contract_for(&c, &who("fin", &[]))["entities"].get("Deal").is_none(), "an entity you can never read is left out");
+    }
+
+    #[test]
+    fn the_summary_answers_who_can_do_what() {
+        let s = summary(&contract());
+        let sales = &s["roles"]["sales"]["entities"]["Deal"];
+        assert_eq!(sales["read"], "only where owner == user.name  OR  cost > 1000000");
+        assert_eq!(sales["delete"], "no");
+        assert_eq!(s["roles"]["manager"]["entities"]["Deal"]["delete"], "yes");
+        assert_eq!(s["roles"]["sales"]["entities"]["Note"]["read"], "yes (no access rules on this entity)");
+        assert_eq!(sales["hidden_fields"], json!(["cost", "margin", "margin_pct"]));
+    }
 }

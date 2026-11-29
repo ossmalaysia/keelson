@@ -666,15 +666,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keelson-contract"
-version = "0.0.5"
-dependencies = [
- "serde",
- "serde_json",
- "serde_yaml",
-]
-
-[[package]]
 name = "keelson-core"
 version = "0.0.5"
 dependencies = [

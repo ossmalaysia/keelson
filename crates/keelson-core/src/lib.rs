@@ -209,11 +209,8 @@ pub fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Res
     let b = parse_body(body)?;
     let id = b.get("template").and_then(|v| v.as_str()).unwrap_or("");
     let text = template_text(id).ok_or((422, "unknown_template", format!("unknown template `{}`", id), Some("template".to_string())))?;
-    let c = serde_yaml::from_str::<Value>(&text).map_err(|e| (422, "invalid_template", e.to_string(), None))?;
-    let errs = check_contract(&c);
-    if !errs.is_empty() {
-        return Err((422, "invalid_template", errs.join("; "), None));
-    }
+    // the same checks as any other contract: names, types, expressions, access rules
+    let c = changes::parse_and_check(&text).map_err(|errs| (422, "invalid_template", errs.join("; "), None))?;
     if let Some(dir) = std::path::Path::new(contract_path).parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -849,7 +846,8 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
             // never explain with a value this person may not see
             let hide = access::hidden(contract, edef, actor);
             if !hide.is_empty() {
-                let reveals = |entry: &Value| entry.get("expr").and_then(|e| e.as_str()).and_then(|e| keelson_expr::parse(e).ok()).map(|x| keelson_expr::references(&x).0.iter().any(|f| hide.contains(f))).unwrap_or(true);
+                // an entry without an expression to check is left out, too
+                let reveals = |entry: &Value| entry.get("expr").and_then(|e| e.as_str()).map(|e| access::expr_reveals(e, &hide)).unwrap_or(true);
                 if let Some(c) = out.get_mut("computed").and_then(|c| c.as_object_mut()) {
                     c.retain(|k, v| !hide.contains(k) && !reveals(v));
                 }

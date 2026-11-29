@@ -1,6 +1,6 @@
 ---
 name: keelson
-description: Build or change an app whose backend is Keelson (a contract-driven backend with REST and MCP). Use when the user wants a backend, data model, business rules or lifecycle for an app, asks to add fields/rules/entities, or wants a front-end (e.g. Next.js) wired to Keelson. Covers the local dev loop, integration, testing, and proposing the tested change to the production server for approval.
+description: Build or change an app whose backend is Keelson (a contract-driven backend with REST and MCP). Use when someone describes an app or business process they want built, wants a backend, data model, business rules, roles or lifecycle, asks to add fields/rules/entities, or wants a front-end (Next.js, a phone screen, a portal) wired to Keelson with sign-in. Covers install, the contract, accounts, testing roles, front-end sign-in, running it, and proposing changes to a live server for approval.
 ---
 
 # Building with Keelson
@@ -13,6 +13,62 @@ code: you edit the contract.
 **The rule that shapes everything:** you may change the contract freely on the
 local dev server, but you can never apply a change to the real server. There
 you only *propose*; a human admin approves in the Keelson UI.
+
+**What Keelson is and is not.** Keelson is the backend: data, rules, roles,
+sign-in, audit, plus a thin built-in admin screen for checking data and
+approving changes. The app people use day to day (a phone screen, a customer
+portal, a dashboard) is a **separate front-end you build**, which calls
+Keelson's API from its server side. Keelson does not host that front-end.
+
+## New app from a description: the whole path
+
+When someone describes an app they want, do this in order:
+
+1. **Keelson available?** `keelson --version`. If not found:
+   Windows `irm https://raw.githubusercontent.com/ossmalaysia/keelson/main/install.ps1 | iex`,
+   macOS/Linux `curl -fsSL https://raw.githubusercontent.com/ossmalaysia/keelson/main/install.sh | sh`.
+   If the shell still cannot find it, use the full path the installer printed,
+   or `npx @ossmalaysia/keelson …` (needs Node.js, no install).
+   `keelson help <command>` explains any command and never starts anything.
+2. **Write `contract.yaml`** for the described records, rules, stages and roles
+   (format below), then `keelson validate`.
+3. **Build and check the rules** with `keelson dev` (the loop below).
+4. **Test the roles.** `keelson dev` skips sign-in, so it cannot show what each
+   role sees. Run a throwaway real server and sign in as test users:
+
+   ```bash
+   keelson user add --name t-manager --roles manager --password 'Test-pass-123' --db test.db
+   keelson user add --name t-tech --roles technician --password 'Test-pass-123' --db test.db
+   keelson serve --db test.db --port 8091
+   ```
+
+   Then sign in as each (see "Front-ends where people sign in") and confirm
+   what they can and cannot see or do. Delete `test.db` afterwards.
+5. **Build the front-end** as its own app (Next.js, or a small Node server with
+   pages): see "Front-ends where people sign in".
+6. **Run it for real**: create the real accounts (`keelson user add`, below),
+   start `keelson serve` (not `dev`) and the front-end, and give the person the
+   address, the accounts and their temporary passwords. To start Keelson with
+   the computer, `keelson service install` (then `keelson service start`).
+7. **Say what is not possible yet** (list at the end) instead of working around it.
+
+### Accounts
+
+```bash
+keelson user add --name admin --role owner           # the admin: approves changes, manages people
+keelson user add --name ali --roles technician       # a person with an app role from the contract
+keelson user set-roles --name ali --roles technician,manager
+keelson user list
+```
+
+- `--roles` are the app's roles from `contract.yaml` (what records and fields a
+  person sees). `--role` is Keelson access: `use` (default), `build` (may also
+  propose contract changes) or `owner` (admin, sees everything). Do not put a
+  contract role in `--role`.
+- Without `--password` a temporary password is generated and printed once.
+- These commands work on the database file (`--db`, default `keelson.db`)
+  whether or not the server is running. No browser is needed to create the
+  first admin.
 
 ## The loop
 
@@ -53,11 +109,11 @@ you only *propose*; a human admin approves in the Keelson UI.
 4. **Build the front-end against the dev backend.** Read
    `http://localhost:8080/api/v1/openapi.json` for exact schemas, or
    `/api/v1/meta` for the contract as JSON. Call Keelson **from the server
-   side only** (Next.js server components, server actions, route handlers):
-   Keelson refuses browser requests from other origins, and the API key must
-   not reach the browser. Config: `KEELSON_URL` and `KEELSON_API_KEY`
-   (no key needed against `keelson dev`). A working client (`lib/keelson.ts`),
-   page and server action to copy are at
+   side only** (Next.js server components, server actions, route handlers,
+   or a small Node server): Keelson refuses browser requests from other
+   origins. Against `keelson dev` no sign-in is needed from this machine; when
+   people sign in, see "Front-ends where people sign in". A working client
+   (`lib/keelson.ts`), page and server action to copy are at
    https://github.com/ossmalaysia/keelson/tree/main/examples/nextjs
 
 5. **Test the two together**: run the front-end, exercise the real flows, and
@@ -117,7 +173,7 @@ entities:
         - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "trim(cancel_reason) != ''", message: "Give a reason before cancelling" }
 ```
 
-- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`.
+- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
 - Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
@@ -249,12 +305,35 @@ on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show 
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
 
-## Apps where people sign in
+## Front-ends where people sign in
 
 An API key acts as a key, not a person: roles and `where: owner == user.name`
 rules cannot apply, and a field with `default: current_user` refuses writes made
-with it. When each person should see only what their role allows, sign them in
-on Keelson instead (OAuth 2.1 with PKCE, the same way AI clients connect):
+with it. When each person should see only what their role allows, the person
+signs in and the front-end calls Keelson **as that person**.
+
+Browsers cannot call Keelson from another address (`403 cross_site`), so the
+front-end's own server makes every Keelson call. Two ways to sign people in:
+
+| | Password sign-in through your server | OAuth 2.1 with PKCE |
+|---|---|---|
+| Use for | your own app; also works on plain `http` on a local network | apps on `https` (or localhost), third-party apps, AI clients |
+| Password goes through | your front-end's server (never stored) | Keelson's own sign-in page only |
+
+### Password sign-in through your server
+
+1. Your sign-in form posts to **your** server, which calls
+   `POST {KEELSON_URL}/api/v1/auth/login` with JSON `{"name", "password"}`.
+   `200` → read the `keelson_session=<token>` value from the `Set-Cookie`
+   response header. `401 wrong_credentials` / `429 locked` → show the message.
+2. Keep the token in your own cookie: `HttpOnly`, `SameSite=Lax`, `Secure` on https.
+   Never expose it to page scripts.
+3. On every Keelson call from your server, send `Cookie: keelson_session=<token>`.
+   A `401` means the session ended: clear your cookie and show sign-in.
+4. Sign out: `POST /api/v1/auth/logout` with that cookie, then clear yours.
+5. Only forward the routes your pages need (an allow-list), not all of `/api/v1`.
+
+### OAuth 2.1 with PKCE
 
 1. Register the app once: `POST /oauth/register` with
    `{"client_name": "...", "redirect_uris": ["https://app.example.com/auth/callback", "http://localhost:3000/auth/callback"]}`.
@@ -270,8 +349,34 @@ on Keelson instead (OAuth 2.1 with PKCE, the same way AI clients connect):
    `GET /api/v1/whoami` gives the person's name and roles. On a 401, clear the
    cookies and sign in again.
 
+`redirect_uris` must be `https` URLs, or `http` on localhost.
 `examples/sales-demo` in the Keelson repository does exactly this in Next.js
 (`lib/session.ts` and `app/auth/*`).
+
+### People, linked records and accounts from the front-end
+
+- **Link a record to a person** with a `type: user` field holding their sign-in
+  name, e.g. `Job.technician: { type: user }` and the rule
+  `where: "technician == user.name"`. For a staff list, give the staff entity
+  a `login: { type: user, unique: true }` field.
+- `GET /api/v1/whoami` → `{ actor, scope, roles, sees_all_data }`: who is signed
+  in and with which roles; use it to choose what to show.
+- `GET /api/v1/people` → every account name, for a "choose a person" list.
+- Admin only (`owner`), to let a manager add staff from your front-end:
+  `POST /api/v1/users` `{"name", "password", "role": "use"}`, then
+  `POST /api/v1/users/{name}/roles` `{"roles": ["technician"]}`;
+  `POST /api/v1/users/{name}/password` `{"password"}` to reset;
+  `DELETE /api/v1/users/{name}`. Passwords need at least 10 characters.
+- Anyone signed in: `POST /api/v1/account/password` `{"current", "new"}`.
+
+### Phones and other devices
+
+Keep Keelson on `127.0.0.1` (the default) and expose only the front-end. On
+the same network, run the front-end on `0.0.0.0` and give people
+`http://<this computer's IP>:<port>`; tell them it is plain http, for a trusted
+network only, and that Windows Firewall may ask to allow it. Away from the
+office it needs a public https address (see the Keelson deployment docs);
+that puts the app on the internet, so ask the person first.
 
 ## Not possible yet (say so rather than work around silently)
 
@@ -279,6 +384,10 @@ on Keelson instead (OAuth 2.1 with PKCE, the same way AI clients connect):
   quotation can still be edited unless the line has its own rule).
 - Rules that depend on a team or reporting line ("my team's records"); only
   the person's own name and roles are available in `where`.
+- Rules that follow a link to another record ("technicians see only the
+  customers of their own jobs"): `where` sees only the record's own fields.
+  Say so; a role can read all customers or none.
+- Serving your front-end from Keelson: build it as its own app.
 - File attachments.
 
 ## Do not

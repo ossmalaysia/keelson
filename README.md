@@ -27,6 +27,19 @@ approves it, and no stored data is deleted by a change.
   project: contract in git, a stable REST/MCP surface, and a safe path for
   AI-assisted changes from local testing to production.
 
+## Build your app with Claude Code
+
+Install Keelson (below), then in an empty project folder:
+
+```bash
+keelson claude-skill
+```
+
+Open Claude Code in that folder and describe the app you want ("track
+customers, jobs and technicians; technicians see only their own jobs").
+Claude writes the contract, tests the rules and roles, builds your front-end
+on Keelson's API, and starts it.
+
 ## Start in five minutes (no coding)
 
 1. **Install it.** On Windows, in PowerShell:

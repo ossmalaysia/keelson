@@ -1,0 +1,130 @@
+//! Help text. `keelson --help`, `keelson help <command>` and
+//! `keelson <command> --help` print it and do nothing else: no server starts,
+//! no database or file is created.
+
+pub const OVERVIEW: &str = "\
+Keelson: the backend for business apps, driven by one file (contract.yaml).
+
+Building with Claude Code or another AI coding tool? Run this first, in the
+project folder, so the AI knows the whole workflow:
+  keelson claude-skill
+
+Start
+  keelson dev [--template crm|empty]    local build-and-test server, reloads contract.yaml on save
+  keelson serve                         the real server (admin account, sign-in, approvals)
+  keelson templates                     list the starter templates
+  keelson init --template crm [dir]     write a starter contract.yaml
+  keelson validate [contract.yaml]      check a contract without starting anything
+
+People and keys (work on the database file, with or without the server running)
+  keelson user add --name ali --roles technician
+  keelson user list | set-roles | reset-password | remove
+  keelson key create --name web --scope use --roles manager
+
+Change a live app
+  keelson pull | diff | propose --url <server> --key <build key>
+
+Run and maintain
+  keelson service install|start|stop|status|uninstall
+  keelson backup --out <new folder>
+  keelson update [--check]
+  keelson mcp                           MCP over stdio, for AI clients on this machine
+
+Details for any command:  keelson help <command>   or   keelson <command> --help
+Docs: https://github.com/ossmalaysia/keelson";
+
+pub fn command(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "dev" => "\
+keelson dev [--template crm|empty] [--contract contract.yaml] [--db keelson-dev.db] [--port 8080]
+
+The local build-and-test server. Creates contract.yaml from the template if
+there is none (an existing one is never overwritten), stores data in
+keelson-dev.db, and reloads the contract every time the file is saved.
+Requests from this machine need no sign-in. Not for real data.
+
+Check the contract loaded after each edit:
+  curl -s http://localhost:8080/api/v1/dev/status",
+        "serve" => "\
+keelson serve [--contract contract.yaml] [--db keelson.db | --database-url postgres://...]
+              [--host 127.0.0.1] [--port 8080] [--public-url https://...]
+
+The real server: people sign in, roles apply, contract changes need approval.
+Your front-end is a separate app that calls this server's API.
+
+  --host 0.0.0.0    accept connections from other devices on the network
+  --public-url      the https address people use, when behind a proxy or tunnel
+
+The first admin account: create it with  keelson user add --name <you> --role owner
+(no browser needed), or open http://localhost:8080 on this machine.
+Environment instead of flags: KEELSON_DATA_DIR, KEELSON_HOST, KEELSON_PORT or PORT,
+KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL.",
+        "user" => "\
+keelson user add --name <name> [--roles r1,r2] [--role use|build|owner] [--password <pw>] [--db keelson.db]
+keelson user list
+keelson user set-roles --name <name> --roles r1,r2
+keelson user reset-password --name <name> [--password <pw>]
+keelson user remove --name <name>
+
+Works directly on the database file, with or without the server running.
+Without --password a temporary password is generated and printed.
+
+Two different things:
+  --roles   the app's roles from contract.yaml (e.g. technician, manager):
+            what records and fields the person sees
+  --role    Keelson access: use (work with records, the default),
+            build (also propose contract changes) or owner (admin: approves
+            changes, manages people, sees everything)
+
+Examples:
+  keelson user add --name admin --role owner
+  keelson user add --name ali --roles technician
+  keelson user add --name siti --roles manager --password 'Strong-pass-1'",
+        "key" => "\
+keelson key create --name <name> [--scope use|build|owner] [--roles r1,r2] [--db keelson.db]
+keelson key list
+keelson key revoke <name>
+
+An API key acts as a key, not a person: rules such as owner == user.name
+cannot apply to it. For an app where each person sees their own records,
+sign the people in instead (see keelson claude-skill).",
+        "init" => "\
+keelson init [--template crm] [dir]
+
+Writes <dir>/contract.yaml from a template. See  keelson templates.",
+        "templates" => "keelson templates\n\nLists the starter templates for  keelson init  and  keelson dev --template.",
+        "validate" => "\
+keelson validate [contract.yaml]
+
+Checks the contract (syntax, field types, expressions, roles) and prints
+every problem. Starts nothing and writes nothing.",
+        "claude-skill" => "\
+keelson claude-skill [project dir]
+
+Writes .claude/skills/keelson/SKILL.md into the project, so Claude Code knows
+how to build on Keelson: the contract format, roles, sign-in for front-ends,
+testing, and proposing changes to a live server. Run it first.",
+        "pull" => "keelson pull --url <server> --key <build key> [--contract contract.yaml] [--force]\n\nWrites the live server's contract to contract.yaml, to start a change from what is really running.",
+        "diff" => "keelson diff --url <server> --key <build key> [--contract contract.yaml]\n\nShows what the local contract would change on the server, and the effect on its data. Stores nothing.",
+        "propose" => "keelson propose --url <server> --key <build key> --summary \"what and why\" [--contract contract.yaml]\n\nSubmits the local contract to the server; an admin approves it there.",
+        "service" => "\
+keelson service install|start|stop|status|uninstall [--name keelson] [serve options]
+
+Runs  keelson serve  as a background service that starts with the computer
+(Windows service, systemd user service or launchd agent).",
+        "backup" => "keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]\n\nA consistent copy of the database and the contract, while the server keeps running.",
+        "update" => "\
+keelson update [--check] [--version v0.0.5]
+
+Replaces this program with the latest release (or the one given), after
+checking its checksum. --check only says whether a new version exists.
+Data and the contract are unchanged. Restart Keelson afterwards.",
+        "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
+        _ => return None,
+    })
+}
+
+/// `keelson <command> --help` / `-h` anywhere after the command.
+pub fn wants_help(rest: &[String]) -> bool {
+    rest.iter().any(|a| a == "--help" || a == "-h")
+}

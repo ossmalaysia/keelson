@@ -30,8 +30,12 @@ finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 $version = & (Join-Path $dir "keelson.exe") --version
 Write-Host "keelson: installed $version to $dir\keelson.exe"
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (-not $userPath) { $userPath = "" }
 if (-not (($userPath -split ";") -contains $dir)) {
   [Environment]::SetEnvironmentVariable("Path", (($userPath.TrimEnd(";") + ";" + $dir).TrimStart(";")), "User")
-  Write-Host "keelson: added $dir to your PATH. Open a new terminal to use it."
+  Write-Host "keelson: added $dir to your PATH for new terminals."
 }
+# The saved PATH only reaches terminals opened from now on. Add it to this
+# window too, so `keelson serve` works straight after `irm ... | iex`.
+if (-not (($env:Path -split ";") -contains $dir)) { $env:Path = $env:Path.TrimEnd(";") + ";" + $dir }
 Write-Host "keelson: next, in an empty folder:  keelson serve"

@@ -1175,12 +1175,12 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("GET", ["changes"]) => {
             need(actor, Scope::Build)?;
-            Ok((200, changes::list(&app.db)))
+            Ok((200, changes::change_for(changes::list(&app.db), actor.all_data)))
         }
         ("POST", ["changes", "validate"]) => {
             need(actor, Scope::Build)?;
             let b = parse_body(body)?;
-            Ok((200, changes::validate(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""))?))
+            Ok((200, changes::report_for(changes::validate(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""))?, actor.all_data)))
         }
         ("POST", ["changes"]) => {
             need(actor, Scope::Build)?;
@@ -1197,11 +1197,11 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
                 &actor.name,
                 &surface,
             )?;
-            Ok((201, chg))
+            Ok((201, changes::change_for(chg, actor.all_data)))
         }
         ("GET", ["changes", id]) => {
             need(actor, Scope::Build)?;
-            Ok((200, changes::get(&app.db, id)?))
+            Ok((200, changes::change_for(changes::get(&app.db, id)?, actor.all_data)))
         }
         ("POST", ["changes", id, "approve"]) => {
             need(actor, Scope::Owner)?;

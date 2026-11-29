@@ -103,6 +103,35 @@ fn field_blocked(contract: &Value, fdef: &Value, actor: &Actor, key: &str) -> bo
 /// Fields (and computed fields) this person must never see. A computed field
 /// worked out from a hidden value is hidden too, or it would give the value away.
 pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
+    hidden_at(contract, edef, actor, 0)
+}
+
+/// Can this person read every record of the entity, whatever it holds?
+fn reads_all(contract: &Value, edef: &Value, actor: &Actor) -> bool {
+    let Some(rules) = edef.get("access").and_then(|a| a.as_array()) else { return true };
+    let mine = effective(contract, &actor.roles);
+    rules.iter().any(|rule| {
+        let allow = names(rule.get("allow"));
+        holds(&mine, &names(rule.get("roles"))) && (allow.contains(&"read") || allow.contains(&"all")) && rule.get("where").is_none()
+    })
+}
+
+/// A rollup totals child records the server reads in full. It gives values
+/// away unless this person may read every child and the field it totals.
+fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize) -> bool {
+    let child = rollup.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+    let Some(cdef) = contract.get("entities").and_then(|e| e.get(child)) else { return false };
+    // rollups of rollups: past a sane depth, assume the worst
+    if depth > 8 || !reads_all(contract, cdef, actor) {
+        return true;
+    }
+    match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
+        Some(f) => hidden_at(contract, cdef, actor, depth + 1).contains(f),
+        None => false,
+    }
+}
+
+fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if actor.all_data {
         return out;
@@ -110,6 +139,13 @@ pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String>
     for part in ["fields", "computed"] {
         for (name, fdef) in edef.get(part).and_then(|f| f.as_object()).into_iter().flatten() {
             if field_blocked(contract, fdef, actor, "read") {
+                out.insert(name.clone());
+            }
+        }
+    }
+    for (name, cdef) in edef.get("computed").and_then(|f| f.as_object()).into_iter().flatten() {
+        if let Some(r) = cdef.get("rollup") {
+            if rollup_reveals(contract, r, actor, depth) {
                 out.insert(name.clone());
             }
         }

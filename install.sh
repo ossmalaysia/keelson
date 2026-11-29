@@ -52,7 +52,23 @@ chmod +x "$tmp/keelson"
 mv "$tmp/keelson" "$dir/keelson"
 echo "keelson: installed $("$dir/keelson" --version) to $dir/keelson"
 case ":$PATH:" in
-  *":$dir:"*) ;;
-  *) echo "keelson: add $dir to your PATH, for example:  export PATH=\"$dir:\$PATH\"" ;;
+  *":$dir:"*)
+    echo "keelson: next, in an empty folder:  keelson serve"
+    ;;
+  *)
+    # Not on PATH yet. Save it in the shell's startup file so new terminals
+    # find keelson, and give a command that works in this terminal right now.
+    case "${SHELL:-}" in
+      */zsh) profile="$HOME/.zshrc" ;;
+      */bash) if [ "$(uname -s)" = "Darwin" ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi ;;
+      *) profile="$HOME/.profile" ;;
+    esac
+    line="export PATH=\"$dir:\$PATH\""
+    if ! grep -qsF "$line" "$profile"; then
+      printf '\n# Added by the Keelson installer\n%s\n' "$line" >> "$profile"
+      echo "keelson: added $dir to your PATH in $profile (new terminals)"
+    fi
+    echo "keelson: next, in an empty folder:  keelson serve"
+    echo "keelson: in this terminal, run it as:  \"$dir/keelson\" serve   (or open a new terminal)"
+    ;;
 esac
-echo "keelson: next, in an empty folder:  keelson serve"

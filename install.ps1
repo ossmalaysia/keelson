@@ -33,7 +33,7 @@ $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $userPath) { $userPath = "" }
 if (-not (($userPath -split ";") -contains $dir)) {
   [Environment]::SetEnvironmentVariable("Path", (($userPath.TrimEnd(";") + ";" + $dir).TrimStart(";")), "User")
-  Write-Host "keelson: added $dir to your PATH for new terminals."
+  Write-Host "keelson: added $dir to your PATH. Windows that were already open need closing and reopening."
 }
 # The saved PATH only reaches terminals opened from now on. Add it to this
 # window too, so `keelson serve` works straight after `irm ... | iex`.

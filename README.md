@@ -50,6 +50,9 @@ approves it, and no stored data is deleted by a change.
    keelson serve
    ```
 
+   If another terminal says `keelson` is not recognized, close it and open a
+   new one: it was open before the install.
+
 3. **Open** `http://localhost:8080`. The first person in creates the admin
    account.
 

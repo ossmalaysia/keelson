@@ -322,7 +322,7 @@ back unchanged to keep it, `null` to clear it. `GET /api/v1/files/{id}`
 downloads it, and answers 404 when the caller cannot read the record or field.
 Errors: 422 `invalid_file`, `file_type_not_allowed`, `file_too_large`,
 `required`; 413 `too_large` (server cap `KEELSON_MAX_UPLOAD_MB`, default 10);
-501 `files_not_configured` on the Cloudflare Worker. Do not sort or filter on a file field.
+501 `files_not_configured` when the server has no file storage (a Cloudflare Worker without an R2 bucket bound as `FILES`). Storage is a server setting; the contract never changes for it. Do not sort or filter on a file field.
 
 ## Front-ends where people sign in
 

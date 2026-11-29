@@ -96,6 +96,7 @@ NEW += """  Quote:
       deal: { type: ref, entity: Deal, required: true }
       amount: { type: money, required: true }
       status: { type: enum, values: [Draft, Accepted], default: Draft }
+      pdf: { type: file, label: Quote PDF, accept: [pdf] }
     lifecycle:
       field: status
       initial: Draft
@@ -131,6 +132,28 @@ c, r = http("PATCH", f"/api/v1/records/Deal/{mine['id']}", {"cost": 400}, sessio
 c, r = http("GET", f"/api/v1/records/Deal/{mine['id']}", session=sam); check("hidden field and derived value withheld", "cost" not in r and "margin" not in r)
 c, r = http("GET", "/api/v1/access"); check("who-can-do-what summary", r["roles"]["sales"]["entities"]["Deal"]["delete"] == "no")
 
+# attachments, stored in the R2 bucket bound as FILES (set KEELSON_SMOKE_FILES=0 for a Worker without one)
+def upload(name, data, mime="application/pdf", session=None):
+    st, hd, text = raw("POST", "/api/v1/files", data, {"X-Filename": urllib.parse.quote(name), "Content-Type": mime, "Cookie": session or cookie})
+    return st, (json.loads(text) if "json" in hd.get("content-type", "") else text)
+FILES = os.environ.get("KEELSON_SMOKE_FILES", "1") != "0"
+if FILES:
+    PDF = b"%PDF-1.4 keelson worker test \x00\xff\x10 end"
+    c, f = upload("sebut harga.pdf", PDF); check("upload stored in R2", c == 201 and f["size"] == len(PDF), str(f))
+    c, q3 = http("POST", "/api/v1/records/Quote", {"number": "Q-3", "deal": deal["id"], "amount": 10, "pdf": f["id"]})
+    check("file attached to a record", c == 201 and q3["pdf"]["name"] == "sebut harga.pdf", str(q3))
+    st, hd, body = raw("GET", "/api/v1/files/" + f["id"], None, {"Cookie": cookie})
+    check("download returns the same bytes from R2", st == 200 and body.encode("latin-1") == PDF and hd.get("content-disposition", "").startswith("attachment"), str(hd))
+    c, other = upload("other.pdf", b"%PDF other")
+    st, _, _ = raw("GET", "/api/v1/files/" + other["id"], None, {"Cookie": mei}); check("someone else's pending upload looks absent", st == 404)
+    c, r = http("PATCH", f"/api/v1/records/Quote/{q3['id']}", {"pdf": other["id"]}, session=mei); check("and cannot be attached by them", c == 422 and r["error"]["code"] == "invalid_file", str(r))
+    c, exe = upload("tool.exe", b"MZ", "application/octet-stream")
+    c, r = http("PATCH", f"/api/v1/records/Quote/{q3['id']}", {"pdf": exe["id"]}); check("wrong file type refused", c == 422 and r["error"]["code"] == "file_type_not_allowed")
+    c, r = http("PATCH", f"/api/v1/records/Quote/{q3['id']}", {"pdf": other["id"]}); check("file replaced", c == 200 and r["pdf"]["id"] == other["id"])
+    st, _, _ = raw("GET", "/api/v1/files/" + f["id"], None, {"Cookie": cookie}); check("the replaced file is gone", st == 404)
+    st, _, text = raw("POST", "/api/v1/files", b"%PDF" + b"0" * (1024 * 1024 + 512 * 1024), {"X-Filename": "big.pdf", "Content-Type": "application/pdf", "Cookie": cookie})
+    check("upload over KEELSON_MAX_UPLOAD_MB refused", st == 413, text[:200])
+
 # API key
 c, k = http("POST", "/api/v1/keys", {"name": "builder-ai", "scope": "build"}); key = k["key"]
 c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}, key=key); check("a build key can never approve", c == 403)
@@ -157,7 +180,7 @@ err, r = tool("list_records", {"entity": "Deal"}, key=tok["access_token"]); chec
 c, vs = http("GET", "/api/v1/versions"); check("contract versions kept", vs["current"] == 2)
 c, r = http("POST", "/api/v1/versions/1/rollback", {}); check("rollback", c == 200)
 c, r = http("GET", "/api/v1/meta"); check("rolled back contract is live", "Quote" not in r["entities"])
-c, r = http("POST", "/api/v1/versions/2/rollback", {}); c, r = http("GET", "/api/v1/records/Quote"); check("data survived the rollback and return", c == 200 and len(r["items"]) == 2)
+c, r = http("POST", "/api/v1/versions/2/rollback", {}); c, r = http("GET", "/api/v1/records/Quote"); check("data survived the rollback and return", c == 200 and len(r["items"]) == (3 if FILES else 2))
 c, r = http("GET", "/api/v1/audit"); acts = [(a["actor"], a["surface"]) for a in r["items"]]
 check("audit names the person and the surface", ("sam", "mcp") in acts or ("sam", "ui") in acts and ("jazz", "ui") in acts)
 check("audit is newest first", r["items"][0]["at"] >= r["items"][-1]["at"])

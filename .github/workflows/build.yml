@@ -166,7 +166,9 @@ jobs:
           CI: "1"
           WRANGLER_SEND_METRICS: "false"
         run: |
-          "$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" dev --port 8787 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          # attachments on: a local R2 bucket (simulated by wrangler dev), and a 1 MB upload cap to test
+          { cat wrangler.toml; printf '\n[[r2_buckets]]\nbinding = "FILES"\nbucket_name = "keelson-files-ci"\n\n[vars]\nKEELSON_MAX_UPLOAD_MB = "1"\n'; } > wrangler.ci.toml
+          "$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" dev -c wrangler.ci.toml --port 8787 --ip 127.0.0.1 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
           for _ in $(seq 1 90); do curl -fsS -m 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1 && break; sleep 2; done
           CODE=$(grep -ao 'Setup code: [A-Z0-9-]*' "$RUNNER_TEMP/wrangler.log" | head -1 | awk '{print $3}')
           [ -n "$CODE" ] || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }

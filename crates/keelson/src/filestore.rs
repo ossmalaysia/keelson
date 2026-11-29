@@ -22,8 +22,8 @@ impl FileStore for LocalDir {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
-    fn get(&self, id: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(self.path(id)?).map_err(|e| e.to_string())
+    fn get(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        std::fs::read(self.path(id)?).map(Some).map_err(|e| e.to_string())
     }
     fn delete(&self, id: &str) -> Result<(), String> {
         match std::fs::remove_file(self.path(id)?) {
@@ -67,7 +67,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("keelson-fs-{}", std::process::id()));
         let s = LocalDir { dir: dir.join("files") };
         s.put("ab12", b"hello").unwrap();
-        assert_eq!(s.get("ab12").unwrap(), b"hello");
+        assert_eq!(s.get("ab12").unwrap().unwrap(), b"hello");
         s.delete("ab12").unwrap();
         assert!(s.get("ab12").is_err());
         assert!(s.delete("ab12").is_ok());

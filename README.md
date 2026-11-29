@@ -221,10 +221,12 @@ Upload first, then set the field to the returned id:
   if the caller cannot read the record or the field, the answer is 404.
 
 A record read gives `{ id, name, mime, size }` for the field. Send the id on
-create or update; send `null` to remove the file. Files are stored in a
-`files/` folder next to the database, and uploads are limited to 10 MB unless
-you set `KEELSON_MAX_UPLOAD_MB`. Attachments are not on the Cloudflare Worker
-yet (it answers 501).
+create or update; send `null` to remove the file. Where the files are
+kept is a server setting, not part of the contract: the program and container
+use a `files/` folder next to the database; the Cloudflare Worker uses an R2
+bucket bound as `FILES` ([how](docs/deploy-cloudflare-worker.md#attachments)),
+and answers 501 without one. Uploads are limited to 10 MB unless you set
+`KEELSON_MAX_UPLOAD_MB`.
 
 ### Commands
 
@@ -313,8 +315,7 @@ What we may build next is in the [roadmap](docs/roadmap.md).
 - Access rules based on teams or reporting lines ("my team's deals"). Rules
   can use the person's own name and roles.
 - Single sign-on, email password reset, two-factor sign-in.
-- File attachments on the Cloudflare Worker (they work on the native program
-  and container), and clean-up of files no longer attached to a record.
+- Clean-up of files no longer attached to a record (they are kept).
 - Totals are recalculated when a record is read; a parent's rules are not
   re-checked when one of its child records changes.
 - The full contract format in the specification (this build uses a simplified

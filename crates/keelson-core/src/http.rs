@@ -26,6 +26,9 @@ pub struct Response {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// A file the caller may download whose bytes the host must add as the
+    /// body (see `files::FileStore`); `None` for every other response.
+    pub serve_file: Option<String>,
 }
 
 pub struct Server {
@@ -91,6 +94,7 @@ impl Server {
         let text = utf8.unwrap_or("");
         let is_upload = req.method == "POST" && req.path == "/api/v1/files";
         let mut dyn_ctype: Option<String> = None;
+        let mut serve_file: Option<String> = None;
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
             json_out(400, json!({"error": {"code": "bad_request", "message": "the request body must be UTF-8 text (JSON or a form)", "field": null}}))
         } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
@@ -229,7 +233,10 @@ impl Server {
                             headers.push(("Cache-Control".into(), "private, no-store".into()));
                             headers.push(("Content-Security-Policy".into(), "sandbox".into()));
                             dyn_ctype = Some(f.mime.clone());
-                            (200, "application/octet-stream", bytes)
+                            if bytes.is_none() {
+                                serve_file = Some(f.id.clone());
+                            }
+                            (200, "application/octet-stream", bytes.unwrap_or_default())
                         }
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }
@@ -246,6 +253,6 @@ impl Server {
         } else {
             (404, "application/json", err_json("not_found", "no such route").into_bytes())
         };
-        Response { status: code, content_type: dyn_ctype.unwrap_or_else(|| ctype.to_string()), headers, body: out }
+        Response { status: code, content_type: dyn_ctype.unwrap_or_else(|| ctype.to_string()), headers, body: out, serve_file }
     }
 }

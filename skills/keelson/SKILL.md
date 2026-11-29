@@ -48,8 +48,12 @@ When someone describes an app they want, do this in order:
    pages): see "Front-ends where people sign in".
 6. **Run it for real**: create the real accounts (`keelson user add`, below),
    start `keelson serve` (not `dev`) and the front-end, and give the person the
-   address, the accounts and their temporary passwords. To start Keelson with
-   the computer, `keelson service install` (then `keelson service start`).
+   address, the accounts and their temporary passwords. Servers you start in
+   the background stop when your session ends: offer to make Keelson start with
+   the computer (`keelson service install` in the project folder, then
+   `keelson service start`) and set up the front-end the same way, e.g. a
+   Windows scheduled task or a systemd/launchd service. Ask before doing it.
+   Keep the project out of temporary folders before real data goes in.
 7. **Say what is not possible yet** (list at the end) instead of working around it.
 
 ### Accounts

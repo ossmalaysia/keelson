@@ -2,8 +2,35 @@
 
 How fast the API is, measured the same way each time with
 [`scripts/perf.py`](../scripts/perf.py), so a change can be compared with the
-numbers before it. Add a new section for each new measurement; keep the old
-ones.
+numbers before it. Add a new section for each new measurement, newest first;
+keep the old ones.
+
+## 2026-11-30: computed values only for the returned page
+
+**Change.** A list works out computed fields and rollups only for the page it
+returns, unless it is searched (`q`) or sorted or filtered on a computed
+field. Each computed expression is parsed once per request instead of once
+per record, and once per rollup for child records. Same setup as the
+baseline.
+
+| Request (median) | Baseline, 1,000 | Now, 1,000 | Baseline, 10,000 | Now, 10,000 | Now, 10,000, 10 clients |
+|---|---|---|---|---|---|
+| List 50 deals | 6.6 ms | 3.5 ms | 88 ms | 54 ms (-39%) | 375 to 400 ms (was 895) |
+| List 50, sorted by amount | 6.6 ms | 4.5 ms | 100 ms | 65 ms (-35%) | 581 ms (was 1,010) |
+| Search (`q=erp`) | 7.0 ms | 5.6 ms | 94 ms | 74 ms (-21%) | 555 to 596 ms (was 828) |
+| Filter `stage=Lead` (matches every deal) | 6.4 ms | 3.8 ms | 90 ms | 56 ms (-38%) | 556 ms (was 818) |
+| Get one deal | 0.25 ms | 0.25 ms | 0.25 ms | 0.26 ms | 2.0 ms |
+| Create a deal | 2.3 to 9.7 ms | 2.6 ms | 2.3 ms | 2.5 ms | 23 ms |
+
+Search gains least because it still needs every record's computed values;
+the gain there comes from parsing expressions once. What is left at 10,000
+records is mostly reading every stored record (about 25 ms) and dropping the
+ones not returned; removing that needs paging in the database.
+
+One search request at 10 clients took 12 s in this run (p99). Repeating
+search and list at 10 clients three times (1,800 requests) did not reproduce
+it: the slowest was 0.69 s. It is recorded here as a one-off, most likely a
+dropped connection the script retried.
 
 ## Baseline: 2026-11-29, v0.0.5 (`main` at `9bb3554`)
 

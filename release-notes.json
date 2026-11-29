@@ -5,7 +5,8 @@
     "changes": [
       "**`keelson update`** replaces the program with the latest release, or a chosen one with `--version`, after checking its checksum and that it runs. `--check` only looks. npm installs and the container image are pointed to npm and `docker pull`.",
       "**Easier to build with Claude Code.** Help for every command (`keelson help <command>`), with no side effects. The guide written by `keelson claude-skill` now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.",
-      "**Clearer account commands.** `keelson user add ali --roles technician` works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved."
+      "**Clearer account commands.** `keelson user add ali --roles technician` works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.",
+      "**The admin screen shows which Keelson version is running**, at the bottom of the menu, linked to the release notes."
     ]
   },
   "releases": [

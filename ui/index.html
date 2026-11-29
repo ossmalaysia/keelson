@@ -73,7 +73,9 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  for(const n of Object.keys(meta.entities))add(n);add('Audit');
  side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect');
  side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):'')));add('Settings');
- const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o)}
+ const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o);
+ // which Keelson this server runs, linked to what changed in each release
+ if(me.version){const v=$('a',{href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+me.version);v.style.cssText='font-size:12px;color:var(--mut);margin-top:10px';side.append(v)}}
 async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}

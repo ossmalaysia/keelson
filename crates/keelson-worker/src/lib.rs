@@ -123,7 +123,7 @@ impl Workspace {
         };
         ensure_tables(&db, &contract)?;
         let public_url = self.env.var("KEELSON_PUBLIC_URL").map(|v| v.to_string()).unwrap_or_default();
-        let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default() };
+        let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default(), files: None };
         let mut server = Server::new(app, &public_url, false, true);
         // The first admin must present a setup code, because a Worker is public
         // from the moment it is deployed. Set it yourself as the secret
@@ -153,7 +153,7 @@ impl DurableObject for Workspace {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let body = req.text().await.unwrap_or_default();
+        let body = req.bytes().await.unwrap_or_default();
         let url = req.url()?;
         let mut headers: Vec<(String, String)> = req.headers().entries().collect();
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-proto")) {
@@ -180,7 +180,7 @@ impl DurableObject for Workspace {
         };
         let mut resp = if out.body.is_empty() { Response::empty()? } else { Response::from_bytes(out.body)? }.with_status(out.status);
         let h = resp.headers_mut();
-        h.set("Content-Type", out.content_type)?;
+        h.set("Content-Type", &out.content_type)?;
         for (k, v) in out.headers {
             h.append(&k, &v)?;
         }

@@ -177,7 +177,7 @@ entities:
         - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "trim(cancel_reason) != ''", message: "Give a reason before cancelling" }
 ```
 
-- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles).
+- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
 - Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
@@ -309,6 +309,21 @@ on PATCH to detect concurrent edits). Timestamps are ISO 8601 UTC strings. Show 
 re-implement the rule in the front-end. Read stages and allowed moves from
 `/api/v1/meta` instead of hard-coding them.
 
+### Files
+
+`quote: { type: file, label: Quote, accept: [pdf, image/*], max_mb: 10, multiple: false }`
+(`accept` takes extensions or media types; `multiple: true` makes a list).
+Upload, then attach: `POST /api/v1/files` with the raw bytes as the body and
+headers `X-Filename` (percent-encoded) and `Content-Type` returns
+`{ id, name, mime, size, sha256 }`; the file stays pending and visible only to
+the uploader. Then write the record with the field set to that id (a list of
+ids if `multiple`). Reads return `{ id, name, mime, size }`; send that object
+back unchanged to keep it, `null` to clear it. `GET /api/v1/files/{id}`
+downloads it, and answers 404 when the caller cannot read the record or field.
+Errors: 422 `invalid_file`, `file_type_not_allowed`, `file_too_large`,
+`required`; 413 `too_large` (server cap `KEELSON_MAX_UPLOAD_MB`, default 10);
+501 `files_not_configured` on the Cloudflare Worker. Do not sort or filter on a file field.
+
 ## Front-ends where people sign in
 
 An API key acts as a key, not a person: roles and `where: owner == user.name`
@@ -392,7 +407,7 @@ that puts the app on the internet, so ask the person first.
   customers of their own jobs"): `where` sees only the record's own fields.
   Say so; a role can read all customers or none.
 - Serving your front-end from Keelson: build it as its own app.
-- File attachments.
+- File attachments on the Cloudflare Worker (the native program and container support them).
 
 ## Do not
 

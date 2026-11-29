@@ -35,6 +35,11 @@ def check(name, cond, detail=""):
 
 from http.client import HTTPConnection
 cookie = None  # admin browser session
+# a page on another site: sandboxed iframes send `Origin: null`, and a no-cors
+# fetch can only send text/plain (so the browser asks nothing first)
+FOREIGN_PAGE = {"Content-Type": "text/plain", "Origin": "null"}
+AUTH_STATE = "/api/v1/auth/state"
+MALLORY_PW, AISHA_NEW_PW, AISHA_OTHER_PW = "mallory was here 1", "aisha newer password", "a different aisha pw"
 
 def raw(method, path, body=None, headers=None):
     c = HTTPConnection("127.0.0.1", PORT, timeout=20)
@@ -83,7 +88,7 @@ for _ in range(50):
         time.sleep(0.1)
 
 # --- first login is the admin
-c, r = http("GET", "/api/v1/auth/state"); check("fresh server is unclaimed", c == 200 and r["claimed"] is False and r["setup_code_required"] is False)
+c, r = http("GET", AUTH_STATE); check("fresh server is unclaimed", c == 200 and r["claimed"] is False and r["setup_code_required"] is False)
 c, r = http("GET", "/api/v1/meta"); check("nothing is readable before sign-in", c == 401)
 c, r = mcp("tools/list"); check("mcp closed before sign-in", c == 401)
 c, r = http("POST", "/api/v1/auth/setup", {"name": "jazz", "password": "short"}); check("weak password refused", c == 422)
@@ -215,7 +220,7 @@ for _ in range(5):
 c, r = http("POST", "/api/v1/auth/login", {"name": "ghost", "password": "wrong wrong wrong"}, anon=True); check("repeated wrong logins are locked out", c == 429)
 st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "application/json", "Cookie": cookie, "Origin": "https://evil.example"})
 check("cross-site request with session cookie refused", st == 403)
-st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "text/plain", "Cookie": cookie, "Origin": "null"})
+st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {**FOREIGN_PAGE, "Cookie": cookie})
 check("Origin: null (sandboxed iframe on any site) counts as cross-site", st == 403)
 st, hd, _ = raw("POST", "/api/v1/records/Company", json.dumps({"name": "x"}), {"Content-Type": "text/plain", "Cookie": cookie, "Sec-Fetch-Site": "cross-site"})
 check("a cross-site write without Origin is refused too", st == 403)
@@ -271,16 +276,16 @@ c, r = http("POST", f"/api/v1/changes/{chg4['id']}/approve", {}, key=ta["access_
 c, r = http("POST", f"/api/v1/changes/{chg4['id']}/reject", {}); check("admin decides in the UI", c == 200)
 st, t2 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh", st == 200 and t2["access_token"] != t["access_token"])
 st, t3 = token(grant_type="refresh_token", refresh_token=t["refresh_token"], client_id=cl["client_id"]); check("refresh token rotates", st == 400)
-c, r = http("POST", "/api/v1/users/aisha/password", {"password": "aisha newer password"}); check("admin resets a password", c == 200)
+c, r = http("POST", "/api/v1/users/aisha/password", {"password": AISHA_NEW_PW}); check("admin resets a password", c == 200)
 check("a password reset ends the AI client's access too", mcp("tools/list", key=t2["access_token"])[0] == 401 and token(grant_type="refresh_token", refresh_token=t2["refresh_token"], client_id=cl["client_id"])[0] == 400)
-st, h, _ = authorize("aisha", "aisha newer password", "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
+st, h, _ = authorize("aisha", AISHA_NEW_PW, "use"); code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
 st, t5 = token(grant_type="authorization_code", code=code, client_id=cl["client_id"], redirect_uri=CB, code_verifier=verifier); check("reconnect with the new password", st == 200)
-st, hd, _ = raw("POST", "/api/v1/auth/login", json.dumps({"name": "aisha", "password": "aisha newer password"}), {"Content-Type": "application/json"})
+st, hd, _ = raw("POST", "/api/v1/auth/login", json.dumps({"name": "aisha", "password": AISHA_NEW_PW}), {"Content-Type": "application/json"})
 aisha = hd["set-cookie"].split(";")[0]
 c, r = http("DELETE", "/api/v1/users/aisha"); check("admin removes a person", c == 200)
 check("removing the person kills their AI client access", mcp("tools/list", key=t5["access_token"])[0] == 401)
 check("and their browser session", http("GET", "/api/v1/whoami", session=aisha)[0] == 401)
-c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": "a different aisha pw", "role": "use"})
+c, r = http("POST", "/api/v1/users", {"name": "aisha", "password": AISHA_OTHER_PW, "role": "use"})
 check("a new person with the same name does not inherit the old AI client", c == 201 and token(grant_type="refresh_token", refresh_token=t5["refresh_token"], client_id=cl["client_id"])[0] == 400 and mcp("tools/list", key=t5["access_token"])[0] == 401)
 http("DELETE", "/api/v1/users/aisha")
 
@@ -310,12 +315,12 @@ for _ in range(50):
         break
     except Exception:
         time.sleep(0.1)
-st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1"}), {"Content-Type": "text/plain", "Origin": "null"})
-check("a web page on another site cannot claim a fresh local server", st == 403 and json.loads(raw("GET", "/api/v1/auth/state")[2])["claimed"] is False)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": MALLORY_PW}), FOREIGN_PAGE)
+check("a web page on another site cannot claim a fresh local server", st == 403 and json.loads(raw("GET", AUTH_STATE)[2])["claimed"] is False)
 REMOTE = {"Content-Type": "application/json", "Host": "keelson.example.com", "X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"}
-st, h, body = raw("GET", "/api/v1/auth/state", headers=REMOTE); check("remote visitor is told a setup code is needed", json.loads(body)["setup_code_required"] is True)
-st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1"}), REMOTE); check("stranger cannot claim a public server", st == 403)
-st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": "mallory was here 1", "setup_code": "AAAA-BBBB"}), REMOTE); check("wrong setup code refused", st == 403)
+st, h, body = raw("GET", AUTH_STATE, headers=REMOTE); check("remote visitor is told a setup code is needed", json.loads(body)["setup_code_required"] is True)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": MALLORY_PW}), REMOTE); check("stranger cannot claim a public server", st == 403)
+st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "mallory", "password": MALLORY_PW, "setup_code": "AAAA-BBBB"}), REMOTE); check("wrong setup code refused", st == 403)
 st, h, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "owner", "password": "owner long password", "setup_code": setup_code.lower()}), REMOTE)
 check("owner claims remotely with the console code", st == 201 and "Secure" in h.get("set-cookie", ""))
 srv.terminate()
@@ -335,7 +340,7 @@ srv = start(["dev", "--port", str(PORT), *(dbargs("dev", "") if PG else [])], cw
 DEVC = os.path.join(dev_dir, "contract.yaml")
 st, h, body = raw("GET", "/api/v1/meta"); check("dev: local request needs no sign-in", st == 200 and json.loads(body)["entities"] == {})
 st, h, body = raw("GET", "/api/v1/meta", headers={"X-Forwarded-For": "203.0.113.9"}); check("dev: relayed request still needs sign-in", st == 401)
-st, h, body = raw("POST", "/api/v1/users", json.dumps({"name": "mallory", "password": "mallory was here 1", "role": "owner"}), {"Content-Type": "text/plain", "Origin": "null"})
+st, h, body = raw("POST", "/api/v1/users", json.dumps({"name": "mallory", "password": MALLORY_PW, "role": "owner"}), FOREIGN_PAGE)
 check("dev: a web page on another site cannot act as the dev admin", st == 403)
 open(DEVC, "w").write(crm_yaml)
 st, h, body = raw("POST", "/api/v1/records/Company", json.dumps({"name": "Dev Co"}), {"Content-Type": "application/json"}); check("dev: contract edit is live at once", st == 201)

@@ -193,10 +193,9 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("keelson update: cannot write {}: {}", new_file.display(), permission_hint(&e.to_string()));
         return 1;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o755));
+    // Same permissions as the program it replaces (it is executable already).
+    if let Ok(meta) = std::fs::metadata(&exe) {
+        let _ = std::fs::set_permissions(&new_file, meta.permissions());
     }
     // Make sure the download runs here before replacing anything.
     let new_version = std::process::Command::new(&new_file).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| s.starts_with("keelson "));

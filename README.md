@@ -272,7 +272,7 @@ change approval and the dev/propose flow end to end.
 | `skills/keelson`, `examples/nextjs` | Claude skill; example front-end |
 | `npm/`, `install.sh`, `install.ps1` | npm launcher and install scripts |
 | `Dockerfile`, `docker-compose.yml` | Container image; Keelson with an optional Cloudflare Tunnel |
-| `docs/` | [Technical design](docs/architecture.md), [cloud deployment](docs/deploy-cloud.md), [operations](docs/operations.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
+| `docs/` | [Technical design](docs/architecture.md), [cloud deployment](docs/deploy-cloud.md), [operations](docs/operations.md), [performance baseline](docs/performance.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |
 
 ## Run it as a service
 

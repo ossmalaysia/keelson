@@ -88,13 +88,15 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
-    <section class="release" id="next">
-      <h2>Next release <span class="tag">Not released yet</span></h2>
-      <p class="summary">Merged and tested; included in the next release.</p>
+    <section class="release" id="v0.0.6">
+      <h2><a href="#v0.0.6">0.0.6</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">Faster and safer with several people at once, file attachments, a refreshed admin screen, and security fixes.</p>
       <ul>
         <li><b><code>keelson update</code></b> replaces the program with the latest release, or a chosen one with <code>--version</code>, after checking its checksum and that it runs. <code>--check</code> only looks. npm installs and the container image are pointed to npm and <code>docker pull</code>.</li>
         <li><b>Easier to build with Claude Code.</b> Help for every command (<code>keelson help &lt;command&gt;</code>), with no side effects. The guide written by <code>keelson claude-skill</code> now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.</li>
         <li><b>Clearer account commands.</b> <code>keelson user add ali --roles technician</code> works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.</li>
+        <li><b>Security fixes.</b> A builder can no longer read records or hidden fields through a proposed change's dry run; totals worked out from hidden data are hidden too; resetting a password or removing a person ends their AI client sign-ins; and requests from sandboxed or other-site pages are refused, so a web page cannot act on a local <code>keelson dev</code> server. <code>/meta</code> and <code>describe_app</code> no longer show a rule that names a field the person cannot see, and an access <code>where</code> that is not a valid expression now denies instead of granting.</li>
+        <li><b>A save is complete or not at all.</b> Creating, changing or deleting a record writes the record, its audit entry and its file links in one database transaction. On PostgreSQL a write that failed part-way could report success with nothing saved; it now reports the error.</li>
         <li><b>The admin screen shows which Keelson version is running</b>, at the bottom of the menu, linked to the release notes.</li>
         <li><b>Forms show computed values.</b> Editing a record in the admin screen shows each computed field, such as a weighted amount or a rollup total, read-only.</li>
         <li><b>Long lists page.</b> The admin screen shows 100 records at a time with Previous and Next, and its search box and column sorting now cover every record, not just the ones loaded. Lists in the API take <code>?q=</code> to search and report <code>total</code>; the audit log takes <code>limit</code>, <code>offset</code> and <code>q</code>; the MCP <code>list_records</code> tool takes <code>offset</code>, so AI clients can read past the first 500 records.</li>
@@ -104,10 +106,11 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>No more multi-second waits when several people connect at once.</b> The program and container could make a new connection wait 9 to 17 seconds while other connections were busy, because of a bug in the <code>tiny_http</code> library's thread pool. Keelson now ships a fixed copy of it (<code>vendor/tiny_http</code>). The Cloudflare Worker was not affected.</li>
         <li><b>Several people at once.</b> The program and container answer requests on several threads (one per processor, up to 8; set <code>KEELSON_WORKERS</code> to change it), so one slow list no longer holds up everyone else. With 10 people listing 10,000 records at once, each waits about 0.2 s instead of 0.55 s. Changes are still saved one at a time.</li>
       </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.6">Downloads and checksums</a></p>
     </section>
 
     <section class="release" id="v0.0.5">
-      <h2><a href="#v0.0.5">0.0.5</a> <span class="meta">29 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.5">0.0.5</a> <span class="meta">29 Nov 2026</span></h2>
       <p class="summary">The installers make <code>keelson</code> usable straight after installing.</p>
       <ul>
         <li>Windows: <code>keelson serve</code> works in the same PowerShell window you installed from, instead of &quot;not recognized&quot;.</li>

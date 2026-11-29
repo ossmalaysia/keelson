@@ -136,7 +136,7 @@ pub fn is_postgres_url(s: &str) -> bool {
 
 pub fn open(target: &str) -> Result<Db, DbErr> {
     if is_postgres_url(target) {
-        return Ok(Db::new(Box::new(Postgres { client: RefCell::new(pg_connect(target)?), url: target.to_string() })));
+        return Ok(Db::new(Box::new(Postgres { client: RefCell::new(pg_connect(target)?), url: target.to_string(), in_tx: std::cell::Cell::new(false), tx_failed: std::cell::Cell::new(false) })));
     }
     let c = rusqlite::Connection::open(target).or_else(fail)?;
     let _ = c.busy_timeout(std::time::Duration::from_secs(5));
@@ -196,16 +196,31 @@ impl Backend for Sqlite {
 struct Postgres {
     client: RefCell<postgres::Client>,
     url: String,
+    /// In a transaction, a failed statement aborts it, and PostgreSQL answers a
+    /// later COMMIT by rolling back without an error. Some callers ignore a
+    /// failed write (the audit row, for one), so remember any failure here and
+    /// make the commit fail, rather than report success for writes now undone.
+    in_tx: std::cell::Cell<bool>,
+    tx_failed: std::cell::Cell<bool>,
 }
 
 impl Postgres {
     fn with<T>(&self, f: impl FnOnce(&mut postgres::Client) -> Result<T, postgres::Error>) -> Result<T, DbErr> {
         let mut c = self.client.borrow_mut();
         if c.is_closed() {
+            if self.in_tx.get() {
+                // the transaction died with the connection; a new one would not have it
+                self.tx_failed.set(true);
+                return fail("the database connection was lost during a transaction");
+            }
             // hosted databases drop idle connections; pick up where we left off
             *c = pg_connect(&self.url)?;
         }
-        f(&mut c).or_else(pg_fail)
+        let r = f(&mut c).or_else(pg_fail);
+        if r.is_err() && self.in_tx.get() {
+            self.tx_failed.set(true);
+        }
+        r
     }
     fn boxed(params: &[Param]) -> Vec<Box<dyn postgres::types::ToSql + Sync>> {
         params
@@ -234,12 +249,22 @@ impl Backend for Postgres {
         self.with(|c| c.batch_execute(&to_postgres(sql)))
     }
     fn begin(&self) -> Result<(), DbErr> {
-        self.with(|c| c.batch_execute("BEGIN"))
+        self.with(|c| c.batch_execute("BEGIN"))?;
+        self.in_tx.set(true);
+        self.tx_failed.set(false);
+        Ok(())
     }
     fn commit(&self) -> Result<(), DbErr> {
-        self.with(|c| c.batch_execute("COMMIT"))
+        if self.tx_failed.get() {
+            return fail("a statement in this transaction failed, so nothing was saved");
+        }
+        let r = self.with(|c| c.batch_execute("COMMIT"));
+        self.in_tx.set(false);
+        r
     }
     fn rollback(&self) -> Result<(), DbErr> {
+        self.in_tx.set(false);
+        self.tx_failed.set(false);
         self.with(|c| c.batch_execute("ROLLBACK"))
     }
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {

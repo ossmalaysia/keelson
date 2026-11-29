@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Google tag (GA4 property "Keelson" in the OSS Malaysia account) -->
+<script async src="https://www.googletagmanager.com/gtm.js?id=GTM-WK9ZXQM7"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keelson release notes</title>
+<meta name="description" content="What changed in each Keelson release, newest first: new features, fixes and how to update.">
+<link rel="canonical" href="https://keelson.ossmalaysia.com/releases">
+<meta name="robots" content="index, follow">
+<meta name="theme-color" content="#1f4fd1">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Keelson">
+<meta property="og:title" content="Keelson release notes">
+<meta property="og:description" content="What changed in each Keelson release, newest first.">
+<meta property="og:url" content="https://keelson.ossmalaysia.com/releases">
+<meta property="og:image" content="https://keelson.ossmalaysia.com/video/keelson-launch-poster.jpg">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  --bg: #f5f7fa; --surface: #ffffff; --fg: #16202b; --muted: #556373; --line: #d5dce5;
+  --accent: #1f4fd1; --accent-soft: #e7eefc; --code-bg: #0f1722; --code-fg: #dfe7f2;
+  --display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #10151c; --surface: #18202a; --fg: #e5eaf0; --muted: #98a5b4; --line: #2f3a47;
+  --accent: #7ea2ff; --accent-soft: #1b2a47; --code-bg: #0a0f15; --code-fg: #dfe7f2; color-scheme: dark } }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 var(--body); }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wrap { max-width: 860px; margin: 0 auto; padding-inline: max(20px, env(safe-area-inset-left, 0px)); }
+header.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 18px; }
+.brand { display: flex; align-items: center; gap: 10px; font: 600 20px var(--display); color: var(--fg); text-decoration: none; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+nav.links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 15px; }
+nav.links a { color: var(--muted); text-decoration: none; }
+nav.links a:hover { color: var(--fg); }
+h1 { font: 600 clamp(30px, 4.4vw, 44px)/1.1 var(--display); margin: 28px 0 12px; letter-spacing: -.01em; }
+.lede { color: var(--muted); font-size: 17px; margin: 0 0 12px; max-width: 40em; }
+.update { margin: 18px 0 8px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); font-size: 15px; }
+.update code, li code, p code { font: 13.5px var(--mono); background: var(--accent-soft); padding: 1px 6px; border-radius: 5px; }
+.release { padding-block: 30px; border-top: 1px solid var(--line); }
+.release:first-of-type { margin-top: 26px; }
+.release h2 { font: 600 24px/1.2 var(--display); margin: 0; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.release h2 a { color: inherit; text-decoration: none; }
+.release h2 a:hover { color: var(--accent); }
+.meta { font: 500 13px var(--mono); color: var(--muted); }
+.tag { font: 500 11px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; padding: 5px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.summary { margin: 8px 0 12px; color: var(--muted); }
+.release ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.release h3 { font: 600 14px var(--display); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
+.links-row { margin: 14px 0 0; font-size: 14px; }
+footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+@media (max-width: 700px) { nav.links { display: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="/"><img src="/icon.png" alt="">Keelson</a>
+    <nav class="links" aria-label="Main">
+      <a href="/#start">Get started</a>
+      <a href="https://demo.keelson.ossmalaysia.com">Live demo</a>
+      <a href="/releases" aria-current="page">Release notes</a>
+      <a href="https://github.com/ossmalaysia/keelson/blob/main/docs/roadmap.md">Roadmap</a>
+      <a href="https://github.com/ossmalaysia/keelson">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>Release notes</h1>
+    <p class="lede">What changed in each Keelson release, newest first. Keelson is an early release: each version is small, and none of them changes or deletes your data when you update.</p>
+    <div class="update">
+      <b>Updating.</b> Run the install command from the <a href="/#start">Get started</a> section again (stop Keelson first on Windows), or <code>npm install -g @ossmalaysia/keelson@latest</code>, or <code>docker pull ghcr.io/ossmalaysia/keelson</code>. Your database and contract stay as they are. From the next release, <code>keelson update</code> does it for you.
+    </div>
+
+    <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="next">
+      <h2>Next release <span class="tag">Not released yet</span></h2>
+      <p class="summary">Merged and tested; included in the next release.</p>
+      <ul>
+        <li><b><code>keelson update</code></b> replaces the program with the latest release, or a chosen one with <code>--version</code>, after checking its checksum and that it runs. <code>--check</code> only looks. npm installs and the container image are pointed to npm and <code>docker pull</code>.</li>
+        <li><b>Easier to build with Claude Code.</b> Help for every command (<code>keelson help &lt;command&gt;</code>), with no side effects. The guide written by <code>keelson claude-skill</code> now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.</li>
+        <li><b>Clearer account commands.</b> <code>keelson user add ali --roles technician</code> works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.</li>
+      </ul>
+    </section>
+
+    <section class="release" id="v0.0.5">
+      <h2><a href="#v0.0.5">0.0.5</a> <span class="meta">29 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">The installers make <code>keelson</code> usable straight after installing.</p>
+      <ul>
+        <li>Windows: <code>keelson serve</code> works in the same PowerShell window you installed from, instead of &quot;not recognized&quot;.</li>
+        <li>macOS and Linux: when the install folder isn't on your PATH, the installer adds it to your shell's startup file and prints a command that works in the current terminal.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.5">Downloads and checksums</a></p>
+    </section>
+
+    <section class="release" id="v0.0.4">
+      <h2><a href="#v0.0.4">0.0.4</a> <span class="meta">29 Nov 2026</span></h2>
+      <p class="summary">Faster lookups as your data grows, and lists you can sort and page.</p>
+      <ul>
+        <li>Database indexes are created from the contract: for links between records, unique, searchable and stage fields, and any field marked <code>index: true</code>. They follow the contract as it changes.</li>
+        <li>Lookups, unique checks and filters use those indexes.</li>
+        <li>Lists can be sorted (<code>?sort=field</code>, <code>?sort=-field</code>) and paged (<code>?limit=</code> and <code>?offset=</code>, with <code>next_offset</code> when more follow).</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.4">Downloads and checksums</a></p>
+    </section>
+
+    <section class="release" id="v0.0.3">
+      <h2><a href="#v0.0.3">0.0.3</a> <span class="meta">29 Nov 2026</span></h2>
+      <p class="summary">Email, phone and web address fields, and a tidier CRM template.</p>
+      <ul>
+        <li>New field types <code>email</code>, <code>phone</code> and <code>url</code>, checked on every write and shown as links in the admin screen.</li>
+        <li>CRM template 1.1.0: labels on every field, real email, phone and web address fields, and a version number.</li>
+        <li>Field labels appear in the admin screen's forms and column headers.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.3">Downloads and checksums</a></p>
+    </section>
+
+    <section class="release" id="v0.0.2">
+      <h2><a href="#v0.0.2">0.0.2</a> <span class="meta">29 Nov 2026</span></h2>
+      <p class="summary">Deploy to Cloudflare with only Node.js, and fixes from the first real deployment.</p>
+      <ul>
+        <li>Each release includes the Cloudflare Worker already built (<code>keelson-worker.zip</code>), so <code>npx wrangler deploy</code> needs no Rust.</li>
+        <li>A setup code pasted from Windows PowerShell is accepted.</li>
+        <li><code>keelson --help</code> prints the usage and exits normally.</li>
+        <li>The npm package <code>@ossmalaysia/keelson</code> is published from the build, with no stored token.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.2">Downloads and checksums</a></p>
+    </section>
+
+    <section class="release" id="v0.0.1">
+      <h2><a href="#v0.0.1">0.0.1</a> <span class="meta">28 Nov 2026</span></h2>
+      <p class="summary">The first release.</p>
+      <ul>
+        <li>One program for Windows, macOS and Linux, a container image and a Cloudflare Worker build; SQLite or PostgreSQL.</li>
+        <li>The contract: records, fields, rules, stages, totals across records, unique fields and final records that lock.</li>
+        <li>Roles from the contract: which records each person sees, and hidden fields.</li>
+        <li>Sign-in for people and AI clients (OAuth), an admin screen, API keys and an audit trail.</li>
+        <li>Changes are proposed, shown in plain language with their effect on your data, approved by an admin, and can be rolled back.</li>
+        <li>REST API with an OpenAPI description, MCP for AI clients, a local build mode for Claude Code, service mode and backups.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.1">Downloads and checksums</a></p>
+    </section>
+    <!-- release-notes:end -->
+  </main>
+
+  <footer>
+    <span>Keelson by <a href="https://ossmalaysia.com">OSS Malaysia</a> · Copyright 2026 Anchor Sprint Sdn Bhd · This site uses Google Analytics to count visits; no personal details are collected.</span>
+    <span><a href="https://github.com/ossmalaysia/keelson/releases">All downloads</a> · <a href="https://github.com/ossmalaysia/keelson/blob/main/docs/roadmap.md">Roadmap</a> · <a href="/#contact">Support</a></span>
+  </footer>
+</div>
+</body>
+</html>

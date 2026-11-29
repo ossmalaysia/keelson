@@ -1,0 +1,66 @@
+{
+  "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
+  "next": {
+    "summary": "Merged and tested; included in the next release.",
+    "changes": [
+      "**`keelson update`** replaces the program with the latest release, or a chosen one with `--version`, after checking its checksum and that it runs. `--check` only looks. npm installs and the container image are pointed to npm and `docker pull`.",
+      "**Easier to build with Claude Code.** Help for every command (`keelson help <command>`), with no side effects. The guide written by `keelson claude-skill` now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.",
+      "**Clearer account commands.** `keelson user add ali --roles technician` works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved."
+    ]
+  },
+  "releases": [
+    {
+      "version": "0.0.5",
+      "date": "2026-11-29",
+      "summary": "The installers make `keelson` usable straight after installing.",
+      "changes": [
+        "Windows: `keelson serve` works in the same PowerShell window you installed from, instead of \"not recognized\".",
+        "macOS and Linux: when the install folder isn't on your PATH, the installer adds it to your shell's startup file and prints a command that works in the current terminal."
+      ]
+    },
+    {
+      "version": "0.0.4",
+      "date": "2026-11-29",
+      "summary": "Faster lookups as your data grows, and lists you can sort and page.",
+      "changes": [
+        "Database indexes are created from the contract: for links between records, unique, searchable and stage fields, and any field marked `index: true`. They follow the contract as it changes.",
+        "Lookups, unique checks and filters use those indexes.",
+        "Lists can be sorted (`?sort=field`, `?sort=-field`) and paged (`?limit=` and `?offset=`, with `next_offset` when more follow)."
+      ]
+    },
+    {
+      "version": "0.0.3",
+      "date": "2026-11-29",
+      "summary": "Email, phone and web address fields, and a tidier CRM template.",
+      "changes": [
+        "New field types `email`, `phone` and `url`, checked on every write and shown as links in the admin screen.",
+        "CRM template 1.1.0: labels on every field, real email, phone and web address fields, and a version number.",
+        "Field labels appear in the admin screen's forms and column headers."
+      ]
+    },
+    {
+      "version": "0.0.2",
+      "date": "2026-11-29",
+      "summary": "Deploy to Cloudflare with only Node.js, and fixes from the first real deployment.",
+      "changes": [
+        "Each release includes the Cloudflare Worker already built (`keelson-worker.zip`), so `npx wrangler deploy` needs no Rust.",
+        "A setup code pasted from Windows PowerShell is accepted.",
+        "`keelson --help` prints the usage and exits normally.",
+        "The npm package `@ossmalaysia/keelson` is published from the build, with no stored token."
+      ]
+    },
+    {
+      "version": "0.0.1",
+      "date": "2026-11-28",
+      "summary": "The first release.",
+      "changes": [
+        "One program for Windows, macOS and Linux, a container image and a Cloudflare Worker build; SQLite or PostgreSQL.",
+        "The contract: records, fields, rules, stages, totals across records, unique fields and final records that lock.",
+        "Roles from the contract: which records each person sees, and hidden fields.",
+        "Sign-in for people and AI clients (OAuth), an admin screen, API keys and an audit trail.",
+        "Changes are proposed, shown in plain language with their effect on your data, approved by an admin, and can be rolled back.",
+        "REST API with an OpenAPI description, MCP for AI clients, a local build mode for Claude Code, service mode and backups."
+      ]
+    }
+  ]
+}

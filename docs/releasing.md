@@ -3,6 +3,13 @@
 ## Every release
 
 1. Set the same version in `Cargo.toml` (`[workspace.package]`) and `npm/package.json`.
+   Add this version to `release-notes.json` (move the `next` changes into a new
+   first entry with today's date and a one-sentence summary), then run
+   `node scripts/release-notes.mjs`. That one file is the source of the
+   website's release notes (`/releases`), the version on its home page, and the
+   GitHub release text. CI fails if the version has no entry or the page is out
+   of date. In Claude Code, the `release-notes` skill drafts the entry from the
+   merged PRs.
 2. Merge to `main`.
 3. Push a tag `v<version>`, for example `v0.0.2`.
 

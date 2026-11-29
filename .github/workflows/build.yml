@@ -42,6 +42,10 @@ jobs:
           echo "Cargo $cargo_v, npm $npm_v, ref $GITHUB_REF"
           [ "$cargo_v" = "$npm_v" ] || { echo "Cargo.toml and npm/package.json versions differ"; exit 1; }
           case "$GITHUB_REF" in refs/tags/v*) [ "$GITHUB_REF_NAME" = "v$cargo_v" ] || { echo "tag does not match version $cargo_v"; exit 1; } ;; esac
+      - name: Release notes (release-notes.json, the site page, this version's entry)
+        run: |
+          node scripts/release-notes.mjs --check
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then node scripts/release-notes.mjs --github "$GITHUB_REF_NAME"; fi
       - run: cargo test --workspace
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)
@@ -105,7 +109,9 @@ jobs:
             cp keelson "keelson-$T"; sum "keelson-$T"
             tar -czf "keelson-$T.tar.gz" keelson
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
+          # The release text comes from release-notes.json (the same notes as the website).
+          node "$GITHUB_WORKSPACE/scripts/release-notes.mjs" --github "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" keelson-$T* --repo "$GITHUB_REPOSITORY" --clobber
 
   npm:
@@ -186,8 +192,9 @@ jobs:
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          node scripts/release-notes.mjs --github "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
           cd "$RUNNER_TEMP"
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes 2>/dev/null || true
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" keelson-worker.tar.gz keelson-worker.tar.gz.sha256 keelson-worker.zip keelson-worker.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   image:

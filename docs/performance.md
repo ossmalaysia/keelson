@@ -5,6 +5,33 @@ How fast the API is, measured the same way each time with
 numbers before it. Add a new section for each new measurement, newest first;
 keep the old ones.
 
+## 2026-11-30: stalls fixed (patched `tiny_http` thread pool)
+
+**Change.** The program now uses a copy of `tiny_http` 0.12.0 in
+`vendor/tiny_http` with one fix, in `spawn` in `src/util/task_pool.rs`: a new
+connection is queued only if an idle thread is left for it after the
+connections already queued; otherwise it gets a new thread. `tiny_http`
+0.12.0 is the latest release (2022) and upstream still has the old check.
+Measured on `main` at `67a7b4d` plus this change.
+
+**Cause, now proven.** A test in the vendored crate starts ten long tasks at
+once and waits until all ten run. With the upstream check it fails (only
+some start; the rest wait for a running one to finish); with the fix it
+passes in 0.44 s.
+
+| Slowest request, 10 clients | Before (3 full runs) | After (2 full runs) |
+|---|---|---|
+| Any request over 2 s | 8.6 to 16.8 s in every run | none |
+| List, sort, search, filter at 10,000 deals | up to 16.8 s | 602 to 871 ms |
+| Create and update | up to 8.6 s | 31 to 135 ms |
+
+Single-client times and total throughput are unchanged (a 50-record list of
+10,000 deals: 54 to 57 ms; 17 to 19 lists per second). With 10 clients the
+median list wait is now about 550 ms instead of 375 to 400 ms: every client
+now waits its fair turn behind the other nine, where before a stalled client
+dropped out and the rest went faster. Requests still run one at a time; that
+is the next change.
+
 ## 2026-11-30: computed values only for the returned page
 
 **Change.** A list works out computed fields and rollups only for the page it
@@ -27,7 +54,7 @@ the gain there comes from parsing expressions once. What is left at 10,000
 records is mostly reading every stored record (about 25 ms) and dropping the
 ones not returned; removing that needs paging in the database.
 
-## Open issue: multi-second stalls with several clients
+## Multi-second stalls with several clients (fixed, see above)
 
 Some requests wait 9 to 17 s when several clients connect at once, while the
 median stays normal. It is not new and not caused by the change above:

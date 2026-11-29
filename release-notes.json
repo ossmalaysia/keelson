@@ -1,22 +1,26 @@
 {
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
-  "next": {
-    "summary": "Merged and tested; included in the next release.",
-    "changes": [
-      "**`keelson update`** replaces the program with the latest release, or a chosen one with `--version`, after checking its checksum and that it runs. `--check` only looks. npm installs and the container image are pointed to npm and `docker pull`.",
-      "**Easier to build with Claude Code.** Help for every command (`keelson help <command>`), with no side effects. The guide written by `keelson claude-skill` now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.",
-      "**Clearer account commands.** `keelson user add ali --roles technician` works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.",
-      "**The admin screen shows which Keelson version is running**, at the bottom of the menu, linked to the release notes.",
-      "**Forms show computed values.** Editing a record in the admin screen shows each computed field, such as a weighted amount or a rollup total, read-only.",
-      "**Long lists page.** The admin screen shows 100 records at a time with Previous and Next, and its search box and column sorting now cover every record, not just the ones loaded. Lists in the API take `?q=` to search and report `total`; the audit log takes `limit`, `offset` and `q`; the MCP `list_records` tool takes `offset`, so AI clients can read past the first 500 records.",
-      "**File attachments.** A new `file` field type holds a quote, contract or photo on a record, with `accept`, `max_mb` and `multiple`. Upload with `POST /api/v1/files`, then put the file's id in the record; downloads follow the record's and field's access rules. The program and container keep files in a `files/` folder next to the database (`keelson backup` copies it); the Cloudflare Worker keeps them in an R2 bucket bound as `FILES`. Where files go is a server setting, so contracts stay the same everywhere. The admin screen uploads and downloads them.",
-      "**Admin screen refresh.** A light/dark/system theme switch, a menu that collapses on desktop and slides out on phones, and tables that scroll on small screens; built on design tokens (see `docs/ui.md`).",
-      "**Faster lists.** A list works out computed fields and totals only for the page it returns (unless you search, or sort or filter on one), and parses each formula once per request. At 10,000 records a page of 50 takes 54 ms instead of 88 ms; see `docs/performance.md`.",
-      "**No more multi-second waits when several people connect at once.** The program and container could make a new connection wait 9 to 17 seconds while other connections were busy, because of a bug in the `tiny_http` library's thread pool. Keelson now ships a fixed copy of it (`vendor/tiny_http`). The Cloudflare Worker was not affected.",
-      "**Several people at once.** The program and container answer requests on several threads (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so one slow list no longer holds up everyone else. With 10 people listing 10,000 records at once, each waits about 0.2 s instead of 0.55 s. Changes are still saved one at a time."
-    ]
-  },
   "releases": [
+    {
+      "version": "0.0.6",
+      "date": "2026-11-30",
+      "summary": "Faster and safer with several people at once, file attachments, a refreshed admin screen, and security fixes.",
+      "changes": [
+        "**`keelson update`** replaces the program with the latest release, or a chosen one with `--version`, after checking its checksum and that it runs. `--check` only looks. npm installs and the container image are pointed to npm and `docker pull`.",
+        "**Easier to build with Claude Code.** Help for every command (`keelson help <command>`), with no side effects. The guide written by `keelson claude-skill` now covers the whole path from a description to a running app: the contract, testing each role, signing people in to your own front-end, and running it. In our test, the same plain request went from 73 steps and 14.6 minutes to 59 steps and 7.9 minutes.",
+        "**Clearer account commands.** `keelson user add ali --roles technician` works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.",
+        "**Security fixes.** A builder can no longer read records or hidden fields through a proposed change's dry run; totals worked out from hidden data are hidden too; resetting a password or removing a person ends their AI client sign-ins; and requests from sandboxed or other-site pages are refused, so a web page cannot act on a local `keelson dev` server. `/meta` and `describe_app` no longer show a rule that names a field the person cannot see, and an access `where` that is not a valid expression now denies instead of granting.",
+        "**A save is complete or not at all.** Creating, changing or deleting a record writes the record, its audit entry and its file links in one database transaction. On PostgreSQL a write that failed part-way could report success with nothing saved; it now reports the error.",
+        "**The admin screen shows which Keelson version is running**, at the bottom of the menu, linked to the release notes.",
+        "**Forms show computed values.** Editing a record in the admin screen shows each computed field, such as a weighted amount or a rollup total, read-only.",
+        "**Long lists page.** The admin screen shows 100 records at a time with Previous and Next, and its search box and column sorting now cover every record, not just the ones loaded. Lists in the API take `?q=` to search and report `total`; the audit log takes `limit`, `offset` and `q`; the MCP `list_records` tool takes `offset`, so AI clients can read past the first 500 records.",
+        "**File attachments.** A new `file` field type holds a quote, contract or photo on a record, with `accept`, `max_mb` and `multiple`. Upload with `POST /api/v1/files`, then put the file's id in the record; downloads follow the record's and field's access rules. The program and container keep files in a `files/` folder next to the database (`keelson backup` copies it); the Cloudflare Worker keeps them in an R2 bucket bound as `FILES`. Where files go is a server setting, so contracts stay the same everywhere. The admin screen uploads and downloads them.",
+        "**Admin screen refresh.** A light/dark/system theme switch, a menu that collapses on desktop and slides out on phones, and tables that scroll on small screens; built on design tokens (see `docs/ui.md`).",
+        "**Faster lists.** A list works out computed fields and totals only for the page it returns (unless you search, or sort or filter on one), and parses each formula once per request. At 10,000 records a page of 50 takes 54 ms instead of 88 ms; see `docs/performance.md`.",
+        "**No more multi-second waits when several people connect at once.** The program and container could make a new connection wait 9 to 17 seconds while other connections were busy, because of a bug in the `tiny_http` library's thread pool. Keelson now ships a fixed copy of it (`vendor/tiny_http`). The Cloudflare Worker was not affected.",
+        "**Several people at once.** The program and container answer requests on several threads (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so one slow list no longer holds up everyone else. With 10 people listing 10,000 records at once, each waits about 0.2 s instead of 0.55 s. Changes are still saved one at a time."
+      ]
+    },
     {
       "version": "0.0.5",
       "date": "2026-11-29",

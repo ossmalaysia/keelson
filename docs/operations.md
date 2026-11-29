@@ -74,6 +74,6 @@ pointing at its `keelson.db`.
 
 ## Limits to plan around
 
-- Intended for a small team. Several threads answer requests (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so a slow list does not hold up the rest. With SQLite, writes still go one at a time.
+- Intended for a small team. Several threads answer requests (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so a slow list does not hold up the rest. Changes are saved one at a time.
 - SQLite on local disk. Keep the data folder off network drives.
 - No automatic backups, no high availability.

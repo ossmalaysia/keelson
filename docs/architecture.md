@@ -227,13 +227,13 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | External identity provider (§8.2) | Built-in accounts and OAuth server |
 | Webhooks (§9.3) | Not built |
 | Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |
-| Async server | Synchronous, a pool of request threads; with SQLite, writes are queued one at a time |
+| Async server | Synchronous, a pool of request threads; writes are queued one at a time |
 | File attachments (not in the specification) | A `file` field type. The native program and container store the bytes in a `files/` folder next to the database; the Cloudflare Worker has no store yet and answers `501 files_not_configured` |
 | Single binary, two profiles (local, cloud) | One core with three hosts: native program, container, Cloudflare Worker |
 
 ## Known limits
 
-- Requests run on a pool of threads, but with SQLite only one write runs at a time; the Cloudflare Worker still answers one request at a time.
+- Requests run on a pool of threads, but only one write runs at a time; the Cloudflare Worker still answers one request at a time.
 - With PostgreSQL, each request re-checks the live contract version and uses
   one connection without pooling; fine for a small team, not tuned.
 - Lists are worked out in memory after access rules: `?field=value`, `?q=` (search), `?sort=`, `?limit=`/`?offset=` with `next_offset` and `total`. The server still reads every record of the entity, so paging makes replies smaller, not the server faster.

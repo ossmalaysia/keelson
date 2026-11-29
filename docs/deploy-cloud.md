@@ -193,7 +193,7 @@ Take a backup first. The data folder is untouched by an upgrade.
 
 ## Limits
 
-- One instance: suited to a small team. Several threads answer requests (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so a slow list does not hold up the rest. With SQLite, writes still go one at a time.
+- One instance: suited to a small team. Several threads answer requests (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so a slow list does not hold up the rest. Changes are saved one at a time.
 - With SQLite there is no high availability; recovery is restoring a backup.
 - With PostgreSQL each request thread has its own connection, and every
   request makes a few round trips to the database: keep the two in the same

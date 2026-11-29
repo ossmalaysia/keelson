@@ -10,9 +10,10 @@ keep the old ones.
 **Change.** The program answers requests on several threads
 (`KEELSON_WORKERS`, default one per processor up to 8; 6 here), each with
 its own database connection, all following the live contract version in the
-database. With SQLite, requests that may write (anything but GET and HEAD)
-queue for one lock, because SQLite takes one writer at a time; reads run in
-parallel. Dev mode and the Cloudflare Worker still answer one at a time.
+database. Requests that may write (anything but GET and HEAD) queue for one
+lock; reads run in parallel. SQLite takes one writer at a time, and on
+PostgreSQL the queue keeps a write's checks (such as `unique`) from being
+overtaken by another thread. Dev mode and the Cloudflare Worker still answer one at a time.
 Measured on top of the stall fix.
 
 | 10 clients at once | One thread (stall fix) | 6 threads |

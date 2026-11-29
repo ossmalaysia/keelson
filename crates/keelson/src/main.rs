@@ -130,11 +130,13 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     let max_upload_mb: f64 = std::env::var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &f64| *n > 0.0).unwrap_or(10.0);
     let max_upload = (max_upload_mb * 1024.0 * 1024.0) as u64;
     let server = std::sync::Arc::new(server);
-    // SQLite takes one writer at a time: requests that may write queue here,
-    // in order, instead of contending for the file lock (where a loser sleeps,
-    // retries and fails after the busy timeout). Reads stay in parallel.
-    // PostgreSQL handles concurrent writers itself.
-    let write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = if postgres || workers == 1 { None } else { Some(Default::default()) };
+    // Requests that may write queue here, one at a time; reads stay in
+    // parallel. SQLite takes one writer at a time anyway, and contending for
+    // its file lock makes a loser sleep, retry and fail after the busy
+    // timeout. On PostgreSQL the queue keeps the checks done inside a write
+    // (such as `unique`, a count followed by the insert) from being overtaken
+    // by another thread of this server.
+    let write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = if workers == 1 { None } else { Some(Default::default()) };
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone());
         // one setup code and one brute-force brake for the whole server

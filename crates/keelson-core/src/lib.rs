@@ -531,11 +531,12 @@ pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value,
         let mut count = 0usize;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
             let sql = format!("SELECT data FROM \"{}\" WHERE {} = ?1", child, db.data_field(via));
+            let child_computed = keelson_engine::Computed::compile(&cdef_child);
             if let Ok(mut st) = db.prepare(&sql) {
                 if let Ok(rows) = st.query_map(params![id], |r| r.get::<_, String>(0)) {
                     for data in rows.flatten() {
                         let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
-                        keelson_engine::apply_computed(&cdef_child, &mut c);
+                        child_computed.apply(&cdef_child, &mut c);
                         count += 1;
                         if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
                             values.push(n);
@@ -653,6 +654,22 @@ pub fn pct(s: &str) -> String {
 /// Field types whose values are stored as JSON text, so an exact-match filter
 /// on them can run in the database against the field's index.
 pub const TEXT_LIKE: [&str; 8] = ["text", "email", "phone", "url", "enum", "ref", "user", "date"];
+
+/// Does this list request look at computed values (rollups included) before
+/// paging? A search (`q`) can match them, and a sort or filter can name one.
+pub fn needs_computed(edef: &Value, query: &str) -> bool {
+    let Some(computed) = edef.get("computed").and_then(|c| c.as_object()).filter(|c| !c.is_empty()) else { return false };
+    query.split('&').filter(|p| !p.is_empty()).any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (k, v) = (pct(k), pct(v));
+        match k.as_str() {
+            "q" => !v.trim().is_empty(),
+            "sort" => computed.contains_key(v.trim_start_matches('-')),
+            "limit" | "offset" => false,
+            field => computed.contains_key(field),
+        }
+    })
+}
 
 fn is_file_field(edef: &Value, name: &str) -> bool {
     edef.get("fields").and_then(|f| f.get(name)).and_then(|f| f.get("type")).and_then(|t| t.as_str()) == Some("file")
@@ -908,8 +925,36 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 if let Some(k) = query.split('&').filter_map(|p| p.split('=').next()).map(pct).find(|k| hide.contains(k)) {
                     return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
                 }
-                let items: Vec<Value> = items.into_iter().filter(|r| access::can(contract, edef, actor, "read", r)).map(&shown).collect();
+                // Computed values and rollups are worked out only for the page
+                // returned, unless the list is searched, sorted or filtered on
+                // something that needs them first. Hidden fields are removed
+                // before any search or sort either way.
+                let computed = keelson_engine::Computed::compile(edef);
+                let all_first = needs_computed(edef, query);
+                let finish = |rec: Value| -> Value {
+                    let mut rec = rec;
+                    let id = rec.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
+                    apply_rollups(db, contract, ent, edef, id.as_deref(), &mut rec);
+                    computed.apply(edef, &mut rec);
+                    let mut r = visible(edef, rec);
+                    access::strip(&mut r, &hide);
+                    r
+                };
+                let items: Vec<Value> = items
+                    .into_iter()
+                    .filter(|r| access::can(contract, edef, actor, "read", r))
+                    .map(|r| {
+                        if all_first {
+                            finish(r)
+                        } else {
+                            let mut v = visible(edef, r);
+                            access::strip(&mut v, &hide);
+                            v
+                        }
+                    })
+                    .collect();
                 let (items, next_offset, total) = query_page(edef, query, items)?;
+                let items: Vec<Value> = if all_first { items } else { items.into_iter().map(&finish).collect() };
                 let mut out = json!({ "items": items, "total": total });
                 if let Some(n) = next_offset {
                     out["next_offset"] = json!(n);
@@ -1269,6 +1314,20 @@ mod field_type_tests {
         assert_eq!(bad("site", "acme.com").1, "invalid_url");
         let ok = json!({"email": "a@acme.com", "phone": "+60 12-345 6789", "site": "https://acme.com"});
         assert!(validate(&edef, ok.as_object().unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn computed_values_are_needed_before_paging_only_when_the_query_looks_at_them() {
+        let edef = json!({"fields": {"title": {"type": "text"}, "amount": {"type": "money"}},
+            "computed": {"weighted": {"type": "money", "expr": "amount * 2"}, "total": {"type": "money", "rollup": {"entity": "Line", "via": "deal", "op": "sum", "field": "x"}}}});
+        assert!(!needs_computed(&edef, "limit=50&offset=100"));
+        assert!(!needs_computed(&edef, "title=ERP&sort=-amount"));
+        assert!(!needs_computed(&edef, "q="));
+        assert!(needs_computed(&edef, "q=erp"));
+        assert!(needs_computed(&edef, "sort=-weighted"));
+        assert!(needs_computed(&edef, "sort=total"));
+        assert!(needs_computed(&edef, "weighted=10"));
+        assert!(!needs_computed(&json!({"fields": {"title": {"type": "text"}}}), "q=erp"));
     }
 
     #[test]

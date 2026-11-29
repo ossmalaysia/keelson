@@ -2,8 +2,59 @@
 
 How fast the API is, measured the same way each time with
 [`scripts/perf.py`](../scripts/perf.py), so a change can be compared with the
-numbers before it. Add a new section for each new measurement; keep the old
-ones.
+numbers before it. Add a new section for each new measurement, newest first;
+keep the old ones.
+
+## 2026-11-30: computed values only for the returned page
+
+**Change.** A list works out computed fields and rollups only for the page it
+returns, unless it is searched (`q`) or sorted or filtered on a computed
+field. Each computed expression is parsed once per request instead of once
+per record, and once per rollup for child records. Same setup as the
+baseline.
+
+| Request (median) | Baseline, 1,000 | Now, 1,000 | Baseline, 10,000 | Now, 10,000 | Now, 10,000, 10 clients |
+|---|---|---|---|---|---|
+| List 50 deals | 6.6 ms | 3.5 ms | 88 ms | 54 ms (-39%) | 375 to 400 ms (was 895) |
+| List 50, sorted by amount | 6.6 ms | 4.5 ms | 100 ms | 65 ms (-35%) | 581 ms (was 1,010) |
+| Search (`q=erp`) | 7.0 ms | 5.6 ms | 94 ms | 74 ms (-21%) | 555 to 596 ms (was 828) |
+| Filter `stage=Lead` (matches every deal) | 6.4 ms | 3.8 ms | 90 ms | 56 ms (-38%) | 556 ms (was 818) |
+| Get one deal | 0.25 ms | 0.25 ms | 0.25 ms | 0.26 ms | 2.0 ms |
+| Create a deal | 2.3 to 9.7 ms | 2.6 ms | 2.3 ms | 2.5 ms | 23 ms |
+
+Search gains least because it still needs every record's computed values;
+the gain there comes from parsing expressions once. What is left at 10,000
+records is mostly reading every stored record (about 25 ms) and dropping the
+ones not returned; removing that needs paging in the database.
+
+## Open issue: multi-second stalls with several clients
+
+Some requests wait 9 to 17 s when several clients connect at once, while the
+median stays normal. It is not new and not caused by the change above:
+
+| Run | Slowest request, 10 clients |
+|---|---|
+| Baseline | search 16.8 s, filter 16.6 s; at 1,000 deals create 8.6 s, update 8.5 s |
+| After the change | list 8.9 s, sorted 11.9 s, search 12.3 s |
+| After, full suite again | list 9.8 s (client 0, its first request) |
+| Targeted repeats (5,800 requests) | 0.69 s; none |
+
+The first versions of this page only showed p99, which hid these, and called
+the 12 s request a one-off. That was wrong.
+
+What is known: every stall that was captured in detail was the first request
+on a new connection, with no reconnect; stalls last about as long as it takes
+other connections to close; and they appear only when several clients
+connect at once, in some runs. The likely cause is a race in the thread pool
+of `tiny_http` 0.12, the HTTP library the program uses (`spawn` in
+`src/util/task_pool.rs`): when several connections arrive while one pool
+thread is idle, each can be queued for that one thread, and the rest wait
+until another connection closes. A test built to trigger it on purpose did not
+(0 of 30), consistent with a narrow timing window, so the cause is not proven.
+The Cloudflare Worker does not use this code.
+
+`scripts/perf.py` now prints the slowest request and client reconnects, and
+lists every request over 2 s.
 
 ## Baseline: 2026-11-29, v0.0.5 (`main` at `9bb3554`)
 

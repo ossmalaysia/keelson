@@ -45,10 +45,37 @@ pub fn bindings(entity_def: &Value, record: &Value) -> Value {
 /// Sets every computed field. One that cannot be worked out is set to null
 /// rather than left holding a stale value.
 pub fn apply_computed(entity_def: &Value, record: &mut Value) {
-    for (name, src) in computed_iter(entity_def) {
-        let v = parse(src).ok().and_then(|expr| eval(&expr, &bindings(entity_def, record)).ok()).unwrap_or(Value::Null);
-        if let Some(o) = record.as_object_mut() {
-            o.insert(name.clone(), v);
+    Computed::compile(entity_def).apply(entity_def, record);
+}
+
+/// An entity's computed fields, parsed once so a list of many records does
+/// not parse every expression again for each record.
+pub struct Computed(Vec<(String, Option<keelson_expr::Expr>)>);
+
+impl Computed {
+    pub fn compile(entity_def: &Value) -> Computed {
+        Computed(computed_iter(entity_def).into_iter().map(|(name, src)| (name.clone(), parse(src).ok())).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Same result as working each field out from the record in turn: a later
+    /// computed field sees the ones before it.
+    pub fn apply(&self, entity_def: &Value, record: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut b = bindings(entity_def, record);
+        for (name, expr) in &self.0 {
+            let v = expr.as_ref().and_then(|e| eval(e, &b).ok()).unwrap_or(Value::Null);
+            if let Some(o) = b.as_object_mut() {
+                o.insert(name.clone(), v.clone());
+            }
+            if let Some(o) = record.as_object_mut() {
+                o.insert(name.clone(), v);
+            }
         }
     }
 }
@@ -186,6 +213,24 @@ mod tests {
         let mut r = json!({"amount": 1000, "probability": 25});
         apply_computed(&deal(), &mut r);
         assert_eq!(r["weighted_amount"].as_f64(), Some(250.0));
+    }
+
+    #[test]
+    fn compiled_once_gives_the_same_values_and_later_fields_see_earlier_ones() {
+        let def = json!({"fields": {"qty": {"type": "number"}, "price": {"type": "money"}, "note": {"type": "text"}},
+            "computed": {"line": {"type": "money", "expr": "qty * price"}, "with_tax": {"type": "money", "expr": "line * 1.08"}, "bad": {"type": "money", "expr": "nosuchfn(qty)"}}});
+        let c = Computed::compile(&def);
+        for (qty, price) in [(2, 50), (0, 10), (7, 3)] {
+            let mut a = json!({"qty": qty, "price": price, "line": 999, "bad": 1});
+            let mut b = a.clone();
+            c.apply(&def, &mut a);
+            apply_computed(&def, &mut b);
+            assert_eq!(a, b);
+            assert_eq!(a["line"].as_f64(), Some((qty * price) as f64), "a stale stored value is replaced");
+            assert_eq!(a["with_tax"].as_f64().map(|v| (v * 100.0).round() / 100.0), Some(((qty * price) as f64 * 1.08 * 100.0).round() / 100.0));
+            assert_eq!(a["bad"], Value::Null, "one that cannot be worked out is null, not stale");
+        }
+        assert!(Computed::compile(&json!({"fields": {}})).is_empty());
     }
 
     #[test]

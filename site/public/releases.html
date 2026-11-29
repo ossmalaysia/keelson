@@ -102,6 +102,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>Admin screen refresh.</b> A light/dark/system theme switch, a menu that collapses on desktop and slides out on phones, and tables that scroll on small screens; built on design tokens (see <code>docs/ui.md</code>).</li>
         <li><b>Faster lists.</b> A list works out computed fields and totals only for the page it returns (unless you search, or sort or filter on one), and parses each formula once per request. At 10,000 records a page of 50 takes 54 ms instead of 88 ms; see <code>docs/performance.md</code>.</li>
         <li><b>No more multi-second waits when several people connect at once.</b> The program and container could make a new connection wait 9 to 17 seconds while other connections were busy, because of a bug in the <code>tiny_http</code> library's thread pool. Keelson now ships a fixed copy of it (<code>vendor/tiny_http</code>). The Cloudflare Worker was not affected.</li>
+        <li><b>Several people at once.</b> The program and container answer requests on several threads (one per processor, up to 8; set <code>KEELSON_WORKERS</code> to change it), so one slow list no longer holds up everyone else. With 10 people listing 10,000 records at once, each waits about 0.2 s instead of 0.55 s. Changes are still saved one at a time.</li>
       </ul>
     </section>
 

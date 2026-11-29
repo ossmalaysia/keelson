@@ -58,7 +58,8 @@ Your front-end is a separate app that calls this server's API.
 The first admin account: create it with  keelson user add --name <you> --role owner
 (no browser needed), or open http://localhost:8080 on this machine.
 Environment instead of flags: KEELSON_DATA_DIR, KEELSON_HOST, KEELSON_PORT or PORT,
-KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL.",
+KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL. Also KEELSON_WORKERS (request threads,
+default one per processor up to 8) and KEELSON_MAX_UPLOAD_MB (default 10).",
         "user" => "\
 keelson user add --name <name> [--roles r1,r2] [--role use|build|owner] [--password <pw>] [--db keelson.db]
 keelson user list

@@ -181,10 +181,18 @@ pub fn list(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
 }
 
 /// In-memory brute-force brake: after MAX_FAILS wrong passwords for a name,
-/// that name is locked for LOCK_SECS.
-#[derive(Default)]
+/// that name is locked for LOCK_SECS. Clones share one count, so a server
+/// answering on several threads keeps one brake for all of them.
+#[derive(Default, Clone)]
 pub struct Throttle {
-    fails: HashMap<String, (u32, i64)>,
+    fails: std::sync::Arc<std::sync::Mutex<HashMap<String, (u32, i64)>>>,
+}
+
+impl Throttle {
+    fn fails(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, i64)>> {
+        // a thread that panicked while holding it left valid data behind
+        self.fails.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub enum Login {
@@ -196,11 +204,12 @@ pub enum Login {
 pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &str) -> Login {
     let now = epoch();
     let key = name.to_lowercase();
-    if let Some((n, until)) = throttle.fails.get(&key) {
+    if let Some((n, until)) = throttle.fails().get(&key) {
         if *n >= MAX_FAILS && *until > now {
             return Login::Locked(*until - now);
         }
     }
+    // the slow password check runs without holding the brake's lock
     let row: Option<(String, String, String, u32)> =
         db.query_row("SELECT role, salt, hash, rounds FROM _users WHERE name = ?1", params![name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok();
     let ok = match &row {
@@ -212,14 +221,15 @@ pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &s
         }
     };
     if ok {
-        throttle.fails.remove(&key);
+        throttle.fails().remove(&key);
         let role = row.and_then(|r| Scope::parse(&r.0)).unwrap_or(Scope::Use);
         return Login::Ok(actor(db, name, role));
     }
-    if throttle.fails.len() > 10_000 {
-        throttle.fails.clear();
+    let mut fails = throttle.fails();
+    if fails.len() > 10_000 {
+        fails.clear();
     }
-    let e = throttle.fails.entry(key).or_insert((0, 0));
+    let e = fails.entry(key).or_insert((0, 0));
     if e.1 <= now && e.0 >= MAX_FAILS {
         e.0 = 0;
     }

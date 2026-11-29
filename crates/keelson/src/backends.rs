@@ -176,6 +176,17 @@ impl Backend for Sqlite {
         }
         Ok(out)
     }
+    // IMMEDIATE takes the write lock up front, so the checks inside a
+    // transaction cannot be overtaken by another writer.
+    fn begin(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("BEGIN IMMEDIATE").or_else(fail)
+    }
+    fn commit(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("COMMIT").or_else(fail)
+    }
+    fn rollback(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("ROLLBACK").or_else(fail)
+    }
     /// A consistent copy of the database file while it is in use.
     fn backup_to(&self, dest: &str) -> Result<(), DbErr> {
         self.0.execute("VACUUM INTO ?1", rusqlite::params![dest]).map(|_| ()).or_else(fail)
@@ -221,6 +232,15 @@ impl Backend for Postgres {
     }
     fn execute_batch(&self, sql: &str) -> Result<(), DbErr> {
         self.with(|c| c.batch_execute(&to_postgres(sql)))
+    }
+    fn begin(&self) -> Result<(), DbErr> {
+        self.with(|c| c.batch_execute("BEGIN"))
+    }
+    fn commit(&self) -> Result<(), DbErr> {
+        self.with(|c| c.batch_execute("COMMIT"))
+    }
+    fn rollback(&self) -> Result<(), DbErr> {
+        self.with(|c| c.batch_execute("ROLLBACK"))
     }
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {
         let boxed = Self::boxed(params);
@@ -275,6 +295,24 @@ mod tests {
         assert_eq!(to_postgres("SELECT a FROM t WHERE b = ?1 AND c != ?12"), "SELECT a FROM t WHERE b = $1 AND c != $12");
         assert_eq!(to_postgres("SELECT '?1', \"a?2\" FROM t WHERE x = ?3"), "SELECT '?1', \"a?2\" FROM t WHERE x = $3");
         assert_eq!(to_postgres("CREATE TABLE t (v INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER NOT NULL)"), "CREATE TABLE t (v BIGSERIAL PRIMARY KEY, n BIGINT NOT NULL)");
+    }
+
+    #[test]
+    fn transaction_rolls_back_on_error() {
+        let db = open(":memory:").unwrap();
+        db.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY);").unwrap();
+        let count = |db: &Db| db.query_row("SELECT COUNT(*) FROM t", params![], |r| r.get::<_, i64>(0)).unwrap();
+        let r: Result<(), &str> = db
+            .transaction(|| {
+                db.execute("INSERT INTO t (id) VALUES (?1)", params!["a"]).unwrap();
+                Err("nope")
+            })
+            .unwrap();
+        assert_eq!(r, Err("nope"));
+        assert_eq!(count(&db), 0);
+        let r: Result<(), &str> = db.transaction(|| Ok(db.execute("INSERT INTO t (id) VALUES (?1)", params!["b"]).map(|_| ()).unwrap())).unwrap();
+        assert_eq!(r, Ok(()));
+        assert_eq!(count(&db), 1);
     }
 
     #[test]

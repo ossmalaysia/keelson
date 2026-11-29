@@ -782,6 +782,90 @@ fn items_len(v: &Value) -> i64 {
     v["items"].as_array().map(|a| a.len() as i64).unwrap_or(0)
 }
 
+/// The one write pipeline behind record create (`target` is `None`) and
+/// update (`target` is the record's id and its current state). The caller has
+/// already parsed the body and checked `writes_blocked`, and for an update also
+/// permission, the lock and the version. From here the order is fixed:
+/// validate, files, rules, then the permission check on the result (after the
+/// rules, so they cannot be used to slip past it), then the checks that read
+/// the database and the writes, all in one transaction so that a failure
+/// leaves nothing behind. It returns the stored record, before `shown`.
+fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, actor: &Actor, input: Map<String, Value>, target: Option<(&str, &Value)>) -> Result<Value, ApiErr> {
+    let mut validated;
+    let plan;
+    let data;
+    let id: String;
+    match target {
+        None => {
+            validated = validate(edef, &input, None)?;
+            plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
+            data = rules(db, contract, ent, None, edef, None, validated)?;
+            if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
+                return Err(denied(&format!("create this {}", ent)));
+            }
+            id = new_id();
+        }
+        Some((rid, cur)) => {
+            let empty = Map::new();
+            let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
+            let mut base = Map::new();
+            if let Value::Object(m) = cur {
+                for (k, v) in m {
+                    if fields.contains_key(k) {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let old = Value::Object(base.clone());
+            validated = validate(edef, &input, Some(base))?;
+            plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
+            data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated)?;
+            // the result must still be something this person is allowed to hold
+            if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
+                return Err(denied(&format!("make this change to the {}", ent)));
+            }
+            id = rid.to_string();
+        }
+    }
+    db.transaction(|| {
+        check_users(db, edef, &data)?;
+        check_refs(db, edef, &data)?;
+        check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        match target {
+            None => {
+                let t = now();
+                db.execute(
+                    &format!("INSERT INTO \"{}\" (id, data, version, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)", ent),
+                    params![id, Value::Object(data.clone()).to_string(), t],
+                )
+                .map_err(dberr)?;
+                audit(db, ent, &id, "create");
+            }
+            Some((_, cur)) => {
+                // carry over values of fields the contract no longer declares
+                let mut data = data.clone();
+                if let Value::Object(m) = cur {
+                    for (k, v) in m {
+                        if !declared(edef, k) {
+                            data.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                db.execute(
+                    &format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent),
+                    params![Value::Object(data).to_string(), now(), id],
+                )
+                .map_err(dberr)?;
+                audit(db, ent, &id, "update");
+            }
+        }
+        files::apply(db, ent, &id, &plan);
+        Ok(())
+    })
+    .map_err(dberr)??;
+    get_one(db, ent, &id)
+}
+
 pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -789,7 +873,6 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         return Err((404, "not_found", "no such route".to_string(), None));
     }
     match (method, parts[2], parts.len()) {
-        ("GET", "meta", 3) => return Ok((200, access::contract_for(contract, actor))),
         ("GET", "audit", 3) => {
             // newest first; `?limit=` (default 100, at most 1000), `?offset=`, `?q=` (search)
             let mut limit: i64 = 100;
@@ -967,25 +1050,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                         input.insert(k.clone(), json!(actor.name));
                     }
                 }
-                let mut validated = validate(edef, &input, None)?;
-                let plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
-                let data = rules(db, contract, ent, None, edef, None, validated)?;
-                if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
-                    return Err(denied(&format!("create this {}", ent)));
-                }
-                check_users(db, edef, &data)?;
-                check_refs(db, edef, &data)?;
-                check_unique(db, ent, edef, &data, None)?;
-                let id = new_id();
-                let t = now();
-                db.execute(
-                    &format!("INSERT INTO \"{}\" (id, data, version, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)", ent),
-                    params![id, Value::Object(data).to_string(), t],
-                )
-                .map_err(dberr)?;
-                audit(db, ent, &id, "create");
-                files::apply(db, ent, &id, &plan);
-                Ok((201, shown(get_one(db, ent, &id)?)))
+                Ok((201, shown(write_record(db, contract, ent, edef, actor, input, None)?)))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
         }
@@ -1003,16 +1068,6 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err(denied(&format!("change this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
-                let empty = Map::new();
-                let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
-                let mut base = Map::new();
-                if let Value::Object(m) = &cur {
-                    for (k, v) in m {
-                        if fields.contains_key(k) {
-                            base.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
                 let input = parse_body(body)?;
                 writes_blocked(&input)?;
                 if let Some(v) = input.get("version").and_then(|v| v.as_i64()) {
@@ -1020,59 +1075,37 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                         return Err((409, "conflict", "this record was changed by someone else; reload and try again".to_string(), None));
                     }
                 }
-                let old = Value::Object(base.clone());
-                let mut validated = validate(edef, &input, Some(base))?;
-                let plan = files::check(db, ent, Some(id), edef, actor, &mut validated, Some(&old))?;
-                let mut data = rules(db, contract, ent, Some(id), edef, Some(&old), validated)?;
-                // the result must still be something this person is allowed to hold
-                if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
-                    return Err(denied(&format!("make this change to the {}", ent)));
-                }
-                check_users(db, edef, &data)?;
-                check_refs(db, edef, &data)?;
-                check_unique(db, ent, edef, &data, Some(id))?;
-                // carry over values of fields the contract no longer declares
-                if let Value::Object(m) = &cur {
-                    for (k, v) in m {
-                        if !declared(edef, k) {
-                            data.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                db.execute(
-                    &format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent),
-                    params![Value::Object(data).to_string(), now(), id],
-                )
-                .map_err(dberr)?;
-                audit(db, ent, id, "update");
-                files::apply(db, ent, id, &plan);
-                Ok((200, shown(get_one(db, ent, id)?)))
+                Ok((200, shown(write_record(db, contract, ent, edef, actor, input, Some((id, &cur)))?)))
             }
             "DELETE" => {
                 if !access::can(contract, edef, actor, "delete", &cur) {
                     return Err(denied(&format!("delete this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
-                // Refuse to delete a record other records still point at.
-                if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
-                    for (other, odef) in ents {
-                        let Some(fields) = odef.get("fields").and_then(|f| f.as_object()) else { continue };
-                        for (fname, fdef) in fields {
-                            if fdef.get("type").and_then(|t| t.as_str()) != Some("ref") || fdef.get("entity").and_then(|e| e.as_str()) != Some(ent) {
-                                continue;
-                            }
-                            let n: i64 = db
-                                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1", other, db.data_field(fname)), params![id], |r| r.get(0))
-                                .unwrap_or(0);
-                            if n > 0 {
-                                return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, fname), None));
+                db.transaction(|| {
+                    // Refuse to delete a record other records still point at.
+                    if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
+                        for (other, odef) in ents {
+                            let Some(fields) = odef.get("fields").and_then(|f| f.as_object()) else { continue };
+                            for (fname, fdef) in fields {
+                                if fdef.get("type").and_then(|t| t.as_str()) != Some("ref") || fdef.get("entity").and_then(|e| e.as_str()) != Some(ent) {
+                                    continue;
+                                }
+                                let n: i64 = db
+                                    .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1", other, db.data_field(fname)), params![id], |r| r.get(0))
+                                    .unwrap_or(0);
+                                if n > 0 {
+                                    return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, fname), None));
+                                }
                             }
                         }
                     }
-                }
-                db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
-                audit(db, ent, id, "delete");
-                files::detach_record(db, ent, id);
+                    db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
+                    audit(db, ent, id, "delete");
+                    files::detach_record(db, ent, id);
+                    Ok(())
+                })
+                .map_err(dberr)??;
                 Ok((200, json!({"deleted": true, "id": id})))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),

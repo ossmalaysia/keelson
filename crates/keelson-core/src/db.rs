@@ -168,6 +168,18 @@ pub trait Backend {
     fn execute(&self, sql: &str, params: &[Param]) -> Result<usize, DbErr>;
     fn execute_batch(&self, sql: &str) -> Result<(), DbErr>;
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr>;
+    /// Start a transaction. Backends that cannot run one through this
+    /// interface leave the default, which does nothing: the statements then
+    /// run one by one, as they did before transactions existed.
+    fn begin(&self) -> Result<(), DbErr> {
+        Ok(())
+    }
+    fn commit(&self) -> Result<(), DbErr> {
+        Ok(())
+    }
+    fn rollback(&self) -> Result<(), DbErr> {
+        Ok(())
+    }
     /// A consistent copy of the whole database, where the backend can make one.
     fn backup_to(&self, _dest: &str) -> Result<(), DbErr> {
         fail("this database is backed up by its provider, not by `keelson backup`")
@@ -176,6 +188,7 @@ pub trait Backend {
 
 pub struct Db {
     backend: Box<dyn Backend>,
+    in_tx: std::cell::Cell<bool>,
 }
 
 pub struct Stmt<'a> {
@@ -190,7 +203,7 @@ impl Stmt<'_> {
 
 impl Db {
     pub fn new(backend: Box<dyn Backend>) -> Db {
-        Db { backend }
+        Db { backend, in_tx: std::cell::Cell::new(false) }
     }
 
     pub fn is_postgres(&self) -> bool {
@@ -262,5 +275,30 @@ impl Db {
 
     pub fn backup_to(&self, dest: &str) -> Result<(), DbErr> {
         self.backend.backup_to(dest)
+    }
+
+    /// Run `f` in one transaction: everything it writes is kept if it returns
+    /// `Ok`, and undone if it returns `Err` (the `Err` is handed back). The
+    /// outer `Result` is the database failing to begin or commit. A call
+    /// inside a running transaction joins it. On the Cloudflare Worker backend
+    /// this is a no-op: a Durable Object's SQLite does not accept `BEGIN` and
+    /// `COMMIT` as SQL, so there `f` simply runs.
+    pub fn transaction<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<Result<T, E>, DbErr> {
+        if self.in_tx.get() {
+            return Ok(f());
+        }
+        self.backend.begin()?;
+        self.in_tx.set(true);
+        let r = f();
+        self.in_tx.set(false);
+        if r.is_ok() {
+            if let Err(e) = self.backend.commit() {
+                let _ = self.backend.rollback();
+                return Err(e);
+            }
+        } else {
+            let _ = self.backend.rollback();
+        }
+        Ok(r)
     }
 }

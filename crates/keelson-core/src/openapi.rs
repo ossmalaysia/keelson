@@ -13,12 +13,33 @@ fn field_schema(f: &Value) -> Value {
         "enum" => json!({"type": "string", "enum": f.get("values").cloned().unwrap_or(json!([]))}),
         "user" => json!({"type": "string", "description": "user name of an account; `default: current_user` fills in the caller"}),
         "ref" => json!({"type": "string", "description": format!("id of a {} record", f.get("entity").and_then(|e| e.as_str()).unwrap_or("?"))}),
+        "file" => {
+            let one = json!({"type": "string", "description": "id returned by POST /api/v1/files; sending back an existing value object unchanged keeps it; null clears it"});
+            if multiple(f) { json!({"type": "array", "items": one}) } else { one }
+        }
         _ => json!({"type": "string"}),
     };
     if let Some(d) = f.get("default") {
         s["default"] = d.clone();
     }
     s
+}
+
+fn multiple(f: &Value) -> bool {
+    f.get("multiple").and_then(|m| m.as_bool()).unwrap_or(false)
+}
+
+/// What a `file` field looks like when read back: metadata only, bytes come from GET /files/{id}.
+fn file_output(f: &Value) -> Value {
+    let one = json!({"type": "object", "properties": {
+        "id": {"type": "string"}, "name": {"type": "string"}, "mime": {"type": "string"}, "size": {"type": "integer"}}});
+    let mut s = if multiple(f) { json!({"type": "array", "items": one}) } else { one };
+    s["description"] = json!("file metadata; download with GET /api/v1/files/{id}");
+    s
+}
+
+fn ok_json(schema: Value) -> Value {
+    json!({"description": "Created", "content": {"application/json": {"schema": schema}}})
 }
 
 pub fn build(contract: &Value, base: &str, version: i64) -> Value {
@@ -44,6 +65,11 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             }
         }
         let mut output = input.clone();
+        for (k, f) in fields {
+            if f.get("type").and_then(|t| t.as_str()) == Some("file") {
+                output.insert(k.clone(), file_output(f));
+            }
+        }
         for k in ["id", "created_at", "updated_at"] {
             output.insert(k.into(), json!({"type": "string", "readOnly": true}));
         }
@@ -85,6 +111,21 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             "get": {"operationId": format!("explain{}", name), "tags": [name], "description": "Computed values and invariants with their evaluation trace.", "responses": {"200": {"description": "OK"}}},
         }));
     }
+    paths.insert("/api/v1/files".into(), json!({
+        "post": {"operationId": "uploadFile", "tags": ["files"],
+            "description": "Upload a file as the raw request body. It stays pending, visible only to the uploader, until a record write sets a file field to its id. Server cap: KEELSON_MAX_UPLOAD_MB (default 10). Not available on the Cloudflare Worker yet (501 files_not_configured).",
+            "parameters": [{"name": "X-Filename", "in": "header", "required": true, "description": "percent-encoded file name", "schema": {"type": "string"}}],
+            "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+            "responses": {"201": ok_json(json!({"type": "object", "properties": {
+                "id": {"type": "string"}, "name": {"type": "string"}, "mime": {"type": "string"}, "size": {"type": "integer"}, "sha256": {"type": "string"}}})),
+                "413": err.clone(), "422": err.clone(), "501": err.clone()}},
+    }));
+    paths.insert("/api/v1/files/{id}".into(), json!({
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "get": {"operationId": "downloadFile", "tags": ["files"],
+            "description": "Download as an attachment. 404 if the caller cannot read the record or field the file is attached to.",
+            "responses": {"200": {"description": "File bytes", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}, "404": err.clone(), "501": err.clone()}},
+    }));
     json!({
         "openapi": "3.1.0",
         "info": {

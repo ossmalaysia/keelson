@@ -1,6 +1,7 @@
 //! The native Keelson program: command line, socket loop, service mode and the
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
 mod backends;
+mod filestore;
 mod help;
 mod service;
 mod update;
@@ -60,7 +61,8 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
     }
-    Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default() })
+    let files: Option<Box<dyn keelson_core::files::FileStore>> = Some(Box::new(filestore::LocalDir { dir: filestore::files_dir(db_path) }));
+    Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default(), files })
 }
 
 fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool) -> i32 {
@@ -118,6 +120,9 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+    // Largest request body accepted, uploads included.
+    let max_upload_mb: f64 = std::env::var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &f64| *n > 0.0).unwrap_or(10.0);
+    let max_upload = (max_upload_mb * 1024.0 * 1024.0) as u64;
     for mut req in server.incoming_requests() {
         if dev {
             let now_text = std::fs::read_to_string(contract_path).ok();
@@ -142,8 +147,19 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         }
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
-        let mut body = String::new();
-        let _ = req.as_reader().read_to_string(&mut body);
+        let mut body = Vec::new();
+        let too_big = req.body_length().map(|n| n as u64 > max_upload).unwrap_or(false) || {
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_upload + 1), &mut body);
+            body.len() as u64 > max_upload
+        };
+        if too_big {
+            let msg = format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_upload_mb);
+            let resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
+                .with_status_code(413)
+                .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+            let _ = req.respond(resp);
+            continue;
+        }
         let request = keelson_core::http::Request {
             method: req.method().as_str().to_string(),
             path,
@@ -652,7 +668,11 @@ fn main() {
                     .and_then(|_| if backends::is_postgres_url(&db_path) || std::path::Path::new(&db_path).exists() { Ok(()) } else { Err(format!("no database at {}", db_path)) })
                     .and_then(|_| backends::open(&db_path).map_err(|e| e.to_string()))
                     .and_then(|db| db.backup_to(&dest.to_string_lossy()).map_err(|e| e.to_string()))
-                    .and_then(|_| if std::path::Path::new(&contract).exists() { std::fs::copy(&contract, std::path::Path::new(&out).join("contract.yaml")).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) });
+                    .and_then(|_| if std::path::Path::new(&contract).exists() { std::fs::copy(&contract, std::path::Path::new(&out).join("contract.yaml")).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) })
+                    .and_then(|_| {
+                        let files = filestore::files_dir(&db_path);
+                        if files.is_dir() { filestore::copy_dir(&files, &std::path::Path::new(&out).join("files")) } else { Ok(()) }
+                    });
                 match result {
                     Ok(()) => {
                         println!("backup written to {}", out);

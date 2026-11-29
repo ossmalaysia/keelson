@@ -203,6 +203,31 @@ entities:
 The full reference is in [the skill](skills/keelson/SKILL.md); the complete
 CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 
+### Attachments
+
+A `file` field holds a file, or several with `multiple: true`.
+
+```yaml
+quote: { type: file, label: Quote, accept: [pdf, image/*], max_mb: 10, multiple: false }
+```
+
+Upload first, then set the field to the returned id:
+
+- `POST /api/v1/files` with the raw file as the body and the headers
+  `X-Filename` (percent-encoded) and `Content-Type`. It returns
+  `{ id, name, mime, size, sha256 }`. Until a record uses it, the file is
+  visible only to the person who uploaded it.
+- `GET /api/v1/files/{id}` downloads it. It follows the record's access rules:
+  if the caller cannot read the record or the field, the answer is 404.
+
+A record read gives `{ id, name, mime, size }` for the field. Send the id on
+create or update; send `null` to remove the file. Where the files are
+kept is a server setting, not part of the contract: the program and container
+use a `files/` folder next to the database; the Cloudflare Worker uses an R2
+bucket bound as `FILES` ([how](docs/deploy-cloudflare-worker.md#attachments)),
+and answers 501 without one. Uploads are limited to 10 MB unless you set
+`KEELSON_MAX_UPLOAD_MB`.
+
 ### Commands
 
 | Command | Purpose |
@@ -290,7 +315,7 @@ What we may build next is in the [roadmap](docs/roadmap.md).
 - Access rules based on teams or reporting lines ("my team's deals"). Rules
   can use the person's own name and roles.
 - Single sign-on, email password reset, two-factor sign-in.
-- File and image attachments.
+- Clean-up of files no longer attached to a record (they are kept).
 - Totals are recalculated when a record is read; a parent's rules are not
   re-checked when one of its child records changes.
 - The full contract format in the specification (this build uses a simplified

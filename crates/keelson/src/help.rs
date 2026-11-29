@@ -112,7 +112,7 @@ keelson service install|start|stop|status|uninstall [--name keelson] [serve opti
 
 Runs  keelson serve  as a background service that starts with the computer
 (Windows service, systemd user service or launchd agent).",
-        "backup" => "keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]\n\nA consistent copy of the database and the contract, while the server keeps running.",
+        "backup" => "keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]\n\nA consistent copy of the database and the contract, plus the uploaded files (the files folder beside the database), while the server keeps running.",
         "update" => "\
 keelson update [--check] [--version v0.0.5]
 

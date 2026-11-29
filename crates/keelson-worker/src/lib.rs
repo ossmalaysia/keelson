@@ -5,11 +5,47 @@
 //! which is exactly the model the native program has with its SQLite file.
 //! The Worker's fetch handler only forwards each request to that object.
 use keelson_core::db::{Backend, Cell, Db, DbErr, Dialect, Param, Row};
+use keelson_core::files::FileStore;
 use keelson_core::http::{Request as CoreRequest, Server};
 use keelson_core::{auth, changes, ensure_tables, oauth, params, users, App};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::rc::Rc;
 use worker::*;
+
+/// The R2 bucket binding that turns attachments on. Without it, file routes
+/// answer 501 files_not_configured; the contract does not change either way.
+const FILES_BINDING: &str = "FILES";
+
+/// A file change the core asked for during one request. R2 can only be
+/// reached asynchronously, so the Durable Object carries these out after the
+/// core has answered and before the reply is sent.
+enum FileOp {
+    Put(String, Vec<u8>),
+    Delete(String),
+}
+
+/// Uploaded files in R2, one object per file, named by the file's id.
+struct R2Store(Rc<RefCell<Vec<FileOp>>>);
+
+impl FileStore for R2Store {
+    fn put(&self, id: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        self.0.borrow_mut().push(FileOp::Put(id.to_string(), bytes.to_vec()));
+        Ok(())
+    }
+    /// Served by the Durable Object from R2, after the core's checks.
+    fn get(&self, _id: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn delete(&self, id: &str) -> std::result::Result<(), String> {
+        self.0.borrow_mut().push(FileOp::Delete(id.to_string()));
+        Ok(())
+    }
+}
+
+fn json_error(status: u16, code: &str, message: &str) -> Result<Response> {
+    Ok(Response::from_json(&json!({"error": {"code": code, "message": message, "field": null}}))?.with_status(status))
+}
 
 fn db_err(e: worker::Error) -> DbErr {
     DbErr { message: e.to_string(), no_rows: false }
@@ -105,6 +141,7 @@ pub struct Workspace {
     state: State,
     env: Env,
     server: RefCell<Option<Server>>,
+    file_ops: Rc<RefCell<Vec<FileOp>>>,
 }
 
 impl Workspace {
@@ -123,7 +160,9 @@ impl Workspace {
         };
         ensure_tables(&db, &contract)?;
         let public_url = self.env.var("KEELSON_PUBLIC_URL").map(|v| v.to_string()).unwrap_or_default();
-        let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default() };
+        // attachments are on when the Worker has an R2 bucket bound as FILES
+        let files: Option<Box<dyn FileStore>> = self.env.bucket(FILES_BINDING).ok().map(|_| Box::new(R2Store(self.file_ops.clone())) as Box<dyn FileStore>);
+        let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default(), files };
         let mut server = Server::new(app, &public_url, false, true);
         // The first admin must present a setup code, because a Worker is public
         // from the moment it is deployed. Set it yourself as the secret
@@ -149,11 +188,21 @@ impl Workspace {
 
 impl DurableObject for Workspace {
     fn new(state: State, env: Env) -> Self {
-        Workspace { state, env, server: RefCell::new(None) }
+        Workspace { state, env, server: RefCell::new(None), file_ops: Rc::new(RefCell::new(Vec::new())) }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let body = req.text().await.unwrap_or_default();
+        // the same cap on request bodies, uploads included, as the native program
+        let max_mb = self.env.var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.to_string().trim().parse::<f64>().ok()).filter(|n| *n > 0.0).unwrap_or(10.0);
+        let max = (max_mb * 1024.0 * 1024.0) as usize;
+        let too_large = || json_error(413, "too_large", &format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_mb));
+        if req.headers().get("Content-Length")?.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n > max).unwrap_or(false) {
+            return too_large();
+        }
+        let body = req.bytes().await.unwrap_or_default();
+        if body.len() > max {
+            return too_large();
+        }
         let url = req.url()?;
         let mut headers: Vec<(String, String)> = req.headers().entries().collect();
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-proto")) {
@@ -178,9 +227,42 @@ impl DurableObject for Workspace {
             }
             slot.as_mut().unwrap().handle(&request)
         };
+        // No borrow of the server is held from here on: other requests may run
+        // while R2 is awaited.
+        let mut out = out;
+        let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
+        if !ops.is_empty() || out.serve_file.is_some() {
+            let bucket = self.env.bucket(FILES_BINDING)?;
+            for op in ops {
+                match op {
+                    FileOp::Put(id, bytes) => {
+                        if let Err(e) = bucket.put(&id, bytes).execute().await {
+                            // not stored, so forget the upload: its id must not be attachable
+                            if let Some(s) = self.server.borrow().as_ref() {
+                                let _ = s.app.db.execute("DELETE FROM _files WHERE id = ?1", params![id]);
+                            }
+                            return json_error(500, "file_store_error", &format!("could not store the file: {}", e));
+                        }
+                    }
+                    FileOp::Delete(id) => {
+                        let _ = bucket.delete(&id).await;
+                    }
+                }
+            }
+            if let Some(id) = out.serve_file.take() {
+                let body = match bucket.get(&id).execute().await? {
+                    Some(obj) => match obj.body() {
+                        Some(b) => b.bytes().await?,
+                        None => Vec::new(),
+                    },
+                    None => return json_error(404, "not_found", &format!("file `{}` not found", id)),
+                };
+                out.body = body;
+            }
+        }
         let mut resp = if out.body.is_empty() { Response::empty()? } else { Response::from_bytes(out.body)? }.with_status(out.status);
         let h = resp.headers_mut();
-        h.set("Content-Type", out.content_type)?;
+        h.set("Content-Type", &out.content_type)?;
         for (k, v) in out.headers {
             h.append(&k, &v)?;
         }

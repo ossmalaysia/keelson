@@ -18,6 +18,7 @@ audit). It is still an early release; treat a production deployment as a trial.
 | Portal, REST, MCP, OAuth, roles, change approval | Yes | Yes, the same code |
 | `keelson dev`, service mode, `keelson backup` | Yes | No. Develop locally with the program, then propose to the Worker |
 | First admin | Free on the server itself; setup code from elsewhere | Always needs the setup code |
+| Attachments | `files/` folder next to the database | R2 bucket bound as `FILES` (optional) |
 | Idle cost | The server keeps running | Scales to zero |
 
 One Durable Object is one workspace: a single, always-consistent instance, the
@@ -90,6 +91,30 @@ This runs the Worker in Cloudflare's own runtime on your machine, with a local
 Durable Object database under `.wrangler/`. The setup code appears in the
 terminal.
 
+## Attachments
+
+A `file` field stores its files in an R2 bucket. Where files go is a setting
+of the Worker, not of the contract, so the same contract works on the program
+and on the Worker. Without a bucket, file uploads and downloads answer
+`501 files_not_configured`; everything else works.
+
+```bash
+npx wrangler r2 bucket create keelson-files
+```
+
+Then add to `wrangler.toml` and deploy again:
+
+```toml
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "keelson-files"
+```
+
+Each file is one object, named by its Keelson file id. Downloads are checked by
+Keelson (the caller must be able to read the record and the field) and served
+through the Worker; the bucket itself stays private. Uploads are capped at
+10 MB; set `KEELSON_MAX_UPLOAD_MB` under `[vars]` to change it.
+
 ## Things to know
 
 - **Plan.** Signing in hashes the password, which takes a few hundred
@@ -102,7 +127,7 @@ terminal.
   the data to Malaysia. If residency is a requirement, use the program with a
   database in a region you choose.
 - **Backups.** Use Cloudflare's point-in-time recovery for Durable Objects.
-  There is no `keelson backup` here.
+  There is no `keelson backup` here. Files in R2 are not covered by it.
 - **Size.** The compiled Worker is about 1.4 MB (under 0.5 MB compressed).
 - **Changing the app.** Develop against the program (`keelson dev`), then
   `keelson propose --url https://<worker address> --key <build key>`; an admin

@@ -229,6 +229,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | Webhooks (§9.3) | Not built |
 | Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |
 | Async server | Synchronous, one request at a time |
+| File attachments (not in the specification) | A `file` field type. The native program and container store the bytes in a `files/` folder next to the database; the Cloudflare Worker has no store yet and answers `501 files_not_configured` |
 | Single binary, two profiles (local, cloud) | One core with three hosts: native program, container, Cloudflare Worker |
 
 ## Known limits
@@ -237,7 +238,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 - With PostgreSQL, each request re-checks the live contract version and uses
   one connection without pooling; fine for a small team, not tuned.
 - Lists are worked out in memory after access rules: `?field=value`, `?q=` (search), `?sort=`, `?limit=`/`?offset=` with `next_offset` and `total`. The server still reads every record of the entity, so paging makes replies smaller, not the server faster.
-- No file attachments.
+- File attachments are stored in a `files/` folder (program, container) or an R2 bucket bound as `FILES` (Cloudflare Worker); a Worker without the binding answers 501. Uploads are capped by `KEELSON_MAX_UPLOAD_MB` (default 10 MB). A file removed from a record, or left unattached after an upload, is kept on disk and is not cleaned up yet.
 - A rollup loads the child records on every read of the parent (one query per
   parent per rollup); fine for small data, slow for long lists.
 - A parent's rules are not re-checked when a child record changes.

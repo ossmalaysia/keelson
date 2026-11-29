@@ -6,6 +6,7 @@ pub mod access;
 pub mod auth;
 pub mod changes;
 pub mod db;
+pub mod files;
 pub mod http;
 pub mod mcp;
 pub mod oauth;
@@ -13,7 +14,7 @@ pub mod openapi;
 pub mod users;
 
 use auth::{Actor, Scope};
-use db::Db as Connection;
+pub use db::Db as Connection;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 
@@ -25,6 +26,8 @@ pub struct App {
     pub contract: Value,
     pub contract_path: String,
     pub throttle: users::Throttle,
+    /// Where uploaded files are kept; `None` on a host with no file storage.
+    pub files: Option<Box<dyn files::FileStore>>,
 }
 
 thread_local! {
@@ -131,6 +134,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         let _ = db.execute("ALTER TABLE _audit ADD COLUMN actor TEXT", params![]);
         let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", params![]);
     }
+    ddl.push_str(files::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -262,6 +266,9 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                             if t == Some("enum") && fdef.get("values").and_then(|v| v.as_array()).is_none() {
                                 errs.push(format!("{}.{}: enum needs `values` list", name, fname));
                             }
+                            if t == Some("file") {
+                                errs.extend(files::check_field(&format!("{}.{}", name, fname), fdef));
+                            }
                             if t == Some("ref") {
                                 let target = fdef.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                                 if !ents.contains_key(target) {
@@ -279,7 +286,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
 
 /// Every field type a contract may use. `email`, `phone` and `url` are text
 /// that must also look like what they say.
-pub const FIELD_TYPES: [&str; 11] = ["text", "email", "phone", "url", "number", "money", "date", "enum", "ref", "bool", "user"];
+pub const FIELD_TYPES: [&str; 12] = ["text", "email", "phone", "url", "number", "money", "date", "enum", "ref", "bool", "user", "file"];
 
 /// One address, `name@domain.tld`, with no spaces.
 pub fn is_email(s: &str) -> bool {
@@ -647,6 +654,10 @@ pub fn pct(s: &str) -> String {
 /// on them can run in the database against the field's index.
 pub const TEXT_LIKE: [&str; 8] = ["text", "email", "phone", "url", "enum", "ref", "user", "date"];
 
+fn is_file_field(edef: &Value, name: &str) -> bool {
+    edef.get("fields").and_then(|f| f.get(name)).and_then(|f| f.get("type")).and_then(|t| t.as_str()) == Some("file")
+}
+
 /// List options from the query string: `?field=value` (exact match,
 /// repeatable), `?q=text` (search: any field value containing the text,
 /// ignoring case), `?sort=field` or `?sort=-field` (descending), `?limit=N`
@@ -694,11 +705,17 @@ pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<V
             if !declared(edef, &field) {
                 return Err((400, "unknown_sort", format!("cannot sort on `{}`: it is not a field", field), Some("sort".to_string())));
             }
+            if is_file_field(edef, &field) {
+                return Err((400, "unknown_sort", format!("cannot sort on `{}`: it is a file field", field), Some("sort".to_string())));
+            }
             sort = Some((field, desc));
             continue;
         }
         if !declared(edef, &k) {
             return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
+        }
+        if is_file_field(edef, &k) {
+            return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is a file field", k), Some(k)));
         }
         items.retain(|r| match r.get(&k) {
             Some(Value::String(s)) => *s == v,
@@ -907,7 +924,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                         input.insert(k.clone(), json!(actor.name));
                     }
                 }
-                let data = rules(db, contract, ent, None, edef, None, validate(edef, &input, None)?)?;
+                let mut validated = validate(edef, &input, None)?;
+                let plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
+                let data = rules(db, contract, ent, None, edef, None, validated)?;
                 if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
                     return Err(denied(&format!("create this {}", ent)));
                 }
@@ -922,6 +941,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 )
                 .map_err(dberr)?;
                 audit(db, ent, &id, "create");
+                files::apply(db, ent, &id, &plan);
                 Ok((201, shown(get_one(db, ent, &id)?)))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
@@ -958,7 +978,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     }
                 }
                 let old = Value::Object(base.clone());
-                let mut data = rules(db, contract, ent, Some(id), edef, Some(&old), validate(edef, &input, Some(base))?)?;
+                let mut validated = validate(edef, &input, Some(base))?;
+                let plan = files::check(db, ent, Some(id), edef, actor, &mut validated, Some(&old))?;
+                let mut data = rules(db, contract, ent, Some(id), edef, Some(&old), validated)?;
                 // the result must still be something this person is allowed to hold
                 if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
                     return Err(denied(&format!("make this change to the {}", ent)));
@@ -980,6 +1002,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 )
                 .map_err(dberr)?;
                 audit(db, ent, id, "update");
+                files::apply(db, ent, id, &plan);
                 Ok((200, shown(get_one(db, ent, id)?)))
             }
             "DELETE" => {
@@ -1006,6 +1029,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 }
                 db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
                 audit(db, ent, id, "delete");
+                files::detach_record(db, ent, id);
                 Ok((200, json!({"deleted": true, "id": id})))
             }
             _ => Err((400, "bad_request", "method not allowed".to_string(), None)),
@@ -1256,6 +1280,21 @@ mod field_type_tests {
         assert_eq!(query_page(&edef, "q=5000", items.clone()).unwrap().2, 1);
         assert_eq!(query_page(&edef, "q=", items.clone()).unwrap().2, 3);
         assert_eq!(query_page(&edef, "q=nothing", items).unwrap().2, 0);
+    }
+
+    #[test]
+    fn file_fields_are_checked_in_the_contract_and_not_sortable() {
+        let with = |f: Value| json!({"entities": {"Deal": {"fields": {"title": {"type": "text"}, "quote": f}}}});
+        assert!(check_contract(&with(json!({"type": "file", "accept": ["pdf"], "max_mb": 2, "multiple": true}))).is_empty());
+        assert!(check_contract(&with(json!({"type": "file"}))).is_empty());
+        let e = check_contract(&with(json!({"type": "file", "accept": "pdf", "max_mb": 0, "unique": true})));
+        assert_eq!(e.len(), 3, "{:?}", e);
+        assert!(e.iter().all(|m| m.starts_with("Deal.quote:")));
+        let edef = json!({"fields": {"title": {"type": "text"}, "quote": {"type": "file"}}});
+        assert_eq!(apply_query(&edef, "sort=quote", vec![]).unwrap_err().1, "unknown_sort");
+        let e = apply_query(&edef, "quote=x", vec![]).unwrap_err();
+        assert_eq!(e.1, "unknown_filter");
+        assert!(e.2.contains("file field"));
     }
 
     #[test]

@@ -17,7 +17,9 @@ matters most to you.
 
 ## Later
 
-4. **File attachments** on records: quotes, contracts, photos.
+4. **Attachment clean-up.** Remove files that were replaced, removed or never
+   attached, after a retention period; and an S3-compatible store for servers
+   without a local disk.
 5. **Team-based access.** Rules such as "my team's deals", based on teams or
    reporting lines, not only the person's own name and roles.
 

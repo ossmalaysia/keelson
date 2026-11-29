@@ -3,6 +3,7 @@
 REST API and the MCP endpoint. Usage: python3 scripts/smoke.py [path/to/keelson]"""
 import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
+os.environ["KEELSON_MAX_UPLOAD_MB"] = "1"  # small, so the request size limit can be tested
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/debug/keelson")
 PORT = int(os.environ.get("KEELSON_SMOKE_PORT", "8931"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -464,6 +465,58 @@ c, r = http("GET", "/api/v1/access"); sm = r["roles"]["sales"]["entities"]["Deal
 check("access summary answers 'can sales see cost?'", sm["read"] == "only where owner == user.name" and sm["delete"] == "no" and set(sm["hidden_fields"]) == {"cost", "margin"} and r["roles"]["manager"]["entities"]["Deal"]["delete"] == "yes", str(sm))
 c, r = http("POST", "/api/v1/changes/validate", {"contract": ROLES.replace("  manager: { title: Sales manager, inherits: [sales] }\n", "").replace("      - { roles: [manager], allow: [all] }\n", "").replace(", read: [manager], write: [manager]", "")})
 check("removing a role reports who is affected", c == 200 and any("hold the role manager" in i for i in r["impact"]), str(r))
+
+# --- file attachments: upload, attach, download follows the record's access rules
+FILES = ROLES.replace("      owner: { type: user, default: current_user }\n", "      owner: { type: user, default: current_user }\n      quote: { type: file, accept: [pdf], max_mb: 0.001 }\n", 1)
+check("fixture edited (file field)", "type: file" in FILES)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": FILES.replace("max_mb: 0.001", "max_mb: 0")}); check("a bad file option is refused", c == 422 and "max_mb" in r["error"]["message"], str(r))
+c, chg = http("POST", "/api/v1/changes", {"contract": FILES, "summary": "Deals carry a quote file"})
+c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("file field contract applied", c == 200, str(r))
+def upload(session, name, data, mime="application/pdf"):
+    st, hd, text = raw("POST", "/api/v1/files", data, {"Cookie": session, "X-Filename": name, "Content-Type": mime})
+    return st, (json.loads(text) if text and "json" in hd.get("content-type", "") else text)
+def download(session, fid):
+    return raw("GET", f"/api/v1/files/{fid}", None, {"Cookie": session})
+PDF = b"%PDF-1.4 smoke quote \x00\xff\xfe bytes"
+c, up = upload(sam, "Quote Sam.pdf", PDF); check("upload gives a pending file", c == 201 and up["name"] == "Quote Sam.pdf" and up["size"] == len(PDF) and up["mime"] == "application/pdf", str(up))
+c, r = http("POST", "/api/v1/files", {"x": 1}, session=sam); check("any body is stored as a file, never run as a record", c == 201 and r["name"] == "file")
+c, r = http("POST", DEALS, {"title": "Siti steals", "company": co["id"], "amount": 1, "source": "Event", "quote": up["id"]}, session=siti)
+check("someone else's pending file cannot be attached", c == 422 and r["error"]["code"] == "invalid_file", str(r))
+st, hd, _ = download(siti, up["id"]); check("someone else's pending file cannot be downloaded", st == 404)
+c, fd = http("POST", DEALS, {"title": "With quote", "company": co["id"], "amount": 5, "source": "Event", "quote": up["id"]}, session=sam)
+check("attach on create stores {id,name,mime,size}", c == 201 and fd["quote"] == {"id": up["id"], "name": "Quote Sam.pdf", "mime": "application/pdf", "size": len(PDF)}, str(fd))
+c, r = http("POST", DEALS, {"title": "Again", "company": co["id"], "amount": 5, "source": "Event", "quote": up["id"]}, session=sam); check("an attached file cannot be attached to another record", c == 422 and r["error"]["code"] == "invalid_file", str(r))
+st, hd, body = download(sam, up["id"])
+check("owner downloads the same bytes", st == 200 and body.encode("latin-1") == PDF and hd["content-type"] == "application/pdf", str(hd))
+check("download is an attachment, not sniffed", hd["content-disposition"].startswith("attachment;") and "Quote Sam.pdf" in hd["content-disposition"] and hd["x-content-type-options"] == "nosniff" and hd["cache-control"] == "private, no-store", str(hd))
+st, hd, _ = download(siti, up["id"]); check("a person who cannot read the deal gets 404", st == 404)
+st, hd, _ = download(mei, up["id"]); check("a manager who can read the deal downloads it", st == 200)
+st, hd, _ = raw("GET", f"/api/v1/files/{up['id']}"); check("no sign-in, no file", st == 401)
+c, bad = upload(sam, "setup.exe", b"MZ..."); c2, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event", "quote": bad["id"]}, session=sam)
+check("wrong file type refused", c2 == 422 and r["error"]["code"] == "file_type_not_allowed", str(r))
+c, big = upload(sam, "big.pdf", b"x" * 3000); c2, r = http("POST", DEALS, {"title": "x", "company": co["id"], "amount": 1, "source": "Event", "quote": big["id"]}, session=sam)
+check("file over the field's max_mb refused", c2 == 422 and r["error"]["code"] == "file_too_large", str(r))
+c, up2 = upload(sam, "Quote v2.pdf", PDF + b"v2")
+c, r = http("PATCH", f"{DEALS}/{fd['id']}", {"quote": up2["id"]}, session=sam); check("replacing the file works", c == 200 and r["quote"]["id"] == up2["id"], str(r))
+check("the replaced file is gone", download(sam, up["id"])[0] == 404 and download(mei, up["id"])[0] == 404)
+check("the new file downloads", download(sam, up2["id"])[0] == 200)
+c, r = http("PATCH", f"{DEALS}/{fd['id']}", {"title": "With quote, renamed"}, session=sam); check("editing other fields keeps the file", c == 200 and r["quote"]["id"] == up2["id"] and download(sam, up2["id"])[0] == 200, str(r))
+c, r = http("GET", f"{DEALS}?sort=quote", session=mei); check("cannot sort on a file field", c == 400 and r["error"]["code"] == "unknown_sort", str(r))
+c, r = http("GET", f"{DEALS}?quote=x", session=mei); check("cannot filter on a file field", c == 400)
+st, hd, text = raw("POST", DEALS, b"\xff\xfe{", {"Cookie": sam, "Content-Type": "application/json"})
+check("non-UTF-8 body to a JSON route -> 400", st == 400 and json.loads(text)["error"]["code"] == "bad_request", text)
+try:
+    st, hd, text = raw("POST", "/api/v1/files", b"A" * (3 * 1024 * 1024 // 2), {"Cookie": sam, "X-Filename": "huge.pdf", "Content-Type": "application/pdf"})
+    too_large = st == 413 and json.loads(text)["error"]["code"] == "too_large"
+except (ConnectionError, OSError):
+    too_large = True  # server answered 413 and closed before the client finished sending
+check("a request over KEELSON_MAX_UPLOAD_MB -> 413", too_large)
+c, r = http("DELETE", f"{DEALS}/{fd['id']}", session=mei); check("deleting the record works", c == 200)
+check("and its file is no longer downloadable", download(mei, up2["id"])[0] == 404)
+if not PG:
+    bk = os.path.join(tempfile.mkdtemp(prefix="keelson-bk-"), "backup")
+    r = cli("backup", "--out", bk, "--db", DB, "--contract", CONTRACT)
+    check("backup copies the files folder", r.returncode == 0 and os.path.isdir(os.path.join(bk, "files")) and len(os.listdir(os.path.join(bk, "files"))) >= 1, r.stderr)
 
 if PG:
     # --- PostgreSQL only: the database holds the app, so the server needs no disk of its own

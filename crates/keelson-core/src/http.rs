@@ -2,14 +2,14 @@
 //! its socket loop and the Cloudflare Worker feeds it from a fetch event, so
 //! sign-in, the API, MCP and the built-in screens are the same code on both.
 use crate::auth::{self, Actor, Scope};
-use crate::{access, asset, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, route, set_ctx, users, App};
+use crate::{access, asset, files, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, pct, route, set_ctx, users, App};
 use serde_json::{json, Value};
 
 pub struct Request {
     pub method: String,
     pub path: String,
     pub query: String,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     /// True only for a connection made directly from the same machine.
     pub peer_loopback: bool,
@@ -23,9 +23,12 @@ impl Request {
 
 pub struct Response {
     pub status: u16,
-    pub content_type: &'static str,
+    pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// A file the caller may download whose bytes the host must add as the
+    /// body (see `files::FileStore`); `None` for every other response.
+    pub serve_file: Option<String>,
 }
 
 pub struct Server {
@@ -86,7 +89,15 @@ impl Server {
         // A browser on another site must not drive this server (CSRF / DNS rebinding).
         let cross_site = origin.as_deref().map(|o| o != "null" && o.split("://").nth(1).unwrap_or("") != host_hdr).unwrap_or(false);
 
-        let (code, ctype, out): (u16, &str, Vec<u8>) = if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        // Only an upload may carry bytes; everything else is JSON or a form, so text.
+        let utf8 = std::str::from_utf8(&req.body).ok();
+        let text = utf8.unwrap_or("");
+        let is_upload = req.method == "POST" && req.path == "/api/v1/files";
+        let mut dyn_ctype: Option<String> = None;
+        let mut serve_file: Option<String> = None;
+        let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
+            json_out(400, json!({"error": {"code": "bad_request", "message": "the request body must be UTF-8 text (JSON or a form)", "field": null}}))
+        } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
             let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
             (200, "text/html; charset=utf-8", html.into_bytes())
         } else if let (true, Some((ct, bytes))) = (req.method == "GET", asset(&req.path)) {
@@ -103,7 +114,7 @@ impl Server {
         } else if req.method == "GET" && req.path == "/api/v1/dev/status" {
             json_out(200, json!({"dev": self.dev, "contract_version": changes::current_version(&self.app.db), "contract_ok": self.dev_errors.is_empty(), "contract_errors": self.dev_errors}))
         } else if req.method == "POST" && req.path == "/api/v1/auth/setup" {
-            let b = serde_json::from_str::<Value>(&req.body).unwrap_or(Value::Null);
+            let b = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
             let name = b["name"].as_str().unwrap_or("").trim().to_string();
             if users::count(&self.app.db) > 0 {
                 json_out(409, json!({"error": {"code": "already_claimed", "message": "this server already has an admin; sign in instead", "field": null}}))
@@ -125,7 +136,7 @@ impl Server {
                 }
             }
         } else if req.method == "POST" && req.path == "/api/v1/auth/login" {
-            let b = serde_json::from_str::<Value>(&req.body).unwrap_or(Value::Null);
+            let b = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
             let name = b["name"].as_str().unwrap_or("").trim().to_string();
             match users::verify(&self.app.db, &mut self.app.throttle, &name, b["password"].as_str().unwrap_or("")) {
                 users::Login::Ok(a) => match users::start_session(&self.app.db, &a.name) {
@@ -149,11 +160,11 @@ impl Server {
         } else if req.method == "GET" && (req.path == "/.well-known/oauth-authorization-server" || req.path == "/.well-known/oauth-authorization-server/mcp") {
             json_out(200, oauth::server_metadata(&base))
         } else if req.method == "POST" && req.path == "/oauth/register" {
-            let (c, v) = oauth::register(&self.app.db, &req.body);
+            let (c, v) = oauth::register(&self.app.db, text);
             json_out(c, v)
         } else if req.method == "POST" && req.path == "/oauth/token" {
             headers.push(("Cache-Control".into(), "no-store".into()));
-            let (c, v) = oauth::token(&self.app.db, &oauth::parse_form(&req.body));
+            let (c, v) = oauth::token(&self.app.db, &oauth::parse_form(text));
             json_out(c, v)
         } else if req.path == "/oauth/authorize" && (req.method == "GET" || req.method == "POST") {
             headers.push(("Cache-Control".into(), "no-store".into()));
@@ -166,7 +177,7 @@ impl Server {
             } else if cross_site {
                 (403, "text/html; charset=utf-8", b"cross-site request refused".to_vec())
             } else {
-                match oauth::authorize_submit(&self.app.db, &mut self.app.throttle, &app_title, &oauth::parse_form(&req.body), session_actor.as_ref()) {
+                match oauth::authorize_submit(&self.app.db, &mut self.app.throttle, &app_title, &oauth::parse_form(text), session_actor.as_ref()) {
                     Ok(location) => {
                         headers.push(("Location".into(), location));
                         (302, "text/html; charset=utf-8", Vec::new())
@@ -194,7 +205,7 @@ impl Server {
                         headers.push(("Allow".into(), "POST".into()));
                         (405, "application/json", err_json("method_not_allowed", "this MCP endpoint is stateless: POST JSON-RPC messages only").into_bytes())
                     } else {
-                        match serde_json::from_str::<Value>(&req.body) {
+                        match serde_json::from_str::<Value>(text) {
                             Ok(msg) if msg.is_object() => match mcp::handle(&mut self.app, &actor, &msg) {
                                 Some(resp) => json_out(200, resp),
                                 None => (202, "application/json", Vec::new()),
@@ -204,10 +215,36 @@ impl Server {
                     }
                 }
                 Ok(actor) if req.method == "GET" && req.path == "/api/v1/openapi.json" => json_out(200, openapi::build(&access::contract_for(&self.app.contract, &actor), &base, changes::current_version(&self.app.db))),
+                Ok(actor) if is_upload => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    // '+' is a plus in a file name, not a space
+                    let name = pct(&req.header("X-Filename").unwrap_or_default().replace('+', "%2B"));
+                    match files::upload(&self.app, &actor, &name, &req.header("Content-Type").unwrap_or_default(), &req.body) {
+                        Ok(v) => json_out(201, v),
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
+                Ok(actor) if req.method == "GET" && req.path.starts_with("/api/v1/files/") => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    match files::download(&self.app, &actor, &req.path["/api/v1/files/".len()..]) {
+                        Ok((f, bytes)) => {
+                            headers.push(("Content-Disposition".into(), files::disposition(&f.name)));
+                            headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+                            headers.push(("Cache-Control".into(), "private, no-store".into()));
+                            headers.push(("Content-Security-Policy".into(), "sandbox".into()));
+                            dyn_ctype = Some(f.mime.clone());
+                            if bytes.is_none() {
+                                serve_file = Some(f.id.clone());
+                            }
+                            (200, "application/octet-stream", bytes.unwrap_or_default())
+                        }
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
                 Ok(actor) => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
-                    match route(&mut self.app, &actor, &req.method, &target, &req.body) {
+                    match route(&mut self.app, &actor, &req.method, &target, text) {
                         Ok((c, v)) => json_out(c, v),
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }
@@ -216,6 +253,6 @@ impl Server {
         } else {
             (404, "application/json", err_json("not_found", "no such route").into_bytes())
         };
-        Response { status: code, content_type: ctype, headers, body: out }
+        Response { status: code, content_type: dyn_ctype.unwrap_or_else(|| ctype.to_string()), headers, body: out, serve_file }
     }
 }

@@ -20,5 +20,11 @@ new_sqlite_classes = ["Workspace"]
 # [vars]
 # KEELSON_PUBLIC_URL = "https://keelson.example.workers.dev"
 
+# File attachments: create an R2 bucket (npx wrangler r2 bucket create keelson-files)
+# and bind it as FILES. Without it, file fields answer 501; nothing else changes.
+# [[r2_buckets]]
+# binding = "FILES"
+# bucket_name = "keelson-files"
+
 # Set the code needed to create the first admin (otherwise read it from the logs):
 #   npx wrangler secret put KEELSON_SETUP_CODE

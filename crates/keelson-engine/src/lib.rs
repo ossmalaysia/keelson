@@ -113,6 +113,28 @@ pub fn check_invariants(entity_def: &Value, record: &Value) -> Vec<Violation> {
 }
 
 pub fn check_transition(entity_def: &Value, old: Option<&Value>, new: &Value) -> Vec<Violation> {
+    check_transition_as(entity_def, old, new, None)
+}
+
+/// The transition a write makes: the record existed, its lifecycle field
+/// changed, the old state is not terminal and a transition leads from the old
+/// state to the new one. `None` for anything else, including a move that
+/// `check_transition` will refuse.
+pub fn find_move<'a>(entity_def: &'a Value, old: Option<&Value>, new: &Value) -> Option<&'a Value> {
+    let lc = entity_def.get("lifecycle")?;
+    let field = lc.get("field")?.as_str()?;
+    let old_state = old?.get(field).cloned().unwrap_or(Value::Null);
+    let new_state = new.get(field).cloned().unwrap_or(Value::Null);
+    if old_state == new_state || arr(lc, "terminal").iter().any(|t| *t == old_state) {
+        return None;
+    }
+    arr(lc, "transitions").iter().find(|t| arr(t, "from").iter().any(|s| *s == old_state) && t.get("to") == Some(&new_state))
+}
+
+/// Like `check_transition`, with `user` (`{"name", "roles"}`, as access rules
+/// see it) bound for guards. Without a user, a guard that names `user` sees
+/// null and so refuses.
+pub fn check_transition_as(entity_def: &Value, old: Option<&Value>, new: &Value, user: Option<&Value>) -> Vec<Violation> {
     let Some(lc) = entity_def.get("lifecycle") else { return vec![] };
     let Some(field) = lc.get("field").and_then(|f| f.as_str()) else { return vec![] };
     let new_state = new.get(field).cloned().unwrap_or(Value::Null);
@@ -154,7 +176,11 @@ pub fn check_transition(entity_def: &Value, old: Option<&Value>, new: &Value) ->
     };
     if let Some(g) = t.get("guard").and_then(|g| g.as_str()) {
         // only an explicit `true` lets the move through
-        let ok = parse(g).and_then(|expr| eval(&expr, &bindings(entity_def, new))).map(|v| v == Value::Bool(true)).unwrap_or(false);
+        let mut b = bindings(entity_def, new);
+        if let (Some(u), Some(o)) = (user, b.as_object_mut()) {
+            o.insert("user".into(), u.clone());
+        }
+        let ok = parse(g).and_then(|expr| eval(&expr, &b)).map(|v| v == Value::Bool(true)).unwrap_or(false);
         if !ok {
             let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let message = match t.get("message").and_then(|m| m.as_str()) {
@@ -267,6 +293,30 @@ mod tests {
         assert!(check_transition(&d, Some(&lead), &json!({"stage": "Lost", "lost_reason": "x"})).is_empty());
         let won = json!({"stage": "Won"});
         assert_eq!(check_transition(&d, Some(&won), &json!({"stage": "Lead"})).len(), 1);
+    }
+
+    #[test]
+    fn find_move_names_the_transition_a_write_makes() {
+        let d = deal();
+        let lead = json!({"stage": "Lead"});
+        assert_eq!(find_move(&d, Some(&lead), &json!({"stage": "Qualified"})).unwrap()["name"], "qualify");
+        assert!(find_move(&d, Some(&lead), &json!({"stage": "Lead"})).is_none(), "no change, no move");
+        assert!(find_move(&d, Some(&lead), &json!({"stage": "Won"})).is_none(), "not a transition");
+        assert!(find_move(&d, None, &lead).is_none(), "creating is not a move");
+        assert!(find_move(&d, Some(&json!({"stage": "Won"})), &lead).is_none(), "out of a terminal state");
+    }
+
+    #[test]
+    fn guards_see_the_user_when_given_one() {
+        let d = json!({"fields": {"requested_by": {"type": "user"}, "status": {"type": "enum"}},
+            "lifecycle": {"field": "status", "initial": "Open", "transitions": [
+                {"name": "approve", "from": ["Open"], "to": "Done", "guard": "requested_by != user.name && 'boss' in user.roles", "message": "no"}]}});
+        let (old, new) = (json!({"status": "Open", "requested_by": "sam"}), json!({"status": "Done", "requested_by": "sam"}));
+        let as_user = |name: &str, roles: &[&str]| check_transition_as(&d, Some(&old), &new, Some(&json!({"name": name, "roles": roles})));
+        assert!(as_user("mei", &["boss"]).is_empty());
+        assert_eq!(as_user("sam", &["boss"])[0].code, "guard_failed", "not your own");
+        assert_eq!(as_user("mei", &[])[0].code, "guard_failed", "needs the role");
+        assert_eq!(check_transition(&d, Some(&old), &new)[0].code, "guard_failed", "no user: refused");
     }
 
     #[test]

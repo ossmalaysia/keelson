@@ -85,7 +85,10 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         let mut desc = def.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
         if let Some(lc) = def.get("lifecycle").filter(|l| l.is_object()) {
             let ts: Vec<String> = lc.get("transitions").and_then(|t| t.as_array()).map(|a| {
-                a.iter().map(|t| format!("{} -> {}", t.get("from").map(|f| f.to_string()).unwrap_or_default(), t.get("to").and_then(|x| x.as_str()).unwrap_or("?"))).collect()
+                a.iter().map(|t| {
+                    let roles = t.get("roles").map(|r| format!(" (roles: {})", r)).unwrap_or_default();
+                    format!("{} -> {}{}", t.get("from").map(|f| f.to_string()).unwrap_or_default(), t.get("to").and_then(|x| x.as_str()).unwrap_or("?"), roles)
+                }).collect()
             }).unwrap_or_default();
             desc.push_str(&format!(" Lifecycle on `{}`: {}.", lc.get("field").and_then(|f| f.as_str()).unwrap_or("?"), ts.join("; ")));
         }

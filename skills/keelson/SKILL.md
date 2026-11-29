@@ -273,6 +273,52 @@ entities:
   Read it before proposing a change to access rules, and tell the admin what
   each role gains or loses.
 
+#### Approvals: who may make a move
+
+```yaml
+roles:
+  staff:    { title: Staff }
+  manager:  { title: Manager, inherits: [staff] }
+  director: { title: Director, inherits: [manager] }
+entities:
+  PurchaseRequest:
+    fields:
+      title: { type: text, required: true }
+      amount: { type: money, required: true }
+      requested_by: { type: user, default: current_user }
+      approved_by: { type: user, write: [director] }
+      approved_on: { type: date }
+      status: { type: enum, values: [Draft, Submitted, Approved], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Submitted, Approved]
+      terminal: [Approved]
+      transitions:
+        - { name: submit, from: [Draft], to: Submitted }
+        - name: approve
+          from: [Submitted]
+          to: Approved
+          roles: [manager]
+          guard: "requested_by != user.name && (amount <= 10000 || 'director' in user.roles)"
+          message: "You cannot approve your own request, and above RM10,000 a director must approve"
+          set: { approved_by: current_user, approved_on: today }
+```
+
+- **`roles`** on a transition: only someone holding one of them (inherited
+  roles count) may make the move; others get `403 not_allowed`, e.g. "Only
+  Manager may approve". Admins may make any move. A move without `roles` is
+  open to anyone who may update the record.
+- **Guards see `user.name` and `user.roles`**, as `where` does. Guards apply
+  to admins too. Invariants and computed fields do not see `user`.
+- **`set`** fills fields when the move happens: `current_user` (a `user`
+  field) or `today` (a `date` field, UTC). It replaces whatever the client
+  sent for them, and works even when the person may not write those fields.
+  A move that sets `current_user` must be made by a person, not an API key.
+- `/meta` marks each transition `allowed: true|false` for the caller (from
+  `roles`; a guard is only known when the move is tried). Show only the
+  allowed moves. `/api/v1/access` lists `restricted_moves`.
+
 ### Expressions
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,

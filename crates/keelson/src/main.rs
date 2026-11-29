@@ -1,5 +1,7 @@
 //! The native Keelson program: command line, socket loop, service mode and the
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
+#[cfg(test)]
+mod approvals_tests;
 mod backends;
 mod filestore;
 mod help;

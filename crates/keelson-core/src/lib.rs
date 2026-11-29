@@ -3,6 +3,7 @@
 //! Cloudflare Worker build both sit on top of this crate, so the rules, access
 //! checks, change flow, MCP and sign-in behave identically on each.
 pub mod access;
+pub mod approvals;
 pub mod auth;
 pub mod changes;
 pub mod db;
@@ -582,12 +583,16 @@ pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<Map<String, Value>, ApiErr> {
+pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>, actor: &Actor) -> Result<Map<String, Value>, ApiErr> {
     let mut rec = Value::Object(data);
+    // who may make this move, and what it fills in (before anything reads those fields)
+    if let Some(t) = keelson_engine::find_move(edef, old, &rec) {
+        approvals::apply(db, contract, edef, t, actor, &mut rec)?;
+    }
     // totals first, so guards and invariants can use them
     apply_rollups(db, contract, ent, edef, id, &mut rec);
     keelson_engine::apply_computed(edef, &mut rec);
-    let mut v = keelson_engine::check_transition(edef, old, &rec);
+    let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
     v.extend(keelson_engine::check_invariants(edef, &rec));
     if let Some(x) = v.into_iter().next() {
         let code = match x.code.as_str() {
@@ -799,7 +804,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         None => {
             validated = validate(edef, &input, None)?;
             plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
-            data = rules(db, contract, ent, None, edef, None, validated)?;
+            data = rules(db, contract, ent, None, edef, None, validated, actor)?;
             if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
                 return Err(denied(&format!("create this {}", ent)));
             }
@@ -819,7 +824,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             let old = Value::Object(base.clone());
             validated = validate(edef, &input, Some(base))?;
             plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
-            data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated)?;
+            data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
             // the result must still be something this person is allowed to hold
             if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
                 return Err(denied(&format!("make this change to the {}", ent)));
@@ -1068,7 +1073,10 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err(denied(&format!("change this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
-                let input = parse_body(body)?;
+                let mut input = parse_body(body)?;
+                // fields the move fills in itself: the client's value is replaced, not refused
+                let engine_set = approvals::set_fields(edef, &cur, &input);
+                input.retain(|k, _| !engine_set.contains(k));
                 writes_blocked(&input)?;
                 if let Some(v) = input.get("version").and_then(|v| v.as_i64()) {
                     if Some(v) != cur.get("version").and_then(|x| x.as_i64()) {
@@ -1233,6 +1241,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
         ("GET", ["meta"]) => {
             let mut m = access::contract_for(&app.contract, actor);
+            approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
         }

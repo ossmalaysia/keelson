@@ -122,6 +122,21 @@ Sales people then see only their own deals and never the cost; managers see
 everything. The same rules apply on the screen, through the API and to any AI
 client. Settings shows a plain "who can do what" summary.
 
+A lifecycle move can need a role, check who is making it, and record who did:
+
+```yaml
+- name: approve
+  from: [Submitted]
+  to: Approved
+  roles: [manager]
+  guard: "requested_by != user.name"
+  message: "You cannot approve your own request"
+  set: { approved_by: current_user, approved_on: today }
+```
+
+Only managers may approve, never their own request, and Keelson fills in who
+approved it and when.
+
 ## Changing the app
 
 1. **Propose** a new contract: from the **Contract** page, from an AI client,

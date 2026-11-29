@@ -28,7 +28,7 @@ fn tools(scope: Scope) -> Vec<Value> {
         tool("get_record", "Get one record by id.", json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
         tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
             json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
-        tool("update_record", "Update fields of a record (partial). Lifecycle transitions and guards are enforced, e.g. a Deal cannot skip stages.",
+        tool("update_record", "Update fields of a record (partial). Lifecycle transitions, guards and who may make each move are enforced, e.g. a Deal cannot skip stages; describe_app marks each move `allowed` for you.",
             json!({"entity": ent, "id": id, "data": data}), &["entity", "id", "data"], false, false),
         tool("delete_record", "Permanently delete a record. Ask the user to confirm first, then pass confirm=true.",
             json!({"entity": ent, "id": id, "confirm": {"type": "boolean"}}), &["entity", "id", "confirm"], false, true),

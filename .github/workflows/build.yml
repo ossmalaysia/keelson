@@ -45,7 +45,7 @@ jobs:
       - name: Release notes (release-notes.json, the site page, this version's entry)
         run: |
           node scripts/release-notes.mjs --check
-          case "$GITHUB_REF" in refs/tags/v*) node scripts/release-notes.mjs --github "$GITHUB_REF_NAME" ;; esac
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then node scripts/release-notes.mjs --github "$GITHUB_REF_NAME"; fi
       - run: cargo test --workspace
       - run: cargo build -p keelson
       - name: End-to-end smoke test (REST, MCP, OAuth, accounts, changes, dev/propose)

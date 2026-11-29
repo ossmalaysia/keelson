@@ -29,6 +29,35 @@ function fail(msg) {
   process.exit(1);
 }
 
+function checkText(v, where, problems) {
+  if (typeof v !== 'string' || !v.trim()) problems.push(where + ' must be non-empty text');
+}
+
+function checkEntry(entry, where, problems) {
+  checkText(entry.summary, where + '.summary', problems);
+  if (!Array.isArray(entry.changes) || entry.changes.length === 0) problems.push(where + '.changes must list at least one change');
+  else entry.changes.forEach((c, i) => checkText(c, where + '.changes[' + i + ']', problems));
+}
+
+function checkReleases(releases, problems) {
+  if (!Array.isArray(releases) || releases.length === 0) {
+    problems.push('releases must list at least one release');
+    return new Set();
+  }
+  const seen = new Set();
+  releases.forEach((r, i) => {
+    const where = 'releases[' + i + ']';
+    if (!/^\d+\.\d+\.\d+$/.test(r.version || '')) problems.push(where + '.version must look like 1.2.3');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date || '')) problems.push(where + '.date must be YYYY-MM-DD');
+    checkEntry(r, where, problems);
+    if (seen.has(r.version)) problems.push('version ' + r.version + ' is listed twice');
+    seen.add(r.version);
+    const prev = releases[i - 1];
+    if (prev && compare(r.version, prev.version) >= 0) problems.push('releases must be newest first: ' + r.version + ' comes after ' + prev.version);
+  });
+  return seen;
+}
+
 function load() {
   let data;
   try {
@@ -37,29 +66,8 @@ function load() {
     fail('cannot read release-notes.json: ' + e.message);
   }
   const problems = [];
-  const text = (v, where) => { if (typeof v !== 'string' || !v.trim()) problems.push(where + ' must be non-empty text'); };
-  const list = (v, where) => {
-    if (!Array.isArray(v) || v.length === 0) problems.push(where + ' must list at least one change');
-    else v.forEach((c, i) => text(c, where + '[' + i + ']'));
-  };
-  if (data.next) {
-    text(data.next.summary, 'next.summary');
-    list(data.next.changes, 'next.changes');
-  }
-  if (!Array.isArray(data.releases) || data.releases.length === 0) problems.push('releases must list at least one release');
-  const seen = new Set();
-  let prev = null;
-  for (const [i, r] of (data.releases || []).entries()) {
-    const where = 'releases[' + i + ']';
-    if (!/^\d+\.\d+\.\d+$/.test(r.version || '')) problems.push(where + '.version must look like 1.2.3');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date || '')) problems.push(where + '.date must be YYYY-MM-DD');
-    text(r.summary, where + '.summary');
-    list(r.changes, where + '.changes');
-    if (seen.has(r.version)) problems.push('version ' + r.version + ' is listed twice');
-    seen.add(r.version);
-    if (prev && compare(r.version, prev.version) >= 0) problems.push('releases must be newest first: ' + r.version + ' comes after ' + prev.version);
-    prev = r;
-  }
+  if (data.next) checkEntry(data.next, 'next', problems);
+  const seen = checkReleases(data.releases, problems);
   // The version being built must have notes, so a release can't go out without them.
   const cargo = (readFileSync(join(ROOT, 'Cargo.toml'), 'utf8').match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
   if (cargo && !seen.has(cargo)) problems.push('Cargo.toml is at ' + cargo + ' but release-notes.json has no entry for it: move the "next" changes into a ' + cargo + ' release');
@@ -73,15 +81,17 @@ function compare(a, b) {
   return 0;
 }
 
-const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const esc = (s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 // `code`, **bold** and [text](https://...) to HTML; everything else escaped.
+// Code spans are set aside first (as a private-use marker) so nothing inside them is formatted.
+const MARK = '';
 function inline(s) {
   const codes = [];
-  let out = esc(s).replace(/`([^`]+)`/g, (_, c) => '\u0000' + (codes.push(c) - 1) + '\u0000');
-  out = out.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  let out = esc(s).replace(/`([^`]+)`/g, (_, c) => MARK + (codes.push(c) - 1) + MARK);
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
   out = out.replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, '<a href="$2">$1</a>');
-  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => '<code>' + codes[Number(i)] + '</code>');
+  return out.split(MARK).map((part, i) => (i % 2 ? '<code>' + codes[Number(part)] + '</code>' : part)).join('');
 }
 
 function nice(date) {

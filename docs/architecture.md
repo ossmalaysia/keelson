@@ -10,7 +10,7 @@ where it differs.
 |---|---|---|
 | Language | **Rust** (2021 edition), one Cargo workspace | One self-contained program per platform; no runtime to install |
 | Storage | **SQLite** through `rusqlite` 0.32 (compiled in, WAL mode) by default; **PostgreSQL** through `postgres` 0.19 with `rustls` when given a connection string | Zero setup with one file to back up; or a managed database when the host has no disk |
-| HTTP server | `tiny_http` 0.12, synchronous, one request at a time | Small and dependency-light; enough for a small team |
+| HTTP server | `tiny_http` 0.12 (a patched copy in `vendor/tiny_http`), synchronous, answered by a pool of threads (`KEELSON_WORKERS`, default one per processor up to 8), each with its own database connection | Small and dependency-light; enough for a small team |
 | Contract format | YAML (`serde_yaml`), held in memory as `serde_json::Value` | Readable, diff-friendly, easy for AI to edit |
 | Passwords | PBKDF2-HMAC-SHA256, 600,000 rounds, per-user salt (`pbkdf2`, `sha2`) | Standard, no native dependency |
 | Tokens and keys | 192–256 bits from the OS random source (`getrandom`); only SHA-256 hashes stored | A database leak does not leak credentials |
@@ -227,13 +227,13 @@ request. See [the skill](../skills/keelson/SKILL.md).
 | External identity provider (§8.2) | Built-in accounts and OAuth server |
 | Webhooks (§9.3) | Not built |
 | Build mode with AI chat, simulation and preview environments (§12) | AI works through an external MCP client; the impact report is the simulation |
-| Async server | Synchronous, one request at a time |
+| Async server | Synchronous, a pool of request threads; with SQLite, writes are queued one at a time |
 | File attachments (not in the specification) | A `file` field type. The native program and container store the bytes in a `files/` folder next to the database; the Cloudflare Worker has no store yet and answers `501 files_not_configured` |
 | Single binary, two profiles (local, cloud) | One core with three hosts: native program, container, Cloudflare Worker |
 
 ## Known limits
 
-- One request at a time; a slow client delays the others.
+- Requests run on a pool of threads, but with SQLite only one write runs at a time; the Cloudflare Worker still answers one request at a time.
 - With PostgreSQL, each request re-checks the live contract version and uses
   one connection without pooling; fine for a small team, not tuned.
 - Lists are worked out in memory after access rules: `?field=value`, `?q=` (search), `?sort=`, `?limit=`/`?offset=` with `next_offset` and `total`. The server still reads every record of the entity, so paging makes replies smaller, not the server faster.

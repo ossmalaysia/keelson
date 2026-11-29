@@ -320,7 +320,6 @@ What we may build next is in the [roadmap](docs/roadmap.md).
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
 - Moving an existing SQLite workspace into PostgreSQL.
-- The server handles one request at a time, which suits a small team.
 - AI chat inside Keelson. AI works through a connected client such as Claude.
 
 ## Security

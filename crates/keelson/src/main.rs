@@ -86,7 +86,13 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         println!("keelson serving {} on http://localhost:{}  (MCP: http://localhost:{}/mcp)", contract_path, port, port);
     }
     let postgres = app.db.is_postgres();
-    let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres);
+    // Several threads answer requests, each with its own database connection,
+    // so one slow request does not hold up the rest. Each follows the contract
+    // version in the database, so a change approved on one thread is live on
+    // all of them at their next request. Dev mode keeps one thread: it reloads
+    // the contract file between requests.
+    let workers = if dev { 1 } else { worker_count() };
+    let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres || workers > 1);
     if host == "0.0.0.0" {
         println!("keelson: other devices on this network can connect at http://<this computer's IP>:{}", port);
     }
@@ -123,7 +129,43 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     // Largest request body accepted, uploads included.
     let max_upload_mb: f64 = std::env::var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &f64| *n > 0.0).unwrap_or(10.0);
     let max_upload = (max_upload_mb * 1024.0 * 1024.0) as u64;
-    for mut req in server.incoming_requests() {
+    let server = std::sync::Arc::new(server);
+    // SQLite takes one writer at a time: requests that may write queue here,
+    // in order, instead of contending for the file lock (where a loser sleeps,
+    // retries and fails after the busy timeout). Reads stay in parallel.
+    // PostgreSQL handles concurrent writers itself.
+    let write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = if postgres || workers == 1 { None } else { Some(Default::default()) };
+    for n in 1..workers {
+        let (server, contract_path, db_path, public_url, write_lock) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone());
+        // one setup code and one brute-force brake for the whole server
+        let (setup_code, setup_code_file, throttle) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone());
+        // threads open their connections one at a time (PostgreSQL can trip
+        // over simultaneous CREATE TABLE IF NOT EXISTS)
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let app = match open_app(&contract_path, &db_path) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("keelson: request thread {} could not start: {}", n, e);
+                    let _ = opened_tx.send(());
+                    return;
+                }
+            };
+            let _ = opened_tx.send(());
+            let mut worker = keelson_core::http::Server::new(app, &public_url, false, true);
+            worker.setup_code = setup_code;
+            worker.setup_code_file = setup_code_file;
+            worker.app.throttle = throttle;
+            while let Ok(req) = server.recv() {
+                answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref());
+            }
+        });
+        let _ = opened_rx.recv();
+    }
+    if workers > 1 {
+        println!("keelson: answering on {} threads (set KEELSON_WORKERS to change)", workers);
+    }
+    for req in server.incoming_requests() {
         if dev {
             let now_text = std::fs::read_to_string(contract_path).ok();
             if now_text != dev_text {
@@ -145,42 +187,60 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 }
             }
         }
-        let url = req.url().to_string();
-        let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
-        let mut body = Vec::new();
-        let too_big = req.body_length().map(|n| n as u64 > max_upload).unwrap_or(false) || {
-            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_upload + 1), &mut body);
-            body.len() as u64 > max_upload
-        };
-        if too_big {
-            let msg = format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_upload_mb);
-            let resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
-                .with_status_code(413)
-                .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
-            let _ = req.respond(resp);
-            continue;
-        }
-        let request = keelson_core::http::Request {
-            method: req.method().as_str().to_string(),
-            path,
-            query,
-            body,
-            headers: req.headers().iter().map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string())).collect(),
-            // "this machine" = a direct loopback connection, not one relayed by a tunnel or proxy
-            peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
-        };
-        let out = core.handle(&request);
-        let mut resp = tiny_http::Response::from_data(out.body)
-            .with_status_code(out.status)
-            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap());
-        for (k, v) in out.headers {
-            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-                resp = resp.with_header(h);
-            }
-        }
-        let _ = req.respond(resp);
+        answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref());
     }
     0
+}
+
+/// How many threads answer requests: KEELSON_WORKERS, else one per processor up to 8.
+fn worker_count() -> usize {
+    std::env::var("KEELSON_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8))
+}
+
+/// Answer one HTTP request with the core, refusing bodies over the upload cap.
+/// With `write_lock`, a request that may write holds it while the core runs.
+fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>) {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
+    let mut body = Vec::new();
+    let too_big = req.body_length().map(|n| n as u64 > max_upload).unwrap_or(false) || {
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_upload + 1), &mut body);
+        body.len() as u64 > max_upload
+    };
+    if too_big {
+        let msg = format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_upload_mb);
+        let resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
+            .with_status_code(413)
+            .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+        let _ = req.respond(resp);
+        return;
+    }
+    let request = keelson_core::http::Request {
+        method: req.method().as_str().to_string(),
+        path,
+        query,
+        body,
+        headers: req.headers().iter().map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string())).collect(),
+        // "this machine" = a direct loopback connection, not one relayed by a tunnel or proxy
+        peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
+    };
+    let reads_only = matches!(request.method.as_str(), "GET" | "HEAD");
+    let _writing = write_lock.filter(|_| !reads_only).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    let out = core.handle(&request);
+    drop(_writing);
+    let mut resp = tiny_http::Response::from_data(out.body)
+        .with_status_code(out.status)
+        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap());
+    for (k, v) in out.headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp = resp.with_header(h);
+        }
+    }
+    let _ = req.respond(resp);
 }
 
 /// stdio MCP server for local clients (Claude Desktop, Claude Code).

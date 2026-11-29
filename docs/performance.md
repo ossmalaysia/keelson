@@ -5,6 +5,34 @@ How fast the API is, measured the same way each time with
 numbers before it. Add a new section for each new measurement, newest first;
 keep the old ones.
 
+## 2026-11-30: requests answered by several threads
+
+**Change.** The program answers requests on several threads
+(`KEELSON_WORKERS`, default one per processor up to 8; 6 here), each with
+its own database connection, all following the live contract version in the
+database. With SQLite, requests that may write (anything but GET and HEAD)
+queue for one lock, because SQLite takes one writer at a time; reads run in
+parallel. Dev mode and the Cloudflare Worker still answer one at a time.
+Measured on top of the stall fix.
+
+| 10 clients at once | One thread (stall fix) | 6 threads |
+|---|---|---|
+| Lists per second, 10,000 deals | 17 to 19 | 51 (2.8 times) |
+| List 50, median wait, 10,000 deals | 534 to 561 ms | 192 ms |
+| Sorted / search, median, 10,000 deals | 633 / 763 ms | 241 / 261 ms |
+| Lists per second, 1,000 deals | 263 to 273 | 790 |
+| Create / update, median | 20 to 24 ms | 20 to 21 ms |
+| Requests over 2 s, or errors | none | none |
+
+Single-client times are unchanged. One 10,000-deal create phase ran at
+90 ms median (108 per second); the same slow-write pattern appeared in
+earlier single-threaded runs and is put down to disk syncs in Docker's
+virtual machine.
+
+**Without the write lock** (first attempt), concurrent writes on SQLite
+fought over the file lock: requests waited up to 5 s, the busy timeout, and
+6 of 4,000 writes failed. Queuing writes in the program removed both.
+
 ## 2026-11-30: stalls fixed (patched `tiny_http` thread pool)
 
 **Change.** The program now uses a copy of `tiny_http` 0.12.0 in

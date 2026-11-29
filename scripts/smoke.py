@@ -202,6 +202,18 @@ c, r = http("GET", "/api/v1/audit?limit=2", key=owner_key); check("audit pages",
 c, r2 = http("GET", "/api/v1/audit?limit=2&offset=2", key=owner_key); check("audit next page continues", c == 200 and r2["items"] and r2["items"][0] != r["items"][0])
 c, r = http("GET", "/api/v1/audit?q=BUILDER-AI", key=owner_key); check("audit search", c == 200 and r["items"] and all("builder-ai" in (a["actor"] or "") or "builder-ai" in (a["action"] or "") or "builder-ai" in (a["id"] or "") for a in r["items"]))
 c, r = http("GET", "/api/v1/audit?actor=x", key=owner_key); check("audit refuses unknown options", c == 400)
+# several threads answer requests: writes and reads at the same moment must all land, each exactly once
+import threading as _th
+_before = http("GET", "/api/v1/records/Task?limit=1", key=owner_key)[1]["total"]
+_codes, _lock = [], _th.Lock()
+def _hit(i):
+    c = http("POST", "/api/v1/records/Task", {"subject": f"Parallel task {i}"}, key=owner_key)[0] if i < 30 else http("GET", "/api/v1/records/Task?limit=5", key=owner_key)[0]
+    with _lock:
+        _codes.append(c)
+_ts = [_th.Thread(target=_hit, args=(i,)) for i in range(80)]
+[t.start() for t in _ts]; [t.join() for t in _ts]
+check("80 simultaneous requests (30 writes) all succeed", sorted(set(_codes)) in ([200, 201], [201, 200]) and len(_codes) == 80, _codes)
+check("and every write landed exactly once", http("GET", "/api/v1/records/Task?limit=1", key=owner_key)[1]["total"] == _before + 30)
 check("key revoke", cli("key", "revoke", "sales-ai", *dbargs("main", DB)).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
 
 # --- people: admin adds users with roles

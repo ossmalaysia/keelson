@@ -147,6 +147,12 @@ check("fixtures edited (bad exprs)", bad_fn != crm_yaml and bad_field != crm_yam
 c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_fn}); check("unknown function rejected when the contract is checked", c == 422 and "unknown function" in r["error"]["message"])
 c, r = http("POST", "/api/v1/changes/validate", {"contract": bad_field}); check("misspelt field rejected when the contract is checked", c == 422 and "is not a field" in r["error"]["message"])
 err, r = tool("list_records", {"entity": "Deal", "filter": {"stage": "Qualified"}}); check("list with filter", not err and r["total"] == 1)
+c, r = http("GET", "/api/v1/records/Deal?limit=1"); ndeals = r.get("total", -1)
+check("a list says how many records match", c == 200 and ndeals >= 1 and len(r["items"]) == 1 and (("next_offset" in r) == (ndeals > 1)), r)
+c, r = http("GET", "/api/v1/records/Deal?q=" + deal["title"][:4].lower()); check("search finds a record by part of a value, ignoring case", c == 200 and any(x["id"] == deal["id"] for x in r["items"]))
+c, r = http("GET", "/api/v1/records/Deal?q=zzqqnothing"); check("search with no match is empty", c == 200 and r["items"] == [] and r["total"] == 0)
+err, r1 = tool("list_records", {"entity": "Deal", "limit": 1}); err2, r2 = tool("list_records", {"entity": "Deal", "limit": 1, "offset": r1.get("next_offset", 0) if not err else 0})
+check("mcp list_records pages with offset", not err and not err2 and (r1.get("next_offset") == 1) == (r1["total"] > 1) and (r1["total"] == 1 or r2["items"][0]["id"] != r1["items"][0]["id"]), (r1, r2))
 err, r = tool("explain_record", {"entity": "Deal", "id": deal["id"]}); check("explain trace", not err and r["computed"]["weighted_amount"]["trace"])
 c, r = http("DELETE", f"/api/v1/records/Company/{co['id']}"); check("a record others refer to cannot be deleted", c == 409 and r["error"]["code"] == "in_use")
 err, r = tool("delete_record", {"entity": "Deal", "id": deal["id"], "confirm": False}); check("delete needs confirm", err)
@@ -186,6 +192,10 @@ c, r = http("POST", f"/api/v1/changes/{chg3['id']}/approve", {}, key=build_key);
 c, r = http("POST", f"/api/v1/changes/{chg3['id']}/reject", {"note": "no"}, key=owner_key); check("owner rejects", c == 200 and r["status"] == "rejected")
 c, r = http("GET", "/api/v1/audit", key=owner_key)
 check("audit has actor + surface", any(a["actor"] == "builder-ai" and a["surface"] == "mcp" for a in r["items"]))
+c, r = http("GET", "/api/v1/audit?limit=2", key=owner_key); check("audit pages", c == 200 and len(r["items"]) == 2 and r["total"] > 2 and r["next_offset"] == 2, r)
+c, r2 = http("GET", "/api/v1/audit?limit=2&offset=2", key=owner_key); check("audit next page continues", c == 200 and r2["items"] and r2["items"][0] != r["items"][0])
+c, r = http("GET", "/api/v1/audit?q=BUILDER-AI", key=owner_key); check("audit search", c == 200 and r["items"] and all("builder-ai" in (a["actor"] or "") or "builder-ai" in (a["action"] or "") or "builder-ai" in (a["id"] or "") for a in r["items"]))
+c, r = http("GET", "/api/v1/audit?actor=x", key=owner_key); check("audit refuses unknown options", c == 400)
 check("key revoke", cli("key", "revoke", "sales-ai", *dbargs("main", DB)).returncode == 0 and http("GET", "/api/v1/meta", key=use_key)[0] == 401)
 
 # --- people: admin adds users with roles

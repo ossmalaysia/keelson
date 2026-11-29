@@ -23,8 +23,8 @@ fn tools(scope: Scope) -> Vec<Value> {
     let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record."});
     let mut t = vec![
         tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
-        tool("list_records", "List records of an entity. Optional exact-match filter on field values and a limit (default 50, max 500).",
-            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}}), &["entity"], true, false),
+        tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest.",
+            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}}), &["entity"], true, false),
         tool("get_record", "Get one record by id.", json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
         tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
             json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
@@ -90,8 +90,13 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         }
         let total = items.len();
         let limit = a.get("limit").and_then(|l| l.as_u64()).unwrap_or(50).clamp(1, 500) as usize;
-        items.truncate(limit);
+        let offset = a.get("offset").and_then(|o| o.as_u64()).unwrap_or(0) as usize;
+        let items: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+        let next = offset + items.len();
         out = json!({"total": total, "returned": items.len(), "items": items});
+        if next < total {
+            out["next_offset"] = json!(next);
+        }
     }
     Ok(out)
 }

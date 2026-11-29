@@ -648,11 +648,17 @@ pub fn pct(s: &str) -> String {
 pub const TEXT_LIKE: [&str; 8] = ["text", "email", "phone", "url", "enum", "ref", "user", "date"];
 
 /// List options from the query string: `?field=value` (exact match,
-/// repeatable), `?sort=field` or `?sort=-field` (descending), `?limit=N` and
-/// `?offset=N`. Returns the page and, when more records follow, the offset of
-/// the next page. A filter or sort on something that is not a field is an
+/// repeatable), `?q=text` (search: any field value containing the text,
+/// ignoring case), `?sort=field` or `?sort=-field` (descending), `?limit=N`
+/// and `?offset=N`. Returns the page and, when more records follow, the offset
+/// of the next page. A filter or sort on something that is not a field is an
 /// error, so a typo cannot quietly return everything.
 pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<Value>, Option<usize>), ApiErr> {
+    query_page(edef, query, items).map(|(items, next, _)| (items, next))
+}
+
+/// `apply_query`, plus how many records matched before paging.
+pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<Value>, Option<usize>, usize), ApiErr> {
     let mut items = items;
     let mut limit: Option<usize> = None;
     let mut offset: usize = 0;
@@ -661,6 +667,20 @@ pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let (k, v) = (pct(k), pct(v));
+        if k == "q" {
+            // the caller's own copy of each record: hidden fields are already gone
+            let needle = v.trim().to_lowercase();
+            if !needle.is_empty() {
+                items.retain(|r| {
+                    r.as_object().map(|o| o.iter().any(|(f, val)| f != "version" && match val {
+                        Value::String(s) => s.to_lowercase().contains(&needle),
+                        Value::Number(n) => n.to_string().contains(&needle),
+                        _ => false,
+                    })).unwrap_or(false)
+                });
+            }
+            continue;
+        }
         if k == "limit" {
             limit = Some(number("limit", &v)?);
             continue;
@@ -705,7 +725,7 @@ pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<
     let total = items.len();
     let items: Vec<Value> = items.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
     let next = offset + items.len();
-    Ok((items, if limit.is_some() && next < total { Some(next) } else { None }))
+    Ok((items, if limit.is_some() && next < total { Some(next) } else { None }, total))
 }
 
 pub fn denied(what: &str) -> ApiErr {
@@ -727,6 +747,10 @@ pub fn check_users(db: &Connection, edef: &Value, data: &Map<String, Value>) -> 
     Ok(())
 }
 
+fn items_len(v: &Value) -> i64 {
+    v["items"].as_array().map(|a| a.len() as i64).unwrap_or(0)
+}
+
 pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -736,16 +760,37 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     match (method, parts[2], parts.len()) {
         ("GET", "meta", 3) => return Ok((200, access::contract_for(contract, actor))),
         ("GET", "audit", 3) => {
-            let mut st = db.prepare(&format!("SELECT entity, record_id, action, at, actor, surface FROM _audit ORDER BY {} DESC LIMIT 1000", db.insertion_order())).map_err(dberr)?;
+            // newest first; `?limit=` (default 100, at most 1000), `?offset=`, `?q=` (search)
+            let mut limit: i64 = 100;
+            let mut offset: i64 = 0;
+            let mut q = String::new();
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let num = |name: &str| pct(v).parse::<i64>().ok().filter(|n| *n >= 0).ok_or((400, "bad_request", format!("{} must be a number", name), Some(name.to_string())));
+                match pct(k).as_str() {
+                    "limit" => limit = num("limit")?.clamp(1, 1000),
+                    "offset" => offset = num("offset")?,
+                    "q" => q = pct(v).trim().to_lowercase(),
+                    other => return Err((400, "unknown_filter", format!("the audit log takes limit, offset and q, not `{}`", other), Some(other.to_string()))),
+                }
+            }
+            let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let filter = "(?1 = '%%' OR LOWER(COALESCE(entity,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(record_id,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(action,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(actor,'')) LIKE ?1 ESCAPE '\\')";
+            let total: i64 = db.query_row(&format!("SELECT COUNT(*) FROM _audit WHERE {}", filter), params![like], |r| r.get(0)).map_err(dberr)?;
+            let mut st = db.prepare(&format!("SELECT entity, record_id, action, at, actor, surface FROM _audit WHERE {} ORDER BY {} DESC LIMIT ?2 OFFSET ?3", filter, db.insertion_order())).map_err(dberr)?;
             let items: Vec<Value> = st
-                .query_map([], |r| {
+                .query_map(params![like, limit, offset], |r| {
                     Ok(json!({"entity": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?, "at": r.get::<_, String>(3)?,
                         "actor": r.get::<_, Option<String>>(4)?, "surface": r.get::<_, Option<String>>(5)?}))
                 })
                 .map_err(dberr)?
                 .filter_map(|x| x.ok())
                 .collect();
-            return Ok((200, json!({ "items": items })));
+            let mut out = json!({ "items": items, "total": total });
+            if offset + (items_len(&out)) < total {
+                out["next_offset"] = json!(offset + items_len(&out));
+            }
+            return Ok((200, out));
         }
         ("GET", "explain", 5) => {
             let edef = contract
@@ -847,8 +892,8 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
                 }
                 let items: Vec<Value> = items.into_iter().filter(|r| access::can(contract, edef, actor, "read", r)).map(&shown).collect();
-                let (items, next_offset) = apply_query(edef, query, items)?;
-                let mut out = json!({ "items": items });
+                let (items, next_offset, total) = query_page(edef, query, items)?;
+                let mut out = json!({ "items": items, "total": total });
                 if let Some(n) = next_offset {
                     out["next_offset"] = json!(n);
                 }
@@ -1159,6 +1204,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     }
 }
 
+/// Built-in images, cached by browsers for a day. When one changes, bump the
+/// `?v=` on its URL in ui/index.html so browsers fetch the new one at once.
 pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match path {
         "/assets/icon.png" | "/favicon.ico" => Some(("image/png", include_bytes!("../../../ui/assets/icon.png"))),
@@ -1198,6 +1245,17 @@ mod field_type_tests {
         assert_eq!(bad("site", "acme.com").1, "invalid_url");
         let ok = json!({"email": "a@acme.com", "phone": "+60 12-345 6789", "site": "https://acme.com"});
         assert!(validate(&edef, ok.as_object().unwrap(), None).is_ok());
+    }
+
+    #[test]
+    fn search_matches_any_value_ignoring_case_and_counts_before_paging() {
+        let edef = json!({"fields": {"title": {"type": "text"}, "amount": {"type": "money"}}});
+        let items = vec![json!({"id": "a1", "title": "ERP rollout", "amount": 120000}), json!({"id": "b2", "title": "CRM pilot", "amount": 5000}), json!({"id": "c3", "title": "erp support", "amount": 800})];
+        let (page, next, total) = query_page(&edef, "q=ERP&limit=1", items.clone()).unwrap();
+        assert_eq!((page.len(), next, total), (1, Some(1), 2));
+        assert_eq!(query_page(&edef, "q=5000", items.clone()).unwrap().2, 1);
+        assert_eq!(query_page(&edef, "q=", items.clone()).unwrap().2, 3);
+        assert_eq!(query_page(&edef, "q=nothing", items).unwrap().2, 0);
     }
 
     #[test]

@@ -1,46 +1,158 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Keelson</title>
-<link rel="icon" href="/assets/icon.png?v=2"><style>
-:root{--bg:#fff;--fg:#1c1f23;--mut:#6a7280;--bd:#d8dce2;--side:#f3f5f8;--acc:#2f6fed;--err:#c62828;--hov:#eef2fb}
-@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e8eb;--mut:#9099a6;--bd:#33383f;--side:#1d2025;--acc:#6b9bff;--err:#ff7b72;--hov:#222833}}
+<link rel="icon" href="/assets/icon.png?v=2">
+<script>try{var d=document.documentElement,t=localStorage.getItem('keelson.theme');if(t==='light'||t==='dark')d.dataset.theme=t;if(localStorage.getItem('keelson.menu')==='rail')d.classList.add('rail')}catch(e){}</script>
+<style>
+/* Design tokens. Colours live only in these blocks; everything below uses var(--name). See docs/ui.md. */
+:root{color-scheme:light;
+ --bg:#f6f7f9;--surface:#fff;--surface-2:#eff1f5;--fg:#1c1f23;--muted:#5f6876;--border:#d8dce2;
+ --accent:#2f6fed;--accent-fg:#fff;--danger:#c62828;--success:#2e7d32;--warn:#b26a00;
+ --focus:#1a56d6;--hover:#eef2fb;--link:#1a56d6;--scrim:rgba(0,0,0,.4);--paper:#fff;
+ --shadow:0 1px 2px rgba(16,24,40,.06),0 2px 8px rgba(16,24,40,.06);
+ --s-1:4px;--s-2:8px;--s-3:12px;--s-4:16px;--s-5:24px;--s-6:32px;
+ --r-sm:4px;--r-md:8px;--fs-sm:12px;--fs-md:14px;--fs-lg:16px;--fs-xl:20px;
+ --side-w:220px;--rail-w:56px;--tap:40px;
+ --font:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=dark]{color-scheme:dark;
+ --bg:#111317;--surface:#181b20;--surface-2:#1f232a;--fg:#e6e8eb;--muted:#99a2af;--border:#2f353d;
+ --accent:#6b9bff;--accent-fg:#0b1220;--danger:#ff7b72;--success:#5fd068;--warn:#f0b35a;
+ --focus:#8fb3ff;--hover:#222833;--link:#8fb3ff;--scrim:rgba(0,0,0,.6);--paper:#fff;
+ --shadow:0 1px 2px rgba(0,0,0,.5),0 4px 12px rgba(0,0,0,.4)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
+ --bg:#111317;--surface:#181b20;--surface-2:#1f232a;--fg:#e6e8eb;--muted:#99a2af;--border:#2f353d;
+ --accent:#6b9bff;--accent-fg:#0b1220;--danger:#ff7b72;--success:#5fd068;--warn:#f0b35a;
+ --focus:#8fb3ff;--hover:#222833;--link:#8fb3ff;--scrim:rgba(0,0,0,.6);--paper:#fff;
+ --shadow:0 1px 2px rgba(0,0,0,.5),0 4px 12px rgba(0,0,0,.4)}}
+
+/* Base */
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg);display:flex;height:100vh}
-#side{width:200px;background:var(--side);border-right:1px solid var(--bd);padding:12px 0;overflow:auto;flex:none}
-#side h1{font-size:15px;margin:0 16px 12px}
-#side a{display:block;padding:7px 16px;cursor:pointer;color:var(--fg)}
-#side a:hover{background:var(--hov)}#side a.on{background:var(--acc);color:#fff}
-#main{flex:1;padding:16px;overflow:auto;min-width:0}
-.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}.bar h2{margin:0;flex:1;font-size:18px}
-button,input,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:4px;padding:5px 9px}
-button{cursor:pointer}button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color:var(--err)}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--bd);white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}
-th{cursor:pointer;user-select:none;color:var(--mut);font-weight:600}tbody tr{cursor:pointer}tbody tr:hover{background:var(--hov)}
-#ov{position:fixed;inset:0;background:#0006;display:none;align-items:center;justify-content:center}
+[hidden]{display:none!important}
+body{margin:0;font:var(--fs-md)/1.45 var(--font);background:var(--bg);color:var(--fg);display:flex;height:100vh;height:100dvh}
+a{color:var(--link)}
+h2{font-size:var(--fs-xl)}h3{font-size:var(--fs-lg)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+::placeholder{color:var(--muted)}
+.mut{color:var(--muted)}.warn{color:var(--warn)}
+
+/* Controls: button (.p primary, .d danger, .sm small), input, select, textarea */
+button,input,select,textarea{font:inherit;color:var(--fg);background:var(--surface);border:1px solid var(--border);border-radius:var(--r-sm);padding:6px 10px;min-height:32px}
+button{cursor:pointer}
+button:hover:not(:disabled){background:var(--hover)}
+button:disabled{opacity:.5;cursor:default}
+button.p{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+button.p:hover:not(:disabled){background:var(--accent);filter:brightness(1.1)}
+button.d{color:var(--danger)}
+button.sm{padding:2px var(--s-2);min-height:26px;font-size:var(--fs-sm)}
+input[type=checkbox]{min-height:0;padding:0;accent-color:var(--accent)}
+input:disabled,select:disabled{background:var(--surface-2);opacity:.75}
+textarea{font:var(--fs-sm)/1.5 var(--mono);width:100%;max-width:860px;height:52vh;padding:10px;tab-size:2}
+
+/* Card / box */
+.box,.card,.table-wrap,#ov form{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md)}
+.box{padding:var(--s-4);margin-bottom:var(--s-3);max-width:860px;box-shadow:var(--shadow)}
+.box h3{margin:0 0 var(--s-1)}.box ul{margin:6px 0;padding-left:20px}.box .acts{margin-top:var(--s-3)}
+.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:var(--s-3);max-width:900px}
+.card{padding:var(--s-4);cursor:pointer;display:flex;flex-direction:column;gap:6px;text-align:left}
+.card:hover{border-color:var(--accent);background:var(--hover)}.card b{font-size:var(--fs-lg)}.card.e{border-style:dashed}
+.card img{height:84px;max-width:100%;object-fit:contain;align-self:flex-start;background:var(--paper);border-radius:6px}
+
+/* Badge / status chip */
+.badge,.st,.tag{display:inline-block;border:1px solid var(--border);border-radius:10px;padding:0 var(--s-2);font-size:var(--fs-sm);color:var(--muted)}
+.tag{margin:0 var(--s-1) var(--s-1) 0}
+.st{margin-left:var(--s-2);vertical-align:middle}
+.st.proposed{border-color:var(--accent);color:var(--accent)}.st.applied{color:var(--success);border-color:var(--success)}
+
+/* Table: sticky header, row hover, scrolls sideways inside .table-wrap */
+.table-wrap{overflow:auto;max-width:100%;box-shadow:var(--shadow)}
+.table-wrap.tall{max-height:calc(100vh - 200px);max-height:calc(100dvh - 200px);min-height:120px}
+.box .table-wrap{border:0;border-radius:0;box-shadow:none}
+table{border-collapse:separate;border-spacing:0;width:100%}
+th,td{text-align:left;padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--border);white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+th{position:sticky;top:0;z-index:1;background:var(--surface-2);color:var(--muted);font-weight:600;user-select:none}
+tbody tr:last-child td{border-bottom:0}
+.clk th{cursor:pointer}.clk tbody tr{cursor:pointer}.clk tbody tr:hover{background:var(--hover)}
+
+/* Page header bar (title, search, New) and pager */
+.bar{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;margin-bottom:var(--s-3)}
+.bar h2{margin:0;flex:1;min-width:0}.bar input{width:240px;min-width:0}
+.acts{display:flex;flex-wrap:wrap;gap:var(--s-2);margin-top:var(--s-3)}.acts .sp{flex:1}
+.pg{align-items:center}
+
+/* Form field: label, control, error; dialog */
+.f{margin-bottom:var(--s-3)}.f label{display:block;color:var(--muted);margin-bottom:var(--s-1);font-size:var(--fs-sm)}
+.f input:not([type=checkbox]),.f select{width:100%}
+.er{color:var(--danger);font-size:var(--fs-sm);margin-top:2px}
+form{width:min(440px,100%)}
+#ov form{width:min(440px,94vw);max-height:90vh;overflow:auto;padding:var(--s-4);box-shadow:var(--shadow)}
+form.plain{background:none;border:0;padding:0;box-shadow:none}
+form h3{margin:0 0 var(--s-3)}
+#ov{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}
 #ov.on{display:flex}
-form{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:18px;width:min(440px,94vw);max-height:90vh;overflow:auto}
-form h3{margin:0 0 12px}.f{margin-bottom:10px}.f label{display:block;color:var(--mut);margin-bottom:3px;font-size:12px}
-.f input:not([type=checkbox]),.f select{width:100%}.er{color:var(--err);font-size:12px;margin-top:2px}
-.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;max-width:900px}
-.card{border:1px solid var(--bd);border-radius:8px;padding:14px;cursor:pointer;display:flex;flex-direction:column;gap:6px;text-align:left}
-.card:hover{border-color:var(--acc);background:var(--hov)}.card b{font-size:15px}.card.e{border-style:dashed}
-.tag{display:inline-block;border:1px solid var(--bd);border-radius:10px;padding:0 7px;margin:0 4px 4px 0;font-size:12px;color:var(--mut)}
-.card img{height:84px;max-width:100%;object-fit:contain;align-self:flex-start;background:#fff;border-radius:6px}
-#side h1{display:flex;align-items:center;gap:8px}#side h1 img{width:22px;height:22px;border-radius:5px}
-#side .sec{margin:14px 16px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
-.box{border:1px solid var(--bd);border-radius:8px;padding:14px;margin-bottom:12px;max-width:860px}
-.box h3{margin:0 0 4px;font-size:15px}.box ul{margin:6px 0;padding-left:20px}.box .acts{margin-top:10px}
-.st{display:inline-block;border-radius:10px;padding:0 8px;font-size:12px;border:1px solid var(--bd);margin-left:8px;vertical-align:middle}
-.st.proposed{border-color:var(--acc);color:var(--acc)}.st.applied{color:#2e7d32;border-color:#2e7d32}.st.rejected,.st.stale{color:var(--mut)}
-.warn{color:#b26a00}@media (prefers-color-scheme:dark){.warn{color:#f0b35a}}
-textarea{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;width:100%;max-width:860px;height:52vh;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:10px;tab-size:2}
-pre{font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace;background:var(--side);border:1px solid var(--bd);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;max-width:860px;margin:8px 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
-.acts{display:flex;gap:8px;margin-top:14px}.acts .sp{flex:1}.mut{color:var(--mut)}
+pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
+.row{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;max-width:860px;margin:var(--s-2) 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
+
+/* Menu: sidebar, items, section labels, footer */
+#side{width:var(--side-w);background:var(--surface);border-right:1px solid var(--border);padding:var(--s-3) 0;overflow-x:hidden;overflow-y:auto;flex:none;display:flex;flex-direction:column}
+#side h1{display:flex;align-items:center;gap:var(--s-2);font-size:var(--fs-lg);margin:0 var(--s-3) var(--s-3) var(--s-4)}
+#side h1 img{width:22px;height:22px;border-radius:5px}
+#side h1 span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cbtn{padding:0;width:28px;min-height:28px;line-height:1;background:none;border-color:transparent;color:var(--muted)}
+.nv{display:flex;align-items:center;gap:var(--s-2);padding:var(--s-2) var(--s-4);cursor:pointer;color:var(--fg);text-decoration:none;white-space:nowrap}
+.nv:hover{background:var(--hover)}.nv.on{background:var(--accent);color:var(--accent-fg)}
+.nv:focus-visible{outline-offset:-2px}
+.nv i{display:none;font-style:normal;font-size:var(--fs-sm);font-weight:600;width:32px;height:28px;align-items:center;justify-content:center;border-radius:var(--r-sm);background:var(--surface-2);color:var(--fg)}
+.nv.on i{background:none;color:var(--accent-fg)}
+.sec{margin:var(--s-3) var(--s-4) var(--s-1);font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);cursor:pointer;user-select:none}
+.sec::before{content:"\25BE  "}.grp.shut .sec::before{content:"\25B8  "}.grp.shut .gi{display:none}
+#foot{margin-top:auto;padding:var(--s-3) var(--s-4) 0}
+.seg{display:flex;border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden}
+.seg button{flex:1;border:0;border-radius:0;min-height:26px;padding:2px var(--s-2);font-size:var(--fs-sm);background:none;color:var(--muted)}
+.seg button.on,.seg button.on:hover{background:var(--accent);color:var(--accent-fg)}
+.ver{display:block;margin-top:var(--s-2);font-size:var(--fs-sm);color:var(--muted)}
+#main{flex:1;padding:var(--s-5);overflow:auto;min-width:0}
+#top,#bk{display:none}
+
+/* Desktop: collapsed menu rail */
+@media (min-width:769px){
+ html.rail #side{width:var(--rail-w)}
+ html.rail #side h1{flex-direction:column;margin:0 0 var(--s-2);gap:var(--s-2)}
+ html.rail #side h1 span,html.rail .nv span,html.rail .sec,html.rail #foot{display:none}
+ html.rail .cbtn{transform:rotate(180deg)}
+ html.rail .nv{justify-content:center;padding:var(--s-2) 0}html.rail .nv i{display:flex}
+ html.rail .grp{border-top:1px solid var(--border);margin-top:var(--s-2);padding-top:var(--s-2)}
+ html.rail .grp.shut .gi{display:block}
+}
+
+/* Phones: drawer menu, top bar, full-width content, full-screen dialog */
+@media (max-width:768px){
+ body{flex-direction:column}
+ #top{display:flex;align-items:center;gap:var(--s-3);flex:none;height:48px;padding:0 var(--s-3);background:var(--surface);border-bottom:1px solid var(--border);font-weight:600}
+ #top button{width:var(--tap);padding:0;font-size:var(--fs-xl);line-height:1}
+ #side{position:fixed;top:0;bottom:0;left:0;width:min(280px,85vw);z-index:40;transform:translateX(-100%);transition:transform .2s;box-shadow:var(--shadow)}
+ body.open #side{transform:none}
+ body.open #bk{display:block;position:fixed;inset:0;background:var(--scrim);z-index:35}
+ .cbtn{display:none}
+ .nv{min-height:44px;padding:var(--s-2) var(--s-4)}.sec{padding:var(--s-2) 0}
+ #main{flex:1;min-height:0;padding:var(--s-3)}
+ .table-wrap.tall{max-height:calc(100vh - 250px);max-height:calc(100dvh - 250px)}
+ .bar input{flex:1 1 100%;order:3;width:100%}
+ button,input:not([type=checkbox]),select,button.sm{min-height:var(--tap)}
+ input[type=checkbox]{width:22px;height:22px}
+ #ov form{width:100%;height:100%;max-height:none;border:0;border-radius:0}
+ .row select{max-width:none}
+}
 </style></head><body>
-<nav id="side"><h1></h1></nav><div id="main"></div><div id="ov"></div>
+<header id="top"><button id="burger" type="button" title="Menu">&#9776;</button><span id="ttl">Keelson</span></header>
+<nav id="side"><h1></h1></nav><div id="bk"></div><div id="main"></div><div id="ov"></div>
 <script>
 const $=(t,p,x)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];if(x!=null)e.textContent=x;return e};
+// Preferences live in localStorage; it can be blocked, so every access is guarded.
+const ls={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+const root=document.documentElement;let fold={};try{fold=JSON.parse(ls.get('keelson.fold')||'{}')||{}}catch(e){}
+function theme(k){if(k==='light'||k==='dark')root.dataset.theme=k;else delete root.dataset.theme;ls.set('keelson.theme',k)}
+const closeMenu=()=>document.body.classList.remove('open');
+const tw=t=>{const w=$('div',{className:'table-wrap'});w.append(t);return w};
 const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'use'};
 const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
 const ROLE={use:'Staff',build:'Builder',owner:'Admin'};
@@ -52,7 +164,7 @@ function signIn(msg){return new Promise(res=>{const fm=$('form');fm.append($('h3
  const er=$('div',{className:'er'}),a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Sign in'));fm.append(er,a);
  fm.onsubmit=async e=>{e.preventDefault();er.textContent='';try{await post('/auth/login',{name:u.value.trim(),password:p.value});ov.className='';locked=false;res()}catch(x){er.textContent=x.message}};
  locked=true;ov.replaceChildren(fm);ov.className='on';u.focus()})}
-function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head('Keelson'));const fm=$('form');fm.style.border='0';fm.style.padding='0';
+function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head('Keelson'),foot());const fm=$('form',{className:'plain'});
  const u=field(fm,'Your user name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password (at least 10 characters)',{type:'password',autocomplete:'new-password',required:true,minLength:10}),
   p2=field(fm,'Password again',{type:'password',autocomplete:'new-password',required:true});
  const c=needCode?field(fm,'Setup code (shown in the Keelson server console)',{type:'text',autocomplete:'off',required:true,placeholder:'XXXX-XXXX'}):null;
@@ -65,17 +177,30 @@ async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-
  if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});await signing;return api(m,u,b)}
  let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
-const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov');
+const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),ttl=document.getElementById('ttl');
+document.getElementById('burger').onclick=()=>document.body.classList.toggle('open');document.getElementById('bk').onclick=closeMenu;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
 const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
-function head(t){const h=$('h1');h.append($('img',{src:'/assets/icon.png?v=2',alt:''}),$('span',0,t));return h}
+function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',textContent:'«'});ttl.textContent=t;
+ const lab=()=>b.title=root.classList.contains('rail')?'Expand menu':'Collapse menu';lab();
+ b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
+ h.append($('img',{src:'/assets/icon.png?v=2',alt:''}),$('span',0,t),b);return h}
+// Theme switch and, when known, the running version (linked to what changed in each release).
+function foot(v){const d=$('div',{id:'foot'}),s=$('div',{className:'seg',title:'Theme'});let c=ls.get('keelson.theme');if(c!=='light'&&c!=='dark')c='system';
+ for(const[k,l]of[['system','System'],['light','Light'],['dark','Dark']]){const b=$('button',{type:'button',className:c===k?'on':''},l);b.onclick=()=>{theme(k);for(const x of s.children)x.className=x===b?'on':''};s.append(b)}
+ d.append(s);if(v)d.append($('a',{className:'ver',href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+v));return d}
 function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
- const add=n=>{const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)};
- for(const n of Object.keys(meta.entities))add(n);add('Audit');
- side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect');
- side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):'')));add('Settings');
- const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o);
- // which Keelson this server runs, linked to what changed in each release
- if(me.version){const v=$('a',{href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+me.version);v.style.cssText='font-size:12px;color:var(--mut);margin-top:10px';side.append(v)}}
+ // each item shows initials in the collapsed rail; the title is its tooltip
+ const item=(n,p,fn)=>{const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:n,tabIndex:0}),w=n.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:n[0]).toUpperCase()),$('span',0,n));
+  a.onclick=()=>{closeMenu();fn?fn():show(n)};a.onkeydown=e=>{if(e.key==='Enter')a.onclick()};p.append(a)};
+ const grp=(k,label,fill)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('div',{className:'sec',tabIndex:0,title:'Fold or unfold'},label),b=$('div',{className:'gi'});
+  l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;ls.set('keelson.fold',JSON.stringify(fold))};l.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();l.onclick()}};
+  fill(b);g.append(l,b);side.append(g)};
+ for(const n of Object.keys(meta.entities))item(n,side);item('Audit',side);
+ grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Connect',b)});
+ grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);
+  item('Sign out',b,async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()})});
+ side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
 const PS=100;let off=0,total=0,ftimer;
 async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(filt.trim())q.set('q',filt.trim());
@@ -100,10 +225,10 @@ function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur))
  const er=$('p',{className:'er'}),re=async()=>{er.textContent='';try{await load()}catch(e){er.textContent=e.message}body()};
  const fi=$('input',{placeholder:'Search...',value:filt});fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
  if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
- const t=$('table'),th=$('thead'),tr=$('tr');
+ const t=$('table',{className:cur==='Audit'?'':'clk'}),th=$('thead'),tr=$('tr');
  for(const c of cols()){const h=$('th',0,colName(c)+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));
   if(cur!=='Audit')h.onclick=async()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};off=0;try{await load()}catch(e){er.textContent=e.message;return}render()};tr.append(h)}
- th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts'});main.replaceChildren(bar,er,t,pg);
+ th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts pg'}),wr=$('div',{className:'table-wrap tall'});wr.append(t);main.replaceChildren(bar,er,wr,pg);
  function body(){tb.replaceChildren();const r=rows;
   const pv=$('button',{type:'button',disabled:off===0},'Previous'),nx=$('button',{type:'button',disabled:off+r.length>=total},'Next');
   pv.onclick=()=>{off=Math.max(0,off-PS);re()};nx.onclick=()=>{off+=PS;re()};
@@ -133,12 +258,12 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
  pr.onclick=async()=>{er.textContent='';if(!sm.value.trim()){er.textContent='Add a one-line summary first.';return}
   try{await api('POST','/changes',{contract:ta.value,summary:sm.value.trim()});show('Changes')}catch(e){er.textContent=e.message}};
  main.replaceChildren(bar,$('p',{className:'mut'},'The contract is the app. Edit it here, check the impact, then propose the change for approval.'),ta,row,er,out,$('h3',0,'Versions'));
- const t=$('table'),tb=$('tbody');t.style.maxWidth='860px';t.append(tb);
- for(const v of vs.items){const tr=$('tr');tr.style.cursor='default';tr.append($('td',0,'v'+v.version+(v.version===vs.current?' (live)':'')),$('td',0,when(v.applied_at)),$('td',0,v.applied_by||''),$('td',0,v.note||''));const td=$('td');
-  if(v.version!==vs.current&&can('owner')){const b=$('button',0,'Roll back to this');b.onclick=async()=>{if(!confirm('Make version '+v.version+' the live contract again? Data is not changed.'))return;
+ const t=$('table'),tb=$('tbody'),wr=tw(t);wr.style.maxWidth='860px';t.append(tb);
+ for(const v of vs.items){const tr=$('tr');tr.append($('td',0,'v'+v.version+(v.version===vs.current?' (live)':'')),$('td',0,when(v.applied_at)),$('td',0,v.applied_by||''),$('td',0,v.note||''));const td=$('td');
+  if(v.version!==vs.current&&can('owner')){const b=$('button',{className:'sm'},'Roll back to this');b.onclick=async()=>{if(!confirm('Make version '+v.version+' the live contract again? Data is not changed.'))return;
    try{await api('POST','/versions/'+v.version+'/rollback',{});meta=await api('GET','/meta');show('Contract')}catch(e){er.textContent=e.message}};td.append(b)}
   tr.append(td);tb.append(tr)}
- main.append(t)}
+ main.append(wr)}
 async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($('h2',0,'Settings'));const er=$('p',{className:'er'});main.replaceChildren(bar,er);
  const run=async(f)=>{er.textContent='';try{await f();show('Settings')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
  const sel=(opts,v)=>{const s=$('select');for(const[k,l]of opts)s.append($('option',{value:k},l));s.value=v;return s};
@@ -151,15 +276,15 @@ async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($(
  const croles=Object.keys(meta.roles||{});
  const ub=$('div',{className:'box'});ub.append($('h3',0,'People'),$('p',{className:'mut'},'Everyone signs in with their own account. The same sign-in is used when they connect Claude or another AI client.'));
  const t=$('table'),tb=$('tbody');t.append(tb);
- for(const u of us.items){const tr=$('tr');tr.style.cursor='default';const rs=sel(roles.map(([k])=>[k,ROLE[k]]),u.role);rs.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/role',{role:rs.value}));
-  const rp=$('button',0,'Reset password'),rm=$('button',{className:'d'},'Remove'),td1=$('td'),td2=$('td');td1.append(rs);
+ for(const u of us.items){const tr=$('tr');const rs=sel(roles.map(([k])=>[k,ROLE[k]]),u.role);rs.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/role',{role:rs.value}));
+  const rp=$('button',{className:'sm'},'Reset password'),rm=$('button',{className:'d sm'},'Remove'),td1=$('td'),td2=$('td');td1.append(rs);
   rp.onclick=()=>{const p=prompt('New temporary password for '+u.name+' (10+ characters). Tell them to change it after signing in.');if(p)run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/password',{password:p}))};
   rm.onclick=()=>{if(confirm('Remove '+u.name+'? Their sign-in and any AI client they connected stop working at once.'))run(()=>api('DELETE','/users/'+encodeURIComponent(u.name)))};
   const td3=$('td');for(const r of croles){const l=$('label'),cb=$('input',{type:'checkbox',checked:(u.roles||[]).includes(r)});l.style.marginRight='10px';l.style.whiteSpace='nowrap';
    cb.onchange=()=>run(()=>api('POST','/users/'+encodeURIComponent(u.name)+'/roles',{roles:croles.filter(x=>x===r?cb.checked:(u.roles||[]).includes(x))}));l.append(cb,' '+((meta.roles[r]||{}).title||r));td3.append(l)}
   td2.append(rp,' ',u.name===me.actor?'':rm);tr.append($('td',0,u.name+(u.name===me.actor?' (you)':'')),td1);if(croles.length)tr.append(td3);tr.append(td2);tb.append(tr)}
  const r1=$('div',{className:'row'}),un=$('input',{placeholder:'User name'}),up=$('input',{type:'password',placeholder:'Temporary password (10+ characters)',autocomplete:'new-password'}),ur=sel(roles,'use'),ua=$('button',{className:'p'},'Add person');
- ua.onclick=()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.value}));r1.append(un,up,ur,ua);ub.append(t,r1);
+ ua.onclick=()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.value}));r1.append(un,up,ur,ua);ub.append(tw(t),r1);
  if(croles.length)ub.append($('p',{className:'mut'},'The tick boxes are the roles defined in this app\'s contract. They decide which records and fields a person can see and change. Admins see everything.'));main.append(ub);
  if(croles.length){const ab=$('div',{className:'box'});ab.append($('h3',0,'Who can do what'));try{const a=await api('GET','/access');
    for(const[r,d]of Object.entries(a.roles)){ab.append($('b',0,(d.title||r)+(d.includes.length>1?' (includes '+d.includes.filter(x=>x!==r).join(', ')+')':'')));const u=$('ul');
@@ -169,12 +294,12 @@ async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($(
    ab.append($('p',{className:'mut'},a.note))}catch(e){ab.append($('p',{className:'er'},e.message))}main.append(ab)}
  const kb=$('div',{className:'box'});kb.append($('h3',0,'API keys'),$('p',{className:'mut'},'For scripts and integrations that cannot sign in. A key is shown once, when it is created.'));
  const t2=$('table'),tb2=$('tbody');t2.append(tb2);
- for(const k of ks.items){const tr=$('tr');tr.style.cursor='default';const rv=$('button',{className:'d'},'Revoke'),td=$('td');rv.onclick=()=>{if(confirm('Revoke key '+k.name+'?'))run(()=>api('DELETE','/keys/'+encodeURIComponent(k.name)))};td.append(rv);
+ for(const k of ks.items){const tr=$('tr');const rv=$('button',{className:'d sm'},'Revoke'),td=$('td');rv.onclick=()=>{if(confirm('Revoke key '+k.name+'?'))run(()=>api('DELETE','/keys/'+encodeURIComponent(k.name)))};td.append(rv);
   tr.append($('td',0,k.name),$('td',0,(ROLE[k.scope]||k.scope)+((k.roles||[]).length?' · '+k.roles.join(', '):'')),td);tb2.append(tr)}
  if(!ks.items.length){const tr=$('tr');tr.append($('td',{className:'mut'},'No API keys'));tb2.append(tr)}
  const r2=$('div',{className:'row'}),kn=$('input',{placeholder:'Key name, e.g. erp-sync'}),ksc=sel(roles.slice(0,2),'use'),kr=$('input',{placeholder:croles.length?'Contract roles, e.g. '+croles[0]:'',hidden:!croles.length}),ka=$('button',0,'Create key'),shown=$('div');
  ka.onclick=async()=>{er.textContent='';try{const k=await api('POST','/keys',{name:kn.value.trim(),scope:ksc.value,roles:kr.value.split(',').map(x=>x.trim()).filter(Boolean)});shown.replaceChildren($('p',{className:'warn'},'Copy this key now. It is not shown again.'),$('pre',0,k.key))}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
- r2.append(kn,ksc,kr,ka);kb.append(t2,r2,shown);main.append(kb)}
+ r2.append(kn,ksc,kr,ka);kb.append(tw(t2),r2,shown);main.append(kb)}
 function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{className:'bar'});bar.append($('h2',0,'Connect an AI client'));
  main.replaceChildren(bar,$('p',{className:'mut'},'Keelson speaks MCP. An AI client connected here works with your data through the same rules, permissions and audit log as this screen, and acts as the person who connected it.'),
   $('h3',0,'MCP endpoint'),$('pre',0,u),
@@ -200,7 +325,7 @@ async function form(rec){const fields=meta.entities[cur].fields,cando=meta.entit
   else if(f.type==='bool'){i=$('input',{type:'checkbox',checked:!!v})}
   else if(f.type==='file'){i=$('input',{type:'file',multiple:!!f.multiple,accept:(f.accept||[]).map(a=>a.includes('/')?a:/^(image|audio|video|text)$/.test(a)?a+'/*':'.'+a.replace(/^\./,'')).join(',')});
    const ks=fl[k]=v==null?[]:[].concat(v),ls=$('div');pre=ls;
-   const draw=()=>{ls.replaceChildren();ks.forEach((x,n)=>{const r=$('div'),rm=$('button',{type:'button',className:'d'},'Remove');rm.onclick=()=>{ks.splice(n,1);ks.changed=true;draw()};r.append(fileLink(x),' ',rm);ls.append(r)})};draw()}
+   const draw=()=>{ls.replaceChildren();ks.forEach((x,n)=>{const r=$('div'),rm=$('button',{type:'button',className:'d sm'},'Remove');rm.onclick=()=>{ks.splice(n,1);ks.changed=true;draw()};r.append(fileLink(x),' ',rm);ls.append(r)})};draw()}
   else if(f.type==='date'){i=$('input',{type:'date',value:v||''})}
   else if(f.type==='number'||f.type==='money'){i=$('input',{type:'number',step:'any',value:v==null?'':v})}
   else i=$('input',{type:{email:'email',phone:'tel',url:'url'}[f.type]||'text',value:v==null?'':v,placeholder:{email:'name@example.com',phone:'+60 12-345 6789',url:'https://'}[f.type]||''});
@@ -227,7 +352,7 @@ async function form(rec){const fields=meta.entities[cur].fields,cando=meta.entit
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
  ov.replaceChildren(fm);ov.className='on'}
 ov.onclick=e=>{if(e.target===ov&&!locked)ov.className=''};
-async function gallery(){side.replaceChildren(head('Keelson'));if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
+async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
  const g=$('div',{className:'gal'});
  for(const x of t){const c=$('button',{className:'card'+(x.empty?' e':'')});if(x.id==='crm'||x.empty)c.append($('img',{src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));c.append($('b',0,x.empty?'Empty workspace':x.title),$('span',{className:'mut'},x.description||''));if(x.version&&!x.empty)c.append($('span',{className:'mut'},'Version '+x.version));

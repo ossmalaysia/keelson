@@ -214,9 +214,15 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
 <section id="watch">
   <div class="wrap">
     <h2>See it in 46 seconds</h2>
-    <video class="launch" controls playsinline preload="metadata" poster="/video/keelson-launch-poster.jpg" width="1280" height="720">
+    <video class="launch" controls playsinline preload="metadata" poster="/video/keelson-launch-poster.jpg" width="1920" height="1080">
       <source src="/video/keelson-launch.mp4" type="video/mp4">
       Your browser cannot play this video. <a href="/video/keelson-launch.mp4">Download it</a>.
+    </video>
+    <h2 style="margin-top:56px">Built with Claude Code, from one description</h2>
+    <p class="sub">An aircon company's request, a fresh install, and Claude Code doing the rest: contract, role tests, phone screens. 7.9 minutes in our test run.</p>
+    <video class="launch" controls playsinline preload="metadata" poster="/video/keelson-claude-code-poster.jpg" width="1920" height="1080">
+      <source src="/video/keelson-claude-code.mp4" type="video/mp4">
+      Your browser cannot play this video. <a href="/video/keelson-claude-code.mp4">Download it</a>.
     </video>
   </div>
 </section>
@@ -316,6 +322,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <div class="cmd"><p class="label">macOS or Linux</p><pre>curl -fsSL https://raw.githubusercontent.com/ossmalaysia/keelson/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div>
         <div class="cmd"><p class="label">Then, in the same window</p><pre>keelson serve</pre><button class="copy" type="button">Copy</button></div>
         <p class="sub">Says “not recognized” in another window? Close it and open a new one.</p>
+        <div class="cmd"><p class="label">Building it with Claude Code? In your project folder, then describe your app to Claude</p><pre>keelson claude-skill</pre><button class="copy" type="button">Copy</button></div>
       </div>
       <div class="card">
         <h3>For developers</h3>

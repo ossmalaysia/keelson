@@ -40,11 +40,17 @@ HOME="$WORK/home" USERPROFILE="$WORK/home" npm install --silent "$WORK"/*keelson
 npx --no-install keelson --version | grep -q '^keelson ' && echo "ok   npm install + npx keelson"
 npx --no-install keelson validate nope.yaml >/dev/null 2>&1 && { echo "FAIL: exit code not passed through"; exit 1; } || echo "ok   exit code passed through"
 
+# --- keelson update replaces the installed program (from the local release)
+"$WORK/bin/keelson$EXT" update --version v0.0.0-test > "$WORK/update.log" 2>&1 || { cat "$WORK/update.log"; echo "FAIL: keelson update"; exit 1; }
+grep -q 'updated keelson' "$WORK/update.log" && "$WORK/bin/keelson$EXT" --version | grep -q '^keelson ' && echo "ok   keelson update"
+
 # --- a tampered download must be refused
 echo "0000000000000000000000000000000000000000000000000000000000000000  x" > "$WORK/release/keelson-$TARGET$EXT.sha256"
 rm -rf node_modules/@ossmalaysia/keelson/vendor "$WORK/home/.keelson"
 if HOME="$WORK/home" USERPROFILE="$WORK/home" npx --no-install keelson --version >/dev/null 2>&1; then echo "FAIL: npm launcher accepted a bad checksum"; exit 1; fi
 echo "ok   npm launcher refuses a bad checksum"
+if "$WORK/bin/keelson$EXT" update --version v0.0.0-test >/dev/null 2>&1; then echo "FAIL: keelson update accepted a bad checksum"; exit 1; fi
+"$WORK/bin/keelson$EXT" --version | grep -q '^keelson ' && echo "ok   keelson update refuses a bad checksum and keeps the old program"
 if [ "$WIN" = 0 ]; then
   if KEELSON_INSTALL_DIR="$WORK/bin2" sh "$ROOT/install.sh" >/dev/null 2>&1; then echo "FAIL: install.sh accepted a bad checksum"; exit 1; fi
   [ ! -e "$WORK/bin2/keelson" ] && echo "ok   install.sh refuses a bad checksum"

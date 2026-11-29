@@ -1,14 +1,15 @@
 //! The native Keelson program: command line, socket loop, service mode and the
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
 mod backends;
+mod help;
 mod service;
+mod update;
 
 use keelson_core::auth::{self, Actor, Scope};
 use keelson_core::db::Db as Connection;
 use keelson_core::{changes, ensure_tables, mcp, oauth, set_ctx, template_ids, template_list, template_text, users, App};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove";
 
 /// Where the data lives: `--database-url` / KEELSON_DATABASE_URL / DATABASE_URL
 /// (PostgreSQL), otherwise the SQLite file given by `--db`.
@@ -84,6 +85,9 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     }
     let postgres = app.db.is_postgres();
     let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres);
+    if host == "0.0.0.0" {
+        println!("keelson: other devices on this network can connect at http://<this computer's IP>:{}", port);
+    }
     // Dev mode: the contract file is reloaded when it changes, and requests made
     // directly on this machine need no sign-in. For building and testing only.
     let mut dev_text = std::fs::read_to_string(contract_path).ok();
@@ -101,7 +105,8 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     if users::count(&core.app.db) == 0 && !dev {
         let _ = std::fs::write(&code_file, format!("{}\n", core.setup_code));
         core.setup_code_file = Some(code_file.to_string_lossy().to_string());
-        println!("keelson: no admin account yet. Open http://localhost:{} on this machine to create it.", port);
+        println!("keelson: no admin account yet. Create one with  keelson user add --name <you> --role owner");
+        println!("         or open http://localhost:{} on this machine.", port);
         println!("         Creating it from another machine needs this setup code: {}", core.setup_code);
     } else {
         let _ = std::fs::remove_file(&code_file);
@@ -205,6 +210,43 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
 
 /// Local account administration and lock-out recovery (needs access to the database file).
 fn user_cmd(rest: &[String]) -> i32 {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+    if !matches!(sub, "add" | "list" | "set-roles" | "reset-password" | "remove") {
+        eprintln!("{}", help::command("user").unwrap_or_default());
+        return 2;
+    }
+    // `keelson user add ali` works as well as `--name ali`.
+    let name = Some(opt(rest, "--name", "")).filter(|n| !n.is_empty()).or_else(|| rest.get(1).filter(|a| !a.starts_with("--")).cloned()).unwrap_or_default();
+    if sub != "list" && name.trim().is_empty() {
+        eprintln!("error: give the person's name, e.g.  keelson user {} --name ali", sub);
+        return 2;
+    }
+    let app_roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+    let role_arg = opt(rest, "--role", "use");
+    let scope = Scope::parse(&role_arg);
+    if sub == "add" && scope.is_none() {
+        // The usual mix-up: a role from the contract given as Keelson access.
+        let contract_roles = contract_role_names(rest).unwrap_or_default();
+        if contract_roles.iter().any(|r| r == &role_arg) {
+            eprintln!("error: `{}` is a role from contract.yaml: pass it as  --roles {}  (--role is Keelson access: use, build or owner)", role_arg, role_arg);
+        } else {
+            eprintln!("error: --role must be use, build or owner; roles from contract.yaml go in --roles");
+        }
+        return 2;
+    }
+    // Check app roles against the contract when it can be read (a missing file
+    // means the contract lives elsewhere, e.g. --contract was not given).
+    if let (true, Some(known)) = (matches!(sub, "add" | "set-roles") && !app_roles.is_empty(), contract_role_names(rest)) {
+        let unknown: Vec<&str> = app_roles.iter().filter(|r| !known.contains(r)).map(|s| s.as_str()).collect();
+        if !unknown.is_empty() {
+            if known.is_empty() {
+                eprintln!("error: contract.yaml defines no roles, so `{}` would do nothing. Add a roles: section first.", unknown.join(", "));
+            } else {
+                eprintln!("error: contract.yaml has no role {} (it has: {})", unknown.join(", "), known.join(", "));
+            }
+            return 2;
+        }
+    }
     let db_path = database_target(rest, "keelson.db");
     let db = match open_db(&db_path) {
         Ok(d) => d,
@@ -217,7 +259,6 @@ fn user_cmd(rest: &[String]) -> i32 {
         eprintln!("error: {}", e);
         return 1;
     }
-    let name = opt(rest, "--name", "");
     let password = |given: String| -> (String, bool) {
         if given.is_empty() {
             (format!("{}-{}", users::setup_code(), users::setup_code()), true)
@@ -244,15 +285,11 @@ fn user_cmd(rest: &[String]) -> i32 {
     };
     match rest.first().map(|s| s.as_str()) {
         Some("add") => {
-            let role = match Scope::parse(&opt(rest, "--role", "use")) {
-                Some(s) => s,
-                None => {
-                    eprintln!("error: --role must be use, build or owner");
-                    return 2;
-                }
-            };
+            let role = scope.unwrap_or(Scope::Use);
             let (pw, generated) = password(opt(rest, "--password", ""));
-            done(users::create(&db, &name, &pw, role), &pw, generated, "created user")
+            let r = users::create(&db, &name, &pw, role).and_then(|_| if app_roles.is_empty() { Ok(()) } else { users::set_roles(&db, &name, &app_roles) });
+            let what = if app_roles.is_empty() { format!("created user ({})", role.as_str()) } else { format!("created user ({}, roles {})", role.as_str(), app_roles.join(",")) };
+            done(r, &pw, generated, &what)
         }
         Some("reset-password") => {
             let (pw, generated) = password(opt(rest, "--password", ""));
@@ -264,16 +301,18 @@ fn user_cmd(rest: &[String]) -> i32 {
             }
             0
         }
-        Some("set-roles") => {
-            let roles: Vec<String> = opt(rest, "--roles", "").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
-            done(users::set_roles(&db, &name, &roles), "", false, "set roles for")
-        }
+        Some("set-roles") => done(users::set_roles(&db, &name, &app_roles), "", false, "set roles for"),
         Some("remove") => done(users::remove(&db, &name), "", false, "removed user"),
-        _ => {
-            eprintln!("usage: keelson user add --name <name> --role use|build|owner [--password <pw>] [--db keelson.db] | user list | user set-roles --name <name> --roles a,b | user reset-password --name <name> | user remove --name <name>");
-            2
-        }
+        _ => 2,
     }
+}
+
+/// Role names declared in the contract (`--contract`, default contract.yaml):
+/// None when the file cannot be read, an empty list when it has no roles.
+fn contract_role_names(rest: &[String]) -> Option<Vec<String>> {
+    let path = opt(rest, "--contract", "contract.yaml");
+    let c = std::fs::read_to_string(&path).ok().and_then(|t| serde_yaml::from_str::<Value>(&t).ok())?;
+    Some(c["roles"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
 }
 
 /// `keelson diff` / `keelson propose`: check a locally tested contract against
@@ -334,6 +373,10 @@ fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
 }
 
 fn key_cmd(rest: &[String]) -> i32 {
+    if !matches!(rest.first().map(|s| s.as_str()), Some("create" | "list" | "revoke")) {
+        eprintln!("{}", help::command("key").unwrap_or_default());
+        return 2;
+    }
     let db_path = database_target(rest, "keelson.db");
     let db = match open_db(&db_path) {
         Ok(d) => d,
@@ -389,10 +432,7 @@ fn key_cmd(rest: &[String]) -> i32 {
                 1
             }
         }
-        _ => {
-            eprintln!("usage: keelson key create --name <name> --scope use|build|owner [--db keelson.db] | key list | key revoke <name>");
-            2
-        }
+        _ => 2,
     }
 }
 
@@ -440,6 +480,16 @@ fn positional(args: &[String]) -> Option<String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = if args.is_empty() { &args[..] } else { &args[1..] };
+    // Help never has side effects: `keelson serve --help` must not start a server.
+    let first = args.first().map(|s| s.as_str()).unwrap_or("");
+    if first == "help" || (help::wants_help(rest) && first != "service-run") {
+        let topic = if first == "help" { rest.first().map(|s| s.as_str()).unwrap_or("") } else { first };
+        match help::command(topic) {
+            Some(text) => println!("{}", text),
+            None => println!("{}", help::OVERVIEW),
+        }
+        std::process::exit(0);
+    }
     let code = match args.first().map(|s| s.as_str()) {
         Some("init") => {
             let tpl = opt(rest, "--template", "crm");
@@ -487,7 +537,7 @@ fn main() {
             }
         }
         Some("--help" | "-h" | "help") => {
-            println!("{}", USAGE);
+            println!("{}", help::OVERVIEW);
             0
         }
         Some("--version" | "-V" | "version") => {
@@ -496,6 +546,7 @@ fn main() {
         }
         Some("serve") => serve_from_args(rest),
         Some("service") => service::main(rest),
+        Some("update") => update::main(rest),
         #[cfg(windows)]
         Some("service-run") => service::run_as_windows_service(rest.first().map(|s| s.as_str()).unwrap_or("keelson")),
         Some("dev") => {
@@ -617,7 +668,7 @@ fn main() {
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {
-            eprintln!("{}", USAGE);
+            eprintln!("{}", help::OVERVIEW);
             2
         }
     };

@@ -73,7 +73,9 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  for(const n of Object.keys(meta.entities))add(n);add('Audit');
  side.append($('div',{className:'sec'},'Build'));if(can('build')){add('Changes');add('Contract')}add('Connect');
  side.append($('div',{className:'sec'},me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):'')));add('Settings');
- const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o)}
+ const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o);
+ // which Keelson this server runs, linked to what changed in each release
+ if(me.version){const v=$('a',{href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+me.version);v.style.cssText='font-size:12px;color:var(--mut);margin-top:10px';side.append(v)}}
 async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
@@ -189,6 +191,10 @@ async function form(rec){const fields=meta.entities[cur].fields,cando=meta.entit
   else i=$('input',{type:{email:'email',phone:'tel',url:'url'}[f.type]||'text',value:v==null?'':v,placeholder:{email:'name@example.com',phone:'+60 12-345 6789',url:'https://'}[f.type]||''});
   if(f.computed||f.readonly||f.read_only||(rec&&!cando.update))i.disabled=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,i,errs[k]);fm.append(w)}
+ // computed values: worked out by Keelson on every save, shown read-only
+ for(const[k,c]of Object.entries(meta.entities[cur].computed||{})){const w=$('div',{className:'f'}),v=rec?rec[k]:null;
+  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?v.toLocaleString(undefined,{maximumFractionDigits:2}):fmt(k,v);
+  w.append($('label',0,(c.label||k.replace(/_/g,' ').replace(/^./,x=>x.toUpperCase()))+' (computed)'),$('input',{type:'text',value:s,disabled:true,title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')}));fm.append(w)}
  const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
  const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
  if(rec?cando.update:cando.create)acts.append(sv);if(rec&&cando.delete){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;

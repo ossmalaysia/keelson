@@ -97,6 +97,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>Clearer account commands.</b> <code>keelson user add ali --roles technician</code> works; a role from your contract given in the wrong option, or one your contract doesn't have, is explained instead of saved.</li>
         <li><b>The admin screen shows which Keelson version is running</b>, at the bottom of the menu, linked to the release notes.</li>
         <li><b>Forms show computed values.</b> Editing a record in the admin screen shows each computed field, such as a weighted amount or a rollup total, read-only.</li>
+        <li><b>Long lists page.</b> The admin screen shows 100 records at a time with Previous and Next, and its search box and column sorting now cover every record, not just the ones loaded. Lists in the API take <code>?q=</code> to search and report <code>total</code>; the audit log takes <code>limit</code>, <code>offset</code> and <code>q</code>; the MCP <code>list_records</code> tool takes <code>offset</code>, so AI clients can read past the first 500 records.</li>
       </ul>
     </section>
 

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Keelson</title>
-<link rel="icon" href="/assets/icon.png"><style>
+<link rel="icon" href="/assets/icon.png?v=2"><style>
 :root{--bg:#fff;--fg:#1c1f23;--mut:#6a7280;--bd:#d8dce2;--side:#f3f5f8;--acc:#2f6fed;--err:#c62828;--hov:#eef2fb}
 @media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e8eb;--mut:#9099a6;--bd:#33383f;--side:#1d2025;--acc:#6b9bff;--err:#ff7b72;--hov:#222833}}
 *{box-sizing:border-box}
@@ -67,7 +67,7 @@ async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov');
 const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
-function head(t){const h=$('h1');h.append($('img',{src:'/assets/icon.png',alt:''}),$('span',0,t));return h}
+function head(t){const h=$('h1');h.append($('img',{src:'/assets/icon.png?v=2',alt:''}),$('span',0,t));return h}
 function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
  const add=n=>{const a=$('a',0,n);if(n===cur)a.className='on';a.onclick=()=>show(n);side.append(a)};
  for(const n of Object.keys(meta.entities))add(n);add('Audit');
@@ -76,10 +76,14 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  const o=$('a',0,'Sign out');o.onclick=async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()};side.append(o);
  // which Keelson this server runs, linked to what changed in each release
  if(me.version){const v=$('a',{href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+me.version);v.style.cssText='font-size:12px;color:var(--mut);margin-top:10px';side.append(v)}}
-async function show(n){cur=n;sort=null;filt='';nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
+// Lists come one page at a time; search and sort run on the server, so they cover every record.
+const PS=100;let off=0,total=0,ftimer;
+async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(filt.trim())q.set('q',filt.trim());
+ if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);
+ const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length}
+async function show(n){cur=n;sort=null;filt='';off=0;nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
- try{if(n==='Audit'){const j=await api('GET','/audit');rows=j.items||[]}else{rows=(await api('GET','/records/'+n)).items||[]}}
- catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
+ try{await load()}catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
 function colName(c){const f=cur!=='Audit'&&meta.entities[cur].fields[c];return f&&f.label?f.label:c}
 // A web address, email or phone opens as a link; clicking it does not open the record.
@@ -90,14 +94,17 @@ function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No
  if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}}
  return typeof v==='object'?JSON.stringify(v):String(v)}
 function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
- const fi=$('input',{placeholder:'Filter...',value:filt});fi.oninput=()=>{filt=fi.value;body()};bar.append(fi);
+ const er=$('p',{className:'er'}),re=async()=>{er.textContent='';try{await load()}catch(e){er.textContent=e.message}body()};
+ const fi=$('input',{placeholder:'Search...',value:filt});fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
  if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
  const t=$('table'),th=$('thead'),tr=$('tr');
- for(const c of cols()){const h=$('th',0,colName(c)+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};render()};tr.append(h)}
- th.append(tr);const tb=$('tbody');t.append(th,tb);main.replaceChildren(bar,t);
- function body(){tb.replaceChildren();let r=rows.slice();const q=filt.toLowerCase();
-  if(q)r=r.filter(x=>cols().some(c=>fmt(c,x[c]).toLowerCase().includes(q)));
-  if(sort)r.sort((a,b)=>{let x=a[sort.c],y=b[sort.c];if(x==null)return 1;if(y==null)return-1;return(typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y)))*sort.d});
+ for(const c of cols()){const h=$('th',0,colName(c)+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));
+  if(cur!=='Audit')h.onclick=async()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};off=0;try{await load()}catch(e){er.textContent=e.message;return}render()};tr.append(h)}
+ th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts'});main.replaceChildren(bar,er,t,pg);
+ function body(){tb.replaceChildren();const r=rows;
+  const pv=$('button',{type:'button',disabled:off===0},'Previous'),nx=$('button',{type:'button',disabled:off+r.length>=total},'Next');
+  pv.onclick=()=>{off=Math.max(0,off-PS);re()};nx.onclick=()=>{off+=PS;re()};
+  pg.replaceChildren($('span',{className:'mut'},total?(off+1)+'–'+(off+r.length)+' of '+total.toLocaleString():''),$('span',{className:'sp'}),pv,nx);
   for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
  body()}

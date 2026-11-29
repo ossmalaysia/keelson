@@ -295,7 +295,7 @@ A misspelt field or an unknown function is rejected when the contract loads.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...] }`. Filter with `?field=value` (exact match, repeatable), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists |
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |

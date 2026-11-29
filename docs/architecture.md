@@ -236,7 +236,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
 - One request at a time; a slow client delays the others.
 - With PostgreSQL, each request re-checks the live contract version and uses
   one connection without pooling; fine for a small team, not tuned.
-- Lists are filtered in memory (`?field=value`, `?limit=N`); there is no paging or sorting on the server.
+- Lists are worked out in memory after access rules: `?field=value`, `?q=` (search), `?sort=`, `?limit=`/`?offset=` with `next_offset` and `total`. The server still reads every record of the entity, so paging makes replies smaller, not the server faster.
 - No file attachments.
 - A rollup loads the child records on every read of the parent (one query per
   parent per rollup); fine for small data, slow for long lists.

@@ -136,7 +136,7 @@ pub fn is_postgres_url(s: &str) -> bool {
 
 pub fn open(target: &str) -> Result<Db, DbErr> {
     if is_postgres_url(target) {
-        return Ok(Db::new(Box::new(Postgres { client: RefCell::new(pg_connect(target)?), url: target.to_string() })));
+        return Ok(Db::new(Box::new(Postgres { client: RefCell::new(pg_connect(target)?), url: target.to_string(), in_tx: std::cell::Cell::new(false), tx_failed: std::cell::Cell::new(false) })));
     }
     let c = rusqlite::Connection::open(target).or_else(fail)?;
     let _ = c.busy_timeout(std::time::Duration::from_secs(5));
@@ -176,6 +176,17 @@ impl Backend for Sqlite {
         }
         Ok(out)
     }
+    // IMMEDIATE takes the write lock up front, so the checks inside a
+    // transaction cannot be overtaken by another writer.
+    fn begin(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("BEGIN IMMEDIATE").or_else(fail)
+    }
+    fn commit(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("COMMIT").or_else(fail)
+    }
+    fn rollback(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("ROLLBACK").or_else(fail)
+    }
     /// A consistent copy of the database file while it is in use.
     fn backup_to(&self, dest: &str) -> Result<(), DbErr> {
         self.0.execute("VACUUM INTO ?1", rusqlite::params![dest]).map(|_| ()).or_else(fail)
@@ -185,16 +196,31 @@ impl Backend for Sqlite {
 struct Postgres {
     client: RefCell<postgres::Client>,
     url: String,
+    /// In a transaction, a failed statement aborts it, and PostgreSQL answers a
+    /// later COMMIT by rolling back without an error. Some callers ignore a
+    /// failed write (the audit row, for one), so remember any failure here and
+    /// make the commit fail, rather than report success for writes now undone.
+    in_tx: std::cell::Cell<bool>,
+    tx_failed: std::cell::Cell<bool>,
 }
 
 impl Postgres {
     fn with<T>(&self, f: impl FnOnce(&mut postgres::Client) -> Result<T, postgres::Error>) -> Result<T, DbErr> {
         let mut c = self.client.borrow_mut();
         if c.is_closed() {
+            if self.in_tx.get() {
+                // the transaction died with the connection; a new one would not have it
+                self.tx_failed.set(true);
+                return fail("the database connection was lost during a transaction");
+            }
             // hosted databases drop idle connections; pick up where we left off
             *c = pg_connect(&self.url)?;
         }
-        f(&mut c).or_else(pg_fail)
+        let r = f(&mut c).or_else(pg_fail);
+        if r.is_err() && self.in_tx.get() {
+            self.tx_failed.set(true);
+        }
+        r
     }
     fn boxed(params: &[Param]) -> Vec<Box<dyn postgres::types::ToSql + Sync>> {
         params
@@ -221,6 +247,25 @@ impl Backend for Postgres {
     }
     fn execute_batch(&self, sql: &str) -> Result<(), DbErr> {
         self.with(|c| c.batch_execute(&to_postgres(sql)))
+    }
+    fn begin(&self) -> Result<(), DbErr> {
+        self.with(|c| c.batch_execute("BEGIN"))?;
+        self.in_tx.set(true);
+        self.tx_failed.set(false);
+        Ok(())
+    }
+    fn commit(&self) -> Result<(), DbErr> {
+        if self.tx_failed.get() {
+            return fail("a statement in this transaction failed, so nothing was saved");
+        }
+        let r = self.with(|c| c.batch_execute("COMMIT"));
+        self.in_tx.set(false);
+        r
+    }
+    fn rollback(&self) -> Result<(), DbErr> {
+        self.in_tx.set(false);
+        self.tx_failed.set(false);
+        self.with(|c| c.batch_execute("ROLLBACK"))
     }
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {
         let boxed = Self::boxed(params);
@@ -275,6 +320,24 @@ mod tests {
         assert_eq!(to_postgres("SELECT a FROM t WHERE b = ?1 AND c != ?12"), "SELECT a FROM t WHERE b = $1 AND c != $12");
         assert_eq!(to_postgres("SELECT '?1', \"a?2\" FROM t WHERE x = ?3"), "SELECT '?1', \"a?2\" FROM t WHERE x = $3");
         assert_eq!(to_postgres("CREATE TABLE t (v INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER NOT NULL)"), "CREATE TABLE t (v BIGSERIAL PRIMARY KEY, n BIGINT NOT NULL)");
+    }
+
+    #[test]
+    fn transaction_rolls_back_on_error() {
+        let db = open(":memory:").unwrap();
+        db.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY);").unwrap();
+        let count = |db: &Db| db.query_row("SELECT COUNT(*) FROM t", params![], |r| r.get::<_, i64>(0)).unwrap();
+        let r: Result<(), &str> = db
+            .transaction(|| {
+                db.execute("INSERT INTO t (id) VALUES (?1)", params!["a"]).unwrap();
+                Err("nope")
+            })
+            .unwrap();
+        assert_eq!(r, Err("nope"));
+        assert_eq!(count(&db), 0);
+        let r: Result<(), &str> = db.transaction(|| Ok(db.execute("INSERT INTO t (id) VALUES (?1)", params!["b"]).map(|_| ()).unwrap())).unwrap();
+        assert_eq!(r, Ok(()));
+        assert_eq!(count(&db), 1);
     }
 
     #[test]

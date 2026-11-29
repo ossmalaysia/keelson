@@ -1,0 +1,71 @@
+# The admin screen
+
+The admin screen is the web page you get at `/` when you open a Keelson server: sign in, browse and edit records, review changes, read the contract, connect an AI client, manage people and keys.
+
+It is one file, `ui/index.html`, with its styles and script inline. The server embeds it in the program (`include_str!`) and serves it as is, so the same file runs in the binary, the container and the Cloudflare Worker. There is no framework, no build step and nothing fetched from the internet (no CDN, no web fonts), so it works offline and inside a Worker. Keep it that way: Keelson is a backend, and this screen is the built-in way to look after it, not a product front-end.
+
+## Design tokens
+
+Every colour, size and gap comes from a CSS custom property declared at the top of the `<style>`. There are two colour sets: light in `:root`, dark in `:root[data-theme=dark]` and, repeated, inside `@media (prefers-color-scheme:dark){:root:not([data-theme=light])...}` so that with no stored choice the page follows the operating system.
+
+| Token | Used for |
+|---|---|
+| `--bg` | Page background |
+| `--surface` | Cards, tables, sidebar, dialog, inputs |
+| `--surface-2` | Table header, code blocks, quiet fills |
+| `--fg` | Main text |
+| `--muted` | Secondary text, labels, badges |
+| `--border` | Every line and outline |
+| `--accent`, `--accent-fg` | Primary buttons, the selected menu item, and the text on them |
+| `--danger` | Errors and destructive buttons |
+| `--success` | Applied status |
+| `--warn` | Warnings and impact notes |
+| `--focus` | Keyboard focus ring |
+| `--hover` | Hovered rows, items and buttons |
+| `--link` | All links, including links inside table cells |
+| `--scrim` | Dim layer behind the dialog and the phone menu |
+| `--paper` | Fixed white behind template preview pictures |
+| `--shadow` | Card and table shadow |
+| `--s-1` to `--s-6` | Spacing: 4, 8, 12, 16, 24, 32 px |
+| `--r-sm`, `--r-md` | Corner radius |
+| `--fs-sm`, `--fs-md`, `--fs-lg`, `--fs-xl` | Font sizes: 12, 14, 16, 20 px |
+| `--side-w`, `--rail-w` | Menu width, and its width when collapsed |
+| `--tap` | Minimum touch target on phones |
+| `--font`, `--mono` | Text and code font stacks |
+
+## Components
+
+Built from tokens only, and reused everywhere:
+
+- Buttons: `button` is the default, `.p` primary, `.d` danger, `.sm` small.
+- Inputs: `input`, `select` and `textarea` share one look. A form field is `.f` with a `label`, the control and an `.er` line for the error.
+- `.box` is a card for a block of content. `.card` is the clickable card on the template picker.
+- `.table-wrap` is the card a table sits in. It scrolls sideways on narrow screens; with `.tall` it also scrolls up and down and the header row stays put. `.clk` on the table makes rows and headers clickable.
+- Badges: `.badge`, `.tag`, and `.st` for change status (`.st.proposed`, `.applied`, `.rejected`, `.stale`).
+- `.bar` is the page header: title, search, New. `.pg` (with `.acts`) is the pager.
+- Menu: `.nv` is a menu item, `.sec` a section label that folds its group (`.grp`, `.gi`), `.seg` the theme switch.
+- Other: `.mut` muted text, `.warn`, `.row` a wrapping row of controls, `.acts` a row of buttons with `.sp` as the spacer, `#ov` the dialog backdrop.
+
+## Preferences
+
+Saved in the browser's `localStorage`. Every access is wrapped in `try/catch`, so a browser that blocks storage still works.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `keelson.theme` | `system`, `light`, `dark` | Theme. `system` (or nothing) follows the operating system |
+| `keelson.menu` | `rail`, `full` | Desktop menu collapsed to a narrow rail, or full |
+| `keelson.fold` | JSON, for example `{"build":1}` | Which menu groups are folded |
+
+A small script in `<head>` sets `data-theme` and the rail before the page paints, so there is no flash of the wrong theme.
+
+## Phones
+
+At 768 px wide or less the menu leaves the page and becomes a drawer. A top bar shows the app name and a menu button; tapping a menu item, the dimmed backdrop or Escape closes it. Content uses the full width, the search box takes its own row, tables scroll sideways inside their card, the record dialog fills the screen, and controls are at least 40 px tall. The rail and the collapse button are desktop only.
+
+## Changing it
+
+- Use tokens. Do not write a colour, a spacing or a font size as a literal when a token exists. If you need a new colour, add a token to all three colour blocks (light, dark, and the `prefers-color-scheme` copy) and use that.
+- No hex or `rgb()` colours outside the token blocks. A quick check: `grep -nE "#[0-9a-fA-F]{3,8}\b" ui/index.html` should only match lines inside the tokens.
+- Keep it one file, with no framework, build step or external resource.
+- Reuse the component classes before adding a new one.
+- Before you finish, look at it in light and dark, with the menu full and collapsed, and at 375 px wide. There must be no sideways scroll on the page itself, only inside tables.

@@ -23,6 +23,7 @@ matters most to you.
 
 ## Recently done
 
+- 0.0.5: installers make `keelson` usable straight after installing (same PowerShell window on Windows; PATH saved in the shell startup file on macOS and Linux).
 - 0.0.4: indexes generated from the contract (links, unique, searchable and lifecycle fields, and `index: true`); sorted, paged lists.
 - 0.0.3: email, phone and url field types; CRM template 1.1.0 with labels; field labels in the portal.
 - 0.0.2: deploy to Cloudflare from the release with only Node.js; npm

@@ -267,7 +267,6 @@ change approval and the dev/propose flow end to end.
 | `crates/keelson-worker` | The Cloudflare Worker: the core on Durable Object SQLite |
 | `crates/keelson-engine` | Rule engine: computed fields, invariants, lifecycles, explain trace |
 | `crates/keelson-expr` | Expression language: parser, evaluator, trace |
-| `crates/keelson-contract` | Typed contract model (not yet used by the server) |
 | `templates/`, `ui/` | Built-in templates; the single-file UI and its images |
 | `skills/keelson`, `examples/nextjs` | Claude skill; example front-end |
 | `npm/`, `install.sh`, `install.ps1` | npm launcher and install scripts |

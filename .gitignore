@@ -6,3 +6,6 @@ keelson-setup-code.txt
 .env.local
 node_modules/
 .DS_Store
+.claude/learning-candidates.log
+.claude/.learning-asked-*
+.claude/worktrees/

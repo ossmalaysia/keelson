@@ -195,6 +195,7 @@ CRM is [`templates/crm/contract.yaml`](templates/crm/contract.yaml).
 | Command | Purpose |
 |---|---|
 | `keelson serve` | Run the server (`--contract`, `--db` or `--database-url`, `--host`, `--port`, `--public-url`) |
+| `keelson update` | Replace the program with the latest release (`--check` to only look, `--version v0.0.5` for a chosen one). Data and the contract are unchanged. |
 | `keelson service install` | Install as an OS service that starts at boot |
 | `keelson dev` | Local build-and-test backend with live reload |
 | `keelson validate [file]` | Check a contract |

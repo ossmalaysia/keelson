@@ -657,6 +657,7 @@ dependencies = [
  "rustls-pemfile",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tiny_http",
  "tokio-postgres-rustls",
  "ureq",

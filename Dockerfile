@@ -14,7 +14,8 @@ USER keelson
 # Everything that must survive a restart lives in /data: mount a volume there.
 VOLUME /data
 # The port is 8080 unless the platform sets PORT (or you set KEELSON_PORT).
-ENV KEELSON_DATA_DIR=/data KEELSON_HOST=0.0.0.0
+# KEELSON_IMAGE tells `keelson update` to point at `docker pull` instead.
+ENV KEELSON_DATA_DIR=/data KEELSON_HOST=0.0.0.0 KEELSON_IMAGE=ghcr.io/ossmalaysia/keelson
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD wget -qO- "http://127.0.0.1:${KEELSON_PORT:-${PORT:-8080}}/healthz" >/dev/null || exit 1
 ENTRYPOINT ["keelson"]

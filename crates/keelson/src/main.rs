@@ -2,13 +2,14 @@
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
 mod backends;
 mod service;
+mod update;
 
 use keelson_core::auth::{self, Actor, Scope};
 use keelson_core::db::Db as Connection;
 use keelson_core::{changes, ensure_tables, mcp, oauth, set_ctx, template_ids, template_list, template_text, users, App};
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: keelson service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove";
+const USAGE: &str = "usage: keelson update [--check] [--version v0.0.5] | service install|start|stop|status|uninstall | dev [--template crm|empty] [--port 8080] | claude-skill [project dir] | pull|diff|propose --url <server> --key <key> | templates | init --template <crm|empty|...> [dir] | validate [contract.yaml] | serve [--contract contract.yaml] [--db keelson.db] [--host 127.0.0.1] [--port 8080] [--public-url https://keelson.example.com] | mcp [--contract ..] [--db ..] [--scope use|build] | backup --out <folder> | key create|list|revoke | user add|list|reset-password|remove";
 
 /// Where the data lives: `--database-url` / KEELSON_DATABASE_URL / DATABASE_URL
 /// (PostgreSQL), otherwise the SQLite file given by `--db`.
@@ -496,6 +497,7 @@ fn main() {
         }
         Some("serve") => serve_from_args(rest),
         Some("service") => service::main(rest),
+        Some("update") => update::main(rest),
         #[cfg(windows)]
         Some("service-run") => service::run_as_windows_service(rest.first().map(|s| s.as_str()).unwrap_or("keelson")),
         Some("dev") => {

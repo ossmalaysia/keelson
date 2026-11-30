@@ -88,9 +88,9 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
-    <section class="release" id="next">
-      <h2>Next release <span class="tag">Not released yet</span></h2>
-      <p class="summary">Merged and tested; included in the next release.</p>
+    <section class="release" id="v0.0.7">
+      <h2><a href="#v0.0.7">0.0.7</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">Business rules for real processes: dates and conditions in rules, approvals by role, totals over some child records, and automatic document numbers.</p>
       <ul>
         <li><b>Dates in rules</b>: <code>today()</code>, <code>now()</code>, <code>days_between</code>, <code>hours_between</code>, <code>add_days</code>, <code>add_hours</code> and <code>date(value, 'Do MMMM YYYY')</code>, so a contract can flag overdue tasks, SLAs past due or leave days taken. <code>if(condition, a, b)</code> handles tiers such as a tax rate above an amount.</li>
         <li>A <code>datetime</code> field type for a date with a time, stored in UTC and shown in local time on the built-in screen.</li>
@@ -103,10 +103,11 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>Document numbers</b>: a <code>text</code> field with <code>numbering: { pattern: &quot;INV-{yyyy}-{seq:4}&quot;, on: issue }</code> gets the next number of its series when a record is created or makes a move. Each year, or each value of a field such as <code>{branch}</code>, counts on its own; numbers cannot be typed or changed, and two saves at once never share one. Admins set where a series carries on with <code>PUT /api/v1/sequences/{Entity}/{field}</code>.</li>
         <li>Connecting or reconnecting an AI client such as Claude works again: since 0.0.6 the sign-in page's Allow button was refused as a request from another site.</li>
       </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.7">Downloads and checksums</a></p>
     </section>
 
     <section class="release" id="v0.0.6">
-      <h2><a href="#v0.0.6">0.0.6</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.6">0.0.6</a> <span class="meta">30 Nov 2026</span></h2>
       <p class="summary">Faster and safer with several people at once, file attachments, a refreshed admin screen, and security fixes.</p>
       <ul>
         <li><b><code>keelson update</code></b> replaces the program with the latest release, or a chosen one with <code>--version</code>, after checking its checksum and that it runs. <code>--check</code> only looks. npm installs and the container image are pointed to npm and <code>docker pull</code>.</li>

@@ -1,6 +1,6 @@
 {
   "name": "@ossmalaysia/keelson",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Contract-driven backend for business apps that AI can extend safely: REST, MCP and a grid/form UI from one contract file.",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/ossmalaysia/keelson.git", "directory": "npm" },

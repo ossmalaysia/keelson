@@ -146,8 +146,7 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
     let filter_reveals = rollup
         .get("where")
         .and_then(|w| w.as_str())
-        .and_then(|w| keelson_expr::parse(w).ok())
-        .map(|e| keelson_expr::references(&e).0.iter().any(|f| hidden.contains(f)))
+        .map(|w| keelson_expr::parse(w).map(|e| keelson_expr::references(&e).0.iter().any(|f| hidden.contains(f))).unwrap_or(true))
         .unwrap_or(false);
     filter_reveals
         || match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {

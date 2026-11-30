@@ -227,7 +227,8 @@ a `ref` to its parent, then:
 - **`where`** counts only some children: `days_taken: { type: number, rollup:
   { entity: Leave, via: employee, op: sum, field: days, where: "status ==
   'Approved'" } }`. It sees the child's fields and computed values and the
-  date functions; a child counts only when it is exactly `true`. Use it for
+  date functions; a child counts only when it is exactly `true` (so write a
+  comparison, not a bare number). A child's own totals are worked out fresh. Use it for
   leave balances, amount paid, open jobs per technician, stock in and out.
 - Rollups are worked out before other computed fields, guards and invariants,
   so all of those can use them. They are always current when a record is read.

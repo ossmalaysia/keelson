@@ -75,3 +75,33 @@ fn a_where_on_a_hidden_field_hides_the_total() {
     assert!(h.contains("pending"), "counting by a hidden field would reveal it");
     assert!(!h.contains("days_taken"));
 }
+
+#[test]
+fn a_where_on_a_childs_own_total_sees_it_fresh() {
+    let nested = r#"
+entities:
+  Project:
+    fields:
+      name: { type: text, required: true }
+    computed:
+      busy_tasks: { type: number, rollup: { entity: Task, via: project, op: count, where: "open_items > 0" } }
+  Task:
+    fields:
+      project: { type: ref, entity: Project, required: true }
+    computed:
+      open_items: { type: number, rollup: { entity: Item, via: task, op: count } }
+  Item:
+    fields:
+      task: { type: ref, entity: Task, required: true }
+"#;
+    let db = backends::open(":memory:").unwrap();
+    let c = changes::parse_and_check(nested).unwrap_or_else(|e| panic!("{:?}", e));
+    keelson_core::ensure_tables(&db, &c).unwrap();
+    let p = post(&db, &c, "Project", json!({"name": "Fit-out"}));
+    let t = post(&db, &c, "Task", json!({"project": p["id"]}));
+    post(&db, &c, "Task", json!({"project": p["id"]}));
+    // the item is added after the task was saved: the task's stored total is stale
+    post(&db, &c, "Item", json!({"task": t["id"]}));
+    let (_, r) = handle(&db, &c, &root(), "GET", &format!("/api/v1/records/Project/{}", p["id"].as_str().unwrap()), "").unwrap();
+    assert_eq!(r["busy_tasks"], json!(1));
+}

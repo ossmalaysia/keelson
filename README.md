@@ -243,6 +243,30 @@ bucket bound as `FILES` ([how](docs/deploy-cloudflare-worker.md#attachments)),
 and answers 501 without one. Uploads are limited to 10 MB unless you set
 `KEELSON_MAX_UPLOAD_MB`.
 
+### Documents and assets
+
+An entity can declare documents, such as a quotation or an invoice, as an
+HTML template in the contract. Each says who it is for: a `customer` or
+`supplier` document never shows a field with a `read` list (such as cost),
+whoever prints it. On a move such as `issue` the document is kept exactly as
+it was, and a re-issue keeps a new version.
+
+```yaml
+assets:
+  logo: { kind: image, title: Company logo, required: true }
+entities:
+  Quotation:
+    documents:
+      quotation: { title: Quotation, audience: customer, freeze_on: issue, lines: { entity: QuotationLine, via: quotation, sort: position }, template: "..." }
+```
+
+`GET /api/v1/documents/{Entity}/{id}/{doc}` gives the HTML (a draft until it
+is issued; print it from the browser for a PDF), `?format=json` the data it
+shows. Logos, stamps and signatures are uploaded once by an admin on
+**Build → Assets** (`PUT /api/v1/assets/{name}`), kept as versions that can be
+restored. See the [skill](skills/keelson/SKILL.md#documents) for the template
+language and a full quotation.
+
 ### Commands
 
 | Command | Purpose |
@@ -333,6 +357,8 @@ What we may build next is in the [roadmap](docs/roadmap.md).
 - A parent's rules are re-checked when one of its lines changes only when the
   line's link says `part_of: true`; saving several records in one step
   (`POST /api/v1/batch`) is not available on the Cloudflare Worker.
+- PDF output from the server, emailing documents, and making many at once.
+  Documents are HTML with print styles; the browser saves them as PDF.
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
 - Moving an existing SQLite workspace into PostgreSQL.

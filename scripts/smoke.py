@@ -663,6 +663,31 @@ except (ConnectionError, OSError):
 check("a request over KEELSON_MAX_UPLOAD_MB -> 413", too_large)
 c, r = http("DELETE", f"{DEALS}/{fd['id']}", session=mei); check("deleting the record works", c == 200)
 check("and its file is no longer downloadable", download(mei, up2["id"])[0] == 404)
+
+# --- asset library and documents: a customer document never shows an internal field
+OFFER = """    documents:
+      offer:
+        title: Offer
+        audience: customer
+        template: |
+          <html><body><img src="{{ asset('logo') }}"><h1>{{ record.title }}</h1><p>RM {{ money(record.amount) }}</p></body></html>
+"""
+DOCS = "assets:\n  logo: { kind: image, title: Company logo }\n" + FILES.replace("    access:\n      - { roles: [sales]", OFFER + "    access:\n      - { roles: [sales]", 1)
+check("fixture edited (documents)", "documents:" in DOCS and DOCS.startswith("assets:"))
+c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace("{{ record.title }}", "{{ record.cost }}")})
+check("a customer document that shows cost is refused", c == 422 and "not shown to a customer" in r["error"]["message"], str(r))
+c, chg = http("POST", "/api/v1/changes", {"contract": DOCS, "summary": "Deals have an offer document"}); c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
+check("documents contract applied", c == 200, str(r))
+st, hd, text = raw("PUT", "/api/v1/assets/logo", b"<svg xmlns='http://www.w3.org/2000/svg'/>", {"Cookie": cookie, "X-Filename": "logo.svg", "Content-Type": "image/svg+xml"})
+st2, hd2, text2 = raw("PUT", "/api/v1/assets/logo", b"\x89PNG\r\n\x1a\nsmoke", {"Cookie": sam, "X-Filename": "logo.png", "Content-Type": "image/png"})
+st3, hd3, text3 = raw("PUT", "/api/v1/assets/logo", b"\x89PNG\r\n\x1a\nsmoke", {"Cookie": cookie, "X-Filename": "logo.png", "Content-Type": "image/png"})
+check("assets: SVG refused, staff refused, the admin uploads a PNG", st == 422 and st2 == 403 and st3 == 201 and json.loads(text3)["version"] == 1, f"{st} {st2} {st3} {text3}")
+st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/offer", None, {"Cookie": mei})
+st2, _, _ = raw("GET", f"/api/v1/documents/Deal/{d['id']}/offer", None, {"Cookie": siti})
+c, data = http("GET", f"/api/v1/documents/Deal/{d['id']}/offer?format=json", session=mei)
+check("documents: a draft with a banner, the logo inside, no cost, no scripts; 404 for someone who cannot read the deal",
+      st == 200 and "DRAFT" in text and "data:image/png;base64," in text and "cost" not in data["record"] and "margin" not in data["record"] and "default-src 'none'" in hd.get("content-security-policy", "") and st2 == 404, f"{st} {st2} {text[:300]}")
+err, r = tool("list_assets"); check("mcp lists assets (read only)", not err and r["items"][0]["name"] == "logo" and r["items"][0]["used_by"] == ["Deal.offer"], str(r))
 if not PG:
     bk = os.path.join(tempfile.mkdtemp(prefix="keelson-bk-"), "backup")
     r = cli("backup", "--out", bk, "--db", DB, "--contract", CONTRACT)

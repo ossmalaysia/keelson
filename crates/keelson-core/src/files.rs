@@ -28,6 +28,82 @@ pub trait FileStore {
     /// The bytes, or `None` when the host serves them itself.
     fn get(&self, id: &str) -> Result<Option<Vec<u8>>, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
+    /// The bytes themselves, for the core to use (a document embedding an
+    /// image). A host that serves files itself answers from what it has
+    /// already fetched, or says it has to fetch them first.
+    fn read(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.get(id)?.ok_or_else(|| "the file's bytes are not available on this server".to_string())
+    }
+    /// After `read` failed: is the host fetching these bytes now, so the same
+    /// request would succeed if run again? The core then refuses the request
+    /// before it writes anything (`fetch_needed`), and the host runs it again.
+    fn fetching(&self, _id: &str) -> bool {
+        false
+    }
+}
+
+thread_local! {
+    static FETCH_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The refusal a request gets when it needs bytes the host is still fetching
+/// (see `FileStore::fetching`). It is made before anything is written, and
+/// it notes itself so the host knows running the request again is safe.
+pub fn fetch_needed(what: &str) -> ApiErr {
+    FETCH_REFUSED.with(|f| f.set(true));
+    (503, "fetch_needed", format!("not read from file storage yet: {}; try again", what), None)
+}
+
+/// Was the last request refused with `fetch_needed` (and so wrote nothing)?
+/// Clears the note.
+pub fn take_fetch_refused() -> bool {
+    FETCH_REFUSED.with(|f| f.replace(false))
+}
+
+/// What a file is, when a host could not store its bytes after the core had
+/// already answered (Cloudflare R2, written after the database commit).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unstored {
+    /// An upload: its row is removed, so its id cannot be attached. The request failed.
+    Upload,
+    /// A kept document: its HTML is moved into the database row instead, so
+    /// nothing is lost and the write that issued it stands.
+    Document,
+    /// A version of an asset: removed, and the asset's current version goes
+    /// back to the newest one left. The request failed.
+    Asset,
+    /// Nothing refers to it.
+    Unknown,
+}
+
+/// Repair the database after the bytes of `id` could not be stored, so no row
+/// is left pointing at a missing object. `bytes` are what was to be stored.
+pub fn forget_unstored(db: &Connection, id: &str, bytes: &[u8]) -> Unstored {
+    let has = |sql: &str| db.query_row(sql, params![id], |r| r.get::<_, i64>(0)).map(|n| n > 0).unwrap_or(false);
+    if has("SELECT COUNT(*) FROM _files WHERE id = ?1") {
+        let _ = db.execute("DELETE FROM _files WHERE id = ?1", params![id]);
+        return Unstored::Upload;
+    }
+    if has("SELECT COUNT(*) FROM _documents WHERE file_id = ?1") {
+        let html = String::from_utf8_lossy(bytes).to_string();
+        let _ = db.execute("UPDATE _documents SET html = ?1, file_id = NULL WHERE file_id = ?2", params![html, id]);
+        return Unstored::Document;
+    }
+    let name = db.query_row("SELECT name FROM _asset_versions WHERE file_id = ?1", params![id], |r| r.get::<_, String>(0)).ok();
+    if let Some(name) = name {
+        let _ = db.transaction(|| -> Result<(), crate::db::DbErr> {
+            db.execute("DELETE FROM _asset_versions WHERE file_id = ?1", params![id])?;
+            let left: Option<i64> = db.query_row("SELECT MAX(version) FROM _asset_versions WHERE name = ?1", params![name], |r| r.get::<_, Option<i64>>(0)).ok().flatten();
+            match left {
+                Some(v) => db.execute("UPDATE _assets SET current_version = ?1 WHERE name = ?2", params![v, name])?,
+                None => db.execute("DELETE FROM _assets WHERE name = ?1", params![name])?,
+            };
+            audit(db, "_asset", &name, "upload not stored: version removed");
+            Ok(())
+        });
+        return Unstored::Asset;
+    }
+    Unstored::Unknown
 }
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL, entity TEXT, record_id TEXT, field TEXT, detached_at TEXT);";

@@ -146,6 +146,30 @@ pub fn open(target: &str) -> Result<Db, DbErr> {
 
 struct Sqlite(rusqlite::Connection);
 
+/// SQLite that, like the Cloudflare Worker's database, cannot undo a write:
+/// each statement stands as soon as it runs. For tests of what a refused
+/// write leaves behind there.
+#[cfg(test)]
+pub fn open_without_transactions(target: &str) -> Result<Db, DbErr> {
+    struct NoTx(Sqlite);
+    impl Backend for NoTx {
+        fn dialect(&self) -> Dialect {
+            self.0.dialect()
+        }
+        fn execute(&self, sql: &str, params: &[Param]) -> Result<usize, DbErr> {
+            self.0.execute(sql, params)
+        }
+        fn execute_batch(&self, sql: &str) -> Result<(), DbErr> {
+            self.0.execute_batch(sql)
+        }
+        fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {
+            self.0.query(sql, params)
+        }
+    }
+    let c = rusqlite::Connection::open(target).or_else(fail)?;
+    Ok(Db::new(Box::new(NoTx(Sqlite(c)))))
+}
+
 impl Backend for Sqlite {
     fn dialect(&self) -> Dialect {
         Dialect::Sqlite

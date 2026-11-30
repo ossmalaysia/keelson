@@ -60,6 +60,8 @@ textarea{font:var(--fs-sm)/1.5 var(--mono);width:100%;max-width:860px;height:52v
 /* Badge / status chip */
 .badge,.st,.tag{display:inline-block;border:1px solid var(--border);border-radius:10px;padding:0 var(--s-2);font-size:var(--fs-sm);color:var(--muted)}
 .tag{margin:0 var(--s-1) var(--s-1) 0}
+.badge.warn{color:var(--warn);border-color:var(--warn)}
+img.thumb{height:40px;max-width:96px;object-fit:contain;background:var(--paper);border-radius:var(--r-sm);vertical-align:middle}
 .st{margin-left:var(--s-2);vertical-align:middle}
 .st.proposed{border-color:var(--accent);color:var(--accent)}.st.applied{color:var(--success);border-color:var(--success)}
 
@@ -89,6 +91,13 @@ form.plain{background:none;border:0;padding:0;box-shadow:none}
 form h3{margin:0 0 var(--s-3)}
 #ov{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}
 #ov.on{display:flex}
+#dv{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:60}
+#dv.on{display:flex}
+#dv .pane{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);width:min(960px,96vw);height:92vh;display:flex;flex-direction:column;overflow:hidden}
+#dv .bar{display:flex;align-items:center;gap:var(--s-2);padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--border);margin:0}
+#dv .bar b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#dv iframe{flex:1;border:0;width:100%;background:var(--paper)}
+@media (max-width:768px){#dv .pane{width:100%;height:100%;border:0;border-radius:0}}
 pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
 .row{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;max-width:860px;margin:var(--s-2) 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
 
@@ -180,7 +189,7 @@ async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),ttl=document.getElementById('ttl');
 document.getElementById('burger').onclick=()=>document.body.classList.toggle('open');document.getElementById('bk').onclick=closeMenu;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
 function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',textContent:'«'});ttl.textContent=t;
  const lab=()=>b.title=root.classList.contains('rail')?'Expand menu':'Collapse menu';lab();
  b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
@@ -197,7 +206,7 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
   l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;ls.set('keelson.fold',JSON.stringify(fold))};l.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();l.onclick()}};
   fill(b);g.append(l,b);side.append(g)};
  for(const n of Object.keys(meta.entities))item(n,side);item('Audit',side);
- grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Connect',b)});
+ grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b)});
  grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);
   item('Sign out',b,async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()})});
  side.append(foot(me.version))}
@@ -316,6 +325,48 @@ async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+
   for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
+// A record's documents: each opens in the viewer (a draft until it is issued), with every issued version listed.
+async function documents(rec,box){try{const j=await api('GET','/documents/'+cur+'/'+rec.id);const d=$('div',{className:'box'});
+  // a link opens the document in a viewer on this page; ctrl/cmd-click still opens a tab
+  const open=(u,t)=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent)};return a};
+  for(const x of j.items){const h=$('div',{className:'row'}),o=open(A+x.url.slice(A.length),x.title);o.textContent='Open '+x.title+(x.versions.length?'':' (draft)');
+   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.versions.length){const p=open(A+x.url.slice(A.length)+'?preview=1',x.title);p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
+   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(A+x.url.slice(A.length)+'?version='+v.version,x.title);a.textContent='Version '+v.version;
+     li.append(a,$('span',{className:'mut'},' · issued '+when(v.rendered_at)+' by '+(v.rendered_by||'?')));u.append(li)}d.append(u)}
+   else if(x.freeze_on)d.append($('p',{className:'mut'},'Kept for good when the record makes the move "'+x.freeze_on+'".'))}
+  d.append($('p',{className:'mut'},'Print from the browser (Save as PDF) for a PDF.'));box.replaceChildren(d)}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
+// The document viewer: the document in a frame over the page, with Print (the
+// browser's print, which can save a PDF) and a link to open it in its own tab.
+// The frame runs no script: the document's own policy forbids it and so does `sandbox`.
+function viewDoc(url,title){let dv=document.getElementById('dv');
+ if(!dv){dv=$('div',{id:'dv'});dv.onclick=e=>{if(e.target===dv)closeDoc()};document.body.append(dv)}
+ const f=$('iframe',{src:url,title:title});f.setAttribute('sandbox','allow-same-origin allow-modals');
+ const pr=$('button',{type:'button',className:'p sm'},'Print / Save as PDF');pr.onclick=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){window.open(url,'_blank','noopener')}cl.focus()};
+ const tab=$('a',{href:url,target:'_blank',rel:'noopener',className:'sm'},'Open in new tab'),cl=$('button',{type:'button',className:'sm'},'Close');cl.onclick=closeDoc;
+ const bar=$('div',{className:'bar'});bar.append($('b',0,title),pr,tab,cl);
+ const pane=$('div',{className:'pane'});pane.append(bar,f);dv.replaceChildren(pane);dv.className='on';cl.focus()}
+function closeDoc(){const dv=document.getElementById('dv');if(dv){dv.className='';dv.replaceChildren()}}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.getElementById('dv')?.className==='on'){e.stopPropagation();closeDoc()}},true);
+// Build → Assets: the named images documents use. Anyone may look; only an admin uploads or restores.
+async function assetsPage(){const j=await api('GET','/assets');const er=$('p',{className:'er'}),bar=$('div',{className:'bar'});bar.append($('h2',0,'Assets'));
+ main.replaceChildren(bar,$('p',{className:'mut'},'Logos, stamps and signatures that documents use by name. The contract says which the app needs; every replacement is kept as a version that can be restored. PNG, JPEG or WebP, up to '+Math.round(j.max_bytes/1048576)+' MB.'),er);
+ if(!j.items.length){main.append($('p',{className:'mut'},'This app declares no assets. Add them under `assets:` in the contract, e.g. logo: { kind: image, title: Company logo }.'));return}
+ const t=$('table'),th=$('thead'),hr=$('tr'),tb=$('tbody');for(const c of['','Name','Title','Version','Used by',''])hr.append($('th',0,c));th.append(hr);t.append(th,tb);
+ const run=async f=>{er.textContent='';try{await f();show('Assets')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
+ const put=async(name,file)=>{const r=await fetch(A+'/assets/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':file.type||'application/octet-stream','X-Filename':encodeURIComponent(file.name)},body:file});let x=null;try{x=await r.json()}catch(e){}
+  if(!r.ok)throw new Error((x&&x.error&&x.error.message)||r.statusText)};
+ for(const a of j.items){const tr=$('tr'),pic=$('td');
+  if(a.current_version&&a.use!=='documents'){const i=$('img',{src:A+'/assets/'+encodeURIComponent(a.name)+'?v='+a.current_version,alt:''});i.className='thumb';pic.append(i)}
+  else pic.append($('span',{className:'badge'},a.current_version?'documents only':'none'));
+  const nm=$('td',0,a.name);if(a.missing)nm.append(' ',$('span',{className:'badge warn'},a.required?'missing, required':'missing'));if(!a.declared)nm.append(' ',$('span',{className:'badge'},'not in contract'));
+  const act=$('td');const hist=$('tr'),htd=$('td',{colSpan:6});hist.append(htd);hist.hidden=true;
+  if(a.versions.length){const h=$('button',{type:'button',className:'sm'},'History');h.onclick=()=>{hist.hidden=!hist.hidden};act.append(h,' ')}
+  if(can('owner')&&a.declared){const f=$('input',{type:'file',accept:'image/png,image/jpeg,image/webp'});f.hidden=true;const b=$('button',{type:'button',className:'sm p'},a.current_version?'Replace':'Upload');
+   b.onclick=()=>f.click();f.onchange=()=>{if(f.files[0])run(()=>put(a.name,f.files[0]))};act.append(b,f)}
+  const u=$('ul');for(const v of a.versions.slice().reverse()){const li=$('li',0,'v'+v.version+' · '+(v.file_name||'')+' · '+Math.ceil(v.size/1024)+' KB · '+(v.uploaded_by||'?')+' · '+when(v.uploaded_at)+(v.current?' (current)':''));
+   if(!v.current&&can('owner')){const r=$('button',{type:'button',className:'sm'},'Restore');r.onclick=()=>{if(confirm('Make version '+v.version+' of '+a.name+' current again? Issued documents keep the version they used.'))run(()=>api('POST','/assets/'+encodeURIComponent(a.name)+'/restore',{version:v.version}))};li.append(' ',r)}u.append(li)}
+  htd.append(u);tr.append(pic,nm,$('td',0,a.title),$('td',0,a.current_version?'v'+a.current_version:''),$('td',0,(a.used_by||[]).join(', ')),act);tb.append(tr,hist)}
+ main.append(tw(t));if(!can('owner'))main.append($('p',{className:'mut'},'Only an admin uploads or restores assets.'))}
 let people=null;
 async function upload(file){const r=await fetch(A+'/files',{method:'POST',headers:{'Content-Type':file.type||'application/octet-stream','X-Filename':encodeURIComponent(file.name)},body:file});let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok)throw new Error((j&&j.error&&j.error.message)||r.statusText);return j}
@@ -369,6 +420,7 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
  if(rec?cando.update:cando.create)acts.append(sv);if(rec&&cando.delete){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
   try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
  const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
+ if(rec&&Object.keys(meta.entities[cur].documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb);acts.append(d)}
  acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);
  fm.onsubmit=async e=>{e.preventDefault();const b={};
   for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled)continue;errs[k].textContent='';let v;

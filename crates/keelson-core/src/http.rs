@@ -2,7 +2,7 @@
 //! its socket loop and the Cloudflare Worker feeds it from a fetch event, so
 //! sign-in, the API, MCP and the built-in screens are the same code on both.
 use crate::auth::{self, Actor, Scope};
-use crate::{access, asset, files, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, pct, route, set_ctx, users, App};
+use crate::{access, asset, assets, documents, files, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, pct, route, set_ctx, users, App};
 use serde_json::{json, Value};
 
 pub struct Request {
@@ -97,7 +97,8 @@ impl Server {
         // Only an upload may carry bytes; everything else is JSON or a form, so text.
         let utf8 = std::str::from_utf8(&req.body).ok();
         let text = utf8.unwrap_or("");
-        let is_upload = req.method == "POST" && req.path == "/api/v1/files";
+        let is_asset_upload = req.method == "PUT" && req.path.starts_with("/api/v1/assets/");
+        let is_upload = (req.method == "POST" && req.path == "/api/v1/files") || is_asset_upload;
         let mut dyn_ctype: Option<String> = None;
         let mut serve_file: Option<String> = None;
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
@@ -223,6 +224,52 @@ impl Server {
                     }
                 }
                 Ok(actor) if req.method == "GET" && req.path == "/api/v1/openapi.json" => json_out(200, openapi::build(&access::contract_for(&self.app.contract, &actor), &base, changes::current_version(&self.app.db))),
+                Ok(actor) if is_asset_upload => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    let name = req.path["/api/v1/assets/".len()..].to_string();
+                    let file_name = pct(&req.header("X-Filename").unwrap_or_default().replace('+', "%2B"));
+                    match assets::upload(&self.app, &actor, &name, &file_name, &req.body) {
+                        Ok(v) => json_out(201, v),
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
+                Ok(actor) if req.method == "GET" && req.path.starts_with("/api/v1/assets/") && !req.path["/api/v1/assets/".len()..].contains('/') => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    let name = &req.path["/api/v1/assets/".len()..];
+                    let v = req.query.split('&').find_map(|p| p.strip_prefix("v=")).map(|v| v.parse::<i64>().map_err(|_| ()));
+                    let res = match v {
+                        Some(Err(())) => Err((400, "bad_request", "v must be a version number".to_string(), Some("v".to_string()))),
+                        other => assets::download(&self.app, name, other.and_then(|x| x.ok())),
+                    };
+                    match res {
+                        Ok((ver, bytes)) => {
+                            let ext = ver.mime.rsplit('/').next().unwrap_or("bin").replace("jpeg", "jpg");
+                            headers.push(("Content-Disposition".into(), files::disposition(&format!("{}-v{}.{}", ver.name, ver.version, ext))));
+                            headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+                            headers.push(("Cache-Control".into(), "private, no-store".into()));
+                            headers.push(("Content-Security-Policy".into(), "sandbox".into()));
+                            dyn_ctype = Some(ver.mime.clone());
+                            if bytes.is_none() {
+                                serve_file = Some(ver.file_id.clone());
+                            }
+                            (200, "application/octet-stream", bytes.unwrap_or_default())
+                        }
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
+                Ok(actor) if req.method == "GET" && documents::is_html(&req.path, &req.query) => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    let p: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+                    match documents::serve(&self.app.db, &self.app.contract, self.app.files.as_deref(), &actor, p[3], p[4], p[5], &req.query, false) {
+                        Ok(documents::Served::Html { body, file_id, filename, .. }) => {
+                            headers.extend(documents::headers(&filename));
+                            serve_file = file_id;
+                            (200, "text/html; charset=utf-8", body.unwrap_or_default())
+                        }
+                        Ok(documents::Served::Json(v)) => json_out(200, v),
+                        Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
+                    }
+                }
                 Ok(actor) if is_upload => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     // '+' is a plus in a file name, not a space

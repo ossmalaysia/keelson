@@ -10,3 +10,8 @@ docs now enforce. Hooks in `.claude/settings.json` prompt for entries.
 - git: commits without `Signed-off-by` fail the `dco` check -> ask the owner; with their OK: `git -c user.name=.. -c user.email=.. rebase --signoff origin/main` + force-with-lease
 - shell: `rm` in compound commands is blocked by the safety check -> write to a fresh file name instead of deleting
 - approvals: `set` fields were editable after the move -> engine refuses changes to them outside their move
+- documents: setting entity `access` aside for an outside audience let rollups/lookups/lines the viewer cannot read leak -> hide `outside_hidden` (read lists only) PLUS the viewer's own `access::hidden`, and filter lines by the viewer (documents.rs `hidden_for`)
+- worker: re-running a request after fetching R2 bytes repeated committed writes -> core refuses with `fetch_needed` before writing and the worker re-runs only then (`files::take_fetch_refused`)
+- documents: a freeze worked values out with a plain `Loader`, so lines read the stored parent, not the write -> render inside a write with `Loader::with_pending` (as parts.rs does); in a batch, render at the end from the final records
+- documents: anything shown for a kept version (list: filename, hash, size) leaks like the version itself -> gate it with `may_open`, as serving is
+- worker: a refusal after `numbering::assign` skips a number (no rollback) -> check, prefetch and dry-render before assigning (`documents::prepare`)

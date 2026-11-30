@@ -3,6 +3,10 @@
 #[cfg(test)]
 mod approvals_tests;
 #[cfg(test)]
+mod assets_tests;
+#[cfg(test)]
+mod documents_tests;
+#[cfg(test)]
 mod rollup_tests;
 #[cfg(test)]
 mod numbering_tests;
@@ -75,7 +79,7 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
     }
-    let files: Option<Box<dyn keelson_core::files::FileStore>> = Some(Box::new(filestore::LocalDir { dir: filestore::files_dir(db_path) }));
+    let files: Option<std::rc::Rc<dyn keelson_core::files::FileStore>> = Some(std::rc::Rc::new(filestore::LocalDir { dir: filestore::files_dir(db_path) }));
     Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default(), files })
 }
 

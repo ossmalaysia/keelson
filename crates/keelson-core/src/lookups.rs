@@ -176,7 +176,7 @@ type Needed = Vec<(Vec<String>, String)>;
 pub struct Loader<'a> {
     pub db: &'a Connection,
     pub contract: &'a Value,
-    cache: RefCell<HashMap<(String, String), Value>>,
+    cache: RefCell<HashMap<(String, String, usize), Value>>,
     needed: RefCell<HashMap<String, Needed>>,
 }
 
@@ -237,7 +237,9 @@ impl<'a> Loader<'a> {
     /// A linked record as rules see it: every declared field present (text
     /// `''`, others `null`), with its rollups and computed values worked out.
     fn load(&self, ent: &str, id: &str, depth: usize) -> Value {
-        let key = (ent.to_string(), id.to_string());
+        // keyed by depth too: a copy loaded deep has its own links cut off, so
+        // it must not be handed to a shallower reader
+        let key = (ent.to_string(), id.to_string(), depth);
         if let Some(v) = self.cache.borrow().get(&key) {
             return v.clone();
         }

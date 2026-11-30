@@ -447,6 +447,9 @@ pub fn check(contract: &Value) -> Vec<String> {
                         for p in keelson_expr::paths(&ast).iter().filter(|p| p.len() > 1 && p[0] != "user") {
                             errs.push(format!("{}.where: `{}` reads through a link; an access rule can use only the record's own fields and `user`", at, p.join(".")));
                         }
+                        for f in keelson_expr::references(&ast).0.iter().filter(|f| computed_reads_link(edef, f, 0)) {
+                            errs.push(format!("{}.where: `{}` is worked out through a link; an access rule can use only the record's own fields and `user`", at, f));
+                        }
                     }
                     Some(Err(e)) => errs.push(format!("{}.where: does not parse: {}", at, e.0)),
                     None => errs.push(format!("{}.where: must be an expression in quotes", at)),
@@ -455,6 +458,17 @@ pub fn check(contract: &Value) -> Vec<String> {
         }
     }
     errs
+}
+
+/// Does computed field `name` read a value through a link, directly or
+/// through other computed fields it uses?
+fn computed_reads_link(edef: &Value, name: &str, depth: usize) -> bool {
+    let Some(src) = edef.pointer(&format!("/computed/{}/expr", name)).and_then(|e| e.as_str()) else { return false };
+    let Ok(ast) = keelson_expr::parse(src) else { return true };
+    if depth > 16 || keelson_expr::paths(&ast).iter().any(|p| p.len() > 1 && p[0] != "user") {
+        return true;
+    }
+    keelson_expr::references(&ast).0.iter().any(|f| f != name && computed_reads_link(edef, f, depth + 1))
 }
 
 /// Who can do what, role by role, for a person to read before approving a

@@ -298,3 +298,57 @@ fn a_contract_with_a_wrong_lookup_is_refused() {
     let e = changes::parse_and_check(&serde_yaml::to_string(&c).unwrap()).unwrap_err().join("\n");
     assert!(e.contains("`account.balance` is not visible to everyone who can read `limit_then`"), "{e}");
 }
+
+#[test]
+fn a_list_gives_the_same_values_whatever_the_row_order() {
+    let chain = r#"
+entities:
+  Employee:
+    fields:
+      name: { type: text, required: true }
+      manager: { type: ref, entity: Employee }
+    computed:
+      manager_name: { type: text, expr: "manager.name" }
+      skip: { type: text, expr: "manager.manager_name" }
+"#;
+    let (db, c) = setup(chain);
+    let mut prev: Option<String> = None;
+    let mut ids = vec![];
+    for n in ["E4", "E3", "E2", "E1", "E0"] {
+        let body = match &prev { Some(p) => json!({"name": n, "manager": p}), None => json!({"name": n}) };
+        let r = call(&db, &c, "POST", "records/Employee", body).unwrap();
+        prev = Some(id(&r));
+        ids.push(id(&r));
+    }
+    let e2 = &ids[2];
+    let one = call(&db, &c, "GET", &format!("records/Employee/{}", e2), json!(null)).unwrap();
+    assert_eq!(one["skip"], "E4");
+    for sort in ["name", "-name"] {
+        let list = call(&db, &c, "GET", &format!("records/Employee?sort={}", sort), json!(null)).unwrap();
+        let row = list["items"].as_array().unwrap().iter().find(|r| r["id"] == json!(e2)).unwrap().clone();
+        assert_eq!(row["skip"], "E4", "sorted by {}", sort);
+    }
+}
+
+#[test]
+fn an_access_rule_cannot_use_a_value_worked_out_through_a_link() {
+    let yaml = r#"
+roles:
+  staff: { title: Staff }
+entities:
+  Secret:
+    fields:
+      code: { type: text, required: true }
+  Employee:
+    fields:
+      name: { type: text, required: true }
+      secret: { type: ref, entity: Secret, required: true }
+    computed:
+      region_code: { type: text, expr: "secret.code" }
+      shout: { type: text, expr: "upper(region_code)" }
+    access:
+      - { roles: [staff], allow: [read], where: "shout == 'KL'" }
+"#;
+    let errs = changes::parse_and_check(yaml).err().unwrap_or_default().join("\n");
+    assert!(errs.contains("`shout` is worked out through a link"), "{}", errs);
+}

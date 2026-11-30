@@ -396,13 +396,20 @@ A misspelt field, an unknown function or a wrong number of arguments to
   path through a field that is not a `ref` is refused when the contract
   loads. Values are read fresh on every read and write, so a change to the
   customer shows at once; copy a value with a move's `set` to keep it fixed.
-  Access `where` rules cannot use lookups yet (refused when the contract loads).
+  Access `where` rules cannot use lookups yet, directly or through a computed
+  field that uses one (refused when the contract loads).
 - **A lookup never shows what the person cannot read.** A computed field that
   reads a linked value is hidden from anyone who cannot read that field, or
   cannot read every record of the linked entity (an entity whose `access`
   gives them no `read`, or only `read` with a `where`), as with rollups.
   Invariants and guards still use the real value for everyone, and their
   refusals never include it.
+  Their yes/no answer still tells: someone who may not read
+  `customer.credit_limit` can try amounts until `amount <= customer.credit_limit`
+  refuses. Check against hidden linked values only when that is acceptable.
+- **An empty link turns a check off.** With an optional `customer`,
+  `amount <= customer.credit_limit` is `null` and passes. Make the link
+  `required`, or write `customer != null && amount <= customer.credit_limit`.
 - `if(cond, a, b)`: `a` when `cond` is exactly `true`, otherwise `b` (also
   when `cond` is `null`). Only the chosen value is worked out. Tiered tax:
   `amount * if(amount > 10000, 0.08, 0.06)`.

@@ -73,7 +73,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
                                     if op != "count" && !has {
                                         errs.push(format!("{}: `field` must be a field of {}; `{}` is not", at, child, field));
                                     }
-                                    errs.extend(rollup_where_errors(&at, child, cd, r.get("where")));
+                                    errs.extend(rollup_where_errors(&c, &at, child, cd, r.get("where")));
                                 }
                             }
                             if !["sum", "count", "min", "max", "avg"].contains(&op) {
@@ -123,6 +123,12 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
                         for f in fields.iter().filter(|f| !known(f) && !(guard && f.as_str() == "user")) {
                             errs.push(format!("{}: `{}` is not a field of {}", path, f, name));
                         }
+                        // `customer.credit_limit`: each step must be a link, and the last a field of where it leads
+                        for p in keelson_expr::paths(&ast).iter().filter(|p| !(guard && p[0] == "user")) {
+                            if let Some(e) = crate::lookups::check_path(&c, def, p) {
+                                errs.push(format!("{}: {}", path, e));
+                            }
+                        }
                         for c in calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())) {
                             errs.push(format!("{}: unknown function `{}` (available: {})", path, c, keelson_expr::FUNCTIONS.join(", ")));
                         }
@@ -140,7 +146,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
 
 /// A rollup's `where` picks which child records count. It sees the child's
 /// fields and computed values (and the date functions), never `user`.
-fn rollup_where_errors(at: &str, child: &str, cd: &Value, w: Option<&Value>) -> Vec<String> {
+fn rollup_where_errors(c: &Value, at: &str, child: &str, cd: &Value, w: Option<&Value>) -> Vec<String> {
     let Some(w) = w else { return vec![] };
     let Some(src) = w.as_str() else { return vec![format!("{}.where: must be an expression, e.g. \"status == 'Approved'\"", at)] };
     let ast = match keelson_expr::parse(src) {
@@ -151,6 +157,7 @@ fn rollup_where_errors(at: &str, child: &str, cd: &Value, w: Option<&Value>) -> 
     let (fields, calls) = keelson_expr::references(&ast);
     let mut errs: Vec<String> = fields.iter().filter(|f| !known(f)).map(|f| format!("{}.where: `{}` is not a field of {}", at, f, child)).collect();
     errs.extend(calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())).map(|c| format!("{}.where: unknown function `{}`", at, c)));
+    errs.extend(keelson_expr::paths(&ast).iter().filter_map(|p| crate::lookups::check_path(c, cd, p)).map(|e| format!("{}.where: {}", at, e)));
     errs
 }
 
@@ -241,10 +248,13 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
         // Dry run: how many existing records break the proposed invariants?
         if rows > 0 && def.get("invariants").map(|i| i.is_array()).unwrap_or(false) {
             let mut failing: std::collections::BTreeMap<String, i64> = Default::default();
+            // linked records are read as the proposed contract describes them
+            let loader = crate::lookups::Loader::new(db, new);
             if let Ok(mut st) = db.prepare(&format!("SELECT data FROM \"{}\"", name)) {
                 if let Ok(it) = st.query_map([], |r| r.get::<_, String>(0)) {
                     for data in it.flatten() {
                         if let Ok(mut rec) = serde_json::from_str::<Value>(&data) {
+                            loader.attach(name, def, &mut rec, 0);
                             keelson_engine::apply_computed(def, &mut rec);
                             for v in keelson_engine::check_invariants(def, &rec) {
                                 *failing.entry(v.message).or_insert(0) += 1;

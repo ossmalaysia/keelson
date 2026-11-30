@@ -213,7 +213,7 @@ fn clock(b: &Value) -> (Option<i64>, i64) {
 }
 
 fn arg(name: &str, i: usize, v: &Value, off: i64) -> Result<T, ExprError> {
-    let bad = || ExprError(format!("{name}(): argument {} must be a date (YYYY-MM-DD) or a datetime (YYYY-MM-DDTHH:MM:SSZ), got {v}", i + 1));
+    let bad = || ExprError(format!("{name}(): argument {} must be a date (YYYY-MM-DD) or a datetime (YYYY-MM-DDTHH:MM:SSZ), got {}", i + 1, crate::kind_of(v)));
     let p = v.as_str().and_then(parse).ok_or_else(bad)?;
     Ok(match p.secs {
         None => T::Day(p.days),

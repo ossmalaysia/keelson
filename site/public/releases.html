@@ -88,6 +88,16 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="next">
+      <h2>Next release <span class="tag">Not released yet</span></h2>
+      <p class="summary">Merged and tested; included in the next release.</p>
+      <ul>
+        <li><b>Values through a link</b>: rules and computed fields can read a linked record, such as <code>quantity * product.price</code> or <code>amount &lt;= customer.credit_limit</code>, up to three links deep. A value read through a link is hidden from anyone who may not read it.</li>
+        <li>A move's <code>set:</code> can copy a linked value, such as <code>unit_price: product.price</code>, so the price at the time of the order stays when the product's price changes later.</li>
+        <li>Document numbers can use a linked value: <code>{customer.code}-{yyyy}-Q{seq:4}</code> gives <code>SMA-2026-Q0001</code>, and each customer counts on its own.</li>
+      </ul>
+    </section>
+
     <section class="release" id="v0.0.7">
       <h2><a href="#v0.0.7">0.0.7</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
       <p class="summary">Business rules for real processes: dates and conditions in rules, approvals by role, totals over some child records, and automatic document numbers.</p>

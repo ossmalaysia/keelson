@@ -2,6 +2,8 @@
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
 #[cfg(test)]
 mod approvals_tests;
+#[cfg(test)]
+mod rollup_tests;
 mod backends;
 mod filestore;
 mod help;

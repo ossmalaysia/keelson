@@ -141,10 +141,19 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
     if depth > 8 || !reads_all(contract, cdef, actor) {
         return true;
     }
-    match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
-        Some(f) => hidden_at(contract, cdef, actor, depth + 1).contains(f),
-        None => false,
-    }
+    let hidden = hidden_at(contract, cdef, actor, depth + 1);
+    // a `where` on a hidden field tells, through the total, what that field holds
+    let filter_reveals = rollup
+        .get("where")
+        .and_then(|w| w.as_str())
+        .and_then(|w| keelson_expr::parse(w).ok())
+        .map(|e| keelson_expr::references(&e).0.iter().any(|f| hidden.contains(f)))
+        .unwrap_or(false);
+    filter_reveals
+        || match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
+            Some(f) => hidden.contains(f),
+            None => false,
+        }
 }
 
 fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTreeSet<String> {

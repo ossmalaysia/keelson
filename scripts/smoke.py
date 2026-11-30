@@ -382,6 +382,7 @@ entities:
       subtotal: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }
       line_count: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count } }
       largest_line: { type: money, rollup: { entity: QuotationLine, via: quotation, op: max, field: line_total } }
+      big_lines: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count, where: "unit_price >= 1000" } }
       total: { type: money, expr: "round(subtotal * 1.08, 2)" }
     lifecycle:
       field: status
@@ -411,7 +412,9 @@ c, r = dj("PATCH", QP, {"status": "Sent"}); check("rollup usable in a guard", c 
 dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Laptop", "quantity": 2, "unit_price": 3500})
 c, l2 = dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Setup", "quantity": 1, "unit_price": 500})
 c, r = dj("GET", QP); check("rollup: parent total follows its lines", r["subtotal"] == 7500 and r["line_count"] == 2 and r["largest_line"] == 7000 and r["total"] == 8100, str(r))
+check("rollup where: counts only matching lines", r["big_lines"] == 1, str(r))
 dj("PATCH", f"/api/v1/records/QuotationLine/{l2['id']}", {"unit_price": 1000})
+c, r = dj("GET", QP); check("rollup where: follows a line that starts to match", r["big_lines"] == 2, str(r))
 c, r = dj("GET", "/api/v1/records/Quotation"); check("rollup: list view is current after a line changes", r["items"][0]["subtotal"] == 8000)
 c, r = dj("GET", f"/api/v1/explain/Quotation/{q['id']}"); check("explain says where a total comes from", r["rollups"]["subtotal"]["result"] == 8000 and r["computed"]["total"]["result"] == 8640)
 c, r = dj("PATCH", QP, {"status": "Sent"}); check("guard passes once there are lines", c == 200)

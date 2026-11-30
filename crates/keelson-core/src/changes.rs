@@ -72,6 +72,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
                                     if op != "count" && !has {
                                         errs.push(format!("{}: `field` must be a field of {}; `{}` is not", at, child, field));
                                     }
+                                    errs.extend(rollup_where_errors(&at, child, cd, r.get("where")));
                                 }
                             }
                             if !["sum", "count", "min", "max", "avg"].contains(&op) {
@@ -134,6 +135,22 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     } else {
         Err(errs)
     }
+}
+
+/// A rollup's `where` picks which child records count. It sees the child's
+/// fields and computed values (and the date functions), never `user`.
+fn rollup_where_errors(at: &str, child: &str, cd: &Value, w: Option<&Value>) -> Vec<String> {
+    let Some(w) = w else { return vec![] };
+    let Some(src) = w.as_str() else { return vec![format!("{}.where: must be an expression, e.g. \"status == 'Approved'\"", at)] };
+    let ast = match keelson_expr::parse(src) {
+        Ok(a) => a,
+        Err(e) => return vec![format!("{}.where: expression `{}` does not parse: {}", at, src, e.0)],
+    };
+    let known = |f: &str| cd.get("fields").and_then(|x| x.get(f)).is_some() || cd.get("computed").and_then(|x| x.get(f)).is_some() || matches!(f, "null" | "true" | "false");
+    let (fields, calls) = keelson_expr::references(&ast);
+    let mut errs: Vec<String> = fields.iter().filter(|f| !known(f)).map(|f| format!("{}.where: `{}` is not a field of {}", at, f, child)).collect();
+    errs.extend(calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())).map(|c| format!("{}.where: unknown function `{}`", at, c)));
+    errs
 }
 
 fn count_rows(db: &Connection, ent: &str) -> i64 {

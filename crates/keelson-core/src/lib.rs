@@ -544,9 +544,18 @@ pub fn parse_body(body: &str) -> Result<Map<String, Value>, ApiErr> {
 /// Engine rules on every write: lifecycle transition, computed fields, invariants.
 /// Rollups: computed fields that total up child records, for example
 /// `total: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }`.
+/// An optional `where` counts only the children for which it is exactly true.
 /// They are worked out from the children as they are now (each child's own
 /// computed fields included), never from a stored copy.
 pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value) {
+    rollups_at(db, contract, ent, edef, id, rec, 0);
+}
+
+/// Rollups of rollups are worked out fresh down to this depth, so a total over
+/// children (or a `where` on them) never reads a child's stale stored total.
+const ROLLUP_DEPTH: usize = 8;
+
+fn rollups_at(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize) {
     let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
     for (name, cdef) in computed {
         let Some(r) = cdef.get("rollup") else { continue };
@@ -558,13 +567,26 @@ pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value,
         let mut values: Vec<f64> = vec![];
         let mut count = 0usize;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
-            let sql = format!("SELECT data FROM \"{}\" WHERE {} = ?1", child, db.data_field(via));
+            let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", child, db.data_field(via));
             let child_computed = keelson_engine::Computed::compile(&cdef_child);
+            // `where` picks the children that count, e.g. only approved leave
+            let filter = r.get("where").and_then(|w| w.as_str()).map(keelson_expr::parse);
             if let Ok(mut st) = db.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![id], |r| r.get::<_, String>(0)) {
-                    for data in rows.flatten() {
+                if let Ok(rows) = st.query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (cid, data) in rows.flatten() {
                         let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
+                        if depth < ROLLUP_DEPTH {
+                            rollups_at(db, contract, child, &cdef_child, Some(&cid), &mut c, depth + 1);
+                        }
                         child_computed.apply(&cdef_child, &mut c);
+                        let counts = match &filter {
+                            None => true,
+                            Some(Ok(e)) => keelson_expr::eval(e, &keelson_engine::bindings(&cdef_child, &c)) == Ok(Value::Bool(true)),
+                            Some(Err(_)) => false,
+                        };
+                        if !counts {
+                            continue;
+                        }
                         count += 1;
                         if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
                             values.push(n);

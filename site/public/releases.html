@@ -88,6 +88,21 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="next">
+      <h2>Next release <span class="tag">Not released yet</span></h2>
+      <p class="summary">Merged and tested; included in the next release.</p>
+      <ul>
+        <li><b>Dates in rules</b>: <code>today()</code>, <code>now()</code>, <code>days_between</code>, <code>hours_between</code>, <code>add_days</code>, <code>add_hours</code> and <code>date(value, 'Do MMMM YYYY')</code>, so a contract can flag overdue tasks, SLAs past due or leave days taken. <code>if(condition, a, b)</code> handles tiers such as a tax rate above an amount.</li>
+        <li>A <code>datetime</code> field type for a date with a time, stored in UTC and shown in local time on the built-in screen.</li>
+        <li><code>app.timezone</code> sets the workspace's time zone as an offset such as <code>&quot;+08:00&quot;</code>, so <code>today()</code> is the local date. The CRM template now uses Malaysian time.</li>
+        <li><b>Approvals</b>: <code>roles:</code> on a lifecycle move limits who may make it (&quot;Only Sales manager may approve&quot;). A move's <code>guard</code> can use <code>user.name</code> and <code>user.roles</code> for amount limits or &quot;you cannot approve your own request&quot;.</li>
+        <li><code>set:</code> on a move fills fields when it happens, such as <code>approved_by: current_user</code>, <code>approved_on: today</code> or <code>approved_at: now</code>. Nobody can type or change those values afterwards.</li>
+        <li>Front-ends can read which moves the signed-in person may make: <code>/api/v1/meta</code> marks each move <code>allowed</code>. The built-in screen offers only those moves, and Settings lists moves only some roles may make.</li>
+        <li><b>Totals over some child records</b>: a rollup's <code>where</code> counts only the children that match, for example leave days where the status is Approved, amount paid, or open jobs per technician.</li>
+        <li>An API key named like a person can no longer act as that person where a signed-in person is required.</li>
+      </ul>
+    </section>
+
     <section class="release" id="v0.0.6">
       <h2><a href="#v0.0.6">0.0.6</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
       <p class="summary">Faster and safer with several people at once, file attachments, a refreshed admin screen, and security fixes.</p>

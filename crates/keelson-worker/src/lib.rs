@@ -314,7 +314,8 @@ impl DurableObject for Workspace {
         let _ = keelson_core::files::take_fetch_refused();
         let mut out = self.server.borrow_mut().as_mut().unwrap().handle(&request);
         // The core needed bytes it did not have (a document's images) and
-        // refused the request with `fetch_needed` before writing anything: fetch
+        // refused the request with `fetch_needed` before writing anything, a
+        // document number included (`documents::prepare` runs first): fetch
         // them and run it once more. A request that was not refused that way is
         // never run again (it may have written), whatever it asked for.
         let wanted = std::mem::take(&mut self.fetched.borrow_mut().wanted);

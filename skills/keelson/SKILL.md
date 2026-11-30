@@ -323,9 +323,11 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
 - Every operation runs as the caller with all the checks of a single request.
   Invariants (each record's own, and its header's) are checked once, at the
   end, on the records as the batch leaves them; guards and access as each
-  operation runs, so a move's guard sees the lines added before it.
+  operation runs, so a move's guard sees the lines added before it. Documents
+  a move keeps are rendered after those checks, from the final records.
 - Success: `200 { "results": [ { "status": 201, "body": {...} }, ... ] }`.
-  Any failure saves nothing (no audit entry, no document number used) and
+  Any failure saves nothing (no audit entry, no document number used, no
+  document kept) and
   answers with that operation's status and error plus `"operation": <index>`.
 - Not available on the Cloudflare Worker (`501 batch_not_supported`): there,
   send the writes one by one.
@@ -575,7 +577,7 @@ to one is proposed and approved like any other change.
         title: Quotation
         audience: customer        # internal (default), customer or supplier
         lines: { entity: QuotationLine, via: quotation, sort: position }   # optional; sort: -field for descending
-        filename: "{number}.html" # optional; {field} of the record
+        filename: "{number}.html" # optional; {field} of the record (what the document may show)
         freeze_on: issue          # optional; a named move of the lifecycle
         template: |
           <h1>QUOTATION {{ record.number }}</h1> ...
@@ -610,18 +612,35 @@ to one is proposed and approved like any other change.
   text, expr: "company.name" }`).
 - **Draft, then kept.** Until the record makes the `freeze_on` move, the
   document is rendered from the record as it is now, with a DRAFT banner.
-  On that move it is rendered once and kept exactly: later changes to the
-  record, the contract or an asset do not change it. Making the move again
-  (revise, then issue) keeps version 2; version 1 stays readable. It is
-  rendered with the rights of whoever makes the move, and a kept version
-  opens (`403 not_allowed` otherwise) only for someone who may read every
-  field and line it shows; a line deleted since is judged by the copy the
-  document kept. If it cannot be rendered (an asset not uploaded, a
-  template error), the move is refused with `422 render_failed` and the
-  record stays where it was. Deleting the record keeps its issued documents
-  stored, but they can no longer be opened (404).
+  On that move it is rendered once, from the record exactly as that write
+  saves it (`PATCH {status: Issued, tax_rate: 10}` issues it at 10%, line
+  taxes included), and kept exactly: later changes to the record, the
+  contract or an asset do not change it. Making the move again (revise, then
+  issue) keeps version 2; version 1 stays readable. It is rendered with the
+  rights of whoever makes the move, and a kept version opens (`403
+  not_allowed` otherwise) only for someone who may read every field and line
+  it shows; a line deleted since is judged by the copy the document kept.
+  If it cannot be rendered (an asset not uploaded, a template error), the
+  move is refused with `422 render_failed`, the record stays where it was and
+  no number is used. Deleting the record keeps its issued documents stored,
+  but they can no longer be opened (404).
+- **Who may issue a customer or supplier document.** Only someone who may
+  read everything it would show the customer: a person who cannot see a
+  field, a total or lookup, or a line of it gets `403 not_allowed` ("you
+  cannot issue this Quotation: ... ask someone who can") instead of a copy
+  with parts silently missing. Give the people who issue such documents a
+  role that reads all of it. Internal documents are kept as their issuer
+  sees them.
+- **In a batch**, the documents a move keeps are rendered at the end, after
+  the rules, from the records as the batch leaves them: lines added after
+  the move are on the issued copy. One that cannot be made fails the batch.
+- **File name.** `filename` placeholders follow the same rules as the
+  template: a customer or supplier document may only name fields its
+  audience may see (the contract is refused otherwise); an internal
+  document's name is made from what the person opening it may read.
 - `GET /api/v1/documents/{Entity}/{id}` lists the record's documents and
-  their kept versions. `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the
+  their kept versions; a version the caller may not open shows only its
+  number, date and issuer (`may_open: false`), not its file name, hash or size. `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the
   HTML: the latest kept version, `?version=N` an older one, `?preview=1` a
   draft from the record as it is now; `?format=json` gives the data the
   template sees instead, for a front-end or an AI. MCP: `list_documents`,

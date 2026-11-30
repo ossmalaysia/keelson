@@ -934,17 +934,41 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     }
     // a part: its parents' locks, and their rules as they will be after this write
     parts::before_write(db, contract, actor, ent, edef, &id, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
-    // the move this write makes decides whether a number is due
+    // the move this write makes decides whether a number is due and which documents are kept
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
+    let creating = target.is_none();
+    let numbered = numbering::due(edef, creating, mv.as_ref(), &data);
+    // documents kept on this move: in a batch, made at its end from the records
+    // as it leaves them; otherwise checked here before anything is written or a
+    // number taken (who may issue them, the bytes they embed, and where a failed
+    // write cannot be undone, a dry render with the number it will most likely get)
+    let freezing = documents::freezes(edef, mv.as_ref());
+    if freezing && parts::deferring() {
+        parts::defer_freeze(ent, &id, mv.as_ref());
+    } else if freezing {
+        let dry_run = numbered && !db.transactional();
+        let mut shown = data.clone();
+        if dry_run {
+            numbering::preview(db, contract, ent, edef, creating, mv.as_ref(), &mut shown)?;
+        }
+        documents::prepare(db, contract, ent, edef, &id, mv.as_ref(), &shown, actor, dry_run)?;
+    }
     // files a kept document wrote, deleted again if the write does not commit
     let mut kept: Vec<String> = vec![];
     let done = db.transaction(|| {
-        numbering::assign(db, contract, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
+        // the checks that can refuse come before the number is taken: where a
+        // failed write cannot be undone (Cloudflare Worker), a refusal uses none
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        if numbered {
+            numbering::assign(db, contract, ent, edef, creating, mv.as_ref(), &mut data)?;
+            check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        }
         // documents kept on this move are made before anything is stored, so one that fails refuses it
-        kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
+        if freezing && !parts::deferring() {
+            kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
+        }
         match target {
             None => {
                 let t = now();

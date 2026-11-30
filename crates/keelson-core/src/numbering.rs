@@ -11,6 +11,9 @@
 //! in `_sequences` and is raised inside the write's transaction, after every
 //! rule has passed: a refused write uses no number, and because writes run one
 //! at a time two saves never get the same one. Once given, a number is fixed.
+//! Where a write cannot be undone (Cloudflare Worker), the checks that can
+//! refuse it run before the number is taken, and so does a dry render of the
+//! documents the move keeps (see documents.rs, "Numbers").
 use crate::auth::Actor;
 use crate::db::Db as Connection;
 use crate::lookups;
@@ -251,17 +254,43 @@ pub fn protect(edef: &Value, old: Option<&Value>, rec: &Value) -> Result<(), Api
     Ok(())
 }
 
+/// The numbered fields this write gives a number to: on create, or when `mv`
+/// (the move this write makes) is the one named in `on`, and only while empty.
+fn due_fields<'a>(edef: &'a Value, creating: bool, mv: Option<&Value>, data: &Map<String, Value>) -> Vec<(&'a String, &'a Value)> {
+    let move_name = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str());
+    numbered(edef)
+        .into_iter()
+        .filter(|(fname, fdef)| {
+            let (_, on) = numbering(fdef).unwrap_or(("", "create"));
+            let due = if on == "create" { creating } else { move_name == Some(on) };
+            due && is_empty(data.get(*fname))
+        })
+        .collect()
+}
+
+/// Does this write give any field a number?
+pub fn due(edef: &Value, creating: bool, mv: Option<&Value>, data: &Map<String, Value>) -> bool {
+    !due_fields(edef, creating, mv, data).is_empty()
+}
+
 /// Gives each numbered field that is due its next number: on create, or when
 /// `mv` (the move this write makes) is the one named in `on`. Run inside the
 /// write's transaction, after the rules, so a refused write uses nothing.
 pub fn assign(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>) -> Result<(), ApiErr> {
-    let move_name = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str());
-    for (fname, fdef) in numbered(edef) {
-        let (pattern, on) = numbering(fdef).unwrap_or(("", "create"));
-        let due = if on == "create" { creating } else { move_name == Some(on) };
-        if !due || !is_empty(data.get(fname)) {
-            continue;
-        }
+    fill(db, contract, ent, edef, creating, mv, data, true)
+}
+
+/// Fills each due numbered field with the number it would most likely get,
+/// without taking it: for a dry run of what a write will show (a document
+/// rendered before the number is taken, where a failed write cannot be undone).
+pub fn preview(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>) -> Result<(), ApiErr> {
+    fill(db, contract, ent, edef, creating, mv, data, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>, take: bool) -> Result<(), ApiErr> {
+    for (fname, fdef) in due_fields(edef, creating, mv, data) {
+        let (pattern, _) = numbering(fdef).unwrap_or(("", "create"));
         let parts = parse(pattern).map_err(|e| (500, "rule_error", e, Some(fname.clone())))?;
         // `{customer.code}`: the linked value as it is now, read once per number
         let mut values = data.clone();
@@ -278,6 +307,13 @@ pub fn assign(db: &Connection, contract: &Value, ent: &str, edef: &Value, creati
         let key = format!("{}{{seq}}{}", before, after);
         // a number some record already holds (another series' text can look the
         // same, or values carried over from before) is skipped, not reused
+        if !take {
+            let last: i64 = db
+                .query_row("SELECT last FROM _sequences WHERE entity = ?1 AND field = ?2 AND series = ?3", params![ent, fname, key], |r| r.get(0))
+                .unwrap_or(0);
+            data.insert(fname.clone(), json!(format!("{}{:0w$}{}", before, last + 1, after, w = width)));
+            continue;
+        }
         let mut tries = 0;
         let number = loop {
             let n: i64 = db

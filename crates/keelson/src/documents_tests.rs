@@ -37,9 +37,16 @@ pub fn workspace(yaml: &str) -> T {
 
 /// `workspace`, with the file store `store` makes from the workspace's folder.
 pub fn workspace_with(yaml: &str, store: impl FnOnce(&std::path::Path) -> Rc<dyn keelson_core::files::FileStore>) -> T {
+    workspace_on(yaml, store, false)
+}
+
+/// `workspace_with`; `no_undo` gives it a database that cannot undo a write,
+/// as on the Cloudflare Worker.
+pub fn workspace_on(yaml: &str, store: impl FnOnce(&std::path::Path) -> Rc<dyn keelson_core::files::FileStore>, no_undo: bool) -> T {
     let dir = std::env::temp_dir().join(format!("keelson-docs-{}-{}", std::process::id(), keelson_core::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let db = backends::open(dir.join("k.db").to_str().unwrap()).unwrap();
+    let path = dir.join("k.db");
+    let db = if no_undo { backends::open_without_transactions(path.to_str().unwrap()) } else { backends::open(path.to_str().unwrap()) }.unwrap();
     auth::ensure(&db).unwrap();
     oauth::ensure(&db).unwrap();
     users::ensure(&db).unwrap();
@@ -413,27 +420,42 @@ fn a_customer_document_shows_a_viewer_only_what_they_may_read() {
     assert_eq!(m["lines"].as_array().unwrap().len(), 2);
     assert!(m["record"].get("margin_note").is_none(), "a `read` list is never shown to a customer");
 
-    // issued by sales: the kept copy is made with their rights, and they can open it
-    assert_eq!(t.json(&sales, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"})).0, 200);
-    let (c, html) = t.doc(&sales, &p);
-    assert_eq!(c, 200);
-    assert!(!html.contains("keelson-draft") && html.contains("public line") && leaks(&html).is_empty(), "{}", html);
-    let (_, kept) = t.json(&sales, "GET", &format!("{}?format=json", p), Value::Null);
-    assert!(leaks(&kept.to_string()).is_empty() && kept["doc"]["final"] == json!(true), "{}", kept);
-    assert_eq!(serde_json::from_str::<Value>(&mcp_data(&mut t, &sales, &id, "quote", json!({})).1).unwrap(), kept);
+    // sales may not issue it: the customer would get a copy without the total,
+    // the lookup and the line they cannot see. Refused, and nothing changes.
+    let q = format!("/api/v1/records/Quotation/{}", id);
+    let (c, e) = t.json(&sales, "PATCH", &q, json!({"status": "Issued"}));
+    assert_eq!(c, 403, "{}", e);
+    assert_eq!(e["error"]["message"], json!("you cannot issue this Quotation: the customer document `Quote` would leave out things you may not see; ask someone who can"));
+    assert!(leaks(&e.to_string()).is_empty());
+    assert_eq!(t.json(&manager, "GET", &q, Value::Null).1["status"], json!("Draft"));
+    let n: i64 = t.s.app.db.query_row("SELECT COUNT(*) FROM _documents", keelson_core::params![], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
 
-    // re-issued by a manager: version 2 shows what sales may not read, so sales cannot open it
-    assert_eq!(t.json(&manager, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Revised"})).0, 200);
-    assert_eq!(t.json(&manager, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"})).0, 200);
+    // issued by a manager: it shows what sales may not read, so sales cannot open it
+    assert_eq!(t.json(&manager, "PATCH", &q, json!({"status": "Issued"})).0, 200);
     let (c, html) = t.doc(&manager, &p);
     assert_eq!(c, 200);
-    assert!(html.contains("INTERNAL LINE") && html.contains("777"), "{}", html);
+    assert!(!html.contains("keelson-draft") && html.contains("INTERNAL LINE") && html.contains("777"), "{}", html);
     assert_eq!(t.doc(&sales, &p).0, 403);
     assert_eq!(t.json(&sales, "GET", &format!("{}?format=json", p), Value::Null).0, 403);
     let (err, text) = mcp_data(&mut t, &sales, &id, "quote", json!({}));
     assert!(err && leaks(&text).is_empty(), "{}", text);
-    // ...while their own version 1 still opens
-    assert_eq!(t.doc(&sales, &format!("{}?version=1", p)).0, 200);
+}
+
+/// A sales person who sees everything a customer document shows issues it,
+/// and opens what they issued.
+#[test]
+fn someone_who_sees_all_a_customer_document_shows_may_issue_it() {
+    let mut t = workspace(SAMPLE);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    t.upload_asset(&admin, "logo", png("l"));
+    t.upload_asset(&admin, "stamp", png("s"));
+    let id = t.quotation();
+    let (c, r) = t.json(&sales, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    let (c, html) = t.doc(&sales, &format!("/api/v1/documents/Quotation/{}/quotation", id));
+    assert_eq!(c, 200);
+    assert!(html.contains("Keelson setup") && html.contains("Support") && !html.contains("keelson-draft"));
 }
 
 #[test]
@@ -626,4 +648,188 @@ fn a_quotation_of_a_thousand_lines_renders_within_its_fuel() {
 #[test]
 fn the_skill_shows_the_same_sample() {
     assert!(include_str!("../../../skills/keelson/SKILL.md").contains(SAMPLE), "skills/keelson/SKILL.md must carry quotation_sample.yaml unchanged");
+}
+
+/// LEAKY with an internal document whose file name is made of values sales
+/// may not read: a lookup into Supplier and a rollup over PurchaseOrder.
+fn leaky_named() -> String {
+    LEAKY.replace("      internal:\n        title: Internal\n", "      internal:\n        title: Internal\n        filename: \"{supplier_terms}-{hidden_total}.html\"\n")
+}
+
+#[test]
+fn the_list_names_a_kept_version_only_to_someone_who_may_open_it() {
+    let mut t = workspace(&leaky_named());
+    let (sales, manager) = (t.sales.clone(), t.manager.clone());
+    let (id, _, _) = leaky_quotation(&mut t);
+    assert_eq!(t.json(&manager, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"})).0, 200);
+    let list = format!("/api/v1/documents/Quotation/{}", id);
+    let internal = |l: &Value| l["items"].as_array().unwrap().iter().find(|d| d["name"] == json!("internal")).unwrap()["versions"][0].clone();
+    let (_, m) = t.json(&manager, "GET", &list, Value::Null);
+    let mv = internal(&m);
+    assert_eq!(mv["filename"], json!("REBATE 40%-777.0.html"));
+    assert_eq!(mv["may_open"], json!(true));
+    assert!(mv["sha256"].is_string() && mv["size"].is_number());
+    let (c, s) = t.json(&sales, "GET", &list, Value::Null);
+    assert_eq!(c, 200);
+    assert!(leaks(&s.to_string()).is_empty(), "{}", s);
+    let sv = internal(&s);
+    assert_eq!(sv["version"], json!(1));
+    assert!(sv["rendered_at"].is_string());
+    assert_eq!(sv["may_open"], json!(false));
+    assert!(sv.get("filename").is_none() && sv.get("sha256").is_none() && sv.get("size").is_none(), "{}", sv);
+    assert_eq!(t.doc(&sales, &format!("{}/internal", list)).0, 403);
+    // a draft's file name is made from what the viewer may read
+    let r = t.call(&sales, "GET", &format!("{}/internal?preview=1", list), vec![], &[]);
+    assert_eq!(r.status, 200);
+    let d = T::header(&r, "Content-Disposition");
+    assert!(!d.contains("REBATE") && !d.contains("777"), "{}", d);
+}
+
+#[test]
+fn a_customer_document_cannot_be_named_after_what_a_customer_may_not_see() {
+    let check = |y: String| changes::parse_and_check(&y).err().unwrap_or_default().join("\n");
+    let e = check(SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{number}-{internal_note}.html\""));
+    assert!(e.contains("filename: `{internal_note}` is not shown to a customer"), "{}", e);
+    let e = check(SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{cost_total}.html\""));
+    assert!(e.contains("filename: `{cost_total}` is not shown to a customer"), "{}", e);
+    assert!(changes::parse_and_check(&SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{number}-{customer_name}.html\"")).is_ok());
+}
+
+#[test]
+fn an_issued_document_shows_the_record_as_the_move_writes_it() {
+    let mut t = workspace(SAMPLE);
+    let admin = t.admin.clone();
+    t.upload_asset(&admin, "logo", png("l"));
+    t.upload_asset(&admin, "stamp", png("s"));
+    let id = t.quotation();
+    // the move and a new tax rate in one write: each line's tax reads the rate through its link
+    let (c, r) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued", "tax_rate": 10}));
+    assert_eq!(c, 200, "{}", r);
+    let p = format!("/api/v1/documents/Quotation/{}/quotation", id);
+    let (_, kept) = t.json(&admin, "GET", &format!("{}?format=json", p), Value::Null);
+    assert_eq!(kept["doc"]["final"], json!(true));
+    let taxes: Vec<f64> = kept["lines"].as_array().unwrap().iter().map(|l| l["tax"].as_f64().unwrap()).collect();
+    assert_eq!(taxes, vec![450.05, 180.0], "{}", kept["lines"]);
+    assert_eq!(kept["record"]["tax_rate"], json!(10));
+    assert!((kept["record"]["tax"].as_f64().unwrap() - 630.05).abs() < 1e-9, "{}", kept["record"]);
+    assert!((kept["record"]["total"].as_f64().unwrap() - 6930.55).abs() < 1e-9, "{}", kept["record"]);
+    // the same as the record now says
+    let (_, rec) = t.json(&admin, "GET", &format!("/api/v1/records/Quotation/{}", id), Value::Null);
+    assert_eq!(rec["tax"], kept["record"]["tax"]);
+    let (_, html) = t.doc(&admin, &p);
+    assert!(html.contains("450.05") && html.contains("6,930.55"), "{}", html);
+}
+
+/// The sample, with a stand-in for a template that fails for one record only.
+fn failing_on_attention() -> String {
+    SAMPLE.replace("  stamp: { kind: image, title: Company stamp, use: documents }\n", "  stamp: { kind: image, title: Company stamp, use: documents }\n  never: { kind: image, title: Never uploaded }\n").replace(
+        "          </div></body></html>\n      costing:",
+        "          {% if record.attention == 'FAIL' %}{{ asset('never') }}{% endif %}\n          </div></body></html>\n      costing:",
+    )
+}
+
+fn count(t: &T, sql: &str) -> i64 {
+    t.s.app.db.query_row(sql, keelson_core::params![], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_batch_that_fails_leaves_no_document_file_behind() {
+    let mut t = workspace(&failing_on_attention());
+    let admin = t.admin.clone();
+    t.upload_asset(&admin, "logo", png("l"));
+    t.upload_asset(&admin, "stamp", png("s"));
+    let (q1, q2) = (t.quotation(), t.quotation());
+    t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", q2), json!({"attention": "FAIL"}));
+    let before = files_in(&t);
+    let op = |q: &str| json!({"method": "PATCH", "path": format!("/api/v1/records/Quotation/{}", q), "body": {"status": "Issued"}});
+    // the first quotation's document is made and stored, the second cannot be
+    let (c, e) = t.json(&admin, "POST", "/api/v1/batch", json!({"operations": [op(&q1), op(&q2)]}));
+    assert_eq!(c, 422, "{}", e);
+    assert_eq!(e["error"]["code"], json!("render_failed"));
+    assert_eq!(e["error"]["operation"], json!(1));
+    assert_eq!(files_in(&t), before, "the first document's file is deleted with the batch");
+    assert_eq!(count(&t, "SELECT COUNT(*) FROM _documents"), 0);
+    assert_eq!(count(&t, "SELECT COUNT(*) FROM _sequences"), 0, "no number used");
+    // a rule that fails at the end: nothing was rendered before it, nothing left
+    let yaml = failing_on_attention().replace("    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:", "    invariants:\n      - { id: small, expr: \"subtotal <= 10000\", message: too large }\n    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:");
+    let mut t = workspace(&yaml);
+    let admin = t.admin.clone();
+    t.upload_asset(&admin, "logo", png("l"));
+    t.upload_asset(&admin, "stamp", png("s"));
+    let q = t.quotation();
+    let before = files_in(&t);
+    let big = json!({"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": q, "title": "Big", "quantity": 1, "unit_price": 50000}});
+    let (c, e) = t.json(&admin, "POST", "/api/v1/batch", json!({"operations": [op(&q), big]}));
+    assert_eq!(c, 422, "{}", e);
+    assert_eq!(e["error"]["code"], json!("invariant_failed"));
+    assert_eq!(files_in(&t), before);
+    assert_eq!(count(&t, "SELECT COUNT(*) FROM _documents"), 0);
+}
+
+#[test]
+fn a_batch_issues_the_document_as_the_batch_leaves_the_record() {
+    let mut t = workspace(SAMPLE);
+    let admin = t.admin.clone();
+    t.upload_asset(&admin, "logo", png("l"));
+    t.upload_asset(&admin, "stamp", png("s"));
+    let q = t.quotation();
+    let ops = json!({"operations": [
+        {"method": "PATCH", "path": format!("/api/v1/records/Quotation/{}", q), "body": {"status": "Issued"}},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": q, "position": 3, "title": "Added after the move", "quantity": 1, "unit_price": 99}},
+        {"method": "PATCH", "path": format!("/api/v1/records/Quotation/{}", q), "body": {"attention": "Late change"}}
+    ]});
+    let (c, r) = t.json(&admin, "POST", "/api/v1/batch", ops);
+    assert_eq!(c, 200, "{}", r);
+    let (_, kept) = t.json(&admin, "GET", &format!("/api/v1/documents/Quotation/{}/quotation?format=json", q), Value::Null);
+    assert_eq!(kept["doc"]["final"], json!(true));
+    assert_eq!(kept["lines"].as_array().unwrap().len(), 3, "{}", kept["lines"]);
+    assert_eq!(kept["record"]["attention"], json!("Late change"));
+    assert!(kept["record"].get("created_at").is_none() && kept["record"].get("version").is_none(), "as a single write keeps it: {}", kept["record"]);
+    let (_, rec) = t.json(&admin, "GET", &format!("/api/v1/records/Quotation/{}", q), Value::Null);
+    assert_eq!(kept["record"]["total"], rec["total"]);
+    assert_eq!(kept["record"]["number"], rec["number"]);
+    assert_eq!(count(&t, "SELECT COUNT(*) FROM _documents"), 1);
+    // a batch refused for the issuer's view is refused whole
+    let mut t = workspace(LEAKY);
+    let sales = t.sales.clone();
+    let (id, _, _) = leaky_quotation(&mut t);
+    let (c, e) = t.json(&sales, "POST", "/api/v1/batch", json!({"operations": [{"method": "PATCH", "path": format!("/api/v1/records/Quotation/{}", id), "body": {"status": "Issued", "note": "changed"}}]}));
+    assert_eq!(c, 403, "{}", e);
+    assert_eq!(e["error"]["operation"], json!(0));
+    let manager = t.manager.clone();
+    assert_eq!(t.json(&manager, "GET", &format!("/api/v1/records/Quotation/{}", id), Value::Null).1["note"], json!("hello"));
+}
+
+#[test]
+fn where_a_write_cannot_be_undone_a_refused_issue_uses_no_number() {
+    let pending: Rc<std::cell::RefCell<std::collections::HashSet<String>>> = Default::default();
+    let p2 = pending.clone();
+    let mut t = workspace_on(SAMPLE, move |d| Rc::new(Fetching { inner: filestore::LocalDir { dir: d.join("files") }, pending: p2 }), true);
+    assert!(!t.s.app.db.transactional());
+    let admin = t.admin.clone();
+    t.upload_asset(&admin, "logo", png("l"));
+    let id = t.quotation();
+    let q = format!("/api/v1/records/Quotation/{}", id);
+    let last = |t: &T| -> i64 { t.s.app.db.query_row("SELECT COALESCE(MAX(last), 0) FROM _sequences WHERE field = 'number'", keelson_core::params![], |r| r.get(0)).unwrap() };
+    // a document that cannot be made (no stamp): refused before the number is taken
+    let (c, e) = t.json(&admin, "PATCH", &q, json!({"status": "Issued"}));
+    assert_eq!(c, 422, "{}", e);
+    assert!(e["error"]["message"].as_str().unwrap().contains("stamp"), "{}", e);
+    assert_eq!(last(&t), 0);
+    // bytes still being fetched: refused before the number is taken too
+    t.upload_asset(&admin, "stamp", png("s"));
+    let logo: String = t.s.app.db.query_row("SELECT file_id FROM _asset_versions WHERE name = 'logo'", keelson_core::params![], |r| r.get(0)).unwrap();
+    pending.borrow_mut().insert(logo);
+    let _ = keelson_core::files::take_fetch_refused();
+    let (c, e) = t.json(&admin, "PATCH", &q, json!({"status": "Issued"}));
+    assert_eq!(c, 503, "{}", e);
+    assert!(keelson_core::files::take_fetch_refused());
+    assert_eq!(last(&t), 0);
+    // fetched: the next try takes the first number
+    pending.borrow_mut().clear();
+    let (c, r) = t.json(&admin, "PATCH", &q, json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    assert!(r["number"].as_str().unwrap().ends_with("-0001"), "{}", r["number"]);
+    let (_, html) = t.doc(&admin, &format!("/api/v1/documents/Quotation/{}/quotation", id));
+    assert!(html.contains(r["number"].as_str().unwrap()));
 }

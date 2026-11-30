@@ -203,9 +203,19 @@ struct Deferred {
     part: Option<(String, String)>,
 }
 
+/// A move that keeps documents, made by operation `op`: they are rendered
+/// at the end of the batch, from the record as the batch leaves it.
+struct Freeze {
+    entity: String,
+    id: String,
+    mv: Value,
+    op: usize,
+}
+
 struct BatchState {
     op: usize,
     checks: Vec<Deferred>,
+    freezes: Vec<Freeze>,
 }
 
 thread_local! {
@@ -222,6 +232,17 @@ fn defer(ent: &str, id: &str, part: Option<(&str, &str)>) {
         if let Some(s) = b.borrow_mut().as_mut() {
             let op = s.op;
             s.checks.push(Deferred { entity: ent.to_string(), id: id.to_string(), op, part: part.map(|(e, f)| (e.to_string(), f.to_string())) });
+        }
+    });
+}
+
+/// Leaves the documents kept on move `mv` of a record for the end of the batch.
+pub fn defer_freeze(ent: &str, id: &str, mv: Option<&Value>) {
+    let Some(mv) = mv else { return };
+    BATCH.with(|b| {
+        if let Some(s) = b.borrow_mut().as_mut() {
+            let op = s.op;
+            s.freezes.push(Freeze { entity: ent.to_string(), id: id.to_string(), mv: mv.clone(), op });
         }
     });
 }
@@ -295,9 +316,13 @@ fn substitute(v: &mut Value, results: &Map<String, Value>) -> Result<(), ApiErr>
 /// in one transaction. Invariants (a record's own, and those of the parents
 /// of every part written) are checked once at the end, on the records as the
 /// batch leaves them, so a header can be created with its lines even when the
-/// header alone would break a rule such as `line_count > 0`. Any failure undoes
-/// everything and answers with that operation's status, its error and its
-/// index. Refused (`501`) on a database that cannot undo a transaction.
+/// header alone would break a rule such as `line_count > 0`. Documents kept on
+/// a move (`freeze_on`) are rendered after those checks, from the records as
+/// the batch leaves them, so a line added after the move is on the issued
+/// copy; one that cannot be made fails the batch. Any failure undoes
+/// everything, the files of documents kept included, and answers with that
+/// operation's status, its error and its index. Refused (`501`) on a database
+/// that cannot undo a transaction.
 pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Result<(u16, Value), ApiErr> {
     let b = crate::parse_body(body)?;
     let ops = b.get("operations").and_then(|o| o.as_array()).ok_or_else(|| bad("give `operations`, a list of {method, path, body, ref}".to_string()))?;
@@ -346,8 +371,10 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
             names.push(name);
         }
     }
-    BATCH.with(|s| *s.borrow_mut() = Some(BatchState { op: 0, checks: vec![] }));
+    BATCH.with(|s| *s.borrow_mut() = Some(BatchState { op: 0, checks: vec![], freezes: vec![] }));
     let _guard = BatchGuard;
+    // files of the documents kept, deleted again if the batch does not commit
+    let mut kept: Vec<String> = vec![];
     let out = db.transaction(|| -> Result<Vec<Value>, (usize, ApiErr)> {
         let mut results = Map::new();
         let mut out = vec![];
@@ -378,8 +405,13 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
         }
         let checks = BATCH.with(|s| s.borrow_mut().as_mut().map(|s| std::mem::take(&mut s.checks)).unwrap_or_default());
         deferred_checks(db, contract, actor, checks)?;
+        let freezes = BATCH.with(|s| s.borrow_mut().as_mut().map(|s| std::mem::take(&mut s.freezes)).unwrap_or_default());
+        deferred_freezes(db, contract, actor, freezes, &mut kept)?;
         Ok(out)
     });
+    if !matches!(out, Ok(Ok(_))) {
+        crate::documents::forget(&kept);
+    }
     match out {
         Ok(Ok(results)) => Ok((200, json!({"results": results}))),
         Ok(Err((i, e))) => Ok(failure(i, e)),
@@ -390,6 +422,31 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
 /// A failed batch: the failing operation's status and error, with its index.
 fn failure(i: usize, (status, code, message, field): ApiErr) -> (u16, Value) {
     (status, json!({"error": {"code": code, "message": message, "field": field, "operation": i}}))
+}
+
+/// The documents left for the end of a batch: each move of a record once (its
+/// latest operation), in operation order, rendered from the record as the
+/// batch leaves it. A record the batch deleted keeps nothing. The files stored
+/// are added to `kept` as they are made, so a later failure can delete them.
+fn deferred_freezes(db: &Connection, contract: &Value, actor: &Actor, freezes: Vec<Freeze>, kept: &mut Vec<String>) -> Result<(), (usize, ApiErr)> {
+    let mut todo: Vec<Freeze> = vec![];
+    for f in freezes {
+        match todo.iter_mut().find(|t| t.entity == f.entity && t.id == f.id && t.mv.get("name") == f.mv.get("name")) {
+            Some(t) => t.op = t.op.max(f.op),
+            None => todo.push(f),
+        }
+    }
+    todo.sort_by_key(|f| f.op);
+    for f in todo {
+        let Some(edef) = entity(contract, &f.entity) else { continue };
+        let Ok(rec) = get_one(db, &f.entity, &f.id) else { continue };
+        // its fields, as a single write hands them over (no version or timestamps)
+        let fields = edef.get("fields").and_then(|f| f.as_object());
+        let data: Map<String, Value> = rec.as_object().into_iter().flatten().filter(|(k, _)| fields.map(|f| f.contains_key(*k)).unwrap_or(false)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let files = crate::documents::freeze(db, contract, &f.entity, edef, &f.id, Some(&f.mv), &data, actor).map_err(|e| (f.op, e))?;
+        kept.extend(files);
+    }
+    Ok(())
 }
 
 /// The checks left for the end of a batch, each record once (its latest

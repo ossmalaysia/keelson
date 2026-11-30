@@ -28,14 +28,33 @@
 //!   object (`?format=json`) and MCP `get_document_data` carry exactly the
 //!   same filtered data.
 //! - **Freeze.** When the record makes the `freeze_on` move, the document is
-//!   rendered once, inside the write, with the rights of whoever makes the
-//!   move, and kept: the HTML in the file store (or in the database on a host
-//!   without one) and a `_documents` row saying which contract and asset
-//!   versions it used. A render that fails refuses the move, and nothing is
-//!   written to the file store until every document of the move is rendered.
-//!   Making the move again (a revised quotation re-issued) keeps a new
-//!   version; older ones stay readable. A kept version opens only for someone
-//!   who could read every field and line it shows (see `may_open`).
+//!   rendered once, inside the write, from the record exactly as that write
+//!   stores it (its lines' values that read it through their link included),
+//!   with the rights of whoever makes the move, and kept: the HTML in the
+//!   file store (or in the database on a host without one) and a `_documents`
+//!   row saying which contract and asset versions it used. A render that
+//!   fails refuses the move, and nothing is written to the file store until
+//!   every document of the move is rendered. In a batch, documents are
+//!   rendered at its end, after its rules, from the records as it leaves
+//!   them, and their files are deleted if the batch fails. Making the move
+//!   again (a revised quotation re-issued) keeps a new version; older ones
+//!   stay readable. A kept version opens, and the list names its file, hash
+//!   and size, only for someone who could read every field and line it shows
+//!   (see `may_open`).
+//! - **Who may issue.** A customer or supplier document must not silently
+//!   leave out what its audience would be shown: someone who may not read a
+//!   field, total, lookup or line it would show cannot make the move (403).
+//! - **File name.** `filename` is filled from the data object, so it never
+//!   shows a viewer more than the document does: a customer or supplier
+//!   document's may only name what its audience may see (checked with the
+//!   contract), and an internal document's is made from the viewer's view.
+//! - **Numbers.** Everything a write could be refused for (who may issue,
+//!   bytes the host is still fetching) is checked before a number is taken
+//!   (`prepare`). Where a failed write cannot be undone (the Cloudflare
+//!   Worker), each document is also rendered first with the number the record
+//!   will most likely get, so one that cannot be made uses no number. Still
+//!   possible there: a template that fails only for the exact number given
+//!   (another record took the likely one), or the database failing mid-write.
 //! - **Deleted records.** Their kept documents stay in `_documents` and the
 //!   file store, as the record of what was sent, but no route reaches them
 //!   once the record is gone (404).
@@ -213,6 +232,8 @@ pub fn check(contract: &Value) -> Vec<String> {
                     _ => errs.push(format!("{}.freeze_on: must name a move of {}; use one of: {}", at, ename, if moves.is_empty() { "(it has no named moves)".to_string() } else { moves.join(", ") })),
                 }
             }
+            let fixed = aud != "internal";
+            let hide = if fixed { outside_hidden(contract, ename) } else { BTreeSet::new() };
             if let Some(f) = ddef.get("filename") {
                 match f.as_str() {
                     None => errs.push(format!("{}.filename: must be text such as \"{{number}}.html\"", at)),
@@ -220,6 +241,8 @@ pub fn check(contract: &Value) -> Vec<String> {
                         for name in placeholders(p) {
                             if !has_member(edef, &name) {
                                 errs.push(format!("{}.filename: `{{{}}}` is not a field of {}", at, name, ename));
+                            } else if hide.contains(&name) {
+                                errs.push(format!("{}.filename: `{{{}}}` is not shown to a {} (it has a `read` list, or is worked out from one); a {} document's file name cannot show it", at, name, aud, aud));
                             }
                         }
                     }
@@ -264,8 +287,6 @@ pub fn check(contract: &Value) -> Vec<String> {
                 }
             }
             // the fields it reads, and whether its audience may see them
-            let fixed = aud != "internal";
-            let hide = if fixed { outside_hidden(contract, ename) } else { BTreeSet::new() };
             for f in attrs_of(t, "record") {
                 if !has_member(edef, &f) {
                     errs.push(format!("{}.template: record.{} is not a field of {}", at, f, ename));
@@ -451,14 +472,23 @@ fn render_err(doc: &str, e: impl std::fmt::Display) -> ApiErr {
 
 /// Renders a document from its data object. Returns the HTML and the asset
 /// versions it used. Bytes the host is still fetching (Cloudflare R2) refuse
-/// it with `fetch_needed` before anything is written; the host fetches them
-/// and runs the request again.
+/// it with `fetch_needed`; the host fetches them and runs the request again.
 fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, draft: bool) -> Result<(String, Map<String, Value>), ApiErr> {
+    let mut fetching: Vec<String> = vec![];
+    let (embeds, used) = gather(db, store, doc, template, data, &mut fetching)?;
+    if !fetching.is_empty() {
+        return Err(crate::files::fetch_needed(&fetching.join(", ")));
+    }
+    let html = render_with(embeds, doc, template, data, draft)?;
+    Ok((html, used))
+}
+
+/// Reads what a render may embed: every asset the template names and every
+/// image of the data. What the host is still fetching is added to `fetching`
+/// (for every asset and image first, so one fetch brings them all) instead.
+fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, fetching: &mut Vec<String>) -> Result<(Embeds, Map<String, Value>), ApiErr> {
     let mut embeds = Embeds::default();
     let mut used = Map::new();
-    // what the host is still fetching: noted for every asset and image first,
-    // so one fetch brings them all, then the render is refused
-    let mut fetching: Vec<String> = vec![];
     // read every asset the template names; one that is missing only fails the
     // render if the template really uses it (a stamp shown only once issued)
     for name in asset_names(template) {
@@ -506,9 +536,11 @@ fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
             }
         }
     }
-    if !fetching.is_empty() {
-        return Err(crate::files::fetch_needed(&fetching.join(", ")));
-    }
+    Ok((embeds, used))
+}
+
+/// Runs the template on the data object with what `gather` read.
+fn render_with(embeds: Embeds, doc: &str, template: &str, data: &Value, draft: bool) -> Result<String, ApiErr> {
     let lines = data.get("lines").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
     let env = environment_with(Arc::new(embeds), fuel_for(lines));
     let tmpl = env.template_from_str(template).map_err(|e| render_err(doc, e))?;
@@ -517,7 +549,7 @@ fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
     if draft {
         html = with_banner(&html);
     }
-    Ok((html, used))
+    Ok(html)
 }
 
 const BANNER: &str = "<div class=\"keelson-draft\" style=\"background:#fff4ce;color:#5c4400;border:2px dashed #b38600;padding:8px 12px;margin:0 0 12px;font:bold 14px/1.4 sans-serif;text-align:center\">DRAFT: this document has not been issued and changes when the record changes.</div>";
@@ -570,14 +602,26 @@ fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// A data object, what it leaves out (`{record, lines}`, kept with a frozen
+/// copy), and how many lines it left out because the viewer may not read them.
+struct DataObject {
+    data: Value,
+    hidden: Value,
+    lines_left_out: usize,
+}
+
 /// The data object a template sees: `record` (its fields, computed values and
 /// lookups), `lines` (each with its computed values) and `doc`, with what the
-/// audience may not see left out. `rec` is the stored record with its `id`.
+/// audience may not see left out. `rec` is the record with its `id`; with
+/// `pending`, it is a write not stored yet, and everything worked out from
+/// it (its lines' values that read it through their link included) sees it
+/// exactly as it is being written.
 #[allow(clippy::too_many_arguments)]
-fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &Value, rec: Value, viewer: &Actor, doc: Value) -> (Value, Value) {
+fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &Value, rec: Value, viewer: &Actor, doc: Value, pending: bool) -> DataObject {
     let (hide, lhide) = hidden_for(contract, ent, edef, ddef, viewer);
-    let loader = lookups::Loader::new(db, contract);
     let id = rec.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+    let loader = if pending { lookups::Loader::with_pending(db, contract, ent, &id, Some(rec.clone())) } else { lookups::Loader::new(db, contract) };
+    let mut lines_left_out = 0;
     let mut record = crate::fresh_with(&loader, ent, edef, rec);
     access::strip(&mut record, &hide);
     let mut lines: Vec<Value> = vec![];
@@ -593,6 +637,7 @@ fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef:
                 for l in rows.flatten() {
                     // every document shows the viewer only the lines they may read
                     if !access::can(contract, ldef, viewer, "read", &l) {
+                        lines_left_out += 1;
                         continue;
                     }
                     let mut l = crate::fresh_with(&loader, lent, ldef, l);
@@ -617,7 +662,7 @@ fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef:
         }
     }
     let hidden = json!({"record": hide, "lines": lhide});
-    (json!({"record": record, "lines": lines, "doc": doc}), hidden)
+    DataObject { data: json!({"record": record, "lines": lines, "doc": doc}), hidden, lines_left_out }
 }
 
 fn doc_meta(name: &str, ddef: &Value, final_: bool, version: Option<i64>, issued_at: Option<&str>) -> Value {
@@ -625,6 +670,8 @@ fn doc_meta(name: &str, ddef: &Value, final_: bool, version: Option<i64>, issued
         "final": final_, "version": version, "issued_at": issued_at})
 }
 
+/// The file name, from `record` as the data object holds it: only what the
+/// viewer (and a customer or supplier) may see.
 fn filename(ddef: &Value, name: &str, record: &Value) -> String {
     let pattern = ddef.get("filename").and_then(|f| f.as_str()).unwrap_or("");
     if pattern.is_empty() {
@@ -644,21 +691,99 @@ fn filename(ddef: &Value, name: &str, record: &Value) -> String {
 
 // ---- freezing on a move
 
+/// The documents kept on the move `mv` makes.
+fn due<'a>(docs: &'a Map<String, Value>, mv: Option<&Value>) -> Vec<(&'a String, &'a Value)> {
+    let Some(move_name) = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()) else { return vec![] };
+    docs.iter().filter(|(_, d)| d.get("freeze_on").and_then(|f| f.as_str()) == Some(move_name)).collect()
+}
+
+/// Does the move `mv` keep any document of this entity?
+pub fn freezes(edef: &Value, mv: Option<&Value>) -> bool {
+    !due(&defs(edef), mv).is_empty()
+}
+
+/// A customer or supplier document is kept with the rights of whoever makes
+/// the move. If they may not read something the audience would be shown (a
+/// field, a total or lookup worked out from records they cannot read, a
+/// line), the kept copy would silently leave it out: the move is refused, so
+/// someone who can see all of it issues it instead. Internal documents are
+/// kept as their issuer sees them (and refused to anyone who sees less).
+#[allow(clippy::too_many_arguments)]
+fn may_issue(contract: &Value, ent: &str, edef: &Value, name: &str, ddef: &Value, actor: &Actor, move_name: &str, lines_left_out: usize) -> Result<(), ApiErr> {
+    let aud = audience(ddef);
+    if aud == "internal" || actor.all_data {
+        return Ok(());
+    }
+    let mut short = lines_left_out > 0 || !access::hidden(contract, edef, actor).is_subset(&outside_hidden(contract, ent));
+    if let Some((le, ld, _)) = line_entity(contract, ddef) {
+        short = short || !access::hidden(contract, ld, actor).is_subset(&outside_hidden(contract, le));
+    }
+    if short {
+        return Err((
+            403,
+            "not_allowed",
+            format!("you cannot {} this {}: the {} document `{}` would leave out things you may not see; ask someone who can", move_name, ent, aud, ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name)),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Before a write that keeps documents changes anything (before a number is
+/// taken): who may issue them, and the bytes they embed (assets, and images
+/// in file fields of the record and its lines), so bytes the host is still
+/// fetching refuse the write with `fetch_needed` while it has written
+/// nothing. `data` is the record as it will be stored, with its `id`. With
+/// `dry_run` each document is also rendered from it, for a host whose failed
+/// write cannot be undone (the Cloudflare Worker): a document that cannot be
+/// made then refuses the move before its number is taken. `data` then holds
+/// the number the record will most likely get (`numbering::preview`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str, mv: Option<&Value>, data: &Map<String, Value>, actor: &Actor, dry_run: bool) -> Result<(), ApiErr> {
+    let docs = defs(edef);
+    let due = due(&docs, mv);
+    let move_name = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+    let store = store();
+    let mut fetching: Vec<String> = vec![];
+    let mut made = vec![];
+    for (name, ddef) in due {
+        let mut rec = data.clone();
+        rec.insert("id".into(), json!(id));
+        let d = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(0), Some(&now())), true);
+        may_issue(contract, ent, edef, name, ddef, actor, move_name, d.lines_left_out)?;
+        let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
+        let (embeds, _) = gather(db, store.as_deref(), name, template, &d.data, &mut fetching)?;
+        made.push((name, template, embeds, d.data));
+    }
+    if !fetching.is_empty() {
+        return Err(crate::files::fetch_needed(&fetching.join(", ")));
+    }
+    if dry_run {
+        for (name, template, embeds, data) in made {
+            render_with(embeds, name, template, &data, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Renders and keeps every document whose `freeze_on` is the move this write
 /// makes. Runs inside the write's transaction, after numbers are given and
 /// every check has passed and before the record is stored, so a document that
 /// cannot be made refuses the move and nothing is half done: every document is
 /// rendered before any is written to the file store. `data` is the record as
-/// it is about to be stored. Returns the file ids it stored, for the caller to
-/// delete if the write is rolled back after all.
+/// it is about to be stored, and the document shows exactly that (its lines'
+/// values that read it, such as a tax worked out from its rate, included).
+/// In a batch it runs at the end, on the record as the batch leaves it.
+/// Returns the file ids it stored, for the caller to delete if the write is
+/// rolled back after all.
 #[allow(clippy::too_many_arguments)]
 pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str, mv: Option<&Value>, data: &Map<String, Value>, actor: &Actor) -> Result<Vec<String>, ApiErr> {
-    let Some(move_name) = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()) else { return Ok(vec![]) };
     let docs = defs(edef);
-    let due: Vec<(&String, &Value)> = docs.iter().filter(|(_, d)| d.get("freeze_on").and_then(|f| f.as_str()) == Some(move_name)).collect();
+    let due = due(&docs, mv);
     if due.is_empty() {
         return Ok(vec![]);
     }
+    let move_name = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()).unwrap_or("");
     let store = store();
     struct Made {
         name: String,
@@ -680,11 +805,12 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
         let at = now();
         let mut rec = data.clone();
         rec.insert("id".into(), json!(id));
-        let (data_obj, hidden) = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)));
+        let d = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)), true);
+        may_issue(contract, ent, edef, name, ddef, actor, move_name, d.lines_left_out)?;
         let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-        let (html, used) = render(db, store.as_deref(), name, template, &data_obj, false)?;
-        let filename = filename(ddef, name, &data_obj["record"]);
-        made.push(Made { name: name.clone(), version, at, html, used, data: data_obj, hidden, filename });
+        let (html, used) = render(db, store.as_deref(), name, template, &d.data, false)?;
+        let filename = filename(ddef, name, &d.data["record"]);
+        made.push(Made { name: name.clone(), version, at, html, used, data: d.data, hidden: d.hidden, filename });
     }
     let mut stored: Vec<String> = vec![];
     let undo = |stored: &[String]| {
@@ -767,9 +893,16 @@ struct Frozen {
 }
 
 impl Frozen {
-    fn json(&self) -> Value {
+    /// What the list says of a kept version. To someone who may not open it,
+    /// only that it exists, when and by whom: its file name can be made of
+    /// values they may not read (`{customer_name}.html`), and its hash and
+    /// size would tell two contents apart.
+    fn json(&self, opens: bool) -> Value {
+        if !opens {
+            return json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "may_open": false});
+        }
         json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "sha256": self.sha256, "size": self.size,
-            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename})
+            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename, "may_open": true})
     }
 }
 
@@ -862,7 +995,7 @@ pub fn list(db: &Connection, contract: &Value, actor: &Actor, ent: &str, id: &st
         .map(|(name, ddef)| {
             json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
                 "freeze_on": ddef.get("freeze_on"), "url": format!("/api/v1/documents/{}/{}/{}", ent, id, name),
-                "versions": frozen(db, ent, id, name, None).iter().map(|f| f.json()).collect::<Vec<_>>()})
+                "versions": frozen(db, ent, id, name, None).iter().map(|f| f.json(may_open(db, contract, ent, edef, ddef, actor, f))).collect::<Vec<_>>()})
         })
         .collect();
     Ok(json!({"items": items}))
@@ -925,7 +1058,7 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
         };
         return Ok(Served::Html { body, file_id, filename: f.filename, version: Some(f.version) });
     }
-    let (data, _) = data_object(db, contract, ent, edef, ddef, rec, actor, doc_meta(doc, ddef, false, None, None));
+    let data = data_object(db, contract, ent, edef, ddef, rec, actor, doc_meta(doc, ddef, false, None, None), false).data;
     if as_json {
         return Ok(Served::Json(data));
     }

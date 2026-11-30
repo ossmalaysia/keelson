@@ -1,0 +1,320 @@
+//! Reading values through a link (lookups).
+//!
+//! ```yaml
+//! OrderLine:
+//!   fields:
+//!     product: { type: ref, entity: Product, required: true }
+//!     quantity: { type: number, required: true }
+//!   computed:
+//!     line_total: { type: money, expr: "quantity * product.price" }
+//! ```
+//!
+//! An expression reads a field of the record a `ref` field points at with
+//! `ref.field`, and can follow up to `MAX_HOPS` links (`customer.region.code`).
+//! Computed fields, invariants, guards and a rollup's `where` may use lookups;
+//! access `where` rules may not (they would decide who sees a record from a
+//! record the person may not be able to see).
+//!
+//! The engine has no I/O, so before rules run the host loads each linked record
+//! (its own rollups and computed values included, down to `MAX_DEPTH`) and puts
+//! it in the bindings under `keelson_expr::LINKS_KEY`, keyed by the path that
+//! leads to it. A `Loader` reads each linked record once and keeps it for as long
+//! as it lives: one write, one read, one list. A link that is empty, or points at
+//! no record, reads as a record with no values: text fields `''`, the rest `null`.
+//!
+//! What a person may learn through a lookup is decided in `access.rs`: a computed
+//! field that reads a linked value the person cannot see is hidden from them.
+use crate::db::Db as Connection;
+use keelson_expr::{CLOCK_KEY, LINKS_KEY};
+use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// How many links one path may follow: `a.b.c.field` is three.
+pub const MAX_HOPS: usize = 3;
+
+/// How deep a linked record's own lookups are worked out: a linked record's
+/// computed values that read through further links are worked out this many
+/// levels down, and are null beyond (a chain of links that loops stops here).
+pub const MAX_DEPTH: usize = 3;
+
+fn entity<'a>(contract: &'a Value, name: &str) -> Option<&'a Value> {
+    contract.get("entities").and_then(|e| e.get(name))
+}
+
+/// The entity a `ref` field points at, if `field` is one.
+pub fn ref_target<'a>(edef: &'a Value, field: &str) -> Option<&'a str> {
+    let f = edef.get("fields")?.get(field)?;
+    if f.get("type").and_then(|t| t.as_str()) != Some("ref") {
+        return None;
+    }
+    f.get("entity").and_then(|e| e.as_str())
+}
+
+/// What a lookup path ends on: the entity and the definition of the field read.
+#[derive(Debug)]
+pub struct Target<'a> {
+    pub entity: &'a str,
+    pub def: &'a Value,
+    /// A computed field rather than a stored one.
+    pub computed: bool,
+}
+
+/// Follows `path` (at least two parts) from `edef`. The error says what is
+/// wrong in words a contract author can act on.
+pub fn resolve<'a>(contract: &'a Value, edef: &'a Value, path: &[String]) -> Result<Target<'a>, String> {
+    let shown = path.join(".");
+    if path.len() < 2 {
+        return Err(format!("`{}` is not a lookup", shown));
+    }
+    if path.len() - 1 > MAX_HOPS {
+        return Err(format!("`{}`: a lookup can follow at most {} links", shown, MAX_HOPS));
+    }
+    let mut def = edef;
+    let mut name = "";
+    for (i, seg) in path.iter().enumerate() {
+        let last = i == path.len() - 1;
+        if last {
+            if let Some(f) = def.get("fields").and_then(|f| f.get(seg)) {
+                return Ok(Target { entity: name, def: f, computed: false });
+            }
+            if let Some(f) = def.get("computed").and_then(|f| f.get(seg)) {
+                return Ok(Target { entity: name, def: f, computed: true });
+            }
+            return Err(format!("`{}`: `{}` is not a field of {}", shown, seg, name));
+        }
+        let Some(target) = ref_target(def, seg) else {
+            let on = if i == 0 { String::new() } else { format!(" of {}", name) };
+            return Err(format!("`{}`: `{}`{} is not a link (a `ref` field), so nothing can be read through it", shown, seg, on));
+        };
+        name = target;
+        def = entity(contract, target).ok_or_else(|| format!("`{}`: `{}` points at `{}`, which is not an entity", shown, seg, target))?;
+    }
+    unreachable!()
+}
+
+/// Contract check for one path an expression of `edef` reads. `None` for a
+/// path that is not a lookup, or whose first part is not a field at all (that
+/// is reported where every field name is checked).
+pub fn check_path(contract: &Value, edef: &Value, path: &[String]) -> Option<String> {
+    if path.len() < 2 || edef.get("fields").and_then(|f| f.get(&path[0])).is_none() {
+        return None;
+    }
+    resolve(contract, edef, path).err()
+}
+
+/// The expressions of an entity that run on its own records, with whether each
+/// is a guard (a guard also sees `user`).
+fn expressions(edef: &Value) -> Vec<(&str, bool)> {
+    let mut out = vec![];
+    for c in edef.get("computed").and_then(|c| c.as_object()).into_iter().flat_map(|c| c.values()) {
+        if let Some(e) = c.get("expr").and_then(|e| e.as_str()) {
+            out.push((e, false));
+        }
+    }
+    for i in edef.get("invariants").and_then(|i| i.as_array()).into_iter().flatten() {
+        if let Some(e) = i.get("expr").and_then(|e| e.as_str()) {
+            out.push((e, false));
+        }
+    }
+    for t in edef.pointer("/lifecycle/transitions").and_then(|t| t.as_array()).into_iter().flatten() {
+        if let Some(e) = t.get("guard").and_then(|e| e.as_str()) {
+            out.push((e, true));
+        }
+    }
+    out
+}
+
+/// Every lookup path the rules of an entity read: paths of two or more parts
+/// that start with one of its `ref` fields. `user.name` in a guard is the
+/// person acting, not a lookup.
+pub fn paths(edef: &Value) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![];
+    for (src, guard) in expressions(edef) {
+        let Ok(ast) = keelson_expr::parse(src) else { continue };
+        for p in keelson_expr::paths(&ast) {
+            if p.len() < 2 || (guard && p[0] == "user") || ref_target(edef, &p[0]).is_none() || out.contains(&p) {
+                continue;
+            }
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The linked records `paths` need, shortest first: each as the path that
+/// leads to it and the entity it is.
+fn prefixes(contract: &Value, edef: &Value, paths: &[Vec<String>]) -> Vec<(Vec<String>, String)> {
+    let mut out: Vec<(Vec<String>, String)> = vec![];
+    for p in paths {
+        let mut def = edef;
+        for k in 1..p.len().min(MAX_HOPS + 1) {
+            let Some(target) = ref_target(def, &p[k - 1]) else { break };
+            let Some(tdef) = entity(contract, target) else { break };
+            let pre = p[..k].to_vec();
+            if !out.iter().any(|(x, _)| *x == pre) {
+                out.push((pre, target.to_string()));
+            }
+            def = tdef;
+        }
+    }
+    out.sort_by_key(|(p, _)| p.len());
+    out
+}
+
+/// Removes the linked records from a record once its rules have run.
+pub fn detach(rec: &mut Value) {
+    if let Some(o) = rec.as_object_mut() {
+        o.remove(LINKS_KEY);
+    }
+}
+
+/// The linked records an entity's rules need: the path to each and its entity.
+type Needed = Vec<(Vec<String>, String)>;
+
+/// Reads linked records for the rules of one operation, each once.
+pub struct Loader<'a> {
+    pub db: &'a Connection,
+    pub contract: &'a Value,
+    cache: RefCell<HashMap<(String, String), Value>>,
+    needed: RefCell<HashMap<String, Needed>>,
+}
+
+impl<'a> Loader<'a> {
+    pub fn new(db: &'a Connection, contract: &'a Value) -> Loader<'a> {
+        Loader { db, contract, cache: RefCell::new(HashMap::new()), needed: RefCell::new(HashMap::new()) }
+    }
+
+    /// Puts into `rec` every linked record the rules of `ent` read. `depth` is
+    /// how many links away from the record being worked on `rec` itself is.
+    pub fn attach(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize) {
+        let cached = self.needed.borrow().get(ent).cloned();
+        let needed = match cached {
+            Some(n) => n,
+            None => {
+                let n = prefixes(self.contract, edef, &paths(edef));
+                self.needed.borrow_mut().insert(ent.to_string(), n.clone());
+                n
+            }
+        };
+        if needed.is_empty() {
+            return;
+        }
+        let links = self.links(rec, &needed, depth);
+        if let Some(o) = rec.as_object_mut() {
+            o.insert(LINKS_KEY.into(), Value::Object(links));
+        }
+    }
+
+    fn links(&self, rec: &Value, needed: &[(Vec<String>, String)], depth: usize) -> Map<String, Value> {
+        let mut links = Map::new();
+        for (pre, target) in needed {
+            let owner = if pre.len() == 1 { Some(rec) } else { links.get(&pre[..pre.len() - 1].join(".")) };
+            let id = owner.and_then(|o| o.get(&pre[pre.len() - 1])).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+            let v = match id {
+                Some(id) => self.load(target, &id, depth),
+                None => self.empty(target),
+            };
+            links.insert(pre.join("."), v);
+        }
+        links
+    }
+
+    /// The value `path` reads from `rec` now, e.g. for a move's `set` or a
+    /// document number. `Null` when the path cannot be followed.
+    pub fn value(&self, edef: &Value, rec: &Value, path: &[String]) -> Value {
+        if path.len() < 2 {
+            return rec.get(&path[0]).cloned().unwrap_or(Value::Null);
+        }
+        let needed = prefixes(self.contract, edef, &[path.to_vec()]);
+        if needed.len() != path.len() - 1 {
+            return Value::Null;
+        }
+        let links = self.links(rec, &needed, 0);
+        links.get(&path[..path.len() - 1].join(".")).and_then(|r| r.get(&path[path.len() - 1])).cloned().unwrap_or(Value::Null)
+    }
+
+    /// A linked record as rules see it: every declared field present (text
+    /// `''`, others `null`), with its rollups and computed values worked out.
+    fn load(&self, ent: &str, id: &str, depth: usize) -> Value {
+        let key = (ent.to_string(), id.to_string());
+        if let Some(v) = self.cache.borrow().get(&key) {
+            return v.clone();
+        }
+        let Some(tdef) = entity(self.contract, ent) else { return Value::Null };
+        let Ok(mut rec) = crate::get_one(self.db, ent, id) else { return self.empty(ent) };
+        if tdef.get("computed").and_then(|c| c.as_object()).map(|c| !c.is_empty()).unwrap_or(false) {
+            crate::rollups_with(self, ent, tdef, Some(id), &mut rec, depth + 1);
+            if depth + 1 < MAX_DEPTH {
+                self.attach(ent, tdef, &mut rec, depth + 1);
+            }
+            keelson_engine::apply_computed(tdef, &mut rec);
+        }
+        let v = bound(tdef, rec);
+        self.cache.borrow_mut().insert(key, v.clone());
+        v
+    }
+
+    fn empty(&self, ent: &str) -> Value {
+        entity(self.contract, ent).map(|d| bound(d, Value::Object(Map::new()))).unwrap_or(Value::Null)
+    }
+}
+
+fn bound(tdef: &Value, rec: Value) -> Value {
+    let mut b = keelson_engine::bindings(tdef, &rec);
+    if let Some(o) = b.as_object_mut() {
+        o.remove(CLOCK_KEY);
+        o.remove(LINKS_KEY);
+        for name in tdef.get("computed").and_then(|c| c.as_object()).into_iter().flat_map(|c| c.keys()) {
+            o.entry(name.clone()).or_insert(Value::Null);
+        }
+    }
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn contract() -> Value {
+        json!({"entities": {
+            "Region": {"fields": {"code": {"type": "text"}}},
+            "Customer": {"fields": {"name": {"type": "text"}, "region": {"type": "ref", "entity": "Region"}, "credit_limit": {"type": "money"}},
+                "computed": {"double": {"type": "money", "expr": "credit_limit * 2"}}},
+            "Order": {"fields": {"customer": {"type": "ref", "entity": "Customer"}, "amount": {"type": "money"}, "note": {"type": "text"}},
+                "computed": {"region_code": {"type": "text", "expr": "customer.region.code"}},
+                "invariants": [{"id": "limit", "expr": "amount <= customer.credit_limit"}],
+                "lifecycle": {"field": "status", "transitions": [{"name": "go", "from": ["A"], "to": "B", "guard": "user.name != '' && customer.double > 0"}]}}
+        }})
+    }
+
+    fn p(s: &str) -> Vec<String> {
+        s.split('.').map(String::from).collect()
+    }
+
+    #[test]
+    fn paths_are_followed_and_mistakes_named() {
+        let c = contract();
+        let order = &c["entities"]["Order"];
+        let t = resolve(&c, order, &p("customer.region.code")).unwrap();
+        assert_eq!((t.entity, t.computed), ("Region", false));
+        assert!(resolve(&c, order, &p("customer.double")).unwrap().computed);
+        assert_eq!(check_path(&c, order, &p("customer.credt_limit")).unwrap(), "`customer.credt_limit`: `credt_limit` is not a field of Customer");
+        assert!(check_path(&c, order, &p("amount.x")).unwrap().contains("`amount` is not a link"));
+        assert!(check_path(&c, order, &p("customer.name.x")).unwrap().contains("`name` of Customer is not a link"));
+        assert!(check_path(&c, order, &p("nope.x")).is_none(), "reported as an unknown field elsewhere");
+        assert!(check_path(&c, order, &p("amount")).is_none());
+        assert_eq!(paths(order), vec![p("customer.region.code"), p("customer.credit_limit"), p("customer.double")]);
+        let pre: Vec<String> = prefixes(&c, order, &paths(order)).into_iter().map(|(p, e)| format!("{}:{}", p.join("."), e)).collect();
+        assert_eq!(pre, ["customer:Customer", "customer.region:Region"]);
+    }
+
+    #[test]
+    fn a_path_longer_than_the_limit_is_refused() {
+        let c = json!({"entities": {"N": {"fields": {"next": {"type": "ref", "entity": "N"}, "v": {"type": "number"}}}}});
+        let n = &c["entities"]["N"];
+        assert!(resolve(&c, n, &p("next.next.next.v")).is_ok());
+        assert!(resolve(&c, n, &p("next.next.next.next.v")).unwrap_err().contains("at most 3 links"));
+    }
+}

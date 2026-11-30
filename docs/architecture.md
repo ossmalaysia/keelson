@@ -183,7 +183,9 @@ is not touched.
   per-entity `access` rules and per-field `read`/`write` lists (`access.rs`).
   Admins and local tools on the server bypass them; everyone else, including
   AI clients acting for a person, is filtered on every read and write. A
-  computed field derived from a hidden field is hidden too.
+  computed field derived from a hidden field is hidden too, and so is one that
+  reads a value through a link (`customer.credit_limit`) that the person could
+  not read on the linked record, or from an entity they cannot read in full.
 
 ## Build flow for developers
 
@@ -240,5 +242,9 @@ request. See [the skill](../skills/keelson/SKILL.md).
 - File attachments are stored in a `files/` folder (program, container) or an R2 bucket bound as `FILES` (Cloudflare Worker); a Worker without the binding answers 501. Uploads are capped by `KEELSON_MAX_UPLOAD_MB` (default 10 MB). A file removed from a record, or left unattached after an upload, is kept on disk and is not cleaned up yet.
 - A rollup loads the child records on every read of the parent (one query per
   parent per rollup); fine for small data, slow for long lists.
+- Lookups (`customer.credit_limit`, `lookups.rs`) read each linked record once
+  per operation (a read, a write, or a whole list), with its own totals and
+  computed values; a linked record's own lookups are worked out three levels
+  deep and are null beyond.
 - A parent's rules are not re-checked when a child record changes.
 - No structured logging or metrics; Windows service mode has no log file.

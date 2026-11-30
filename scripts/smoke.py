@@ -431,6 +431,50 @@ c, r = dj("PATCH", QP, {"number": "Q-999"}); check("final record is locked again
 c, r = dj("DELETE", QP); check("final record is locked against delete", c == 409)
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+# --- reading values through a link (lookups)
+LOOK = """keelson: 1
+app: { name: orders, title: Orders }
+entities:
+  Customer:
+    fields:
+      name: { type: text, required: true }
+      code: { type: text, required: true }
+      credit_limit: { type: money }
+  Product:
+    fields:
+      price: { type: money, required: true }
+  Order:
+    fields:
+      number: { type: text, numbering: { pattern: "{customer.code}-Q{seq:3}" } }
+      customer: { type: ref, entity: Customer, required: true }
+      amount: { type: money, required: true }
+    invariants:
+      - { id: within_limit, expr: "amount <= customer.credit_limit", message: "Over the customer's credit limit" }
+  OrderLine:
+    fields:
+      product: { type: ref, entity: Product, required: true }
+      quantity: { type: number, required: true }
+      unit_price: { type: money }
+      status: { type: enum, values: [Open, Priced], default: Open }
+    computed:
+      line_total: { type: money, expr: "quantity * product.price" }
+    lifecycle:
+      field: status
+      initial: Open
+      states: [Open, Priced]
+      transitions:
+        - { name: price, from: [Open], to: Priced, set: { unit_price: product.price } }
+"""
+open(DEVC, "w").write(LOOK)
+c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
+c, o = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
+c, r = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 1400}); check("lookup: invariant reads the linked customer", c == 422 and r["error"]["code"] == "invariant_failed", str(r))
+c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})
+c, ln = dj("POST", "/api/v1/records/OrderLine", {"product": pr["id"], "quantity": 2}); dj("PATCH", f"/api/v1/records/OrderLine/{ln['id']}", {"status": "Priced"})
+dj("PATCH", f"/api/v1/records/Product/{pr['id']}", {"price": 300}); c, ln = dj("GET", f"/api/v1/records/OrderLine/{ln['id']}")
+check("lookup: computed follows the product, a copied price stays", ln["line_total"] == 600 and ln["unit_price"] == 250, str(ln))
+bad = os.path.join(dev_dir, "bad-lookup.yaml"); open(bad, "w").write(LOOK.replace("customer.credit_limit", "customer.credt_limit"))
+r = cli("validate", bad); check("lookup to a field that does not exist is rejected", r.returncode == 1 and "`credt_limit` is not a field of Customer" in r.stderr, r.stderr)
 st, h, text = raw("GET", "/healthz"); check("health endpoint", st == 200 and json.loads(text)["ok"] is True)
 open(DEVC, "w").write(NEW)
 raw("GET", "/api/v1/meta")

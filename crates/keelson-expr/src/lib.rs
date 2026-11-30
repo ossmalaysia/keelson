@@ -264,6 +264,50 @@ fn fixed_arity(name: &str) -> Option<usize> {
     }
 }
 
+/// Where the host puts records read through a link, so that `customer.name`
+/// reads the `name` of the record the `customer` field points at. Keyed by the
+/// path to each linked record (`customer`, `customer.region`). No expression
+/// can name it, so it never clashes with a field.
+pub const LINKS_KEY: &str = "$links";
+
+/// Every field path an expression reads, in full (`customer.region.code` is
+/// `["customer", "region", "code"]`), each once, in order of appearance.
+pub fn paths(e: &Expr) -> Vec<Vec<String>> {
+    fn walk(e: &Expr, out: &mut Vec<Vec<String>>) {
+        match &e.kind {
+            Kind::Lit(_) => {}
+            Kind::Path(p) => {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+            Kind::List(items) | Kind::Call(_, items) => items.iter().for_each(|i| walk(i, out)),
+            Kind::Not(x) | Kind::Neg(x) => walk(x, out),
+            Kind::Bin(_, l, r) | Kind::In(l, r) => {
+                walk(l, out);
+                walk(r, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(e, &mut out);
+    out
+}
+
+/// What kind of value this is, for an error message. Errors name the kind,
+/// never the value: it may come from a field (or a linked record) the person
+/// reading the message may not see.
+pub fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
 /// Names an expression depends on: (first segment of each field path, function names).
 /// Used to reject a contract that refers to something that does not exist.
 pub fn references(e: &Expr) -> (Vec<String>, Vec<String>) {
@@ -317,10 +361,10 @@ fn num(n: f64) -> Value {
     }
 }
 fn f(v: &Value) -> Result<f64, ExprError> {
-    v.as_f64().ok_or_else(|| ExprError(format!("expected number, got {v}")))
+    v.as_f64().ok_or_else(|| ExprError(format!("expected number, got {}", kind_of(v))))
 }
 fn truthy(v: &Value) -> Result<bool, ExprError> {
-    v.as_bool().ok_or_else(|| ExprError(format!("expected bool, got {v}")))
+    v.as_bool().ok_or_else(|| ExprError(format!("expected bool, got {}", kind_of(v))))
 }
 fn equal(a: &Value, b: &Value) -> bool {
     match (a.as_f64(), b.as_f64()) {
@@ -352,7 +396,21 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
         Kind::Lit(v) => Ok(v.clone()),
         Kind::Path(p) => {
             let mut cur = b;
-            for k in p {
+            let mut rest: &[String] = p;
+            // a lookup (`customer.credit_limit`): the linked record was loaded
+            // into the bindings under `$links`, keyed by the path that leads to it
+            if p.len() > 1 {
+                if let Some(links) = b.get(LINKS_KEY).and_then(|l| l.as_object()) {
+                    for k in (1..p.len()).rev() {
+                        if let Some(linked) = links.get(&p[..k].join(".")) {
+                            cur = linked;
+                            rest = &p[k..];
+                            break;
+                        }
+                    }
+                }
+            }
+            for k in rest {
                 cur = match cur.get(k) {
                     Some(v) => v,
                     None if cur.is_null() || cur.is_object() => return err(format!("unknown field '{}'", p.join("."))),
@@ -374,7 +432,7 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
             let x = ev(x, b, tr)?;
             match ev(l, b, tr)? {
                 Value::Array(a) => Ok(Value::Bool(a.iter().any(|y| equal(&x, y)))),
-                v => err(format!("'in' needs a list, got {v}")),
+                v => err(format!("'in' needs a list, got {}", kind_of(&v))),
             }
         }
         Kind::Bin(op, l, r) => {
@@ -478,7 +536,7 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
                 Value::String(x) => Ok(json!(x.chars().count())),
                 Value::Array(x) => Ok(json!(x.len())),
                 Value::Object(x) => Ok(json!(x.len())),
-                v => err(format!("len() of {v}")),
+                v => err(format!("len() of {}", kind_of(v))),
             }
         }
         "coalesce" => Ok(a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null)),
@@ -491,7 +549,7 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
             match &a[0] {
                 Value::Array(l) => Ok(json!(l.iter().any(|y| equal(&a[1], y)))),
                 Value::String(x) => Ok(json!(x.contains(s(1)?))),
-                v => err(format!("contains() on {v}")),
+                v => err(format!("contains() on {}", kind_of(v))),
             }
         }
         _ => err(format!("unknown function '{name}'")),
@@ -557,6 +615,22 @@ mod tests {
         assert_eq!(r("a == null"), json!(true));
         assert_eq!(r("t != ''"), json!(false));
         assert_eq!(r("trim('  x ') == 'x' && trim(a) == ''"), json!(true));
+    }
+
+    #[test]
+    fn a_path_reads_through_links_and_errors_never_echo_a_value() {
+        let b = json!({"customer": "c1", "user": {"name": "sam"}, "$links": {
+            "customer": {"credit_limit": 500, "region": "r1", "name": "Acme"},
+            "customer.region": {"code": "KL"}}});
+        let r = |x: &str| eval(&parse(x).unwrap(), &b);
+        assert_eq!(r("customer.credit_limit").unwrap(), json!(500));
+        assert_eq!(r("customer.region.code").unwrap(), json!("KL"));
+        assert_eq!(r("customer").unwrap(), json!("c1"), "the field itself is still the id");
+        assert_eq!(r("user.name").unwrap(), json!("sam"), "not a link: read as before");
+        assert!(r("customer.nope").is_err());
+        let e = r("customer.name * 2").unwrap_err().0;
+        assert!(!e.contains("Acme") && e.contains("text"), "{e}");
+        assert_eq!(paths(&parse("a.b > c && a.b < d.e.f").unwrap()), vec![vec!["a", "b"], vec!["c"], vec!["d", "e", "f"]]);
     }
 
     #[test]

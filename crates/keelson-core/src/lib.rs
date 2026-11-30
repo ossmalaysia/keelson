@@ -9,6 +9,7 @@ pub mod changes;
 pub mod db;
 pub mod files;
 pub mod http;
+pub mod lookups;
 pub mod mcp;
 pub mod numbering;
 pub mod oauth;
@@ -550,14 +551,32 @@ pub fn parse_body(body: &str) -> Result<Map<String, Value>, ApiErr> {
 /// They are worked out from the children as they are now (each child's own
 /// computed fields included), never from a stored copy.
 pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value) {
-    rollups_at(db, contract, ent, edef, id, rec, 0);
+    rollups_with(&lookups::Loader::new(db, contract), ent, edef, id, rec, 0);
+}
+
+/// `apply_rollups` with a loader shared across the operation, so the records
+/// the children read through links are read once. `link_depth` is how many
+/// links away from the record being worked on this one is.
+pub fn rollups_with(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, link_depth: usize) {
+    rollups_at(loader, ent, edef, id, rec, 0, link_depth);
+}
+
+/// Everything a record's rules need, worked out fresh: rollups, the records it
+/// reads through links (left in `rec` under `keelson_expr::LINKS_KEY` for the
+/// rules that follow; `visible` or `lookups::detach` removes them), then
+/// computed fields.
+pub fn work_out(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value) {
+    rollups_with(loader, ent, edef, id, rec, 0);
+    loader.attach(ent, edef, rec, 0);
+    keelson_engine::apply_computed(edef, rec);
 }
 
 /// Rollups of rollups are worked out fresh down to this depth, so a total over
 /// children (or a `where` on them) never reads a child's stale stored total.
 const ROLLUP_DEPTH: usize = 8;
 
-fn rollups_at(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize) {
+fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize, link_depth: usize) {
+    let (db, contract) = (loader.db, loader.contract);
     let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
     for (name, cdef) in computed {
         let Some(r) = cdef.get("rollup") else { continue };
@@ -578,7 +597,10 @@ fn rollups_at(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Op
                     for (cid, data) in rows.flatten() {
                         let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
                         if depth < ROLLUP_DEPTH {
-                            rollups_at(db, contract, child, &cdef_child, Some(&cid), &mut c, depth + 1);
+                            rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth);
+                        }
+                        if link_depth < lookups::MAX_DEPTH {
+                            loader.attach(child, &cdef_child, &mut c, link_depth);
                         }
                         child_computed.apply(&cdef_child, &mut c);
                         let counts = match &filter {
@@ -614,10 +636,14 @@ fn rollups_at(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: Op
 
 /// A stored record as a caller should see it: rollups and computed fields
 /// recalculated, and only the fields the live contract declares.
-pub fn fresh(db: &Connection, contract: &Value, ent: &str, edef: &Value, mut rec: Value) -> Value {
+pub fn fresh(db: &Connection, contract: &Value, ent: &str, edef: &Value, rec: Value) -> Value {
+    fresh_with(&lookups::Loader::new(db, contract), ent, edef, rec)
+}
+
+/// `fresh` with a loader shared across the operation (a list).
+pub fn fresh_with(loader: &lookups::Loader, ent: &str, edef: &Value, mut rec: Value) -> Value {
     let id = rec.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
-    apply_rollups(db, contract, ent, edef, id.as_deref(), &mut rec);
-    keelson_engine::apply_computed(edef, &mut rec);
+    work_out(loader, ent, edef, id.as_deref(), &mut rec);
     visible(edef, rec)
 }
 
@@ -639,18 +665,19 @@ pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> 
 #[allow(clippy::too_many_arguments)]
 pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>, actor: &Actor) -> Result<Map<String, Value>, ApiErr> {
     let mut rec = Value::Object(data);
+    let loader = lookups::Loader::new(db, contract);
     // who may make this move, and what it fills in (before anything reads those fields)
     let mv = keelson_engine::find_move(edef, old, &rec);
     if let Some(t) = mv {
-        approvals::apply(db, contract, edef, t, actor, &mut rec)?;
+        approvals::apply(&loader, edef, t, actor, &mut rec)?;
     }
     approvals::protect_set_fields(edef, mv, old, &rec)?;
     numbering::protect(edef, old, &rec)?;
-    // totals first, so guards and invariants can use them
-    apply_rollups(db, contract, ent, edef, id, &mut rec);
-    keelson_engine::apply_computed(edef, &mut rec);
+    // totals and the records read through links first, so guards and invariants can use them
+    work_out(&loader, ent, edef, id, &mut rec);
     let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
     v.extend(keelson_engine::check_invariants(edef, &rec));
+    lookups::detach(&mut rec);
     if let Some(x) = v.into_iter().next() {
         let code = match x.code.as_str() {
             "transition_not_allowed" => "transition_not_allowed",
@@ -905,7 +932,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     // the move this write makes decides whether a number is due
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
     db.transaction(|| {
-        numbering::assign(db, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
+        numbering::assign(db, contract, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
@@ -994,8 +1021,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 return Err((404, "not_found", format!("{} `{}` not found", parts[3], parts[4]), None));
             }
             let mut rec = rec;
-            apply_rollups(db, contract, parts[3], edef, Some(parts[4]), &mut rec);
-            keelson_engine::apply_computed(edef, &mut rec);
+            work_out(&lookups::Loader::new(db, contract), parts[3], edef, Some(parts[4]), &mut rec);
             let mut out = keelson_engine::explain(edef, &rec);
             // say where each total comes from
             if let Some(c) = edef.get("computed").and_then(|c| c.as_object()) {
@@ -1004,8 +1030,8 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     out["rollups"] = Value::Object(rollups);
                 }
             }
-            // never explain with a value this person may not see
-            let hide = access::hidden(contract, edef, actor);
+            // never explain with a value this person may not see, their own or one read through a link
+            let hide = access::hidden_paths(contract, edef, actor);
             if !hide.is_empty() {
                 // an entry without an expression to check is left out, too
                 let reveals = |entry: &Value| entry.get("expr").and_then(|e| e.as_str()).map(|e| access::expr_reveals(e, &hide)).unwrap_or(true);
@@ -1090,10 +1116,13 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 // before any search or sort either way.
                 let computed = keelson_engine::Computed::compile(edef);
                 let all_first = needs_computed(edef, query);
+                // one loader for the whole list: a record many rows link to is read once
+                let loader = lookups::Loader::new(db, contract);
                 let finish = |rec: Value| -> Value {
                     let mut rec = rec;
                     let id = rec.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
-                    apply_rollups(db, contract, ent, edef, id.as_deref(), &mut rec);
+                    rollups_with(&loader, ent, edef, id.as_deref(), &mut rec, 0);
+                    loader.attach(ent, edef, &mut rec, 0);
                     computed.apply(edef, &mut rec);
                     let mut r = visible(edef, rec);
                     access::strip(&mut r, &hide);

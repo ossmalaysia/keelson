@@ -1,77 +1,16 @@
 //! Header and lines kept together, end to end on a real SQLite database:
 //! a parent's rules re-checked when one of its parts changes, parts of a
 //! locked record refused, and batches that save several records at once.
-use crate::backends;
-use keelson_core::auth::{Actor, Scope};
+use crate::test_support::{self, root, who};
+use keelson_core::auth::Actor;
 use keelson_core::db::Db;
 use keelson_core::{changes, handle, params, parts};
 use serde_json::{json, Value};
 
-const CONTRACT: &str = r#"
-app: { name: sales, timezone: "+08:00" }
-roles:
-  sales:   { title: Sales }
-  viewer:  { title: Viewer }
-entities:
-  Quotation:
-    fields:
-      number: { type: text, numbering: { pattern: "Q-{yyyy}-{seq:4}" } }
-      title: { type: text, required: true }
-      approved_amount: { type: money, default: 1000 }
-      cap: { type: money, default: 100000, read: [sales] }
-      status: { type: enum, values: [Draft, Sent, Accepted], default: Draft }
-    access:
-      - { roles: [sales], allow: [all] }
-      - { roles: [viewer], allow: [read] }
-    computed:
-      total: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: line_total } }
-      line_count: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count } }
-    invariants:
-      - { id: has_lines, expr: "line_count > 0", message: "A quotation needs at least one line" }
-      - { id: within_approval, expr: "total <= approved_amount", message: "The total is more than the approved amount" }
-      - { id: within_cap, expr: "total <= cap", message: "Over the secret cap" }
-    lifecycle:
-      field: status
-      initial: Draft
-      states: [Draft, Sent, Accepted]
-      terminal: [Accepted]
-      lock_terminal: true
-      transitions:
-        - { name: send, from: [Draft], to: Sent }
-        - { name: accept, from: [Sent], to: Accepted }
-  QuotationLine:
-    fields:
-      quotation: { type: ref, entity: Quotation, required: true, part_of: true }
-      description: { type: text }
-      quantity: { type: number, required: true }
-      unit_price: { type: money, required: true }
-    access:
-      - { roles: [sales], allow: [all] }
-      - { roles: [viewer], allow: [read, update] }
-    computed:
-      line_total: { type: money, expr: "quantity * unit_price" }
-    invariants:
-      - { id: positive, expr: "quantity > 0", message: "Quantity must be more than zero" }
-  Note:
-    fields:
-      quotation: { type: ref, entity: Quotation }
-      text: { type: text }
-"#;
+const CONTRACT: &str = include_str!("parts_contract.yaml");
 
 fn setup() -> (Db, Value) {
-    let db = backends::open(":memory:").unwrap();
-    let c = changes::parse_and_check(CONTRACT).unwrap_or_else(|e| panic!("{:?}", e));
-    keelson_core::ensure_tables(&db, &c).unwrap();
-    keelson_engine::set_clock(Some(keelson_engine::Clock { now_ms: 1_795_982_400_000, offset_min: 480 }));
-    (db, c)
-}
-
-fn root() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
-}
-
-fn who(name: &str, roles: &[&str]) -> Actor {
-    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
+    test_support::open(CONTRACT)
 }
 
 type Res = Result<Value, (u16, String, String)>;

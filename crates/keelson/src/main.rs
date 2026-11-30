@@ -12,6 +12,8 @@ mod oauth_tests;
 mod lookup_tests;
 #[cfg(test)]
 mod parts_tests;
+#[cfg(test)]
+mod test_support;
 mod backends;
 mod filestore;
 mod help;

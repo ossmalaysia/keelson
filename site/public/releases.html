@@ -101,6 +101,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>Totals over some child records</b>: a rollup's <code>where</code> counts only the children that match, for example leave days where the status is Approved, amount paid, or open jobs per technician.</li>
         <li>An API key named like a person can no longer act as that person where a signed-in person is required.</li>
         <li><b>Document numbers</b>: a <code>text</code> field with <code>numbering: { pattern: &quot;INV-{yyyy}-{seq:4}&quot;, on: issue }</code> gets the next number of its series when a record is created or makes a move. Each year, or each value of a field such as <code>{branch}</code>, counts on its own; numbers cannot be typed or changed, and two saves at once never share one. Admins set where a series carries on with <code>PUT /api/v1/sequences/{Entity}/{field}</code>.</li>
+        <li>Connecting or reconnecting an AI client such as Claude works again: since 0.0.6 the sign-in page's Allow button was refused as a request from another site.</li>
       </ul>
     </section>
 

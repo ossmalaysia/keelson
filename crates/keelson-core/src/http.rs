@@ -175,7 +175,10 @@ impl Server {
             headers.push(("Cache-Control".into(), "no-store".into()));
             headers.push(("X-Frame-Options".into(), "DENY".into()));
             headers.push(("Content-Security-Policy".into(), "frame-ancestors 'none'".into()));
-            headers.push(("Referrer-Policy".into(), "no-referrer".into()));
+            // Not `no-referrer`: under it a browser sends `Origin: null` with the page's
+            // own form, and the cross-site check refuses that. `same-origin` still
+            // sends nothing to other sites, including the client the code goes to.
+            headers.push(("Referrer-Policy".into(), "same-origin".into()));
             if req.method == "GET" {
                 let (c, html) = oauth::authorize_page(&self.app.db, &app_title, &oauth::parse_form(&req.query), None, session_actor.as_ref());
                 (c, "text/html; charset=utf-8", html.into_bytes())

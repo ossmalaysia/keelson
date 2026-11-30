@@ -169,7 +169,10 @@ verifier = "v" * 50
 challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
 q = {"response_type": "code", "client_id": cl["client_id"], "redirect_uri": CB, "state": "s1", "code_challenge": challenge, "code_challenge_method": "S256"}
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q)); check("sign-in page", st == 200 and 'name="password"' in page)
-st, h, page = raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": "sam", "password": "sam long password", "grant_scope": "use", "action": "allow"}), FORM)
+# a browser submitting this page's form sends `Origin: null` under `Referrer-Policy: no-referrer`
+policy = h.get("referrer-policy", "")
+OWN_FORM = {**FORM, "Origin": "null" if policy == "no-referrer" else f"{u.scheme}://{u.netloc}", "Sec-Fetch-Site": "same-origin"}
+st, h, page = raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": "sam", "password": "sam long password", "grant_scope": "use", "action": "allow"}), OWN_FORM)
 check("sign-in redirects back with a code", st == 302 and h["location"].startswith(CB), page[:200])
 code = urllib.parse.parse_qs(urllib.parse.urlparse(h["location"]).query)["code"][0]
 st, h, body = raw("POST", "/oauth/token", urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "client_id": cl["client_id"], "redirect_uri": CB, "code_verifier": verifier}), FORM)

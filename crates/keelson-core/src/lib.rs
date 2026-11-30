@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod numbering;
 pub mod oauth;
 pub mod openapi;
+pub mod parts;
 pub mod users;
 
 use auth::{Actor, Scope};
@@ -305,6 +306,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
             }
         }
     }
+    errs.extend(parts::check(c));
     errs
 }
 
@@ -576,7 +578,7 @@ pub fn work_out(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&s
 const ROLLUP_DEPTH: usize = 8;
 
 fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize, link_depth: usize) {
-    let (db, contract) = (loader.db, loader.contract);
+    let contract = loader.contract;
     let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
     for (name, cdef) in computed {
         let Some(r) = cdef.get("rollup") else { continue };
@@ -588,34 +590,28 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         let mut values: Vec<f64> = vec![];
         let mut count = 0usize;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
-            let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", child, db.data_field(via));
             let child_computed = keelson_engine::Computed::compile(&cdef_child);
             // `where` picks the children that count, e.g. only approved leave
             let filter = r.get("where").and_then(|w| w.as_str()).map(keelson_expr::parse);
-            if let Ok(mut st) = db.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                    for (cid, data) in rows.flatten() {
-                        let Ok(mut c) = serde_json::from_str::<Value>(&data) else { continue };
-                        if depth < ROLLUP_DEPTH {
-                            rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth);
-                        }
-                        if link_depth < lookups::MAX_DEPTH {
-                            loader.attach(child, &cdef_child, &mut c, link_depth);
-                        }
-                        child_computed.apply(&cdef_child, &mut c);
-                        let counts = match &filter {
-                            None => true,
-                            Some(Ok(e)) => keelson_expr::eval(e, &keelson_engine::bindings(&cdef_child, &c)) == Ok(Value::Bool(true)),
-                            Some(Err(_)) => false,
-                        };
-                        if !counts {
-                            continue;
-                        }
-                        count += 1;
-                        if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
-                            values.push(n);
-                        }
-                    }
+            for (cid, mut c) in loader.children(child, via, id) {
+                if depth < ROLLUP_DEPTH {
+                    rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth);
+                }
+                if link_depth < lookups::MAX_DEPTH {
+                    loader.attach(child, &cdef_child, &mut c, link_depth);
+                }
+                child_computed.apply(&cdef_child, &mut c);
+                let counts = match &filter {
+                    None => true,
+                    Some(Ok(e)) => keelson_expr::eval(e, &keelson_engine::bindings(&cdef_child, &c)) == Ok(Value::Bool(true)),
+                    Some(Err(_)) => false,
+                };
+                if !counts {
+                    continue;
+                }
+                count += 1;
+                if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
+                    values.push(n);
                 }
             }
         }
@@ -676,7 +672,10 @@ pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, ede
     // totals and the records read through links first, so guards and invariants can use them
     work_out(&loader, ent, edef, id, &mut rec);
     let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
-    v.extend(keelson_engine::check_invariants(edef, &rec));
+    // in a batch, invariants are checked once at the end, on the records as the batch leaves them
+    if !parts::deferring() {
+        v.extend(keelson_engine::check_invariants(edef, &rec));
+    }
     lookups::detach(&mut rec);
     if let Some(x) = v.into_iter().next() {
         let code = match x.code.as_str() {
@@ -929,6 +928,8 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             id = rid.to_string();
         }
     }
+    // a part: its parents' locks, and their rules as they will be after this write
+    parts::before_write(db, contract, actor, ent, edef, &id, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
     // the move this write makes decides whether a number is due
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
     db.transaction(|| {
@@ -1178,6 +1179,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err(denied(&format!("change this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
+                parts::check_locks(db, contract, actor, ent, &parts::parents(db, contract, edef, &cur))?;
                 let mut input = parse_body(body)?;
                 // fields the move fills in itself: the client's value is replaced, not refused
                 let engine_set = approvals::set_fields(edef, &cur, &input);
@@ -1195,6 +1197,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err(denied(&format!("delete this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
+                parts::before_write(db, contract, actor, ent, edef, id, Some(&cur), None)?;
                 db.transaction(|| {
                     // Refuse to delete a record other records still point at.
                     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
@@ -1260,6 +1263,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- several record writes, all or nothing
+        ("POST", ["batch"]) => parts::batch(&app.db, &app.contract, actor, body),
         // ---- admin: where each automatic number series stands
         ("GET", ["sequences"]) => {
             need(actor, Scope::Owner)?;

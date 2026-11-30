@@ -389,6 +389,8 @@ entities:
       largest_line: { type: money, rollup: { entity: QuotationLine, via: quotation, op: max, field: line_total } }
       big_lines: { type: number, rollup: { entity: QuotationLine, via: quotation, op: count, where: "unit_price >= 1000" } }
       total: { type: money, expr: "round(subtotal * 1.08, 2)" }
+    invariants:
+      - { id: limit, expr: "subtotal <= 10000", message: "A quotation cannot be over 10,000" }
     lifecycle:
       field: status
       initial: Draft
@@ -400,7 +402,7 @@ entities:
         - { name: accept, from: [Sent], to: Accepted }
   QuotationLine:
     fields:
-      quotation: { type: ref, entity: Quotation, required: true }
+      quotation: { type: ref, entity: Quotation, required: true, part_of: true }
       description: { type: text, required: true }
       quantity: { type: number, required: true }
       unit_price: { type: money, required: true }
@@ -430,10 +432,22 @@ c, r1 = dj("POST", "/api/v1/records/Receipt", {"note": "first"}); c, r2 = dj("PO
 check("numbering: records get the next number of their series", (r1["ref"], r2["ref"]) == ("R-001", "R-002"), f"{r1} {r2}")
 c, r = dj("PATCH", f"/api/v1/records/Receipt/{r1['id']}", {"ref": "R-999"}); check("numbering: a number cannot be changed", c == 403 and r["error"]["code"] == "not_allowed", str(r))
 c, r = dj("GET", "/api/v1/sequences"); check("numbering: the series is listed for admins", c == 200 and any(x["series"] == "R-{seq}" and x["last"] == 2 for x in r["items"]), str(r))
+c, r = dj("POST", "/api/v1/records/QuotationLine", {"quotation": q["id"], "description": "Extra", "quantity": 1, "unit_price": 2500})
+check("parts: a line that breaks its quotation's rule is refused", c == 422 and r["error"]["code"] == "invariant_failed" and "cannot be over 10,000" in r["error"]["message"], str(r))
 c, r = dj("PATCH", QP, {"status": "Sent"}); check("guard passes once there are lines", c == 200)
 c, r = dj("PATCH", QP, {"status": "Accepted"}); check("accept", c == 200 and r["status"] == "Accepted")
 c, r = dj("PATCH", QP, {"number": "Q-999"}); check("final record is locked against edits", c == 409 and r["error"]["code"] == "record_locked")
 c, r = dj("DELETE", QP); check("final record is locked against delete", c == 409)
+c, r = dj("PATCH", f"/api/v1/records/QuotationLine/{l2['id']}", {"quantity": 2}); check("parts: lines of a locked quotation are locked", c == 409 and r["error"]["code"] == "record_locked" and "Accepted" in r["error"]["message"], str(r))
+c, r = dj("POST", "/api/v1/batch", {"operations": [
+    {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"number": "Q-002"}, "ref": "q"},
+    {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "description": "Desk", "quantity": 2, "unit_price": 400}}]})
+check("batch: a quotation and its line in one step", c == 200 and r["results"][1]["body"]["quotation"] == r["results"][0]["body"]["id"], str(r))
+c, r = dj("POST", "/api/v1/batch", {"operations": [
+    {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"number": "Q-003"}, "ref": "q"},
+    {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "description": "Too much", "quantity": 1, "unit_price": 20000}}]})
+c2, l = dj("GET", "/api/v1/records/Quotation?number=Q-003")
+check("batch: one failure saves nothing", c == 422 and r["error"]["operation"] == 1 and l["total"] == 0, f"{r} {l}")
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
 # --- reading values through a link (lookups)

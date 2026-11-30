@@ -178,11 +178,50 @@ pub struct Loader<'a> {
     pub contract: &'a Value,
     cache: RefCell<HashMap<(String, String, usize), Value>>,
     needed: RefCell<HashMap<String, Needed>>,
+    /// A write not stored yet, seen as if it were: (entity, id, the record's
+    /// data, or `None` for a delete). Used to check a parent's rules against
+    /// a change to one of its parts before that change is stored.
+    pub pending: Option<(String, String, Option<Value>)>,
 }
 
 impl<'a> Loader<'a> {
     pub fn new(db: &'a Connection, contract: &'a Value) -> Loader<'a> {
-        Loader { db, contract, cache: RefCell::new(HashMap::new()), needed: RefCell::new(HashMap::new()) }
+        Loader { db, contract, cache: RefCell::new(HashMap::new()), needed: RefCell::new(HashMap::new()), pending: None }
+    }
+
+    /// A loader that sees the database as it would be after one more write:
+    /// record `id` of `ent` holding `data`, or gone when `data` is `None`.
+    pub fn with_pending(db: &'a Connection, contract: &'a Value, ent: &str, id: &str, data: Option<Value>) -> Loader<'a> {
+        let mut l = Loader::new(db, contract);
+        l.pending = Some((ent.to_string(), id.to_string(), data));
+        l
+    }
+
+    /// The children of `ent` whose `via` is `parent`, as `(id, data)`, with the
+    /// pending write (if any) applied.
+    pub fn children(&self, ent: &str, via: &str, parent: &str) -> Vec<(String, Value)> {
+        let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", ent, self.db.data_field(via));
+        let mut out: Vec<(String, Value)> = vec![];
+        if let Ok(mut st) = self.db.prepare(&sql) {
+            if let Ok(rows) = st.query_map(crate::params![parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (cid, data) in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        out.push((cid, v));
+                    }
+                }
+            }
+        }
+        if let Some((pent, pid, pdata)) = &self.pending {
+            if pent == ent {
+                out.retain(|(cid, _)| cid != pid);
+                if let Some(d) = pdata {
+                    if d.get(via).and_then(|v| v.as_str()) == Some(parent) {
+                        out.push((pid.clone(), d.clone()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Puts into `rec` every linked record the rules of `ent` read. `depth` is
@@ -244,7 +283,20 @@ impl<'a> Loader<'a> {
             return v.clone();
         }
         let Some(tdef) = entity(self.contract, ent) else { return Value::Null };
-        let Ok(mut rec) = crate::get_one(self.db, ent, id) else { return self.empty(ent) };
+        let stored = match &self.pending {
+            Some((pent, pid, pdata)) if pent == ent && pid == id => match pdata {
+                Some(d) => {
+                    let mut d = d.clone();
+                    if let Some(o) = d.as_object_mut() {
+                        o.insert("id".into(), Value::String(id.to_string()));
+                    }
+                    Ok(d)
+                }
+                None => Err(()),
+            },
+            _ => crate::get_one(self.db, ent, id).map_err(|_| ()),
+        };
+        let Ok(mut rec) = stored else { return self.empty(ent) };
         if tdef.get("computed").and_then(|c| c.as_object()).map(|c| !c.is_empty()).unwrap_or(false) {
             crate::rollups_with(self, ent, tdef, Some(id), &mut rec, depth + 1);
             if depth + 1 < MAX_DEPTH {

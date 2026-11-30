@@ -330,8 +330,9 @@ What we may build next is in the [roadmap](docs/roadmap.md).
   can use the person's own name and roles.
 - Single sign-on, email password reset, two-factor sign-in.
 - Clean-up of files no longer attached to a record (they are kept).
-- Totals are recalculated when a record is read; a parent's rules are not
-  re-checked when one of its child records changes.
+- A parent's rules are re-checked when one of its lines changes only when the
+  line's link says `part_of: true`; saving several records in one step
+  (`POST /api/v1/batch`) is not available on the Cloudflare Worker.
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
 - Moving an existing SQLite workspace into PostgreSQL.

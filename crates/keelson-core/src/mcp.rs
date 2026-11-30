@@ -32,6 +32,10 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"entity": ent, "id": id, "data": data}), &["entity", "id", "data"], false, false),
         tool("delete_record", "Permanently delete a record. Ask the user to confirm first, then pass confirm=true.",
             json!({"entity": ent, "id": id, "confirm": {"type": "boolean"}}), &["entity", "id", "confirm"], false, true),
+        tool("batch_records", "Save several records in one all-or-nothing step, e.g. a quotation with its lines, or an invoice from a quotation with its lines copied. Each operation is {method: POST|PATCH|DELETE, path: /api/v1/records/{Entity} (POST) or /api/v1/records/{Entity}/{id}, body: field values, ref: optional name}. A value (or path segment) that is exactly \"$<ref>.<field>\" takes that field from an earlier operation's result, e.g. {\"quotation\": \"$q.id\"}. Every check of a single write applies; invariants (including a header's rules affected by its lines) are checked at the end. If anything fails, nothing is saved and the error names the operation's index. At most 200 operations. If any operation deletes, ask the user to confirm first, then pass confirm=true.",
+            json!({"operations": {"type": "array", "items": {"type": "object", "properties": {
+                "method": {"type": "string", "enum": ["POST", "PATCH", "DELETE"]}, "path": {"type": "string"}, "body": {"type": "object"}, "ref": {"type": "string"}}, "required": ["method", "path"]}},
+                "confirm": {"type": "boolean", "description": "true once the user has agreed to the deletes in this batch"}}), &["operations"], false, true),
         tool("explain_record", "Explain a record from engine facts: each computed value and invariant with its expression, result and evaluation trace. Use this to answer 'why'.",
             json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
     ];
@@ -71,6 +75,14 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             }
             ("DELETE", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new())
         }
+        "batch_records" => {
+            let ops = a.get("operations").cloned().unwrap_or(json!([]));
+            let deletes = ops.as_array().map(|o| o.iter().any(|op| op.get("method").and_then(|m| m.as_str()) == Some("DELETE"))).unwrap_or(false);
+            if deletes && a.get("confirm").and_then(|c| c.as_bool()) != Some(true) {
+                return Err("not saved: this batch deletes records; ask the user to confirm, then call again with confirm=true".into());
+            }
+            ("POST", "/api/v1/batch".to_string(), json!({"operations": ops}).to_string())
+        }
         "explain_record" => ("GET", format!("/api/v1/explain/{}/{}", seg("entity")?, seg("id")?), String::new()),
         "get_contract" => ("GET", "/api/v1/contract".to_string(), String::new()),
         "validate_change" => ("POST", "/api/v1/changes/validate".to_string(), json!({"contract": s("contract")}).to_string()),
@@ -80,6 +92,8 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         _ => return Err(format!("unknown tool `{}`", name)),
     };
     let mut out = match crate::route(app, actor, method, &path, &body) {
+        // a failed batch answers with its error and the failing operation's index
+        Ok((c, v)) if c >= 400 => return Err(v.get("error").cloned().unwrap_or(v).to_string()),
         Ok((_, v)) => v,
         Err((_, code, msg, field)) => return Err(json!({"code": code, "message": msg, "field": field}).to_string()),
     };

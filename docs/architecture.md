@@ -76,6 +76,7 @@ flowchart TB
 | `…core/src/access.rs` | Contract roles: record access rules, hidden and read-only fields, per-caller view of the contract, and the who-can-do-what summary. |
 | `…core/src/oauth.rs` | OAuth 2.1 authorization server for MCP clients: dynamic client registration, authorization code + PKCE S256, refresh rotation, discovery metadata, consent page. |
 | `…core/src/mcp.rs` | MCP JSON-RPC. Each tool maps to a REST route. |
+| `…core/src/parts.rs` | Header and lines: `part_of` links, the parent's locks and rules re-checked when a part changes, and `POST /api/v1/batch` (one transaction, rules checked at the end). |
 | `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
 | `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
@@ -118,6 +119,8 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
 6. **Engine rules**: lifecycle transition and guard, computed fields,
    invariants, then that each `ref` points at an existing record. Rules fail
    closed: one that cannot be evaluated refuses the write. The first violation returns `422` with a code, message and field.
+   For a record that is `part_of` another, the parent's lock and invariants
+   are checked too, as the parent would be after the write (`parts.rs`).
 7. **Store** the JSON document, bump its version, **append to the audit log**
    with actor and surface (`ui`, `api`, `mcp`, `oauth`).
 
@@ -246,5 +249,11 @@ request. See [the skill](../skills/keelson/SKILL.md).
   per operation (a read, a write, or a whole list), with its own totals and
   computed values; a linked record's own lookups are worked out three levels
   deep and are null beyond.
-- A parent's rules are not re-checked when a child record changes.
+- A parent's rules are re-checked when a child changes only through a
+  `part_of` link (`parts.rs`), before the child is stored, against a loader
+  that sees the pending write; so this holds on the Cloudflare Worker too.
+- `POST /api/v1/batch` needs a database that can undo a transaction: the
+  Worker's Durable Object SQLite rejects `BEGIN`/`ROLLBACK` as SQL and the
+  `worker` crate does not expose `transactionSync`, so batches answer
+  `501 batch_not_supported` there.
 - No structured logging or metrics; Windows service mode has no log file.

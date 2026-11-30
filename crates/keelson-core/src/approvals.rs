@@ -208,55 +208,63 @@ pub fn check(contract: &Value) -> Vec<String> {
     let mut errs = vec![];
     let roles = contract.get("roles").and_then(|r| r.as_object());
     for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
-        let lc_field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
         for (i, t) in transitions(edef).iter().enumerate() {
             let at = format!("{}.lifecycle.{}", ename, t.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| format!("transitions[{}]", i)));
-            match t.get("roles") {
-                None => {}
-                Some(Value::Array(a)) if a.is_empty() => errs.push(format!("{}.roles: list at least one role, or leave `roles` out to let anyone who may update the record make this move", at)),
-                Some(Value::Array(a)) => {
-                    for r in a {
-                        match r.as_str() {
-                            Some(r) if roles.map(|d| d.contains_key(r)).unwrap_or(false) => {}
-                            _ => errs.push(format!("{}.roles: `{}` is not a role defined under `roles`", at, r.as_str().unwrap_or("?"))),
-                        }
-                    }
-                }
-                Some(_) => errs.push(format!("{}.roles: must be a list of roles", at)),
-            }
-            match t.get("set") {
-                None => {}
-                Some(Value::Object(s)) => {
-                    for (fname, v) in s {
-                        let fdef = edef.pointer(&format!("/fields/{}", fname));
-                        let ftype = fdef.and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
-                        let known: Vec<String> = SET_VALUES.iter().map(|(k, t)| format!("`{}` (a {} field)", k, t)).collect();
-                        match (fdef, v.as_str().and_then(|v| SET_VALUES.iter().find(|(k, _)| *k == v))) {
-                            (None, _) => errs.push(format!("{}.set: `{}` is not a field of {}", at, fname, ename)),
-                            (_, None) => errs.push(format!("{}.set.{}: `{}` is not a value a move can set; use {}", at, fname, v.as_str().unwrap_or("?"), known.join(" or "))),
-                            (Some(_), Some((k, need))) if *need != ftype => errs.push(format!("{}.set.{}: `{}` needs a `{}` field, but {} is `{}`", at, fname, k, need, fname, ftype)),
-                            _ => {}
-                        }
-                        if fname == lc_field {
-                            errs.push(format!("{}.set: cannot set `{}`, the lifecycle field itself", at, fname));
-                        }
-                    }
-                }
-                Some(_) => errs.push(format!("{}.set: must be a map of field: value, e.g. {{ approved_by: current_user, approved_on: today }}", at)),
-            }
-            if let Some(Ok(ast)) = t.get("guard").and_then(|g| g.as_str()).map(keelson_expr::parse) {
-                let mut bad = vec![];
-                bad_user_paths(&ast, &mut bad);
-                for p in bad {
-                    errs.push(format!("{}.guard: `{}` is not known; a guard can use `user.name` and `user.roles`", at, p));
-                }
-                if keelson_expr::references(&ast).0.iter().any(|f| f == "user") && edef.pointer("/fields/user").is_some() {
-                    errs.push(format!("{}: a field cannot be called `user` when a guard uses `user` (the person making the move)", ename));
-                }
-            }
+            check_roles(t, roles, &at, &mut errs);
+            check_set(t, ename, edef, &at, &mut errs);
+            check_guard_user(t, ename, edef, &at, &mut errs);
         }
     }
     errs
+}
+
+fn check_roles(t: &Value, roles: Option<&Map<String, Value>>, at: &str, errs: &mut Vec<String>) {
+    match t.get("roles") {
+        None => {}
+        Some(Value::Array(a)) if a.is_empty() => errs.push(format!("{}.roles: list at least one role, or leave `roles` out to let anyone who may update the record make this move", at)),
+        Some(Value::Array(a)) => {
+            let defined = |r: &str| roles.map(|d| d.contains_key(r)).unwrap_or(false);
+            for r in a.iter().filter(|r| !r.as_str().map(defined).unwrap_or(false)) {
+                errs.push(format!("{}.roles: `{}` is not a role defined under `roles`", at, r.as_str().unwrap_or("?")));
+            }
+        }
+        Some(_) => errs.push(format!("{}.roles: must be a list of roles", at)),
+    }
+}
+
+fn check_set(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {
+    let s = match t.get("set") {
+        None => return,
+        Some(Value::Object(s)) => s,
+        Some(_) => return errs.push(format!("{}.set: must be a map of field: value, e.g. {{ approved_by: current_user, approved_on: today }}", at)),
+    };
+    let lc_field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
+    let known: Vec<String> = SET_VALUES.iter().map(|(k, t)| format!("`{}` (a {} field)", k, t)).collect();
+    for (fname, v) in s {
+        let fdef = edef.pointer(&format!("/fields/{}", fname));
+        let ftype = fdef.and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
+        match (fdef, v.as_str().and_then(|v| SET_VALUES.iter().find(|(k, _)| *k == v))) {
+            (None, _) => errs.push(format!("{}.set: `{}` is not a field of {}", at, fname, ename)),
+            (_, None) => errs.push(format!("{}.set.{}: `{}` is not a value a move can set; use {}", at, fname, v.as_str().unwrap_or("?"), known.join(" or "))),
+            (Some(_), Some((k, need))) if *need != ftype => errs.push(format!("{}.set.{}: `{}` needs a `{}` field, but {} is `{}`", at, fname, k, need, fname, ftype)),
+            _ => {}
+        }
+        if fname == lc_field {
+            errs.push(format!("{}.set: cannot set `{}`, the lifecycle field itself", at, fname));
+        }
+    }
+}
+
+fn check_guard_user(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {
+    let Some(Ok(ast)) = t.get("guard").and_then(|g| g.as_str()).map(keelson_expr::parse) else { return };
+    let mut bad = vec![];
+    bad_user_paths(&ast, &mut bad);
+    for p in bad {
+        errs.push(format!("{}.guard: `{}` is not known; a guard can use `user.name` and `user.roles`", at, p));
+    }
+    if keelson_expr::references(&ast).0.iter().any(|f| f == "user") && edef.pointer("/fields/user").is_some() {
+        errs.push(format!("{}: a field cannot be called `user` when a guard uses `user` (the person making the move)", ename));
+    }
 }
 
 #[cfg(test)]

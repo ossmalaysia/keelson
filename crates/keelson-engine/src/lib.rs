@@ -42,7 +42,7 @@ pub fn set_clock(clock: Option<Clock>) {
 
 /// The clock `set_clock` last set on this thread.
 pub fn clock() -> Option<Clock> {
-    CLOCK.with(|c| c.get())
+    CLOCK.with(std::cell::Cell::get)
 }
 
 /// What expressions see. Every declared field is present: a text field with no

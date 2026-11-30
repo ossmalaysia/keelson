@@ -55,7 +55,7 @@ fn setup() -> (Db, Value) {
 }
 
 fn who(name: &str, roles: &[&str]) -> Actor {
-    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false }
 }
 
 fn admin() -> Actor {

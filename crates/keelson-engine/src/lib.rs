@@ -26,6 +26,25 @@ fn computed_iter(def: &Value) -> Vec<(&String, &str)> {
     }
 }
 
+pub use keelson_expr::Clock;
+
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<Clock>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time and time zone that `today()`, `now()` and the other date functions
+/// see on this thread, until set again. The platform layer sets it once per
+/// request, so every rule in one request sees the same instant; tests set a
+/// fixed one. With none set, `today()` and `now()` are errors.
+pub fn set_clock(clock: Option<Clock>) {
+    CLOCK.with(|c| c.set(clock));
+}
+
+/// The clock `set_clock` last set on this thread.
+pub fn clock() -> Option<Clock> {
+    CLOCK.with(|c| c.get())
+}
+
 /// What expressions see. Every declared field is present: a text field with no
 /// value reads as "" (so `note != ''` means what it says), any other field
 /// with no value reads as null, which propagates as "no value yet".
@@ -38,6 +57,10 @@ pub fn bindings(entity_def: &Value, record: &Value) -> Value {
                 o.insert(name.clone(), if text { json!("") } else { Value::Null });
             }
         }
+    }
+    // the clock goes under a name no expression can write, so it never clashes with a field
+    if let Some(c) = clock() {
+        c.bind(&mut b);
     }
     b
 }
@@ -368,5 +391,63 @@ mod tests {
         assert_eq!(v[0].code, "guard_failed");
         assert_eq!(v[0].message, "Add a completion note first");
         assert!(check_transition(&work_order(), Some(&json!({"status": "Open"})), &json!({"status": "Done", "note": "fixed"})).is_empty());
+    }
+
+    fn ticket() -> Value {
+        json!({
+            "fields": {"status": {"type": "enum"}, "due": {"type": "date"}, "opened_at": {"type": "datetime"}, "amount": {"type": "money"}},
+            "computed": {
+                "overdue": {"type": "bool", "expr": "status != 'Done' && due < today()"},
+                "age_hours": {"type": "number", "expr": "hours_between(opened_at, now())"},
+                "tax": {"type": "money", "expr": "amount * if(amount > 10000, 0.08, 0.06)"},
+                "due_label": {"type": "text", "expr": "date(due, 'D MMM YYYY')"}
+            },
+            "invariants": [{"id": "due_not_past", "expr": "status == 'Done' || due >= add_days(today(), -30)", "message": "due date is too far back"}],
+            "lifecycle": {"field": "status", "initial": "Open", "states": ["Open", "Done"],
+                "transitions": [{"name": "close", "from": ["Open"], "to": "Done", "guard": "hours_between(opened_at, now()) >= 1"}]}
+        })
+    }
+
+    #[test]
+    fn rules_see_the_clock_and_the_zone() {
+        // 2026-11-29T16:30:00Z, which is 2026-11-30 00:30 in +08:00
+        set_clock(Some(Clock { now_ms: 1_795_969_800_000, offset_min: 480 }));
+        let d = ticket();
+        let mut r = json!({"status": "Open", "due": "2026-11-29", "opened_at": "2026-11-29T08:30:00Z", "amount": 20000});
+        apply_computed(&d, &mut r);
+        assert_eq!(r["overdue"], json!(true), "the 29th is past once it is the 30th in +08:00");
+        assert_eq!(r["age_hours"], json!(8));
+        assert_eq!(r["tax"].as_f64(), Some(1600.0));
+        assert_eq!(r["due_label"], json!("29 Nov 2026"));
+        assert!(!r.as_object().unwrap().contains_key(keelson_expr::CLOCK_KEY), "the clock is never stored");
+
+        set_clock(Some(Clock { now_ms: 1_795_969_800_000, offset_min: 0 }));
+        apply_computed(&d, &mut r);
+        assert_eq!(r["overdue"], json!(false), "still the 29th in UTC");
+
+        let mut empty = json!({"status": "Open", "amount": 100});
+        apply_computed(&d, &mut empty);
+        assert_eq!(empty["overdue"], Value::Null, "an empty date reads as null");
+        assert_eq!(empty["age_hours"], Value::Null, "an empty datetime reads as null");
+        assert_eq!(empty["tax"].as_f64(), Some(6.0));
+
+        assert!(check_invariants(&d, &json!({"status": "Open", "due": "2026-11-01"})).is_empty());
+        assert_eq!(check_invariants(&d, &json!({"status": "Open", "due": "2026-10-01"}))[0].code, "invariant_failed");
+
+        let open = json!({"status": "Open", "opened_at": "2026-11-29T16:00:00Z"});
+        assert_eq!(check_transition(&d, Some(&open), &json!({"status": "Done", "opened_at": "2026-11-29T16:00:00Z"}))[0].code, "guard_failed");
+        assert!(check_transition(&d, Some(&open), &json!({"status": "Done", "opened_at": "2026-11-29T15:00:00Z"})).is_empty());
+
+        let e = explain(&d, &json!({"status": "Open", "due": "2026-11-29", "amount": 1}));
+        let steps = e["computed"]["overdue"]["trace"].as_array().unwrap();
+        assert!(steps.iter().any(|s| s["source"] == "today()" && s["value"] == "2026-11-29"));
+        set_clock(None);
+    }
+
+    #[test]
+    fn with_no_clock_a_rule_using_today_refuses_rather_than_passes() {
+        set_clock(None);
+        let v = check_invariants(&ticket(), &json!({"status": "Open", "due": "2026-11-01"}));
+        assert_eq!(v[0].code, "rule_error");
     }
 }

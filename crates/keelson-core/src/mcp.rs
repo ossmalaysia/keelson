@@ -20,7 +20,7 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool
 fn tools(scope: Scope) -> Vec<Value> {
     let ent = json!({"type": "string", "description": "Entity name, e.g. Deal. See describe_app."});
     let id = json!({"type": "string", "description": "Record id"});
-    let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record."});
+    let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record. date fields take YYYY-MM-DD; datetime fields take ISO 8601 with a time zone (2026-11-29T09:30:00+08:00) and come back in UTC."});
     let mut t = vec![
         tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
         tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest.",

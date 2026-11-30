@@ -7,6 +7,7 @@ fn field_schema(f: &Value) -> Value {
         "number" | "money" => json!({"type": "number"}),
         "bool" => json!({"type": "boolean"}),
         "date" => json!({"type": "string", "format": "date"}),
+        "datetime" => json!({"type": "string", "format": "date-time", "description": "ISO 8601 with Z or an offset; stored and returned in UTC as YYYY-MM-DDTHH:MM:SSZ"}),
         "email" => json!({"type": "string", "format": "email"}),
         "url" => json!({"type": "string", "format": "uri"}),
         "phone" => json!({"type": "string", "description": "phone number: digits, optional leading +, spaces, dashes, dots or brackets"}),

@@ -220,6 +220,11 @@ impl<'a> P<'a> {
                         }
                     }
                     self.i += 1;
+                    if let Some(n) = fixed_arity(&id) {
+                        if args.len() != n {
+                            return err(format!("{id}() takes {n} argument{}, not {}", if n == 1 { "" } else { "s" }, args.len()));
+                        }
+                    }
                     Ok(self.mk(Kind::Call(id, args), s))
                 }
                 _ => {
@@ -243,7 +248,21 @@ impl<'a> P<'a> {
 }
 
 /// Every function the language provides.
-pub const FUNCTIONS: [&str; 11] = ["abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains"];
+pub const FUNCTIONS: [&str; 19] = [
+    "abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains",
+    "if", "today", "now", "days_between", "hours_between", "add_days", "add_hours", "date",
+];
+
+/// Functions whose argument count is checked when the expression is parsed,
+/// so a contract with a wrong count is refused when it loads.
+fn fixed_arity(name: &str) -> Option<usize> {
+    match name {
+        "today" | "now" => Some(0),
+        "days_between" | "hours_between" | "add_days" | "add_hours" | "date" => Some(2),
+        "if" => Some(3),
+        _ => None,
+    }
+}
 
 /// Names an expression depends on: (first segment of each field path, function names).
 /// Used to reject a contract that refers to something that does not exist.
@@ -416,8 +435,19 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
                 }
             }
         }
+        Kind::Call(name, args) if name == "if" => {
+            // lazy: only the branch that is chosen is worked out
+            if args.len() != 3 {
+                return err("if() takes 3 arguments");
+            }
+            let pick = if ev(&args[0], b, tr)? == Value::Bool(true) { &args[1] } else { &args[2] };
+            ev(pick, b, tr)
+        }
         Kind::Call(name, args) => {
             let a: Vec<Value> = args.iter().map(|x| ev(x, b, tr)).collect::<Result<_, _>>()?;
+            if let Some(v) = time::call(name, &a, b) {
+                return v;
+            }
             call(name, &a)
         }
     }
@@ -467,6 +497,9 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
         _ => err(format!("unknown function '{name}'")),
     }
 }
+
+pub mod time;
+pub use time::{normalize_datetime, parse_offset, Clock, CLOCK_KEY};
 
 #[cfg(test)]
 mod tests {

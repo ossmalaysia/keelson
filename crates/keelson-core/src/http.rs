@@ -52,6 +52,7 @@ impl Server {
     }
 
     pub fn handle(&mut self, req: &Request) -> Response {
+        crate::set_clock(&self.app.contract);
         let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
         let host_hdr = req.header("Host").unwrap_or_default();
         let origin = req.header("Origin");

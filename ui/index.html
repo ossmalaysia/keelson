@@ -218,7 +218,7 @@ function cell(c,v){const td=$('td');const f=cur!=='Audit'&&c!=='id'&&meta.entiti
 function fileLink(x){const a=$('a',{href:A+'/files/'+x.id,download:x.name,rel:'noopener'},x.name);a.onclick=e=>e.stopPropagation();return a}
 function cols(){if(cur==='Audit')return['at','actor','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
 function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
- if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}
+ if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='datetime')return when(v);if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}
   if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ')}
  return typeof v==='object'?JSON.stringify(v):String(v)}
 function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
@@ -236,6 +236,7 @@ function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur))
   for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
  body()}
+function localDT(v){if(!v)return'';const d=new Date(v);if(isNaN(d))return'';const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())}
 function when(v){if(v==null||v==='')return'';const n=Number(v),d=new Date(n>1e9?n*1000:v);return isNaN(d)?String(v):d.toLocaleString()}
 function reportBox(r){const d=$('div');if(!r)return d;
  if(r.changes&&r.changes.length){const u=$('ul');for(const c of r.changes)u.append($('li',0,c.text));d.append(u)}else d.append($('p',{className:'mut'},'No differences from the live contract.'));
@@ -332,6 +333,7 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
    const ks=fl[k]=v==null?[]:[].concat(v),ls=$('div');pre=ls;
    const draw=()=>{ls.replaceChildren();ks.forEach((x,n)=>{const r=$('div'),rm=$('button',{type:'button',className:'d sm'},'Remove');rm.onclick=()=>{ks.splice(n,1);ks.changed=true;draw()};r.append(fileLink(x),' ',rm);ls.append(r)})};draw()}
   else if(f.type==='date'){i=$('input',{type:'date',value:v||''})}
+  else if(f.type==='datetime'){i=$('input',{type:'datetime-local',value:localDT(v)})}
   else if(f.type==='number'||f.type==='money'){i=$('input',{type:'number',step:'any',value:v==null?'':v})}
   else i=$('input',{type:{email:'email',phone:'tel',url:'url'}[f.type]||'text',value:v==null?'':v,placeholder:{email:'name@example.com',phone:'+60 12-345 6789',url:'https://'}[f.type]||''});
   if(f.computed||f.readonly||f.read_only||(rec&&!cando.update))i.disabled=true;
@@ -351,7 +353,7 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
    if(f.type==='file'){const fs=[...i.files],ks=fl[k];if(!fs.length&&!ks.changed)continue;const ids=[];
     for(const x of fs)try{ids.push((await upload(x)).id)}catch(er){errs[k].textContent=er.message;return}
     b[k]=f.multiple?[...ks,...ids]:ids.length?ids[0]:(ks[0]||null);continue}
-   if(f.type==='bool')v=i.checked;else if(i.value==='')v=rec?null:undefined;else if(f.type==='number'||f.type==='money')v=Number(i.value);else v=i.value;
+   if(f.type==='bool')v=i.checked;else if(i.value==='')v=rec?null:undefined;else if(f.type==='number'||f.type==='money')v=Number(i.value);else if(f.type==='datetime'){const d=new Date(i.value);v=isNaN(d)?i.value:d.toISOString()}else v=i.value;
    if(v!==undefined)b[k]=v}
   g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+cur+'/'+rec.id,b)}else await api('POST','/records/'+cur,b);ov.className='';show(cur)}
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};

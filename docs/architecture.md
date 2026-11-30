@@ -78,6 +78,8 @@ flowchart TB
 | `…core/src/mcp.rs` | MCP JSON-RPC. Each tool maps to a REST route. |
 | `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
 | `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
+| `…core/src/assets.rs` | The asset library: named, versioned images (logo, stamp) uploaded by an admin, bytes in the file store. |
+| `…core/src/documents.rs` | Documents: MiniJinja templates from the contract (escaped, fuel-limited, no loader), the data object per audience, freezing a version on a move inside the write. |
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
 | `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
 | `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
@@ -138,6 +140,9 @@ tables are the same on both. Tables starting with `_` belong to the engine.
 | `_oauth_clients`, `_oauth_codes`, `_oauth_tokens` | registered MCP clients; single-use codes; access and refresh token hashes |
 | `_changes` | change requests with their report and status |
 | `_contract_versions` | every contract that has been live, in order |
+| `_files` | uploaded attachments: who uploaded each and which record field holds it |
+| `_assets`, `_asset_versions` | each asset's current version; every version ever uploaded (never deleted) |
+| `_documents` | each kept document version: the file holding its HTML, contract and asset versions used, the data it showed |
 
 Storing records as JSON documents is what makes contract changes cheap and
 non-destructive: adding a field needs no migration, and removing one loses
@@ -247,4 +252,5 @@ request. See [the skill](../skills/keelson/SKILL.md).
   computed values; a linked record's own lookups are worked out three levels
   deep and are null beyond.
 - A parent's rules are not re-checked when a child record changes.
+- Documents are HTML; there is no server-side PDF yet. On the Cloudflare Worker, assets and images a document embeds are read from R2 into memory first (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
 - No structured logging or metrics; Windows service mode has no log file.

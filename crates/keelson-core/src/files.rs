@@ -28,6 +28,12 @@ pub trait FileStore {
     /// The bytes, or `None` when the host serves them itself.
     fn get(&self, id: &str) -> Result<Option<Vec<u8>>, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
+    /// The bytes themselves, for the core to use (a document embedding an
+    /// image). A host that serves files itself answers from what it has
+    /// already fetched, or says it has to fetch them first.
+    fn read(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.get(id)?.ok_or_else(|| "the file's bytes are not available on this server".to_string())
+    }
 }
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL, entity TEXT, record_id TEXT, field TEXT, detached_at TEXT);";

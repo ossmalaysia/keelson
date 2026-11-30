@@ -10,3 +10,4 @@ docs now enforce. Hooks in `.claude/settings.json` prompt for entries.
 - git: commits without `Signed-off-by` fail the `dco` check -> ask the owner; with their OK: `git -c user.name=.. -c user.email=.. rebase --signoff origin/main` + force-with-lease
 - shell: `rm` in compound commands is blocked by the safety check -> write to a fresh file name instead of deleting
 - approvals: `set` fields were editable after the move -> engine refuses changes to them outside their move
+- documents: audience check with a no-role actor hid every lookup and rollup through an entity with `access` rules -> set entity access aside, keep field `read` lists (documents.rs `outside_hidden`)

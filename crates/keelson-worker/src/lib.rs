@@ -10,6 +10,7 @@ use keelson_core::http::{Request as CoreRequest, Server};
 use keelson_core::{auth, changes, ensure_tables, oauth, params, users, App};
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use worker::*;
 
@@ -25,10 +26,37 @@ enum FileOp {
     Delete(String),
 }
 
+/// Bytes read from R2 that the core needs inside a request (assets and
+/// images that a document embeds). Every stored object is written once under
+/// a new id and never changed, so a copy is good for as long as it is kept.
+#[derive(Default)]
+struct Fetched {
+    bytes: HashMap<String, Vec<u8>>,
+    total: usize,
+    /// Ids the core asked for that were not here: fetched, then the request is run again.
+    wanted: Vec<String>,
+}
+
+/// Keep at most this much in memory; past it the copies are dropped and fetched again when needed.
+const FETCHED_MAX: usize = 32 * 1024 * 1024;
+
 /// Uploaded files in R2, one object per file, named by the file's id.
-struct R2Store(Rc<RefCell<Vec<FileOp>>>);
+struct R2Store(Rc<RefCell<Vec<FileOp>>>, Rc<RefCell<Fetched>>);
 
 impl FileStore for R2Store {
+    /// Bytes the core needs itself. Only what is already fetched can be
+    /// answered here (R2 is asynchronous); anything else is noted, and the
+    /// Durable Object fetches it and runs the request again.
+    fn read(&self, id: &str) -> std::result::Result<Vec<u8>, String> {
+        let mut f = self.1.borrow_mut();
+        if let Some(b) = f.bytes.get(id) {
+            return Ok(b.clone());
+        }
+        if !f.wanted.iter().any(|w| w == id) {
+            f.wanted.push(id.to_string());
+        }
+        Err("its bytes are being fetched from R2".to_string())
+    }
     fn put(&self, id: &str, bytes: &[u8]) -> std::result::Result<(), String> {
         self.0.borrow_mut().push(FileOp::Put(id.to_string(), bytes.to_vec()));
         Ok(())
@@ -142,6 +170,7 @@ pub struct Workspace {
     env: Env,
     server: RefCell<Option<Server>>,
     file_ops: Rc<RefCell<Vec<FileOp>>>,
+    fetched: Rc<RefCell<Fetched>>,
 }
 
 impl Workspace {
@@ -161,7 +190,7 @@ impl Workspace {
         ensure_tables(&db, &contract)?;
         let public_url = self.env.var("KEELSON_PUBLIC_URL").map(|v| v.to_string()).unwrap_or_default();
         // attachments are on when the Worker has an R2 bucket bound as FILES
-        let files: Option<Box<dyn FileStore>> = self.env.bucket(FILES_BINDING).ok().map(|_| Box::new(R2Store(self.file_ops.clone())) as Box<dyn FileStore>);
+        let files: Option<Rc<dyn FileStore>> = self.env.bucket(FILES_BINDING).ok().map(|_| Rc::new(R2Store(self.file_ops.clone(), self.fetched.clone())) as Rc<dyn FileStore>);
         let app = App { db, contract, contract_path: "contract.yaml".to_string(), throttle: users::Throttle::default(), files };
         let mut server = Server::new(app, &public_url, false, true);
         // The first admin must present a setup code, because a Worker is public
@@ -186,9 +215,32 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Reads objects from R2 into memory for the core (see `Fetched`).
+    async fn fetch_into_memory(&self, ids: Vec<String>) {
+        let missing: Vec<String> = ids.into_iter().filter(|id| !self.fetched.borrow().bytes.contains_key(id)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Ok(bucket) = self.env.bucket(FILES_BINDING) else { return };
+        for id in missing {
+            let Ok(Some(obj)) = bucket.get(&id).execute().await else { continue };
+            let Some(body) = obj.body() else { continue };
+            let Ok(bytes) = body.bytes().await else { continue };
+            let mut f = self.fetched.borrow_mut();
+            if f.total + bytes.len() > FETCHED_MAX {
+                f.bytes.clear();
+                f.total = 0;
+            }
+            f.total += bytes.len();
+            f.bytes.insert(id, bytes);
+        }
+    }
+}
+
 impl DurableObject for Workspace {
     fn new(state: State, env: Env) -> Self {
-        Workspace { state, env, server: RefCell::new(None), file_ops: Rc::new(RefCell::new(Vec::new())) }
+        Workspace { state, env, server: RefCell::new(None), file_ops: Rc::new(RefCell::new(Vec::new())), fetched: Rc::new(RefCell::new(Fetched::default())) }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
@@ -217,7 +269,7 @@ impl DurableObject for Workspace {
             // nothing reaches a Worker "from this machine"
             peer_loopback: false,
         };
-        let out = {
+        {
             let mut slot = self.server.borrow_mut();
             if slot.is_none() {
                 match self.open() {
@@ -225,11 +277,25 @@ impl DurableObject for Workspace {
                     Err(e) => return Response::error(format!("Keelson could not open its workspace: {}", e), 500),
                 }
             }
-            slot.as_mut().unwrap().handle(&request)
-        };
+        }
+        // A write may issue a document, which embeds the current assets:
+        // fetch them first, so the write does not have to run twice.
+        if request.method != "GET" && request.method != "HEAD" {
+            let ids = self.server.borrow().as_ref().map(|s| keelson_core::assets::current_file_ids(&s.app.db)).unwrap_or_default();
+            self.fetch_into_memory(ids).await;
+        }
+        let mut out = self.server.borrow_mut().as_mut().unwrap().handle(&request);
+        // The core needed bytes it did not have (a document's images): what it
+        // tried was refused and left nothing behind, so fetch them and run it once more.
+        let wanted = std::mem::take(&mut self.fetched.borrow_mut().wanted);
+        if !wanted.is_empty() {
+            self.file_ops.borrow_mut().clear();
+            self.fetch_into_memory(wanted).await;
+            out = self.server.borrow_mut().as_mut().unwrap().handle(&request);
+            self.fetched.borrow_mut().wanted.clear();
+        }
         // No borrow of the server is held from here on: other requests may run
         // while R2 is awaited.
-        let mut out = out;
         let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
         if !ops.is_empty() || out.serve_file.is_some() {
             let bucket = self.env.bucket(FILES_BINDING)?;

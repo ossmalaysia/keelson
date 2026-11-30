@@ -32,6 +32,11 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"entity": ent, "id": id, "data": data}), &["entity", "id", "data"], false, false),
         tool("delete_record", "Permanently delete a record. Ask the user to confirm first, then pass confirm=true.",
             json!({"entity": ent, "id": id, "confirm": {"type": "boolean"}}), &["entity", "id", "confirm"], false, true),
+        tool("list_documents", "List the documents a record has (such as a quotation or an invoice) and the versions kept when it was issued.",
+            json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+        tool("get_document_data", "The data a document shows: the record, its lines and the document's state, with what its audience may not see left out. Without version, the latest issued version, or a draft worked out now if none is issued; preview=true always gives the draft.",
+            json!({"entity": ent, "id": id, "document": {"type": "string", "description": "Document name from list_documents, e.g. quotation"}, "version": {"type": "integer"}, "preview": {"type": "boolean"}}), &["entity", "id", "document"], true, false),
+        tool("list_assets", "List the asset library: named images such as the logo or stamp that documents use, with their versions, which are missing and which documents use them. Read only: only an admin uploads or restores assets, in the Keelson UI.", json!({}), &[], true, false),
         tool("explain_record", "Explain a record from engine facts: each computed value and invariant with its expression, result and evaluation trace. Use this to answer 'why'.",
             json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
     ];
@@ -71,6 +76,18 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             }
             ("DELETE", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new())
         }
+        "list_documents" => ("GET", format!("/api/v1/documents/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "get_document_data" => {
+            let mut q = vec![];
+            if let Some(v) = a.get("version").and_then(|v| v.as_i64()) {
+                q.push(format!("version={}", v));
+            }
+            if a.get("preview").and_then(|v| v.as_bool()) == Some(true) {
+                q.push("preview=1".to_string());
+            }
+            ("GET", format!("/api/v1/documents/{}/{}/{}?{}", seg("entity")?, seg("id")?, seg("document")?, q.join("&")), String::new())
+        }
+        "list_assets" => ("GET", "/api/v1/assets".to_string(), String::new()),
         "explain_record" => ("GET", format!("/api/v1/explain/{}/{}", seg("entity")?, seg("id")?), String::new()),
         "get_contract" => ("GET", "/api/v1/contract".to_string(), String::new()),
         "validate_change" => ("POST", "/api/v1/changes/validate".to_string(), json!({"contract": s("contract")}).to_string()),

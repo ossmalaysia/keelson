@@ -313,7 +313,8 @@ entities:
 - **Guards see `user.name` and `user.roles`**, as `where` does. Guards apply
   to admins too. Invariants and computed fields do not see `user`.
 - **`set`** fills fields when the move happens: `current_user` (a `user`
-  field) or `today` (a `date` field, UTC). It replaces whatever the client
+  field), `today` (a `date` field, in `app.timezone`) or `now` (a `datetime`
+  field). It replaces whatever the client
   sent for them, and works even when the person may not write those fields.
   A move that sets `current_user` must be made by a person, not an API key.
 - `/meta` marks each transition `allowed: true|false` for the caller (from

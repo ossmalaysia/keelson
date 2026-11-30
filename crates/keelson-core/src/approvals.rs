@@ -33,16 +33,24 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
 /// What a move's `set` may put in a field, and the field type each needs.
-/// A new value (for example `now` for a `datetime` field) is one more entry
-/// here and one more arm in `set_value`.
-pub const SET_VALUES: [(&str, &str); 2] = [("current_user", "user"), ("today", "date")];
+/// A new value is one more entry here and one more arm in `set_value`.
+pub const SET_VALUES: [(&str, &str); 3] = [("current_user", "user"), ("today", "date"), ("now", "datetime")];
 
 /// The value `keyword` stands for when `actor` makes a move at `now` (an
-/// ISO 8601 UTC timestamp, as `crate::now()` gives).
+/// ISO 8601 UTC timestamp, as `crate::now()` gives). `today` and `now` follow
+/// the request's clock (and so the workspace time zone) when one is set, the
+/// same values `today()` and `now()` give in rules.
 pub fn set_value(keyword: &str, actor: &Actor, now: &str) -> Option<Value> {
+    let from_clock = |f: &str| {
+        let clock = keelson_engine::clock()?;
+        let mut b = json!({});
+        clock.bind(&mut b);
+        keelson_expr::parse(f).and_then(|e| keelson_expr::eval(&e, &b)).ok()
+    };
     match keyword {
         "current_user" => Some(json!(actor.name)),
-        "today" => Some(json!(now.get(..10).unwrap_or(now))),
+        "today" => from_clock("today()").or_else(|| Some(json!(now.get(..10).unwrap_or(now)))),
+        "now" => from_clock("now()").or_else(|| keelson_expr::normalize_datetime(now).map(Value::from)),
         _ => None,
     }
 }
@@ -301,6 +309,12 @@ mod tests {
         let me = who("mei", &[]);
         assert_eq!(set_value("current_user", &me, "2026-11-29T10:00:00.000Z"), Some(json!("mei")));
         assert_eq!(set_value("today", &me, "2026-11-29T10:00:00.000Z"), Some(json!("2026-11-29")));
+        assert_eq!(set_value("now", &me, "2026-11-29T10:00:00.000Z"), Some(json!("2026-11-29T10:00:00Z")));
+        // with a clock set, `today` is the workspace's date: 20:00 UTC is the next day at +08:00
+        keelson_engine::set_clock(Some(keelson_engine::Clock { now_ms: 1_795_982_400_000, offset_min: 480 }));
+        assert_eq!(set_value("today", &me, "ignored"), Some(json!("2026-11-30")));
+        assert_eq!(set_value("now", &me, "ignored"), Some(json!("2026-11-29T20:00:00Z")));
+        keelson_engine::set_clock(None);
         assert_eq!(set_value("yesterday", &me, "2026-11-29T10:00:00.000Z"), None);
         let c = contract();
         let e = &c["entities"]["PurchaseRequest"];

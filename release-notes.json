@@ -1,20 +1,22 @@
 {
-  "next": {
-    "summary": "Merged and tested; included in the next release.",
-    "changes": [
-      "**Dates in rules**: `today()`, `now()`, `days_between`, `hours_between`, `add_days`, `add_hours` and `date(value, 'Do MMMM YYYY')`, so a contract can flag overdue tasks, SLAs past due or leave days taken. `if(condition, a, b)` handles tiers such as a tax rate above an amount.",
-      "A `datetime` field type for a date with a time, stored in UTC and shown in local time on the built-in screen.",
-      "`app.timezone` sets the workspace's time zone as an offset such as `\"+08:00\"`, so `today()` is the local date. The CRM template now uses Malaysian time.",
-      "**Approvals**: `roles:` on a lifecycle move limits who may make it (\"Only Sales manager may approve\"). A move's `guard` can use `user.name` and `user.roles` for amount limits or \"you cannot approve your own request\".",
-      "`set:` on a move fills fields when it happens, such as `approved_by: current_user`, `approved_on: today` or `approved_at: now`. Nobody can type or change those values afterwards.",
-      "Front-ends can read which moves the signed-in person may make: `/api/v1/meta` marks each move `allowed`. The built-in screen offers only those moves, and Settings lists moves only some roles may make.",
-      "**Totals over some child records**: a rollup's `where` counts only the children that match, for example leave days where the status is Approved, amount paid, or open jobs per technician.",
-      "An API key named like a person can no longer act as that person where a signed-in person is required.",
-      "**Document numbers**: a `text` field with `numbering: { pattern: \"INV-{yyyy}-{seq:4}\", on: issue }` gets the next number of its series when a record is created or makes a move. Each year, or each value of a field such as `{branch}`, counts on its own; numbers cannot be typed or changed, and two saves at once never share one. Admins set where a series carries on with `PUT /api/v1/sequences/{Entity}/{field}`."
-    ]
-  },
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
   "releases": [
+    {
+      "version": "0.0.7",
+      "date": "2026-11-30",
+      "summary": "Business rules for real processes: dates and conditions in rules, approvals by role, totals over some child records, and automatic document numbers.",
+      "changes": [
+        "**Dates in rules**: `today()`, `now()`, `days_between`, `hours_between`, `add_days`, `add_hours` and `date(value, 'Do MMMM YYYY')`, so a contract can flag overdue tasks, SLAs past due or leave days taken. `if(condition, a, b)` handles tiers such as a tax rate above an amount.",
+        "A `datetime` field type for a date with a time, stored in UTC and shown in local time on the built-in screen.",
+        "`app.timezone` sets the workspace's time zone as an offset such as `\"+08:00\"`, so `today()` is the local date. The CRM template now uses Malaysian time.",
+        "**Approvals**: `roles:` on a lifecycle move limits who may make it (\"Only Sales manager may approve\"). A move's `guard` can use `user.name` and `user.roles` for amount limits or \"you cannot approve your own request\".",
+        "`set:` on a move fills fields when it happens, such as `approved_by: current_user`, `approved_on: today` or `approved_at: now`. Nobody can type or change those values afterwards.",
+        "Front-ends can read which moves the signed-in person may make: `/api/v1/meta` marks each move `allowed`. The built-in screen offers only those moves, and Settings lists moves only some roles may make.",
+        "**Totals over some child records**: a rollup's `where` counts only the children that match, for example leave days where the status is Approved, amount paid, or open jobs per technician.",
+        "An API key named like a person can no longer act as that person where a signed-in person is required.",
+        "**Document numbers**: a `text` field with `numbering: { pattern: \"INV-{yyyy}-{seq:4}\", on: issue }` gets the next number of its series when a record is created or makes a move. Each year, or each value of a field such as `{branch}`, counts on its own; numbers cannot be typed or changed, and two saves at once never share one. Admins set where a series carries on with `PUT /api/v1/sequences/{Entity}/{field}`."
+      ]
+    },
     {
       "version": "0.0.6",
       "date": "2026-11-30",

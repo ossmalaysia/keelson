@@ -252,12 +252,17 @@ challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
 q = {"response_type": "code", "client_id": cl["client_id"], "redirect_uri": CB, "state": "st 1&x", "code_challenge": challenge, "code_challenge_method": "S256"}
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))
 check("sign-in page", st == 200 and "Claude &lt;test&gt;" in page and "<test>" not in page and 'name="password"' in page and h.get("x-frame-options") == "DENY")
+# What a browser sends when the page's own form is submitted: under
+# `Referrer-Policy: no-referrer` it sends `Origin: null`, which the server refuses.
+policy = h.get("referrer-policy", "")
+check("sign-in page keeps the referrer to itself, so its form carries its own Origin", policy in ("same-origin", "strict-origin", "strict-origin-when-cross-origin"))
+OWN_FORM = {**FORM, "Origin": "null" if policy == "no-referrer" else f"http://127.0.0.1:{PORT}", "Sec-Fetch-Site": "same-origin"}
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q), headers={"Cookie": aisha})
 check("already signed in: no password asked", st == 200 and 'name="password"' not in page and "aisha" in page)
 st, h, page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode({**q, "redirect_uri": "https://evil.example/cb"}))
 check("unregistered redirect refused, no redirect", st == 400 and "location" not in h)
 def authorize(user, pw, scope, action="allow"):
-    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": user, "password": pw, "grant_scope": scope, "action": action}), FORM)
+    return raw("POST", "/oauth/authorize", urllib.parse.urlencode({**q, "username": user, "password": pw, "grant_scope": scope, "action": action}), OWN_FORM)
 st, h, page = authorize("aisha", "not her password", "use"); check("wrong password on sign-in page", st == 400 and "not accepted" in page)
 st, h, page = authorize("aisha", "aisha long password", "use", "deny"); check("deny returns error to client", st == 302 and "error=access_denied" in h["location"])
 st, h, page = authorize("aisha", "aisha long password", "build"); check("cannot grant more than the role allows", st == 400)

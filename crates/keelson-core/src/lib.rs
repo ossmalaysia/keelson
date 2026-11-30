@@ -4,9 +4,11 @@
 //! checks, change flow, MCP and sign-in behave identically on each.
 pub mod access;
 pub mod approvals;
+pub mod assets;
 pub mod auth;
 pub mod changes;
 pub mod db;
+pub mod documents;
 pub mod files;
 pub mod http;
 pub mod lookups;
@@ -31,7 +33,7 @@ pub struct App {
     pub contract_path: String,
     pub throttle: users::Throttle,
     /// Where uploaded files are kept; `None` on a host with no file storage.
-    pub files: Option<Box<dyn files::FileStore>>,
+    pub files: Option<std::rc::Rc<dyn files::FileStore>>,
 }
 
 thread_local! {
@@ -160,6 +162,8 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     }
     ddl.push_str(files::DDL);
     ddl.push_str(numbering::DDL);
+    ddl.push_str(assets::DDL);
+    ddl.push_str(documents::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -932,11 +936,15 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     parts::before_write(db, contract, actor, ent, edef, &id, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
     // the move this write makes decides whether a number is due
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
-    db.transaction(|| {
+    // files a kept document wrote, deleted again if the write does not commit
+    let mut kept: Vec<String> = vec![];
+    let done = db.transaction(|| {
         numbering::assign(db, contract, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        // documents kept on this move are made before anything is stored, so one that fails refuses it
+        kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
         match target {
             None => {
                 let t = now();
@@ -967,8 +975,11 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         }
         files::apply(db, ent, &id, &plan);
         Ok(())
-    })
-    .map_err(dberr)??;
+    });
+    if !matches!(done, Ok(Ok(()))) {
+        documents::forget(&kept);
+    }
+    done.map_err(dberr)??;
     get_one(db, ent, &id)
 }
 
@@ -1256,6 +1267,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     let p: Vec<&str> = if parts.len() >= 2 && parts[0] == "api" && parts[1] == "v1" { parts[2..].to_vec() } else { vec![] };
     let setup = app.contract.is_null();
     set_clock(&app.contract);
+    documents::set_store(app.files.clone());
     match (method, p.as_slice()) {
         ("GET", ["whoami"]) => Ok((200, json!({
             "actor": actor.name, "scope": actor.scope.as_str(), "is_user": !actor.key && users::exists(&app.db, &actor.name),
@@ -1359,8 +1371,20 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             Ok((200, json!({"revoked": name})))
         }
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
+        // ---- the asset library and documents
+        ("GET", ["assets"]) => Ok((200, assets::list(&app.db, &app.contract))),
+        ("POST", ["assets", name, "restore"]) => Ok((200, assets::restore(app, actor, name, &parse_body(body)?)?)),
+        ("GET", ["documents", rest @ ..]) => Ok((200, documents::route(app, actor, rest, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("GET", ["meta"]) => {
             let mut m = access::contract_for(&app.contract, actor);
+            // templates stay out of /meta: a screen needs a document's name and title, not its HTML
+            for (_, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+                for (_, d) in e.get_mut("documents").and_then(|d| d.as_object_mut()).into_iter().flatten() {
+                    if let Some(o) = d.as_object_mut() {
+                        o.remove("template");
+                    }
+                }
+            }
             approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))

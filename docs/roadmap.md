@@ -29,24 +29,23 @@ acting, other records, or time passing.
 4. **Automations, webhooks and reminders.** Run a step or call another system
    when a record is created or moves to a new stage, and on a schedule:
    notify the manager when a deal is won, escalate a job past its SLA.
-5. **Asset library.** Upload a logo, stamp, letterhead or font once, by name,
-   and use it in documents and other places. Every replacement is kept as a
-   version that can be restored, and each asset shows where it is used.
-   Replacing an asset needs an admin: an AI client or builder can only
-   propose. Stamps and signatures can be limited to printing on documents, so
-   they cannot be downloaded.
-6. **Documents: quotations, invoices, orders, certificates.** Templates kept
-   in the contract and approved like any other change. Each document says
-   which audience it is for (internal, or a customer or supplier), so
+5. **Asset library.** Done in its first form: a logo, stamp or signature is
+   uploaded once by name, every replacement is kept as a version that can be
+   restored, each asset shows which documents use it, and stamps and
+   signatures can be limited to documents (no download). Remaining: fonts
+   and letterheads, and a way for an AI client or builder to propose a
+   replacement for an admin to approve (today only an admin uploads).
+6. **Documents: quotations, invoices, orders, certificates.** Done in its
+   first form: templates kept in the contract and approved like any other
+   change; an audience per document (internal, customer, supplier), so
    internal fields such as cost or margin never appear on what goes out,
-   whoever prints it. Moving to a stage such as Issued keeps the document
-   exactly as it was, with its company details, tax rate and logo, and a new
-   version supersedes the old one. Page size, language and number and date
-   formats per document; images from a record, such as a signature captured
-   on delivery; QR codes. A print view everywhere; PDF from the program and
-   container. Later steps: emailing a document, many at once (such as 50
-   certificates), and appending a terms PDF. Checked by rebuilding a real
-   Anchor Sprint quotation, invoice and credit note.
+   whoever prints it; the document kept exactly as it was when the record
+   makes a move such as Issued, with a new version on a re-issue; images from
+   a record; a print view with A4 page styles. Remaining: PDF from the
+   program and container, page size, language and number formats per
+   document, QR codes, emailing a document, many at once (such as 50
+   certificates), appending a terms PDF, and the invoice and credit note
+   rebuilt from Anchor Sprint's own.
 7. **Team-based access.** Rules such as "my team's deals" or "my manager
    approves", based on teams or reporting lines, and access that follows a
    link ("technicians see the customers of their own jobs").

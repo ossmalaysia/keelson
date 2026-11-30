@@ -538,6 +538,264 @@ Errors: 422 `invalid_file`, `file_type_not_allowed`, `file_too_large`,
 `required`; 413 `too_large` (server cap `KEELSON_MAX_UPLOAD_MB`, default 10);
 501 `files_not_configured` when the server has no file storage (a Cloudflare Worker without an R2 bucket bound as `FILES`). Storage is a server setting; the contract never changes for it. Do not sort or filter on a file field.
 
+### Assets
+
+Named images an admin uploads once and documents use by name. Declare what
+the app needs at the top of the contract:
+
+```yaml
+assets:
+  logo:  { kind: image, title: Company logo, required: true }
+  stamp: { kind: image, title: Company stamp, use: documents }
+```
+
+- `kind: image` is the only kind for now (PNG, JPEG or WebP, checked from the
+  bytes: SVG and HTML are refused; at most 2 MB).
+- `use: documents`: only documents show it; nobody can download it (stamps,
+  signatures). Without it, anyone signed in may download it.
+- Only an admin uploads, replaces or restores (Build → Assets, or
+  `PUT /api/v1/assets/{name}` with the raw image as the body and
+  `X-Filename`, `Content-Type` headers; `POST /api/v1/assets/{name}/restore`
+  with `{"version": N}`). An AI client or builder can only list them: tell
+  the person which asset to upload. Every upload is a new version; none is
+  ever deleted, and issued documents keep the version they used.
+- `GET /api/v1/assets` lists each asset with its versions, `missing` (declared
+  but never uploaded) and `used_by` (which documents use it);
+  `GET /api/v1/assets/{name}` downloads the current one, `?v=N` an older one.
+  MCP: `list_assets`.
+
+### Documents
+
+An entity's `documents` are HTML templates kept in the contract, so a change
+to one is proposed and approved like any other change.
+
+```yaml
+    documents:
+      quotation:
+        title: Quotation
+        audience: customer        # internal (default), customer or supplier
+        lines: { entity: QuotationLine, via: quotation, sort: position }   # optional; sort: -field for descending
+        filename: "{number}.html" # optional; {field} of the record
+        freeze_on: issue          # optional; a named move of the lifecycle
+        template: |
+          <h1>QUOTATION {{ record.number }}</h1> ...
+```
+
+- **What a document shows.** Never more than the person opening it may
+  read: fields, computed values, totals (rollups) and lookups follow their
+  read rules, entity `access` included (a total over records they cannot
+  all read, or a value looked up in a record they cannot read, is left
+  out), and `lines` are only the lines they may read. A `customer` or
+  `supplier` document also leaves out every field with a `read` list, and
+  every computed value, rollup or lookup worked out from one, even when an
+  admin opens it; the contract is refused if its template names such a
+  field (`record.cost`, `line.cost_amount`). They must be able to read the
+  record (404 otherwise). The HTML, `?format=json` and MCP
+  `get_document_data` carry exactly the same data, so a template that
+  prints `record|items` shows nothing more.
+- **Template language: MiniJinja (Jinja2).** `{{ record.field }}` (fields,
+  computed values, totals and lookups; `record.id` too), `{% for line in
+  lines %}{{ line.title }}{% endfor %}` (each line with its computed
+  values), `{% if %}`, filters such as `|upper`, `|trim`, `|lines`,
+  `|default('-')`. Everything is HTML-escaped. Helpers: `money(v)` →
+  `1,234.50`; `date(v, 'DD/MM/YYYY')` (the tokens of `date()` in
+  expressions); `asset('logo')` → the image as a `data:` URL, for
+  `<img src="{{ asset('logo') }}">` (the asset must be declared);
+  `image(record.signature)` → a `file` field's image as a `data:` URL;
+  `nl2br(text)` or `|nl2br`. `doc.final`, `doc.version`, `doc.issued_at`,
+  `doc.title` describe the document itself. No includes, no files, no
+  network, no scripts (the page is served with a CSP that blocks them); a
+  render that runs too long stops (`render_failed`). Show a company's own
+  details through a settings entity and lookups (`company_name: { type:
+  text, expr: "company.name" }`).
+- **Draft, then kept.** Until the record makes the `freeze_on` move, the
+  document is rendered from the record as it is now, with a DRAFT banner.
+  On that move it is rendered once and kept exactly: later changes to the
+  record, the contract or an asset do not change it. Making the move again
+  (revise, then issue) keeps version 2; version 1 stays readable. It is
+  rendered with the rights of whoever makes the move, and a kept version
+  opens (`403 not_allowed` otherwise) only for someone who may read every
+  field and line it shows; a line deleted since is judged by the copy the
+  document kept. If it cannot be rendered (an asset not uploaded, a
+  template error), the move is refused with `422 render_failed` and the
+  record stays where it was. Deleting the record keeps its issued documents
+  stored, but they can no longer be opened (404).
+- `GET /api/v1/documents/{Entity}/{id}` lists the record's documents and
+  their kept versions. `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the
+  HTML: the latest kept version, `?version=N` an older one, `?preview=1` a
+  draft from the record as it is now; `?format=json` gives the data the
+  template sees instead, for a front-end or an AI. MCP: `list_documents`,
+  `get_document_data`. The built-in screen has a **Documents** button on
+  each record.
+- **PDF**: not from the server yet. The HTML carries print styles (A4
+  margins, a table header repeated on each page, rows kept whole, "Page N of
+  M" in browsers that support page margin boxes); the browser's Print → Save
+  as PDF makes the PDF.
+
+A full quotation in Anchor Sprint's layout (logo, company block with its
+registration number, ADDRESS and QUOTATION # / DATE boxes, lines with a bold
+title, details and bullets, tax columns when a rate applies, totals, terms
+and conditions, an About box, and the stamp once issued), with an internal
+costing sheet beside it:
+
+```yaml
+keelson: 1
+app: { name: quotes, title: Quotations, timezone: "+08:00" }
+roles:
+  sales:   { title: Sales }
+  manager: { title: Sales manager, inherits: [sales] }
+assets:
+  logo:  { kind: image, title: Company logo, required: true }
+  stamp: { kind: image, title: Company stamp, use: documents }
+entities:
+  Company:
+    fields:
+      name: { type: text, required: true }
+      registration: { type: text }
+      address: { type: text }
+      contact: { type: text }
+      about: { type: text }
+  Customer:
+    fields:
+      name: { type: text, required: true }
+      address: { type: text }
+  Quotation:
+    fields:
+      number: { type: text, label: Quotation number, numbering: { pattern: "Q-{yyyy}-{seq:4}", on: issue } }
+      company: { type: ref, entity: Company, required: true }
+      customer: { type: ref, entity: Customer, required: true }
+      attention: { type: text }
+      date: { type: date }
+      tax_rate: { type: number, default: 0 }
+      validity: { type: text, default: "30 days from the date of this quotation" }
+      payment_terms: { type: text, default: "30 days from invoice" }
+      delivery: { type: text }
+      internal_note: { type: text, read: [manager], write: [manager] }
+      status: { type: enum, values: [Draft, Issued, Revised], default: Draft }
+    computed:
+      subtotal: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: amount } }
+      tax: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: tax } }
+      total: { type: money, expr: "subtotal + tax" }
+      cost_total: { type: money, rollup: { entity: QuotationLine, via: quotation, op: sum, field: cost_amount } }
+      company_name: { type: text, expr: "company.name" }
+      company_registration: { type: text, expr: "company.registration" }
+      company_address: { type: text, expr: "company.address" }
+      company_contact: { type: text, expr: "company.contact" }
+      company_about: { type: text, expr: "company.about" }
+      customer_name: { type: text, expr: "customer.name" }
+      customer_address: { type: text, expr: "customer.address" }
+    access:
+      - { roles: [sales], allow: [all] }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued, Revised]
+      transitions:
+        - { name: issue, from: [Draft, Revised], to: Issued }
+        - { name: revise, from: [Issued], to: Revised }
+    documents:
+      quotation:
+        title: Quotation
+        audience: customer
+        lines: { entity: QuotationLine, via: quotation, sort: position }
+        filename: "{number}.html"
+        freeze_on: issue
+        template: |
+          <!doctype html>
+          <html><head><meta charset="utf-8"><title>Quotation {{ record.number }}</title>
+          <style>
+          @page { size: A4; margin: 14mm 14mm 18mm;
+            @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8pt Arial, sans-serif; color: #555; } }
+          body { font: 9.5pt/1.4 Arial, Helvetica, sans-serif; color: #222; margin: 0; }
+          .sheet { max-width: 182mm; margin: 0 auto; padding: 8mm 0; }
+          .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; }
+          .top img { max-height: 22mm; max-width: 60mm; }
+          h1 { font-size: 22pt; letter-spacing: 3px; margin: 0 0 2mm; color: #1d3557; text-align: right; }
+          .company { text-align: right; font-size: 8.5pt; }
+          .boxes { display: flex; gap: 5mm; margin: 6mm 0 5mm; }
+          .box { border: 1px solid #1d3557; }
+          .box h2 { background: #1d3557; color: #fff; font-size: 8pt; letter-spacing: 1px; margin: 0; padding: 1.5mm 2mm; }
+          .box div { padding: 2mm; }
+          table { width: 100%; border-collapse: collapse; }
+          thead { display: table-header-group; }
+          .lines th { background: #1d3557; color: #fff; font-size: 8pt; text-align: left; padding: 1.5mm 2mm; }
+          .lines td { border-bottom: 1px solid #ccc; padding: 2mm; vertical-align: top; }
+          .lines ul { margin: 1mm 0 0 4mm; padding: 0; }
+          tr { break-inside: avoid; page-break-inside: avoid; }
+          .num { text-align: right; white-space: nowrap; }
+          .total td { font-weight: bold; border-top: 2px solid #1d3557; border-bottom: 0; }
+          h3 { font-size: 9pt; letter-spacing: 1px; color: #1d3557; margin: 6mm 0 2mm; }
+          .terms td { border: 1px solid #ccc; padding: 1.5mm 2mm; vertical-align: top; }
+          .terms td:first-child { width: 32%; font-weight: bold; background: #f3f5f8; }
+          .about { border: 1px solid #1d3557; padding: 2mm 3mm; margin-top: 6mm; font-size: 8.5pt; break-inside: avoid; }
+          .about b { color: #1d3557; }
+          .stamp { margin-top: 6mm; } .stamp img { max-height: 28mm; }
+          @media print { .sheet { padding: 0; } }
+          </style></head>
+          <body><div class="sheet">
+          <div class="top">
+            <div><img src="{{ asset('logo') }}" alt="{{ record.company_name }}"></div>
+            <div class="company"><h1>QUOTATION</h1>
+              <b>{{ record.company_name }}</b>{% if record.company_registration %} ({{ record.company_registration }}){% endif %}<br>
+              {{ record.company_address|nl2br }}{% if record.company_contact %}<br>{{ record.company_contact }}{% endif %}</div>
+          </div>
+          <div class="boxes">
+            <div class="box" style="flex:2"><h2>ADDRESS</h2><div><b>{{ record.customer_name }}</b><br>{{ record.customer_address|nl2br }}
+              {% if record.attention %}<br>Attn: {{ record.attention }}{% endif %}</div></div>
+            <div class="box" style="flex:1"><h2>QUOTATION #</h2><div>{{ record.number or "DRAFT" }}</div>
+              <h2>DATE</h2><div>{{ date(record.date, 'DD/MM/YYYY') }}</div></div>
+          </div>
+          {% set taxed = record.tax_rate and record.tax_rate > 0 %}
+          <table class="lines">
+            <thead><tr><th>DESCRIPTION</th><th class="num">QTY</th><th class="num">UNIT PRICE</th><th class="num">AMOUNT</th>
+              {% if taxed %}<th class="num">TAX</th><th class="num">NET PRICE</th>{% endif %}</tr></thead>
+            <tbody>
+            {% for line in lines %}<tr>
+              <td><b>{{ line.title }}</b>{% if line.detail %}<br>{{ line.detail|nl2br }}{% endif %}
+                {% if line.bullets %}<ul>{% for b in line.bullets|lines if b|trim %}<li>{{ b|trim }}</li>{% endfor %}</ul>{% endif %}</td>
+              <td class="num">{{ line.quantity }}</td><td class="num">{{ money(line.unit_price) }}</td><td class="num">{{ money(line.amount) }}</td>
+              {% if taxed %}<td class="num">{{ money(line.tax) }}</td><td class="num">{{ money(line.net) }}</td>{% endif %}
+            </tr>{% endfor %}
+            <tr class="total"><td colspan="3">TOTAL (MYR)</td><td class="num">{{ money(record.subtotal) }}</td>
+              {% if taxed %}<td class="num">{{ money(record.tax) }}</td><td class="num">{{ money(record.total) }}</td>{% endif %}</tr>
+            </tbody>
+          </table>
+          <h3>TERMS AND CONDITIONS</h3>
+          <table class="terms">
+            <tr><td>Validity</td><td>{{ record.validity }}</td></tr>
+            <tr><td>Payment terms</td><td>{{ record.payment_terms }}</td></tr>
+            {% if record.delivery %}<tr><td>Delivery</td><td>{{ record.delivery|nl2br }}</td></tr>{% endif %}
+            <tr><td>Prices</td><td>In Malaysian Ringgit (MYR){% if taxed %}, tax at {{ record.tax_rate }}% shown per line{% endif %}</td></tr>
+          </table>
+          {% if record.company_about %}<div class="about"><b>About {{ record.company_name }}</b><br>{{ record.company_about|nl2br }}</div>{% endif %}
+          {% if doc.final %}<div class="stamp"><img src="{{ asset('stamp') }}" alt="Company stamp"></div>{% endif %}
+          </div></body></html>
+      costing:
+        title: Costing sheet
+        audience: internal
+        lines: { entity: QuotationLine, via: quotation, sort: position }
+        template: |
+          <h1>Costing {{ record.number }}</h1>
+          <p>{{ record.internal_note }}</p>
+          <table>{% for line in lines %}<tr><td>{{ line.title }}</td><td>{{ money(line.amount) }}</td><td class="cost">{{ money(line.cost_amount) }}</td></tr>{% endfor %}</table>
+          <p>Margin base: {{ money(record.subtotal) }} / cost {{ money(record.cost_total) }}</p>
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true }
+      position: { type: number, default: 1 }
+      title: { type: text, required: true }
+      detail: { type: text }
+      bullets: { type: text }
+      quantity: { type: number, required: true }
+      unit_price: { type: money, required: true }
+      cost: { type: money, read: [manager], write: [manager] }
+    computed:
+      amount: { type: money, expr: "round(quantity * unit_price, 2)" }
+      tax: { type: money, expr: "round(amount * coalesce(quotation.tax_rate, 0) / 100, 2)" }
+      net: { type: money, expr: "amount + tax" }
+      cost_amount: { type: money, expr: "quantity * cost" }
+```
+
 ## Front-ends where people sign in
 
 An API key acts as a key, not a person: roles and `where: owner == user.name`
@@ -623,6 +881,8 @@ that puts the app on the internet, so ask the person first.
   computed fields and numbers can read through links; see Expressions.)
 - Serving your front-end from Keelson: build it as its own app.
 - File attachments on the Cloudflare Worker (the native program and container support them).
+- PDF from the server, emailing a document, or making many at once: documents
+  are HTML printed to PDF by the browser. Asset kinds other than images (fonts).
 
 ## Do not
 

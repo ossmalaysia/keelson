@@ -1,0 +1,1026 @@
+//! Documents: quotations, invoices, orders, certificates, rendered from a
+//! template kept in the contract.
+//!
+//! ```yaml
+//! entities:
+//!   Quotation:
+//!     documents:
+//!       quotation:
+//!         title: Quotation
+//!         audience: customer            # internal (default) | customer | supplier
+//!         lines: { entity: QuotationLine, via: quotation, sort: position }
+//!         filename: "{number}.html"
+//!         freeze_on: issue              # a move of the lifecycle
+//!         template: |
+//!           <h1>QUOTATION {{ record.number }}</h1> ...
+//! ```
+//!
+//! - The template language is MiniJinja (Jinja2), HTML-escaped by default,
+//!   with a fuel limit (a runaway loop stops) and no loader: no includes, no
+//!   files, no network. Helpers: `money`, `date`, `asset`, `image`, `nl2br`.
+//! - **What it shows.** A document never shows the viewer anything they could
+//!   not read themselves: fields, computed values, rollups and lookups follow
+//!   the viewer's read rules (entity `access` included), and `lines` are only
+//!   the lines the viewer may read. For `customer` and `supplier` documents,
+//!   a field with any `read` list is left out as well, and so is everything
+//!   worked out from one (what someone with no role could not read, entity
+//!   `access` set aside), even when an admin renders it. The HTML, the data
+//!   object (`?format=json`) and MCP `get_document_data` carry exactly the
+//!   same filtered data.
+//! - **Freeze.** When the record makes the `freeze_on` move, the document is
+//!   rendered once, inside the write, with the rights of whoever makes the
+//!   move, and kept: the HTML in the file store (or in the database on a host
+//!   without one) and a `_documents` row saying which contract and asset
+//!   versions it used. A render that fails refuses the move, and nothing is
+//!   written to the file store until every document of the move is rendered.
+//!   Making the move again (a revised quotation re-issued) keeps a new
+//!   version; older ones stay readable. A kept version opens only for someone
+//!   who could read every field and line it shows (see `may_open`).
+//! - **Deleted records.** Their kept documents stay in `_documents` and the
+//!   file store, as the record of what was sent, but no route reaches them
+//!   once the record is gone (404).
+use crate::auth::{Actor, Scope};
+use crate::files::FileStore;
+use crate::{access, audit, get_one, lookups, new_id, now, params, ApiErr, App, Connection};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _documents (id TEXT PRIMARY KEY, entity TEXT NOT NULL, record_id TEXT NOT NULL, doc TEXT NOT NULL, version INTEGER NOT NULL, \
+file_id TEXT, html TEXT, sha256 TEXT NOT NULL, size BIGINT NOT NULL, contract_version INTEGER, assets TEXT, data TEXT, hidden TEXT, filename TEXT, rendered_at TEXT NOT NULL, rendered_by TEXT, \
+UNIQUE (entity, record_id, doc, version));";
+
+/// Instructions a render may run (MiniJinja fuel): this much, plus
+/// `FUEL_PER_LINE` for each line the document lists. The sample quotation uses
+/// about 120 a line and 200 besides (measured in `fuel_scales_with_lines`), so
+/// this leaves more than a hundredfold headroom at any length, for templates
+/// that do more per line; a loop that never ends still uses it up.
+pub const FUEL: u64 = 2_000_000;
+pub const FUEL_PER_LINE: u64 = 20_000;
+/// The largest template a contract may hold.
+pub const MAX_TEMPLATE: usize = 256 * 1024;
+pub const AUDIENCES: [&str; 3] = ["internal", "customer", "supplier"];
+
+thread_local! {
+    /// The file store of the workspace this thread is serving, for the record
+    /// write path (which sees only the database and the contract). `route()`
+    /// sets it on every request, as `set_ctx` does for the audit log.
+    static STORE: RefCell<Option<Rc<dyn FileStore>>> = RefCell::new(None);
+}
+
+pub fn set_store(store: Option<Rc<dyn FileStore>>) {
+    STORE.with(|s| *s.borrow_mut() = store);
+}
+
+fn store() -> Option<Rc<dyn FileStore>> {
+    STORE.with(|s| s.borrow().clone())
+}
+
+/// The documents an entity declares.
+pub fn defs(edef: &Value) -> Map<String, Value> {
+    edef.get("documents").and_then(|d| d.as_object()).cloned().unwrap_or_default()
+}
+
+fn audience(ddef: &Value) -> &str {
+    ddef.get("audience").and_then(|a| a.as_str()).unwrap_or("internal")
+}
+
+/// Someone with no role at all: what a customer or supplier document may show.
+fn outsider() -> Actor {
+    Actor { key: false, name: String::new(), scope: Scope::Use, roles: vec![], all_data: false }
+}
+
+/// The fields of `ent` a customer or supplier document leaves out whoever
+/// prints it: those with a `read` list, and everything worked out from one,
+/// as access.rs works it out for someone with no role. Entity `access` rules
+/// are set aside here (they decide which records someone works with, and a
+/// no-role actor reads no record of an entity with rules, which would hide
+/// every lookup and rollup); they are applied with the viewer's own rights in
+/// `hidden_for`, which adds the viewer's hidden fields to these.
+fn outside_hidden(contract: &Value, ent: &str) -> BTreeSet<String> {
+    let mut open = contract.clone();
+    for (_, e) in open.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("access");
+        }
+    }
+    match open.get("entities").and_then(|e| e.get(ent)) {
+        Some(edef) => access::hidden(&open, edef, &outsider()),
+        None => BTreeSet::new(),
+    }
+}
+
+// ---- reading a template without running it
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The asset names a template asks for with `asset('name')`.
+pub fn asset_names(t: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut rest = t;
+    while let Some(i) = rest.find("asset(") {
+        let before = rest[..i].chars().last();
+        rest = &rest[i + "asset(".len()..];
+        if before.map(is_ident).unwrap_or(false) {
+            continue;
+        }
+        let r = rest.trim_start();
+        let Some(q) = r.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+        if let Some(end) = r[1..].find(q) {
+            let name = r[1..1 + end].to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The names read as `var.name` in a template.
+fn attrs_of(t: &str, var: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let pat = format!("{}.", var);
+    let mut start = 0;
+    while let Some(i) = t[start..].find(&pat) {
+        let at = start + i;
+        start = at + pat.len();
+        if t[..at].chars().last().map(|c| is_ident(c) || c == '.').unwrap_or(false) {
+            continue;
+        }
+        let name: String = t[start..].chars().take_while(|c| is_ident(*c)).collect();
+        if !name.is_empty() {
+            out.insert(name);
+        }
+    }
+    out
+}
+
+/// The loop variables a template binds to `lines` (`{% for line in lines %}`).
+fn line_vars(t: &str) -> Vec<String> {
+    let words: Vec<&str> = t.split(|c: char| !is_ident(c)).filter(|w| !w.is_empty()).collect();
+    let mut out = vec![];
+    for w in words.windows(4) {
+        if w[0] == "for" && w[2] == "in" && w[3] == "lines" && !out.contains(&w[1].to_string()) {
+            out.push(w[1].to_string());
+        }
+    }
+    out
+}
+
+fn has_member(edef: &Value, name: &str) -> bool {
+    crate::declared(edef, name)
+}
+
+/// Checks the `documents` of every entity: shape, template syntax, the
+/// assets it names, the fields it reads, and what its audience may see.
+pub fn check(contract: &Value) -> Vec<String> {
+    let mut errs = vec![];
+    let ents = contract.get("entities").and_then(|e| e.as_object()).cloned().unwrap_or_default();
+    let declared_assets = crate::assets::declared(contract);
+    for (ename, edef) in &ents {
+        let Some(docs) = edef.get("documents") else { continue };
+        let Some(docs) = docs.as_object() else {
+            errs.push(format!("{}.documents: must be a map of documents, e.g. {{ quotation: {{ title: Quotation, template: ... }} }}", ename));
+            continue;
+        };
+        let moves: Vec<&str> = edef.pointer("/lifecycle/transitions").and_then(|t| t.as_array()).into_iter().flatten().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect();
+        for (dname, ddef) in docs {
+            let at = format!("{}.documents.{}", ename, dname);
+            if dname.is_empty() || !dname.chars().all(is_ident) {
+                errs.push(format!("{}: a document name must be letters, digits and '_'", at));
+            }
+            let Some(o) = ddef.as_object() else {
+                errs.push(format!("{}: must be a map with at least a `template`", at));
+                continue;
+            };
+            for k in o.keys() {
+                if !["title", "audience", "template", "lines", "filename", "freeze_on"].contains(&k.as_str()) {
+                    errs.push(format!("{}: unknown option `{}` (use title, audience, template, lines, filename, freeze_on)", at, k));
+                }
+            }
+            let aud = ddef.get("audience").map(|a| a.as_str().unwrap_or("?")).unwrap_or("internal");
+            if !AUDIENCES.contains(&aud) {
+                errs.push(format!("{}.audience: must be internal, customer or supplier, not `{}`", at, aud));
+            }
+            if let Some(f) = ddef.get("freeze_on") {
+                match f.as_str() {
+                    Some(m) if moves.contains(&m) => {}
+                    _ => errs.push(format!("{}.freeze_on: must name a move of {}; use one of: {}", at, ename, if moves.is_empty() { "(it has no named moves)".to_string() } else { moves.join(", ") })),
+                }
+            }
+            if let Some(f) = ddef.get("filename") {
+                match f.as_str() {
+                    None => errs.push(format!("{}.filename: must be text such as \"{{number}}.html\"", at)),
+                    Some(p) => {
+                        for name in placeholders(p) {
+                            if !has_member(edef, &name) {
+                                errs.push(format!("{}.filename: `{{{}}}` is not a field of {}", at, name, ename));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut line_def: Option<&Value> = None;
+            if let Some(l) = ddef.get("lines") {
+                let le = l.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+                let via = l.get("via").and_then(|e| e.as_str()).unwrap_or("");
+                match ents.get(le) {
+                    None => errs.push(format!("{}.lines.entity: must name an entity; `{}` is not one", at, le)),
+                    Some(ld) => {
+                        let v = ld.get("fields").and_then(|f| f.get(via));
+                        if v.and_then(|v| v.get("type")).and_then(|t| t.as_str()) != Some("ref") || v.and_then(|v| v.get("entity")).and_then(|t| t.as_str()) != Some(ename.as_str()) {
+                            errs.push(format!("{}.lines.via: must be a ref field on {} that points to {}", at, le, ename));
+                        }
+                        if let Some(s) = l.get("sort") {
+                            let s = s.as_str().unwrap_or("");
+                            if !has_member(ld, s.trim_start_matches('-')) {
+                                errs.push(format!("{}.lines.sort: `{}` is not a field of {}", at, s, le));
+                            }
+                        }
+                        line_def = Some(ld);
+                    }
+                }
+            }
+            let Some(t) = ddef.get("template").and_then(|t| t.as_str()) else {
+                errs.push(format!("{}: needs a `template` (the document as HTML with {{{{ record.field }}}} placeholders)", at));
+                continue;
+            };
+            if t.len() > MAX_TEMPLATE {
+                errs.push(format!("{}.template: is longer than {} KB", at, MAX_TEMPLATE / 1024));
+                continue;
+            }
+            if let Err(e) = environment(Arc::default()).template_from_str(t) {
+                errs.push(format!("{}.template: {}", at, e));
+                continue;
+            }
+            for a in asset_names(t) {
+                if !declared_assets.contains_key(&a) {
+                    errs.push(format!("{}.template: asset('{}') is not declared; add it under `assets` in the contract", at, a));
+                }
+            }
+            // the fields it reads, and whether its audience may see them
+            let fixed = aud != "internal";
+            let hide = if fixed { outside_hidden(contract, ename) } else { BTreeSet::new() };
+            for f in attrs_of(t, "record") {
+                if !has_member(edef, &f) {
+                    errs.push(format!("{}.template: record.{} is not a field of {}", at, f, ename));
+                } else if hide.contains(&f) {
+                    errs.push(format!("{}.template: record.{} is not shown to a {} (it has a `read` list, or is worked out from one); a {} document cannot show it", at, f, aud, aud));
+                }
+            }
+            let vars = line_vars(t);
+            match line_def {
+                Some(ld) => {
+                    let le = ddef.pointer("/lines/entity").and_then(|e| e.as_str()).unwrap_or("");
+                    let lhide = if fixed { outside_hidden(contract, le) } else { BTreeSet::new() };
+                    let _ = ld;
+                    for v in &vars {
+                        for f in attrs_of(t, v) {
+                            if !has_member(ld, &f) {
+                                errs.push(format!("{}.template: {}.{} is not a field of {}", at, v, f, le));
+                            } else if lhide.contains(&f) {
+                                errs.push(format!("{}.template: {}.{} is not shown to a {} (it has a `read` list, or is worked out from one); a {} document cannot show it", at, v, f, aud, aud));
+                            }
+                        }
+                    }
+                }
+                None if !vars.is_empty() => errs.push(format!("{}.template: loops over `lines`, but the document has no `lines` (add lines: {{ entity, via, sort }})", at)),
+                None => {}
+            }
+        }
+    }
+    errs
+}
+
+/// `{name}` placeholders in a file name pattern.
+fn placeholders(p: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = p;
+    while let Some(i) = rest.find('{') {
+        rest = &rest[i + 1..];
+        if let Some(j) = rest.find('}') {
+            out.push(rest[..j].trim().to_string());
+            rest = &rest[j + 1..];
+        }
+    }
+    out
+}
+
+// ---- the template engine
+
+/// `1234.5` → `1,234.50`.
+pub fn money(x: f64) -> String {
+    if !x.is_finite() {
+        return String::new();
+    }
+    let s = format!("{:.2}", x.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut grouped = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    format!("{}{}.{}", if x < 0.0 && s != "0.00" { "-" } else { "" }, grouped, frac)
+}
+
+fn number_of(v: &minijinja::Value) -> Option<f64> {
+    if let Some(s) = v.as_str() {
+        return s.trim().replace(',', "").parse::<f64>().ok();
+    }
+    f64::try_from(v.clone()).ok()
+}
+
+/// `date(value, 'DD/MM/YYYY')`, the same formatting as the `date` function of
+/// expressions, in the workspace's time zone.
+fn format_date(v: &minijinja::Value, fmt: &str) -> String {
+    let Some(s) = v.as_str().filter(|s| !s.is_empty()) else { return String::new() };
+    let mut b = json!({"v": s, "f": fmt});
+    if let Some(c) = keelson_engine::clock() {
+        c.bind(&mut b);
+    }
+    match keelson_expr::parse("date(v, f)").and_then(|e| keelson_expr::eval(&e, &b)) {
+        Ok(Value::String(out)) => out,
+        _ => s.to_string(),
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
+}
+
+fn nl2br(v: &minijinja::Value) -> minijinja::Value {
+    if v.is_undefined() || v.is_none() {
+        return minijinja::Value::from_safe_string(String::new());
+    }
+    // a value already marked safe keeps its markup; anything else is escaped first
+    let s = if v.is_safe() { v.to_string() } else { escape_html(&v.to_string()) };
+    minijinja::Value::from_safe_string(s.replace("\r\n", "\n").replace('\n', "<br>\n"))
+}
+
+/// What a render may show besides the data: assets by name and images from
+/// file fields by file id, both as `data:` URLs read before the render starts.
+#[derive(Default)]
+struct Embeds {
+    assets: HashMap<String, String>,
+    images: HashMap<String, String>,
+    /// Why an asset could not be read, said if the template asks for it.
+    missing: HashMap<String, String>,
+}
+
+/// The fuel a render of a document with this many lines may use.
+fn fuel_for(lines: usize) -> u64 {
+    FUEL.saturating_add(FUEL_PER_LINE.saturating_mul(lines as u64))
+}
+
+fn environment(embeds: Arc<Embeds>) -> minijinja::Environment<'static> {
+    environment_with(embeds, FUEL)
+}
+
+fn environment_with(embeds: Arc<Embeds>, fuel: u64) -> minijinja::Environment<'static> {
+    let mut env = minijinja::Environment::new();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+    env.set_fuel(Some(fuel));
+    env.set_recursion_limit(100);
+    // escaped here and marked safe, so `30/11/2026` is not written as `30&#x2f;11&#x2f;2026`
+    let money_of = |v: minijinja::Value| minijinja::Value::from_safe_string(number_of(&v).map(money).unwrap_or_default());
+    let date_of = |v: minijinja::Value, f: Option<String>| minijinja::Value::from_safe_string(escape_html(&format_date(&v, f.as_deref().unwrap_or("DD/MM/YYYY"))));
+    env.add_function("money", money_of);
+    env.add_filter("money", money_of);
+    env.add_function("date", date_of);
+    env.add_filter("date", date_of);
+    env.add_function("nl2br", |v: minijinja::Value| nl2br(&v));
+    env.add_filter("nl2br", |v: minijinja::Value| nl2br(&v));
+    let e = embeds.clone();
+    env.add_function("asset", move |name: String| -> Result<minijinja::Value, minijinja::Error> {
+        e.assets
+            .get(&name)
+            .map(|u| minijinja::Value::from_safe_string(u.clone()))
+            .ok_or_else(|| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.missing.get(&name).cloned().unwrap_or_else(|| format!("asset `{}` is not available", name))))
+    });
+    let e = embeds;
+    env.add_function("image", move |v: minijinja::Value| -> minijinja::Value {
+        let first = if v.as_str().is_none() && v.len().is_some() && v.get_attr("id").map(|i| i.is_undefined()).unwrap_or(true) { v.get_item_by_index(0).unwrap_or_default() } else { v };
+        let id = match first.as_str() {
+            Some(s) => s.to_string(),
+            None => first.get_attr("id").ok().and_then(|i| i.as_str().map(String::from)).unwrap_or_default(),
+        };
+        e.images.get(&id).map(|u| minijinja::Value::from_safe_string(u.clone())).unwrap_or_else(|| minijinja::Value::from(""))
+    });
+    env
+}
+
+fn to_mj(v: &Value) -> minijinja::Value {
+    match v {
+        Value::Null => minijinja::Value::from(()),
+        Value::Bool(b) => minijinja::Value::from(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => minijinja::Value::from(i),
+            None => minijinja::Value::from(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => minijinja::Value::from(s.as_str()),
+        Value::Array(a) => minijinja::Value::from(a.iter().map(to_mj).collect::<Vec<_>>()),
+        Value::Object(o) => minijinja::Value::from(o.iter().map(|(k, v)| (k.clone(), to_mj(v))).collect::<BTreeMap<String, minijinja::Value>>()),
+    }
+}
+
+/// File descriptions (`{id, name, mime, size}`) of images anywhere in a value.
+fn image_files(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            let mime = o.get("mime").and_then(|m| m.as_str()).unwrap_or("");
+            match o.get("id").and_then(|i| i.as_str()) {
+                Some(id) if mime.starts_with("image/") && o.contains_key("size") => out.push(id.to_string()),
+                _ => o.values().for_each(|x| image_files(x, out)),
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| image_files(x, out)),
+        _ => {}
+    }
+}
+
+fn render_err(doc: &str, e: impl std::fmt::Display) -> ApiErr {
+    (422, "render_failed", format!("document `{}` could not be made: {}", doc, e), None)
+}
+
+/// Renders a document from its data object. Returns the HTML and the asset
+/// versions it used. Bytes the host is still fetching (Cloudflare R2) refuse
+/// it with `fetch_needed` before anything is written; the host fetches them
+/// and runs the request again.
+fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, draft: bool) -> Result<(String, Map<String, Value>), ApiErr> {
+    let mut embeds = Embeds::default();
+    let mut used = Map::new();
+    // what the host is still fetching: noted for every asset and image first,
+    // so one fetch brings them all, then the render is refused
+    let mut fetching: Vec<String> = vec![];
+    // read every asset the template names; one that is missing only fails the
+    // render if the template really uses it (a stamp shown only once issued)
+    for name in asset_names(template) {
+        let found = match (crate::assets::version(db, &name, None), store) {
+            (None, _) => Err(format!("asset `{}` has not been uploaded yet; an admin uploads it on Build → Assets", name)),
+            (Some(_), None) => Err("this server has no file storage, so it cannot read assets".to_string()),
+            (Some(v), Some(s)) => match s.read(&v.file_id) {
+                Ok(b) => Ok((v, b)),
+                Err(_) if s.fetching(&v.file_id) => {
+                    fetching.push(format!("asset `{}`", name));
+                    continue;
+                }
+                Err(e) => Err(format!("could not read asset `{}`: {}", name, e)),
+            },
+        };
+        match found {
+            Ok((v, bytes)) => {
+                embeds.assets.insert(name.clone(), crate::assets::data_url(&v.mime, &bytes));
+                used.insert(name, json!(v.version));
+            }
+            Err(e) => {
+                embeds.missing.insert(name, e);
+            }
+        }
+    }
+    if template.contains("image(") {
+        let mut ids = vec![];
+        image_files(data, &mut ids);
+        for id in ids {
+            let (Some(s), Some(f)) = (store, crate::files::row(db, &id)) else { continue };
+            if f.detached || f.size as usize > crate::assets::MAX_BYTES * 5 {
+                continue;
+            }
+            let bytes = match s.read(&id) {
+                Ok(b) => b,
+                Err(_) if s.fetching(&id) => {
+                    fetching.push(format!("image {}", f.name));
+                    continue;
+                }
+                Err(e) => return Err(render_err(doc, format!("could not read image {}: {}", f.name, e))),
+            };
+            // only images the bytes say are images; anything else is left out
+            if let Some(m) = crate::assets::sniff(&bytes) {
+                embeds.images.insert(id, crate::assets::data_url(m, &bytes));
+            }
+        }
+    }
+    if !fetching.is_empty() {
+        return Err(crate::files::fetch_needed(&fetching.join(", ")));
+    }
+    let lines = data.get("lines").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
+    let env = environment_with(Arc::new(embeds), fuel_for(lines));
+    let tmpl = env.template_from_str(template).map_err(|e| render_err(doc, e))?;
+    let ctx: BTreeMap<String, minijinja::Value> = data.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), to_mj(v))).collect();
+    let mut html = tmpl.render(ctx).map_err(|e| render_err(doc, e))?;
+    if draft {
+        html = with_banner(&html);
+    }
+    Ok((html, used))
+}
+
+const BANNER: &str = "<div class=\"keelson-draft\" style=\"background:#fff4ce;color:#5c4400;border:2px dashed #b38600;padding:8px 12px;margin:0 0 12px;font:bold 14px/1.4 sans-serif;text-align:center\">DRAFT: this document has not been issued and changes when the record changes.</div>";
+
+/// The draft banner, just inside `<body>` (or at the very top).
+fn with_banner(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if let Some(i) = lower.find("<body") {
+        if let Some(j) = html[i..].find('>') {
+            let at = i + j + 1;
+            return format!("{}{}{}", &html[..at], BANNER, &html[at..]);
+        }
+    }
+    format!("{}{}", BANNER, html)
+}
+
+// ---- the data a document shows
+
+/// The fields left out of a document, for the record and for its lines:
+/// what the viewer may not read (entity `access` included, so a rollup over
+/// records they cannot all read, or a lookup into one, is left out), and for
+/// a customer or supplier document also what `outside_hidden` leaves out.
+fn hidden_for(contract: &Value, ent: &str, edef: &Value, ddef: &Value, viewer: &Actor) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut rec = access::hidden(contract, edef, viewer);
+    let mut lines = line_entity(contract, ddef).map(|(_, ld, _)| access::hidden(contract, ld, viewer)).unwrap_or_default();
+    if audience(ddef) != "internal" {
+        rec.extend(outside_hidden(contract, ent));
+        if let Some((le, _, _)) = line_entity(contract, ddef) {
+            lines.extend(outside_hidden(contract, le));
+        }
+    }
+    (rec, lines)
+}
+
+fn line_entity<'a>(contract: &'a Value, ddef: &'a Value) -> Option<(&'a str, &'a Value, &'a str)> {
+    let l = ddef.get("lines")?;
+    let ent = l.get("entity")?.as_str()?;
+    let def = contract.get("entities")?.get(ent)?;
+    Some((ent, def, l.get("via")?.as_str()?))
+}
+
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (Value::Null, Value::Null) => Equal,
+        (Value::Null, _) => Greater,
+        (_, Value::Null) => Less,
+        (Value::Number(x), Value::Number(y)) => x.as_f64().unwrap_or(0.0).partial_cmp(&y.as_f64().unwrap_or(0.0)).unwrap_or(Equal),
+        _ => a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")),
+    }
+}
+
+/// The data object a template sees: `record` (its fields, computed values and
+/// lookups), `lines` (each with its computed values) and `doc`, with what the
+/// audience may not see left out. `rec` is the stored record with its `id`.
+#[allow(clippy::too_many_arguments)]
+fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &Value, rec: Value, viewer: &Actor, doc: Value) -> (Value, Value) {
+    let (hide, lhide) = hidden_for(contract, ent, edef, ddef, viewer);
+    let loader = lookups::Loader::new(db, contract);
+    let id = rec.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+    let mut record = crate::fresh_with(&loader, ent, edef, rec);
+    access::strip(&mut record, &hide);
+    let mut lines: Vec<Value> = vec![];
+    if let Some((lent, ldef, via)) = line_entity(contract, ddef) {
+        let sql = format!(
+            "SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} = ?1 ORDER BY created_at, {}",
+            lent,
+            db.data_field(via),
+            if db.is_postgres() { "id" } else { "rowid" }
+        );
+        if let Ok(mut st) = db.prepare(&sql) {
+            if let Ok(rows) = st.query_map(params![id], |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
+                for l in rows.flatten() {
+                    // every document shows the viewer only the lines they may read
+                    if !access::can(contract, ldef, viewer, "read", &l) {
+                        continue;
+                    }
+                    let mut l = crate::fresh_with(&loader, lent, ldef, l);
+                    access::strip(&mut l, &lhide);
+                    lines.push(l);
+                }
+            }
+        }
+        if let Some(s) = ddef.pointer("/lines/sort").and_then(|s| s.as_str()) {
+            let (key, desc) = match s.strip_prefix('-') {
+                Some(k) => (k, true),
+                None => (s, false),
+            };
+            lines.sort_by(|a, b| {
+                let o = order(a.get(key).unwrap_or(&Value::Null), b.get(key).unwrap_or(&Value::Null));
+                if desc {
+                    o.reverse()
+                } else {
+                    o
+                }
+            });
+        }
+    }
+    let hidden = json!({"record": hide, "lines": lhide});
+    (json!({"record": record, "lines": lines, "doc": doc}), hidden)
+}
+
+fn doc_meta(name: &str, ddef: &Value, final_: bool, version: Option<i64>, issued_at: Option<&str>) -> Value {
+    json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
+        "final": final_, "version": version, "issued_at": issued_at})
+}
+
+fn filename(ddef: &Value, name: &str, record: &Value) -> String {
+    let pattern = ddef.get("filename").and_then(|f| f.as_str()).unwrap_or("");
+    if pattern.is_empty() {
+        return format!("{}.html", name);
+    }
+    let mut out = pattern.to_string();
+    for p in placeholders(pattern) {
+        let v = match record.get(&p) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        out = out.replace(&format!("{{{}}}", p), &v);
+    }
+    crate::files::clean_name(&out)
+}
+
+// ---- freezing on a move
+
+/// Renders and keeps every document whose `freeze_on` is the move this write
+/// makes. Runs inside the write's transaction, after numbers are given and
+/// every check has passed and before the record is stored, so a document that
+/// cannot be made refuses the move and nothing is half done: every document is
+/// rendered before any is written to the file store. `data` is the record as
+/// it is about to be stored. Returns the file ids it stored, for the caller to
+/// delete if the write is rolled back after all.
+#[allow(clippy::too_many_arguments)]
+pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str, mv: Option<&Value>, data: &Map<String, Value>, actor: &Actor) -> Result<Vec<String>, ApiErr> {
+    let Some(move_name) = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()) else { return Ok(vec![]) };
+    let docs = defs(edef);
+    let due: Vec<(&String, &Value)> = docs.iter().filter(|(_, d)| d.get("freeze_on").and_then(|f| f.as_str()) == Some(move_name)).collect();
+    if due.is_empty() {
+        return Ok(vec![]);
+    }
+    let store = store();
+    struct Made {
+        name: String,
+        version: i64,
+        at: String,
+        html: String,
+        used: Map<String, Value>,
+        data: Value,
+        hidden: Value,
+        filename: String,
+    }
+    // render them all first: one that fails refuses the move with nothing stored
+    let mut made = vec![];
+    for (name, ddef) in due {
+        let version: i64 = db
+            .query_row("SELECT COALESCE(MAX(version), 0) FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3", params![ent, id, name], |r| r.get::<_, i64>(0))
+            .map_err(crate::dberr)?
+            + 1;
+        let at = now();
+        let mut rec = data.clone();
+        rec.insert("id".into(), json!(id));
+        let (data_obj, hidden) = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)));
+        let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
+        let (html, used) = render(db, store.as_deref(), name, template, &data_obj, false)?;
+        let filename = filename(ddef, name, &data_obj["record"]);
+        made.push(Made { name: name.clone(), version, at, html, used, data: data_obj, hidden, filename });
+    }
+    let mut stored: Vec<String> = vec![];
+    let undo = |stored: &[String]| {
+        if let Some(s) = &store {
+            for f in stored {
+                let _ = s.delete(f);
+            }
+        }
+    };
+    for m in made {
+        let sha: String = Sha256::digest(m.html.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
+        let (file_id, inline) = match &store {
+            Some(s) => {
+                let fid = new_id();
+                if let Err(e) = s.put(&fid, m.html.as_bytes()) {
+                    undo(&stored);
+                    return Err((500, "file_store_error", format!("could not keep document `{}`: {}", m.name, e), None));
+                }
+                stored.push(fid.clone());
+                (Some(fid), None)
+            }
+            None => (None, Some(m.html.clone())),
+        };
+        let r = db.execute(
+            "INSERT INTO _documents (id, entity, record_id, doc, version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                new_id(),
+                ent,
+                id,
+                m.name,
+                m.version,
+                file_id,
+                inline,
+                sha,
+                m.html.len(),
+                crate::changes::current_version(db),
+                Value::Object(m.used).to_string(),
+                m.data.to_string(),
+                m.hidden.to_string(),
+                m.filename,
+                m.at,
+                actor.name
+            ],
+        );
+        if let Err(e) = r {
+            undo(&stored);
+            return Err(crate::dberr(e));
+        }
+        audit(db, ent, id, &format!("issue document {} version {}", m.name, m.version));
+    }
+    Ok(stored)
+}
+
+/// Deletes files `freeze` stored for a write that was then rolled back.
+pub fn forget(stored: &[String]) {
+    if let Some(s) = store() {
+        for f in stored {
+            let _ = s.delete(f);
+        }
+    }
+}
+
+// ---- reading documents
+
+/// One kept version of a document.
+struct Frozen {
+    version: i64,
+    file_id: Option<String>,
+    html: Option<String>,
+    sha256: String,
+    size: i64,
+    contract_version: Option<i64>,
+    assets: Value,
+    data: Value,
+    hidden: Value,
+    filename: String,
+    rendered_at: String,
+    rendered_by: String,
+}
+
+impl Frozen {
+    fn json(&self) -> Value {
+        json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "sha256": self.sha256, "size": self.size,
+            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename})
+    }
+}
+
+fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>) -> Vec<Frozen> {
+    let mut sql = "SELECT version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3".to_string();
+    if version.is_some() {
+        sql.push_str(" AND version = ?4");
+    }
+    sql.push_str(" ORDER BY version");
+    let mut p = params![ent, id, doc];
+    if let Some(v) = version {
+        p.push(crate::db::ToParam::to_param(&v));
+    }
+    let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    let mut out = vec![];
+    if let Ok(mut st) = db.prepare(&sql) {
+        if let Ok(rows) = st.query_map(p, |r| {
+            Ok(Frozen {
+                version: r.get(0)?,
+                file_id: r.get(1)?,
+                html: r.get(2)?,
+                sha256: r.get(3)?,
+                size: r.get(4)?,
+                contract_version: r.get(5)?,
+                assets: parse(r.get(6)?),
+                data: parse(r.get(7)?),
+                hidden: parse(r.get(8)?),
+                filename: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                rendered_at: r.get(10)?,
+                rendered_by: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            })
+        }) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+fn not_found(what: String) -> ApiErr {
+    (404, "not_found", what, None)
+}
+
+/// The entity and record a document belongs to, if this person may read it.
+fn readable<'a>(contract: &'a Value, db: &Connection, actor: &Actor, ent: &str, id: &str) -> Result<(&'a Value, Value), ApiErr> {
+    let edef = contract.get("entities").and_then(|e| e.get(ent)).ok_or_else(|| (404, "unknown_entity", format!("unknown entity `{}`", ent), None))?;
+    let rec = get_one(db, ent, id)?;
+    if !access::can(contract, edef, actor, "read", &rec) {
+        return Err(not_found(format!("{} `{}` not found", ent, id)));
+    }
+    Ok((edef, rec))
+}
+
+/// May this person open a kept document? It was made with the rights of
+/// whoever made the move, so they must not miss a field it shows, nor a line
+/// it lists. A line is judged as it is now; a line deleted since is judged by
+/// the copy the document kept (its values as shown then), so deleting a line
+/// never locks out someone who could read it, and a line whose read rule
+/// needs a value the copy does not hold is refused (it cannot be shown to be
+/// readable).
+fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &Value, actor: &Actor, f: &Frozen) -> bool {
+    if actor.all_data {
+        return true;
+    }
+    let shown_hidden = |k: &str| -> BTreeSet<String> { f.hidden.get(k).and_then(|h| h.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
+    let (mine, my_lines) = hidden_for(contract, ent, edef, ddef, actor);
+    if !mine.is_subset(&shown_hidden("record")) || !my_lines.is_subset(&shown_hidden("lines")) {
+        return false;
+    }
+    if let Some((lent, ldef, _)) = line_entity(contract, ddef) {
+        for l in f.data.get("lines").and_then(|l| l.as_array()).into_iter().flatten() {
+            let lid = l.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let readable = match get_one(db, lent, lid) {
+                Ok(cur) => access::can(contract, ldef, actor, "read", &cur),
+                Err((404, ..)) => access::can(contract, ldef, actor, "read", l),
+                Err(_) => false,
+            };
+            if !readable {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `GET /api/v1/documents/{Entity}/{id}`: the documents of a record and their kept versions.
+pub fn list(db: &Connection, contract: &Value, actor: &Actor, ent: &str, id: &str) -> Result<Value, ApiErr> {
+    let (edef, _) = readable(contract, db, actor, ent, id)?;
+    let items: Vec<Value> = defs(edef)
+        .iter()
+        .map(|(name, ddef)| {
+            json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
+                "freeze_on": ddef.get("freeze_on"), "url": format!("/api/v1/documents/{}/{}/{}", ent, id, name),
+                "versions": frozen(db, ent, id, name, None).iter().map(|f| f.json()).collect::<Vec<_>>()})
+        })
+        .collect();
+    Ok(json!({"items": items}))
+}
+
+/// What a document request answers with.
+pub enum Served {
+    /// The data object (`?format=json`).
+    Json(Value),
+    /// HTML: its bytes, or a kept file the host must read (`file_id`).
+    Html { body: Option<Vec<u8>>, file_id: Option<String>, filename: String, version: Option<i64> },
+}
+
+fn query_params(q: &str) -> HashMap<String, String> {
+    q.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (crate::pct(k), crate::pct(v))).collect()
+}
+
+/// Is this request for a document's HTML (as opposed to its data)?
+pub fn is_html(path: &str, query: &str) -> bool {
+    let p: Vec<&str> = path.trim_matches('/').split('/').collect();
+    p.len() == 6 && p[0] == "api" && p[1] == "v1" && p[2] == "documents" && query_params(query).get("format").map(|f| f != "json").unwrap_or(true)
+}
+
+/// `GET /api/v1/documents/{Entity}/{id}/{doc}`: the latest kept version, a
+/// given `?version=N`, or (none kept yet, or `?preview=1`) a draft rendered
+/// now. `?format=json` gives the data object instead of HTML.
+#[allow(clippy::too_many_arguments)]
+pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, actor: &Actor, ent: &str, id: &str, doc: &str, query: &str, json_only: bool) -> Result<Served, ApiErr> {
+    let (edef, rec) = readable(contract, db, actor, ent, id)?;
+    let docs = defs(edef);
+    let ddef = docs.get(doc).ok_or_else(|| not_found(format!("{} has no document `{}`", ent, doc)))?;
+    let q = query_params(query);
+    let as_json = json_only || q.get("format").map(|f| f == "json").unwrap_or(false);
+    let version = match q.get("version") {
+        Some(v) => Some(v.parse::<i64>().map_err(|_| (400, "bad_request", "version must be a number".to_string(), Some("version".to_string())))?),
+        None => None,
+    };
+    let preview = q.get("preview").map(|p| p == "1" || p == "true").unwrap_or(false);
+    let kept = if preview && version.is_none() { None } else { frozen(db, ent, id, doc, version).pop() };
+    if version.is_some() && kept.is_none() {
+        return Err(not_found(format!("{} `{}` has no version {} of `{}`", ent, id, version.unwrap_or(0), doc)));
+    }
+    if let Some(f) = kept {
+        if !may_open(db, contract, ent, edef, ddef, actor, &f) {
+            return Err((403, "not_allowed", format!("version {} of `{}` was made by someone who can see fields or lines you cannot", f.version, doc), None));
+        }
+        if as_json {
+            return Ok(Served::Json(f.data));
+        }
+        let (body, file_id) = match (&f.html, &f.file_id) {
+            (Some(h), _) => (Some(h.clone().into_bytes()), None),
+            (None, Some(fid)) => {
+                let s = files.ok_or_else(|| (501, "files_not_configured", "this server has no file storage, so it cannot read the kept document".to_string(), None))?;
+                match s.get(fid).map_err(|e| (500, "file_store_error", format!("could not read the document: {}", e), None))? {
+                    Some(b) => (Some(b), None),
+                    None => (None, Some(fid.clone())),
+                }
+            }
+            (None, None) => return Err(not_found("the kept document is missing".to_string())),
+        };
+        return Ok(Served::Html { body, file_id, filename: f.filename, version: Some(f.version) });
+    }
+    let (data, _) = data_object(db, contract, ent, edef, ddef, rec, actor, doc_meta(doc, ddef, false, None, None));
+    if as_json {
+        return Ok(Served::Json(data));
+    }
+    let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
+    let (html, _) = render(db, files, doc, template, &data, true)?;
+    let filename = filename(ddef, doc, &data["record"]);
+    Ok(Served::Html { body: Some(html.into_bytes()), file_id: None, filename, version: None })
+}
+
+/// Response headers for a document's HTML: shown inline, never cached, and
+/// with no script, frame, form or outside resource allowed.
+pub fn headers(filename: &str) -> Vec<(String, String)> {
+    let d = crate::files::disposition(filename).replacen("attachment", "inline", 1);
+    vec![
+        ("Content-Disposition".into(), d),
+        ("X-Content-Type-Options".into(), "nosniff".into()),
+        ("Cache-Control".into(), "private, no-store".into()),
+        ("Content-Security-Policy".into(), "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'".into()),
+        ("Referrer-Policy".into(), "no-referrer".into()),
+    ]
+}
+
+/// The JSON routes (`route()` and MCP): the list, and a document's data.
+pub fn route(app: &App, actor: &Actor, parts: &[&str], query: &str) -> Result<Value, ApiErr> {
+    match parts {
+        [ent, id] => list(&app.db, &app.contract, actor, ent, id),
+        [ent, id, doc] => match serve(&app.db, &app.contract, app.files.as_deref(), actor, ent, id, doc, query, true)? {
+            Served::Json(v) => Ok(v),
+            Served::Html { .. } => Err((500, "server_error", "expected the data object".to_string(), None)),
+        },
+        _ => Err(not_found("no such route".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_has_two_decimals_and_separators() {
+        assert_eq!(money(0.0), "0.00");
+        assert_eq!(money(1234.5), "1,234.50");
+        assert_eq!(money(-1234567.126), "-1,234,567.13");
+        assert_eq!(money(999.999), "1,000.00");
+        assert_eq!(money(-0.001), "0.00");
+    }
+
+    #[test]
+    fn templates_are_read_without_running_them() {
+        let t = "<img src=\"{{ asset('logo') }}\">{{ asset(\"stamp\") }}{{ myasset('x') }}{{ record.number }}{{ record.customer_name|upper }}{% for l in lines %}{{ l.qty }}{{ l.desc.title }}{% endfor %}";
+        assert_eq!(asset_names(t), vec!["logo", "stamp"]);
+        assert_eq!(attrs_of(t, "record").into_iter().collect::<Vec<_>>(), vec!["customer_name", "number"]);
+        assert_eq!(line_vars(t), vec!["l"]);
+        assert_eq!(attrs_of(t, "l").into_iter().collect::<Vec<_>>(), vec!["desc", "qty"]);
+    }
+
+    #[test]
+    fn escaping_and_helpers() {
+        let data = json!({"record": {"name": "<b>Acme</b>", "note": "a\nb<c", "total": 1234.5, "due": "2026-11-30"}});
+        let env = environment(Arc::default());
+        let t = env.template_from_str("{{ record.name }}|{{ record.note|nl2br }}|{{ money(record.total) }}|{{ record.due|date('DD/MM/YYYY') }}|{{ money(record.missing) }}").unwrap();
+        let ctx: BTreeMap<String, minijinja::Value> = data.as_object().unwrap().iter().map(|(k, v)| (k.clone(), to_mj(v))).collect();
+        assert_eq!(t.render(ctx).unwrap(), "&lt;b&gt;Acme&lt;&#x2f;b&gt;|a<br>\nb&lt;c|1,234.50|30/11/2026|");
+    }
+
+    /// The fuel the sample quotation uses for `n` lines.
+    fn sample_fuel(n: usize) -> u64 {
+        let yaml = include_str!("../../keelson/src/quotation_sample.yaml");
+        let contract = crate::changes::parse_and_check(yaml).unwrap();
+        let t = contract.pointer("/entities/Quotation/documents/quotation/template").and_then(|t| t.as_str()).unwrap().to_string() + "{{ fuel_used() }}";
+        let embeds = Embeds { assets: [("logo".to_string(), "data:image/png;base64,AA".to_string()), ("stamp".to_string(), "data:image/png;base64,AA".to_string())].into_iter().collect(), ..Default::default() };
+        let mut env = environment_with(Arc::new(embeds), fuel_for(n));
+        env.add_function("fuel_used", |st: &minijinja::State| st.fuel_levels().map(|f| f.0).unwrap_or(0));
+        let line = json!({"title": "Keelson setup", "detail": "Contract\nroles", "bullets": "Workshop\nTraining\nSupport", "quantity": 2, "unit_price": 4500.5, "amount": 9001.0, "tax": 720.08, "net": 9721.08});
+        let data = json!({"record": {"number": "Q-2026-0001", "company_name": "A", "company_registration": "1", "company_address": "x\ny", "company_contact": "c", "company_about": "about",
+            "customer_name": "B", "customer_address": "p\nq", "attention": "Jazz", "date": "2026-11-30", "tax_rate": 8, "validity": "30 days", "payment_terms": "30 days", "delivery": "d",
+            "subtotal": 1.0, "tax": 1.0, "total": 2.0}, "lines": vec![line; n], "doc": {"final": true}});
+        let ctx: BTreeMap<String, minijinja::Value> = data.as_object().unwrap().iter().map(|(k, v)| (k.clone(), to_mj(v))).collect();
+        let out = env.template_from_str(&t).unwrap().render(ctx).unwrap();
+        out.rsplit('>').next().unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn fuel_scales_with_lines() {
+        let (base, per) = (sample_fuel(0), (sample_fuel(100) - sample_fuel(0)) / 100);
+        // what the FUEL docs say, with room to spare
+        assert!(base < FUEL / 10 && per * 10 < FUEL_PER_LINE, "base {} per line {}", base, per);
+        // a thousand lines renders, and so would ten thousand
+        assert!(sample_fuel(1000) < fuel_for(1000) / 10);
+        assert!(sample_fuel(10_000) < fuel_for(10_000));
+    }
+
+    #[test]
+    fn banner_goes_inside_body() {
+        assert!(with_banner("<html><body class=x><p>hi</p></body></html>").starts_with("<html><body class=x><div class=\"keelson-draft\""));
+        assert!(with_banner("<p>hi</p>").starts_with("<div class=\"keelson-draft\""));
+    }
+}

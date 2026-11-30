@@ -48,6 +48,8 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     errs.extend(crate::access::check(&c));
     errs.extend(crate::approvals::check(&c));
     errs.extend(crate::numbering::check(&c));
+    errs.extend(crate::assets::check(&c));
+    errs.extend(crate::documents::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
             let mut exprs: Vec<(String, String)> = vec![];
@@ -229,6 +231,9 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                         }
                     }
                 }
+                if odef.get("documents").unwrap_or(&Value::Null) != def.get("documents").unwrap_or(&Value::Null) {
+                    push("documents_changed", format!("Change the documents of {} (templates, audience or when they are issued)", name), &mut lines);
+                }
                 for part in ["computed", "invariants", "lifecycle"] {
                     if odef.get(part).unwrap_or(&Value::Null) != def.get(part).unwrap_or(&Value::Null) {
                         push("rules_changed", format!("Change {} rules of {}", part, name), &mut lines);
@@ -277,6 +282,18 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                 impact.push(format!("{} {} records are hidden from the app; the data is kept and returns if the entity is restored", rows, name));
             }
         }
+    }
+    // the asset library
+    let (oa, na) = (crate::assets::declared(old), crate::assets::declared(new));
+    for a in na.keys() {
+        match oa.get(a) {
+            None => push("asset_added", format!("Add asset {}", a), &mut lines),
+            Some(o) if o != &na[a] => push("asset_changed", format!("Change asset {}", a), &mut lines),
+            _ => {}
+        }
+    }
+    for a in oa.keys().filter(|a| !na.contains_key(*a)) {
+        push("asset_removed", format!("Remove asset {} (its uploaded versions are kept)", a), &mut lines);
     }
     // roles
     let (or, nr) = (old.get("roles").and_then(|r| r.as_object()).unwrap_or(&empty), new.get("roles").and_then(|r| r.as_object()).unwrap_or(&empty));

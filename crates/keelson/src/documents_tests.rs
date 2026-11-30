@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 
 pub const SAMPLE: &str = include_str!("quotation_sample.yaml");
+/// The same quotation as a free HTML template (the advanced option).
+pub const TEMPLATE_SAMPLE: &str = include_str!("quotation_template_sample.yaml");
 
 /// A tiny PNG header and some bytes: what the asset check reads. `tag` makes each one different.
 pub fn png(tag: &str) -> Vec<u8> {
@@ -145,7 +147,7 @@ fn issuing_freezes_version_1_and_it_never_changes() {
     let first = t.call(&admin, "GET", &path, vec![], &[]);
     let v1 = String::from_utf8_lossy(&first.body).to_string();
     assert_eq!(first.status, 200);
-    assert!(!v1.contains("keelson-draft") && v1.contains(&number) && v1.contains("Company stamp"), "{}", v1);
+    assert!(!v1.contains("keelson-draft") && v1.contains(&number) && v1.contains("alt=\"stamp\""), "{}", v1);
     assert!(T::header(&first, "Content-Disposition").contains(&format!("{}.html", number)));
     let (_, list) = t.json(&admin, "GET", &format!("/api/v1/documents/Quotation/{}", id), Value::Null);
     let versions = list["items"][0]["versions"].as_array().unwrap().clone();
@@ -244,6 +246,8 @@ fn only_people_who_can_read_the_record_see_its_documents() {
     let (_, meta) = t.json(&admin, "GET", "/api/v1/meta", Value::Null);
     assert_eq!(meta["entities"]["Quotation"]["documents"]["quotation"]["title"], json!("Quotation"));
     assert!(meta["entities"]["Quotation"]["documents"]["quotation"].get("template").is_none());
+    assert!(meta["entities"]["Quotation"]["documents"]["quotation"].get("layout").is_none());
+    assert_eq!(meta["entities"]["Quotation"]["documents"]["quotation"]["pdf"], json!(true));
 }
 
 #[test]
@@ -265,6 +269,7 @@ fn a_kept_internal_document_is_not_shown_to_someone_who_sees_less() {
 #[test]
 fn the_contract_check_refuses_bad_templates() {
     let check = |y: String| changes::parse_and_check(&y).err().unwrap_or_default().join("\n");
+    const SAMPLE: &str = TEMPLATE_SAMPLE;
     // an asset the contract does not declare
     let e = check(SAMPLE.replace("asset('stamp')", "asset('signature')"));
     assert!(e.contains("asset('signature') is not declared"), "{}", e);
@@ -688,11 +693,11 @@ fn the_list_names_a_kept_version_only_to_someone_who_may_open_it() {
 #[test]
 fn a_customer_document_cannot_be_named_after_what_a_customer_may_not_see() {
     let check = |y: String| changes::parse_and_check(&y).err().unwrap_or_default().join("\n");
-    let e = check(SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{number}-{internal_note}.html\""));
+    let e = check(SAMPLE.replace("filename: \"{number}.pdf\"", "filename: \"{number}-{internal_note}.pdf\""));
     assert!(e.contains("filename: `{internal_note}` is not shown to a customer"), "{}", e);
-    let e = check(SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{cost_total}.html\""));
+    let e = check(SAMPLE.replace("filename: \"{number}.pdf\"", "filename: \"{cost_total}.pdf\""));
     assert!(e.contains("filename: `{cost_total}` is not shown to a customer"), "{}", e);
-    assert!(changes::parse_and_check(&SAMPLE.replace("filename: \"{number}.html\"", "filename: \"{number}-{customer_name}.html\"")).is_ok());
+    assert!(changes::parse_and_check(&SAMPLE.replace("filename: \"{number}.pdf\"", "filename: \"{number}-{customer_name}.pdf\"")).is_ok());
 }
 
 #[test]
@@ -720,11 +725,11 @@ fn an_issued_document_shows_the_record_as_the_move_writes_it() {
     assert!(html.contains("450.05") && html.contains("6,930.55"), "{}", html);
 }
 
-/// The sample, with a stand-in for a template that fails for one record only.
+/// The sample, with a stand-in for a document that fails for one record only.
 fn failing_on_attention() -> String {
     SAMPLE.replace("  stamp: { kind: image, title: Company stamp, use: documents }\n", "  stamp: { kind: image, title: Company stamp, use: documents }\n  never: { kind: image, title: Never uploaded }\n").replace(
-        "          </div></body></html>\n      costing:",
-        "          {% if record.attention == 'FAIL' %}{{ asset('never') }}{% endif %}\n          </div></body></html>\n      costing:",
+        "          - box: { title:",
+        "          - image: { asset: never }\n            when: \"attention == 'FAIL'\"\n          - box: { title:",
     )
 }
 

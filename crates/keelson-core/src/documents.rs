@@ -1,5 +1,7 @@
-//! Documents: quotations, invoices, orders, certificates, rendered from a
-//! template kept in the contract.
+//! Documents: quotations, invoices, orders, certificates, described in the
+//! contract as a `layout` of blocks (the default, see `blocks.rs`: drawn as
+//! HTML and as a PDF Keelson makes itself) or, as the advanced option, a free
+//! HTML `template` (screen and browser print only).
 //!
 //! ```yaml
 //! entities:
@@ -11,10 +13,13 @@
 //!         lines: { entity: QuotationLine, via: quotation, sort: position }
 //!         filename: "{number}.html"
 //!         freeze_on: issue              # a move of the lifecycle
-//!         template: |
-//!           <h1>QUOTATION {{ record.number }}</h1> ...
+//!         layout:                       # or `template: |` (HTML, MiniJinja)
+//!           - header: { logo: logo, title: QUOTATION }
 //! ```
 //!
+//! - A document has exactly one of `layout` (with optional `page` and
+//!   `style`) and `template`. A layout document is served as HTML and, with
+//!   `?format=pdf`, as a PDF; a kept version keeps both.
 //! - The template language is MiniJinja (Jinja2), HTML-escaped by default,
 //!   with a fuel limit (a runaway loop stops) and no loader: no includes, no
 //!   files, no network. Helpers: `money`, `date`, `asset`, `image`, `nl2br`.
@@ -70,7 +75,16 @@ use std::sync::Arc;
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _documents (id TEXT PRIMARY KEY, entity TEXT NOT NULL, record_id TEXT NOT NULL, doc TEXT NOT NULL, version INTEGER NOT NULL, \
 file_id TEXT, html TEXT, sha256 TEXT NOT NULL, size BIGINT NOT NULL, contract_version INTEGER, assets TEXT, data TEXT, hidden TEXT, filename TEXT, rendered_at TEXT NOT NULL, rendered_by TEXT, \
-UNIQUE (entity, record_id, doc, version));";
+pdf_file_id TEXT, pdf TEXT, pdf_size BIGINT, UNIQUE (entity, record_id, doc, version));";
+
+/// Adds the PDF columns to a `_documents` table made before layouts.
+pub fn migrate(db: &Connection) {
+    if db.query_row("SELECT COUNT(pdf_size) FROM _documents", params![], |r| r.get::<_, i64>(0)).is_err() {
+        for col in ["pdf_file_id TEXT", "pdf TEXT", "pdf_size BIGINT"] {
+            let _ = db.execute(&format!("ALTER TABLE _documents ADD COLUMN {}", col), params![]);
+        }
+    }
+}
 
 /// Instructions a render may run (MiniJinja fuel): this much, plus
 /// `FUEL_PER_LINE` for each line the document lists. The sample quotation uses
@@ -214,12 +228,13 @@ pub fn check(contract: &Value) -> Vec<String> {
                 errs.push(format!("{}: a document name must be letters, digits and '_'", at));
             }
             let Some(o) = ddef.as_object() else {
-                errs.push(format!("{}: must be a map with at least a `template`", at));
+                errs.push(format!("{}: must be a map with at least a `layout` (or a `template`)", at));
                 continue;
             };
+            const OPTIONS: [&str; 9] = ["title", "audience", "layout", "page", "style", "template", "lines", "filename", "freeze_on"];
             for k in o.keys() {
-                if !["title", "audience", "template", "lines", "filename", "freeze_on"].contains(&k.as_str()) {
-                    errs.push(format!("{}: unknown option `{}` (use title, audience, template, lines, filename, freeze_on)", at, k));
+                if !OPTIONS.contains(&k.as_str()) {
+                    errs.push(format!("{}: unknown option `{}` (use {})", at, k, OPTIONS.join(", ")));
                 }
             }
             let aud = ddef.get("audience").map(|a| a.as_str().unwrap_or("?")).unwrap_or("internal");
@@ -266,6 +281,30 @@ pub fn check(contract: &Value) -> Vec<String> {
                             }
                         }
                         line_def = Some(ld);
+                    }
+                }
+            }
+            match (ddef.get("layout"), ddef.get("template")) {
+                (Some(_), Some(_)) => {
+                    errs.push(format!("{}: has both `layout` and `template`; keep one (a layout of blocks is the default, a template is free HTML)", at));
+                    continue;
+                }
+                (Some(_), None) => {
+                    let le = ddef.pointer("/lines/entity").and_then(|e| e.as_str()).unwrap_or("");
+                    let lhide = if fixed && line_def.is_some() { outside_hidden(contract, le) } else { BTreeSet::new() };
+                    let scope = crate::blocks::Scope { at: at.clone(), ent: ename, edef, line_ent: line_def.map(|d| (le, d)), hide: &hide, lhide: &lhide, aud, assets: &declared_assets };
+                    errs.extend(crate::blocks::check(&scope, ddef));
+                    continue;
+                }
+                (None, None) => {
+                    errs.push(format!("{}: needs a `layout` (a list of blocks: {}) or, for free HTML, a `template`", at, crate::blocks::BLOCKS.join(", ")));
+                    continue;
+                }
+                (None, Some(_)) => {
+                    for k in ["page", "style"] {
+                        if ddef.get(k).is_some() {
+                            errs.push(format!("{}.{}: is for a `layout`; a template sets its page and style in its own HTML", at, k));
+                        }
                     }
                 }
             }
@@ -361,7 +400,13 @@ fn number_of(v: &minijinja::Value) -> Option<f64> {
 /// `date(value, 'DD/MM/YYYY')`, the same formatting as the `date` function of
 /// expressions, in the workspace's time zone.
 fn format_date(v: &minijinja::Value, fmt: &str) -> String {
-    let Some(s) = v.as_str().filter(|s| !s.is_empty()) else { return String::new() };
+    match v.as_str().filter(|s| !s.is_empty()) {
+        Some(s) => format_date_str(s, fmt),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn format_date_str(s: &str, fmt: &str) -> String {
     let mut b = json!({"v": s, "f": fmt});
     if let Some(c) = keelson_engine::clock() {
         c.bind(&mut b);
@@ -386,13 +431,13 @@ fn nl2br(v: &minijinja::Value) -> minijinja::Value {
 }
 
 /// What a render may show besides the data: assets by name and images from
-/// file fields by file id, both as `data:` URLs read before the render starts.
+/// file fields by file id, as (type, bytes), read before the render starts.
 #[derive(Default)]
-struct Embeds {
-    assets: HashMap<String, String>,
-    images: HashMap<String, String>,
-    /// Why an asset could not be read, said if the template asks for it.
-    missing: HashMap<String, String>,
+pub struct Embeds {
+    pub assets: HashMap<String, (String, Arc<Vec<u8>>)>,
+    pub images: HashMap<String, (String, Arc<Vec<u8>>)>,
+    /// Why an asset could not be read, said if the document asks for it.
+    pub missing: HashMap<String, String>,
 }
 
 /// The fuel a render of a document with this many lines may use.
@@ -422,7 +467,7 @@ fn environment_with(embeds: Arc<Embeds>, fuel: u64) -> minijinja::Environment<'s
     env.add_function("asset", move |name: String| -> Result<minijinja::Value, minijinja::Error> {
         e.assets
             .get(&name)
-            .map(|u| minijinja::Value::from_safe_string(u.clone()))
+            .map(|(m, b)| minijinja::Value::from_safe_string(crate::assets::data_url(m, b)))
             .ok_or_else(|| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.missing.get(&name).cloned().unwrap_or_else(|| format!("asset `{}` is not available", name))))
     });
     let e = embeds;
@@ -432,7 +477,7 @@ fn environment_with(embeds: Arc<Embeds>, fuel: u64) -> minijinja::Environment<'s
             Some(s) => s.to_string(),
             None => first.get_attr("id").ok().and_then(|i| i.as_str().map(String::from)).unwrap_or_default(),
         };
-        e.images.get(&id).map(|u| minijinja::Value::from_safe_string(u.clone())).unwrap_or_else(|| minijinja::Value::from(""))
+        e.images.get(&id).map(|(m, b)| minijinja::Value::from_safe_string(crate::assets::data_url(m, b))).unwrap_or_else(|| minijinja::Value::from(""))
     });
     env
 }
@@ -452,7 +497,7 @@ fn to_mj(v: &Value) -> minijinja::Value {
 }
 
 /// File descriptions (`{id, name, mime, size}`) of images anywhere in a value.
-fn image_files(v: &Value, out: &mut Vec<String>) {
+pub(crate) fn image_files(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Object(o) => {
             let mime = o.get("mime").and_then(|m| m.as_str()).unwrap_or("");
@@ -470,28 +515,63 @@ fn render_err(doc: &str, e: impl std::fmt::Display) -> ApiErr {
     (422, "render_failed", format!("document `{}` could not be made: {}", doc, e), None)
 }
 
-/// Renders a document from its data object. Returns the HTML and the asset
-/// versions it used. Bytes the host is still fetching (Cloudflare R2) refuse
-/// it with `fetch_needed`; the host fetches them and runs the request again.
-fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, draft: bool) -> Result<(String, Map<String, Value>), ApiErr> {
+/// Is this document a layout of blocks (rather than a free HTML template)?
+pub fn is_layout(ddef: &Value) -> bool {
+    ddef.get("layout").is_some()
+}
+
+fn template_of(ddef: &Value) -> &str {
+    ddef.get("template").and_then(|t| t.as_str()).unwrap_or("")
+}
+
+/// The assets a document names, layout or template.
+pub fn doc_asset_names(ddef: &Value) -> Vec<String> {
+    if is_layout(ddef) {
+        crate::blocks::asset_names(ddef)
+    } else {
+        asset_names(template_of(ddef))
+    }
+}
+
+fn wants_images(ddef: &Value) -> bool {
+    if is_layout(ddef) {
+        crate::blocks::wants_images(ddef)
+    } else {
+        template_of(ddef).contains("image(")
+    }
+}
+
+/// A document made now: its HTML, and for a layout asked for one its PDF
+/// with what drawing it had to note (text the font cannot show).
+pub(crate) struct Rendered {
+    pub html: String,
+    pub pdf: Option<Vec<u8>>,
+    pub warnings: Vec<String>,
+}
+
+/// Renders a document from its data object (`pdf`: also draw the PDF of a
+/// layout). Returns it and the asset versions it used. Bytes the host is
+/// still fetching (Cloudflare R2) refuse it with `fetch_needed`; the host
+/// fetches them and runs the request again.
+fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, ddef: &Value, data: &Value, draft: bool, pdf: bool) -> Result<(Rendered, Map<String, Value>), ApiErr> {
     let mut fetching: Vec<String> = vec![];
-    let (embeds, used) = gather(db, store, doc, template, data, &mut fetching)?;
+    let (embeds, used) = gather(db, store, doc, ddef, data, &mut fetching)?;
     if !fetching.is_empty() {
         return Err(crate::files::fetch_needed(&fetching.join(", ")));
     }
-    let html = render_with(embeds, doc, template, data, draft)?;
-    Ok((html, used))
+    let r = render_with(embeds, doc, ddef, data, draft, pdf)?;
+    Ok((r, used))
 }
 
-/// Reads what a render may embed: every asset the template names and every
+/// Reads what a render may embed: every asset the document names and every
 /// image of the data. What the host is still fetching is added to `fetching`
 /// (for every asset and image first, so one fetch brings them all) instead.
-fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, fetching: &mut Vec<String>) -> Result<(Embeds, Map<String, Value>), ApiErr> {
+fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, ddef: &Value, data: &Value, fetching: &mut Vec<String>) -> Result<(Embeds, Map<String, Value>), ApiErr> {
     let mut embeds = Embeds::default();
     let mut used = Map::new();
-    // read every asset the template names; one that is missing only fails the
-    // render if the template really uses it (a stamp shown only once issued)
-    for name in asset_names(template) {
+    // read every asset the document names; one that is missing only fails the
+    // render if the document really uses it (a stamp shown only once issued)
+    for name in doc_asset_names(ddef) {
         let found = match (crate::assets::version(db, &name, None), store) {
             (None, _) => Err(format!("asset `{}` has not been uploaded yet; an admin uploads it on Build → Assets", name)),
             (Some(_), None) => Err("this server has no file storage, so it cannot read assets".to_string()),
@@ -506,7 +586,7 @@ fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
         };
         match found {
             Ok((v, bytes)) => {
-                embeds.assets.insert(name.clone(), crate::assets::data_url(&v.mime, &bytes));
+                embeds.assets.insert(name.clone(), (v.mime.clone(), Arc::new(bytes)));
                 used.insert(name, json!(v.version));
             }
             Err(e) => {
@@ -514,7 +594,7 @@ fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
             }
         }
     }
-    if template.contains("image(") {
+    if wants_images(ddef) {
         let mut ids = vec![];
         image_files(data, &mut ids);
         for id in ids {
@@ -532,15 +612,30 @@ fn gather(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
             };
             // only images the bytes say are images; anything else is left out
             if let Some(m) = crate::assets::sniff(&bytes) {
-                embeds.images.insert(id, crate::assets::data_url(m, &bytes));
+                embeds.images.insert(id, (m.to_string(), Arc::new(bytes)));
             }
         }
     }
     Ok((embeds, used))
 }
 
-/// Runs the template on the data object with what `gather` read.
-fn render_with(embeds: Embeds, doc: &str, template: &str, data: &Value, draft: bool) -> Result<String, ApiErr> {
+/// Makes the document from the data object with what `gather` read.
+fn render_with(embeds: Embeds, doc: &str, ddef: &Value, data: &Value, draft: bool, pdf: bool) -> Result<Rendered, ApiErr> {
+    if is_layout(ddef) {
+        let d = crate::blocks::resolve(ddef, data, &embeds, draft).map_err(|e| render_err(doc, e))?;
+        let mut html = crate::blocks::html(&d);
+        if draft {
+            html = with_banner(&html);
+        }
+        let (pdf, warnings) = if pdf {
+            let p = crate::pdf::render(&d).map_err(|e| render_err(doc, e))?;
+            (Some(p.bytes), p.warnings)
+        } else {
+            (None, vec![])
+        };
+        return Ok(Rendered { html, pdf, warnings });
+    }
+    let template = template_of(ddef);
     let lines = data.get("lines").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
     let env = environment_with(Arc::new(embeds), fuel_for(lines));
     let tmpl = env.template_from_str(template).map_err(|e| render_err(doc, e))?;
@@ -549,7 +644,7 @@ fn render_with(embeds: Embeds, doc: &str, template: &str, data: &Value, draft: b
     if draft {
         html = with_banner(&html);
     }
-    Ok(html)
+    Ok(Rendered { html, pdf: None, warnings: vec![] })
 }
 
 const BANNER: &str = "<div class=\"keelson-draft\" style=\"background:#fff4ce;color:#5c4400;border:2px dashed #b38600;padding:8px 12px;margin:0 0 12px;font:bold 14px/1.4 sans-serif;text-align:center\">DRAFT: this document has not been issued and changes when the record changes.</div>";
@@ -686,7 +781,20 @@ fn filename(ddef: &Value, name: &str, record: &Value) -> String {
         };
         out = out.replace(&format!("{{{}}}", p), &v);
     }
-    crate::files::clean_name(&out)
+    let out = crate::files::clean_name(&out);
+    // a layout is served as HTML and as PDF: its name says which
+    if is_layout(ddef) {
+        with_ext(&out, "html")
+    } else {
+        out
+    }
+}
+
+/// `Q-1.html` → `Q-1.pdf` (any of .html, .htm, .pdf is replaced).
+pub fn with_ext(name: &str, ext: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let stem = [".html", ".htm", ".pdf"].iter().find(|e| lower.ends_with(*e)).map(|e| &name[..name.len() - e.len()]).unwrap_or(name);
+    format!("{}.{}", if stem.is_empty() { "document" } else { stem }, ext)
 }
 
 // ---- freezing on a move
@@ -751,16 +859,15 @@ pub fn prepare(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &
         rec.insert("id".into(), json!(id));
         let d = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(0), Some(&now())), true);
         may_issue(contract, ent, edef, name, ddef, actor, move_name, d.lines_left_out)?;
-        let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-        let (embeds, _) = gather(db, store.as_deref(), name, template, &d.data, &mut fetching)?;
-        made.push((name, template, embeds, d.data));
+        let (embeds, _) = gather(db, store.as_deref(), name, ddef, &d.data, &mut fetching)?;
+        made.push((name, ddef, embeds, d.data));
     }
     if !fetching.is_empty() {
         return Err(crate::files::fetch_needed(&fetching.join(", ")));
     }
     if dry_run {
-        for (name, template, embeds, data) in made {
-            render_with(embeds, name, template, &data, false)?;
+        for (name, ddef, embeds, data) in made {
+            render_with(embeds, name, ddef, &data, false, false)?;
         }
     }
     Ok(())
@@ -790,6 +897,7 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
         version: i64,
         at: String,
         html: String,
+        pdf: Option<Vec<u8>>,
         used: Map<String, Value>,
         data: Value,
         hidden: Value,
@@ -807,10 +915,9 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
         rec.insert("id".into(), json!(id));
         let d = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)), true);
         may_issue(contract, ent, edef, name, ddef, actor, move_name, d.lines_left_out)?;
-        let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-        let (html, used) = render(db, store.as_deref(), name, template, &d.data, false)?;
+        let (r, used) = render(db, store.as_deref(), name, ddef, &d.data, false, false)?;
         let filename = filename(ddef, name, &d.data["record"]);
-        made.push(Made { name: name.clone(), version, at, html, used, data: d.data, hidden: d.hidden, filename });
+        made.push(Made { name: name.clone(), version, at, html: r.html, pdf: r.pdf, used, data: d.data, hidden: d.hidden, filename });
     }
     let mut stored: Vec<String> = vec![];
     let undo = |stored: &[String]| {
@@ -822,21 +929,34 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
     };
     for m in made {
         let sha: String = Sha256::digest(m.html.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
-        let (file_id, inline) = match &store {
-            Some(s) => {
-                let fid = new_id();
-                if let Err(e) = s.put(&fid, m.html.as_bytes()) {
-                    undo(&stored);
-                    return Err((500, "file_store_error", format!("could not keep document `{}`: {}", m.name, e), None));
+        // the HTML, and a layout's PDF beside it: in the file store, or in the row
+        let mut keep = |bytes: &[u8]| -> Result<Option<String>, ApiErr> {
+            match &store {
+                Some(s) => {
+                    let fid = new_id();
+                    if let Err(e) = s.put(&fid, bytes) {
+                        undo(&stored);
+                        return Err((500, "file_store_error", format!("could not keep document `{}`: {}", m.name, e), None));
+                    }
+                    stored.push(fid.clone());
+                    Ok(Some(fid))
                 }
-                stored.push(fid.clone());
-                (Some(fid), None)
+                None => Ok(None),
             }
-            None => (None, Some(m.html.clone())),
+        };
+        let file_id = keep(m.html.as_bytes())?;
+        let inline = if file_id.is_none() { Some(m.html.clone()) } else { None };
+        let pdf_file_id = match &m.pdf {
+            Some(p) => keep(p)?,
+            None => None,
+        };
+        let pdf_inline = match (&m.pdf, &pdf_file_id) {
+            (Some(p), None) => Some(crate::assets::base64(p)),
+            _ => None,
         };
         let r = db.execute(
-            "INSERT INTO _documents (id, entity, record_id, doc, version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO _documents (id, entity, record_id, doc, version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by, pdf_file_id, pdf, pdf_size) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 new_id(),
                 ent,
@@ -853,7 +973,10 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
                 m.hidden.to_string(),
                 m.filename,
                 m.at,
-                actor.name
+                actor.name,
+                pdf_file_id,
+                pdf_inline,
+                m.pdf.as_ref().map(|p| p.len() as i64)
             ],
         );
         if let Err(e) = r {
@@ -890,6 +1013,9 @@ struct Frozen {
     filename: String,
     rendered_at: String,
     rendered_by: String,
+    pdf_file_id: Option<String>,
+    pdf: Option<String>,
+    pdf_size: Option<i64>,
 }
 
 impl Frozen {
@@ -902,12 +1028,12 @@ impl Frozen {
             return json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "may_open": false});
         }
         json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "sha256": self.sha256, "size": self.size,
-            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename, "may_open": true})
+            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename, "may_open": true, "pdf_size": self.pdf_size})
     }
 }
 
 fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>) -> Vec<Frozen> {
-    let mut sql = "SELECT version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3".to_string();
+    let mut sql = "SELECT version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by, pdf_file_id, pdf, pdf_size FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3".to_string();
     if version.is_some() {
         sql.push_str(" AND version = ?4");
     }
@@ -933,6 +1059,9 @@ fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>)
                 filename: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 rendered_at: r.get(10)?,
                 rendered_by: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                pdf_file_id: r.get(12)?,
+                pdf: r.get(13)?,
+                pdf_size: r.get(14)?,
             })
         }) {
             out.extend(rows.flatten());
@@ -994,7 +1123,7 @@ pub fn list(db: &Connection, contract: &Value, actor: &Actor, ent: &str, id: &st
         .iter()
         .map(|(name, ddef)| {
             json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
-                "freeze_on": ddef.get("freeze_on"), "url": format!("/api/v1/documents/{}/{}/{}", ent, id, name),
+                "freeze_on": ddef.get("freeze_on"), "url": format!("/api/v1/documents/{}/{}/{}", ent, id, name), "pdf": is_layout(ddef),
                 "versions": frozen(db, ent, id, name, None).iter().map(|f| f.json(may_open(db, contract, ent, edef, ddef, actor, f))).collect::<Vec<_>>()})
         })
         .collect();
@@ -1007,13 +1136,16 @@ pub enum Served {
     Json(Value),
     /// HTML: its bytes, or a kept file the host must read (`file_id`).
     Html { body: Option<Vec<u8>>, file_id: Option<String>, filename: String, version: Option<i64> },
+    /// A layout's PDF (`?format=pdf`), as `Html`, with what drawing it noted
+    /// (text the font has no letters for) when it was made now.
+    Pdf { body: Option<Vec<u8>>, file_id: Option<String>, filename: String, version: Option<i64>, warnings: Vec<String> },
 }
 
 fn query_params(q: &str) -> HashMap<String, String> {
     q.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (crate::pct(k), crate::pct(v))).collect()
 }
 
-/// Is this request for a document's HTML (as opposed to its data)?
+/// Is this request for a document's HTML or PDF (as opposed to its data)?
 pub fn is_html(path: &str, query: &str) -> bool {
     let p: Vec<&str> = path.trim_matches('/').split('/').collect();
     p.len() == 6 && p[0] == "api" && p[1] == "v1" && p[2] == "documents" && query_params(query).get("format").map(|f| f != "json").unwrap_or(true)
@@ -1021,7 +1153,8 @@ pub fn is_html(path: &str, query: &str) -> bool {
 
 /// `GET /api/v1/documents/{Entity}/{id}/{doc}`: the latest kept version, a
 /// given `?version=N`, or (none kept yet, or `?preview=1`) a draft rendered
-/// now. `?format=json` gives the data object instead of HTML.
+/// now. `?format=json` gives the data object instead of HTML, and
+/// `?format=pdf` a layout's PDF.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, actor: &Actor, ent: &str, id: &str, doc: &str, query: &str, json_only: bool) -> Result<Served, ApiErr> {
     let (edef, rec) = readable(contract, db, actor, ent, id)?;
@@ -1029,6 +1162,18 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
     let ddef = docs.get(doc).ok_or_else(|| not_found(format!("{} has no document `{}`", ent, doc)))?;
     let q = query_params(query);
     let as_json = json_only || q.get("format").map(|f| f == "json").unwrap_or(false);
+    let as_pdf = !as_json && q.get("format").map(|f| f == "pdf").unwrap_or(false);
+    if as_pdf && !is_layout(ddef) {
+        return Err((
+            415,
+            "pdf_not_available",
+            format!("`{}` is an HTML template, so Keelson does not make its PDF; open it and print it from the browser (Save as PDF), or describe it as a `layout`", doc),
+            None,
+        ));
+    }
+    if let Some(f) = q.get("format").filter(|f| !["json", "pdf", "html"].contains(&f.as_str())) {
+        return Err((400, "bad_request", format!("format `{}`: use html (the default), pdf or json", f), Some("format".to_string())));
+    }
     let version = match q.get("version") {
         Some(v) => Some(v.parse::<i64>().map_err(|_| (400, "bad_request", "version must be a number".to_string(), Some("version".to_string())))?),
         None => None,
@@ -1044,6 +1189,20 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
         }
         if as_json {
             return Ok(Served::Json(f.data));
+        }
+        if as_pdf {
+            let (body, file_id) = match (&f.pdf, &f.pdf_file_id) {
+                (Some(b64), _) => (Some(crate::assets::unbase64(b64).ok_or_else(|| (500, "server_error", "the kept PDF is damaged".to_string(), None))?), None),
+                (None, Some(fid)) => {
+                    let s = files.ok_or_else(|| (501, "files_not_configured", "this server has no file storage, so it cannot read the kept document".to_string(), None))?;
+                    match s.get(fid).map_err(|e| (500, "file_store_error", format!("could not read the document: {}", e), None))? {
+                        Some(b) => (Some(b), None),
+                        None => (None, Some(fid.clone())),
+                    }
+                }
+                (None, None) => return Err(not_found(format!("version {} of `{}` was kept without a PDF", f.version, doc))),
+            };
+            return Ok(Served::Pdf { body, file_id, filename: with_ext(&f.filename, "pdf"), version: Some(f.version), warnings: vec![] });
         }
         let (body, file_id) = match (&f.html, &f.file_id) {
             (Some(h), _) => (Some(h.clone().into_bytes()), None),
@@ -1062,10 +1221,12 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
     if as_json {
         return Ok(Served::Json(data));
     }
-    let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-    let (html, _) = render(db, files, doc, template, &data, true)?;
+    let (r, _) = render(db, files, doc, ddef, &data, true, as_pdf)?;
     let filename = filename(ddef, doc, &data["record"]);
-    Ok(Served::Html { body: Some(html.into_bytes()), file_id: None, filename, version: None })
+    if as_pdf {
+        return Ok(Served::Pdf { body: r.pdf, file_id: None, filename: with_ext(&filename, "pdf"), version: None, warnings: r.warnings });
+    }
+    Ok(Served::Html { body: Some(r.html.into_bytes()), file_id: None, filename, version: None })
 }
 
 /// Response headers for a document's HTML: shown inline, never cached, and
@@ -1081,13 +1242,35 @@ pub fn headers(filename: &str) -> Vec<(String, String)> {
     ]
 }
 
+/// Response headers for a layout's PDF: shown inline, never cached. The PDF
+/// is Keelson's own (no script, no actions, no links out). Browsers' PDF
+/// viewers refuse to run under `sandbox` or `object-src 'none'`, so the
+/// policy only keeps it out of other sites' frames. What drawing noted is
+/// said in `Keelson-Warnings` (ASCII).
+pub fn pdf_headers(filename: &str, warnings: &[String]) -> Vec<(String, String)> {
+    let d = crate::files::disposition(filename).replacen("attachment", "inline", 1);
+    let mut h = vec![
+        ("Content-Disposition".into(), d),
+        ("X-Content-Type-Options".into(), "nosniff".into()),
+        ("Cache-Control".into(), "private, no-store".into()),
+        ("Content-Security-Policy".into(), "frame-ancestors 'self'".into()),
+        ("X-Frame-Options".into(), "SAMEORIGIN".into()),
+        ("Referrer-Policy".into(), "no-referrer".into()),
+    ];
+    if !warnings.is_empty() {
+        let w: String = warnings.join("; ").chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).take(1000).collect();
+        h.push(("Keelson-Warnings".into(), w));
+    }
+    h
+}
+
 /// The JSON routes (`route()` and MCP): the list, and a document's data.
 pub fn route(app: &App, actor: &Actor, parts: &[&str], query: &str) -> Result<Value, ApiErr> {
     match parts {
         [ent, id] => list(&app.db, &app.contract, actor, ent, id),
         [ent, id, doc] => match serve(&app.db, &app.contract, app.files.as_deref(), actor, ent, id, doc, query, true)? {
             Served::Json(v) => Ok(v),
-            Served::Html { .. } => Err((500, "server_error", "expected the data object".to_string(), None)),
+            Served::Html { .. } | Served::Pdf { .. } => Err((500, "server_error", "expected the data object".to_string(), None)),
         },
         _ => Err(not_found("no such route".to_string())),
     }
@@ -1126,10 +1309,11 @@ mod tests {
 
     /// The fuel the sample quotation uses for `n` lines.
     fn sample_fuel(n: usize) -> u64 {
-        let yaml = include_str!("../../keelson/src/quotation_sample.yaml");
+        let yaml = include_str!("../../keelson/src/quotation_template_sample.yaml");
         let contract = crate::changes::parse_and_check(yaml).unwrap();
         let t = contract.pointer("/entities/Quotation/documents/quotation/template").and_then(|t| t.as_str()).unwrap().to_string() + "{{ fuel_used() }}";
-        let embeds = Embeds { assets: [("logo".to_string(), "data:image/png;base64,AA".to_string()), ("stamp".to_string(), "data:image/png;base64,AA".to_string())].into_iter().collect(), ..Default::default() };
+        let png = || ("image/png".to_string(), Arc::new(vec![0u8]));
+        let embeds = Embeds { assets: [("logo".to_string(), png()), ("stamp".to_string(), png())].into_iter().collect(), ..Default::default() };
         let mut env = environment_with(Arc::new(embeds), fuel_for(n));
         env.add_function("fuel_used", |st: &minijinja::State| st.fuel_levels().map(|f| f.0).unwrap_or(0));
         let line = json!({"title": "Keelson setup", "detail": "Contract\nroles", "bullets": "Workshop\nTraining\nSupport", "quantity": 2, "unit_price": 4500.5, "amount": 9001.0, "tax": 720.08, "net": 9721.08});

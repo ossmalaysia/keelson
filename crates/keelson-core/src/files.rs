@@ -89,6 +89,11 @@ pub fn forget_unstored(db: &Connection, id: &str, bytes: &[u8]) -> Unstored {
         let _ = db.execute("UPDATE _documents SET html = ?1, file_id = NULL WHERE file_id = ?2", params![html, id]);
         return Unstored::Document;
     }
+    // a layout's PDF goes into its row as base64
+    if has("SELECT COUNT(*) FROM _documents WHERE pdf_file_id = ?1") {
+        let _ = db.execute("UPDATE _documents SET pdf = ?1, pdf_file_id = NULL WHERE pdf_file_id = ?2", params![crate::assets::base64(bytes), id]);
+        return Unstored::Document;
+    }
     let name = db.query_row("SELECT name FROM _asset_versions WHERE file_id = ?1", params![id], |r| r.get::<_, String>(0)).ok();
     if let Some(name) = name {
         let _ = db.transaction(|| -> Result<(), crate::db::DbErr> {

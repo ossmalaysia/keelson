@@ -130,6 +130,27 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Reads what `base64` wrote.
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| B64.iter().position(|x| *x == c).map(|p| p as u32);
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for c in s.chunks(4) {
+        let mut n = 0u32;
+        for (i, b) in c.iter().enumerate() {
+            n |= val(*b)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if c.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if c.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 pub fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -272,8 +293,7 @@ pub fn used_by(contract: &Value, name: &str) -> Vec<String> {
     let mut out = vec![];
     for (ent, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
         for (doc, ddef) in edef.get("documents").and_then(|d| d.as_object()).into_iter().flatten() {
-            let t = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-            if crate::documents::asset_names(t).iter().any(|a| a == name) {
+            if crate::documents::doc_asset_names(ddef).iter().any(|a| a == name) {
                 out.push(format!("{}.{}", ent, doc));
             }
         }

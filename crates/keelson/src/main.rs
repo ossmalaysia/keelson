@@ -7,6 +7,8 @@ mod assets_tests;
 #[cfg(test)]
 mod documents_tests;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod rollup_tests;
 #[cfg(test)]
 mod numbering_tests;

@@ -568,8 +568,11 @@ assets:
 
 ### Documents
 
-An entity's `documents` are HTML templates kept in the contract, so a change
-to one is proposed and approved like any other change.
+An entity's `documents` are quotations, invoices, orders or certificates
+described in the contract, so a change to one is proposed and approved like
+any other change. **Describe a document as a `layout` of blocks** (the
+default): Keelson draws it as HTML for the screen and the browser's print.
+A free HTML `template` is the advanced option (see below).
 
 ```yaml
     documents:
@@ -577,53 +580,79 @@ to one is proposed and approved like any other change.
         title: Quotation
         audience: customer        # internal (default), customer or supplier
         lines: { entity: QuotationLine, via: quotation, sort: position }   # optional; sort: -field for descending
-        filename: "{number}.html" # optional; {field} of the record (what the document may show)
+        filename: "{number}.pdf"  # optional; {field} of the record (what the document may show)
         freeze_on: issue          # optional; a named move of the lifecycle
-        template: |
-          <h1>QUOTATION {{ record.number }}</h1> ...
+        page: { size: A4, margin: 14mm, footer: "Page {page} of {pages}" }  # A4 | A5 | Letter | 80mm (receipt roll)
+        style: { color: "#1d3557" }   # optional: font (a font asset), size (pt, default 9.5)
+        layout:
+          - header: { logo: logo, title: QUOTATION, text: ["**{company_name}**", "{company_address}"] }
+          - table:
+              rows: lines
+              columns:
+                - { title: DESCRIPTION, text: ["**{title}**", "{detail}"], bullets: bullets }
+                - { title: AMOUNT, value: amount, money: true }
+              total: { label: TOTAL, sums: { amount: subtotal } }
 ```
 
-- **What a document shows.** Never more than the person opening it may
-  read: fields, computed values, totals (rollups) and lookups follow their
-  read rules, entity `access` included (a total over records they cannot
-  all read, or a value looked up in a record they cannot read, is left
-  out), and `lines` are only the lines they may read. A `customer` or
-  `supplier` document also leaves out every field with a `read` list, and
-  every computed value, rollup or lookup worked out from one, even when an
-  admin opens it; the contract is refused if its template names such a
-  field (`record.cost`, `line.cost_amount`). They must be able to read the
-  record (404 otherwise). The HTML, `?format=json` and MCP
-  `get_document_data` carry exactly the same data, so a template that
-  prints `record|items` shows nothing more.
-- **Template language: MiniJinja (Jinja2).** `{{ record.field }}` (fields,
-  computed values, totals and lookups; `record.id` too), `{% for line in
-  lines %}{{ line.title }}{% endfor %}` (each line with its computed
-  values), `{% if %}`, filters such as `|upper`, `|trim`, `|lines`,
-  `|default('-')`. Everything is HTML-escaped. Helpers: `money(v)` →
-  `1,234.50`; `date(v, 'DD/MM/YYYY')` (the tokens of `date()` in
-  expressions); `asset('logo')` → the image as a `data:` URL, for
-  `<img src="{{ asset('logo') }}">` (the asset must be declared);
-  `image(record.signature)` → a `file` field's image as a `data:` URL;
-  `nl2br(text)` or `|nl2br`. `doc.final`, `doc.version`, `doc.issued_at`,
-  `doc.title` describe the document itself. No includes, no files, no
-  network, no scripts (the page is served with a CSP that blocks them); a
-  render that runs too long stops (`render_failed`). Show a company's own
-  details through a settings entity and lookups (`company_name: { type:
-  text, expr: "company.name" }`).
+**Blocks** (each item is one block; any block may add `when:`):
+
+| Block | Options |
+|---|---|
+| `header` | `logo` (an image asset), `title`, `text` (lines) |
+| `boxes` | a list of `{ title, width (share, 2 = twice as wide), text, then: { title, text } }` side by side |
+| `box` | `{ title, text, at: bottom }` (`at: bottom`: at the foot of the last page) |
+| `text` | text, a list of lines, or `{ text, size, align, color }` |
+| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum } }` |
+| `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
+| `image` | `{ asset }` or `{ field }` (a file field), `width`, `height`, `align` |
+| `spacer` | a height such as `6mm` |
+| `page_break` | `- page_break` |
+
+- **Text**: `{field}` of the record (fields, computed values, totals,
+  lookups, `id`); inside a table column, `{field}` of the line;
+  `{doc.version}`, `{doc.title}` anywhere. Formats: `{date|DD/MM/YYYY}` (the
+  tokens of `date()` in expressions), `{amount|money}` → `1,234.50`,
+  `{name|upper}`, `{number|or:DRAFT}` (text when empty). `**bold**` is the
+  only markup; values are shown as they are (never markup, always escaped).
+  A line whose placeholders are all empty disappears (`Attn: {attention}`),
+  and a value with line breaks makes several lines. A text line may be
+  `{ text, when }`.
+- **`when:`** is an expression over the record (`tax_rate > 0`,
+  `doc.final`, `company_about`); a value that is not true or false shows the
+  part when it is not empty. Read linked values through a computed lookup
+  field, not `customer.name`.
+- **Lengths**: `14mm`, `1.5cm`, `12pt`, `0.5in` (a bare number is mm).
+  `margin` takes one to four, as in CSS.
+- The contract check refuses an unknown block or option, an unknown field,
+  asset or format, a bad expression, and (customer and supplier documents)
+  any field the audience may not see, as for templates.
+
+**What a document shows.** Never more than the person opening it may
+read: fields, computed values, totals (rollups) and lookups follow their
+read rules, entity `access` included (a total over records they cannot
+all read, or a value looked up in a record they cannot read, is left
+out), and `lines` are only the lines they may read. A `customer` or
+`supplier` document also leaves out every field with a `read` list, and
+every computed value, rollup or lookup worked out from one, even when an
+admin opens it; the contract is refused if its layout or template names
+such a field (`{internal_note}`, `value: cost_amount`). They must be able
+to read the record (404 otherwise). The HTML, the PDF, `?format=json` and
+MCP `get_document_data` carry exactly the same data.
+
 - **Draft, then kept.** Until the record makes the `freeze_on` move, the
-  document is rendered from the record as it is now, with a DRAFT banner.
-  On that move it is rendered once, from the record exactly as that write
+  document is drawn from the record as it is now, with a DRAFT banner.
+  On that move it is drawn once, from the record exactly as that write
   saves it (`PATCH {status: Issued, tax_rate: 10}` issues it at 10%, line
-  taxes included), and kept exactly: later changes to the record, the
-  contract or an asset do not change it. Making the move again (revise, then
-  issue) keeps version 2; version 1 stays readable. It is rendered with the
-  rights of whoever makes the move, and a kept version opens (`403
-  not_allowed` otherwise) only for someone who may read every field and line
-  it shows; a line deleted since is judged by the copy the document kept.
-  If it cannot be rendered (an asset not uploaded, a template error), the
-  move is refused with `422 render_failed`, the record stays where it was and
-  no number is used. Deleting the record keeps its issued documents stored,
-  but they can no longer be opened (404).
+  taxes included), and kept exactly (a layout's HTML and PDF both): later
+  changes to the record, the contract or an asset do not change it. Making
+  the move again (revise, then issue) keeps version 2; version 1 stays
+  readable. It is drawn with the rights of whoever makes the move, and a
+  kept version opens (`403 not_allowed` otherwise) only for someone who may
+  read every field and line it shows; a line deleted since is judged by the
+  copy the document kept. If it cannot be drawn (an asset not uploaded, a
+  template error), the move is refused with `422 render_failed`, the record
+  stays where it was and no number is used. Deleting the record keeps its
+  issued documents stored, but they can no longer be opened (404).
 - **Who may issue a customer or supplier document.** Only someone who may
   read everything it would show the customer: a person who cannot see a
   field, a total or lookup, or a line of it gets `403 not_allowed` ("you
@@ -631,31 +660,45 @@ to one is proposed and approved like any other change.
   with parts silently missing. Give the people who issue such documents a
   role that reads all of it. Internal documents are kept as their issuer
   sees them.
-- **In a batch**, the documents a move keeps are rendered at the end, after
+- **In a batch**, the documents a move keeps are drawn at the end, after
   the rules, from the records as the batch leaves them: lines added after
   the move are on the issued copy. One that cannot be made fails the batch.
 - **File name.** `filename` placeholders follow the same rules as the
-  template: a customer or supplier document may only name fields its
+  document: a customer or supplier document may only name fields its
   audience may see (the contract is refused otherwise); an internal
-  document's name is made from what the person opening it may read.
-- `GET /api/v1/documents/{Entity}/{id}` lists the record's documents and
-  their kept versions; a version the caller may not open shows only its
-  number, date and issuer (`may_open: false`), not its file name, hash or size. `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the
-  HTML: the latest kept version, `?version=N` an older one, `?preview=1` a
-  draft from the record as it is now; `?format=json` gives the data the
-  template sees instead, for a front-end or an AI. MCP: `list_documents`,
-  `get_document_data`. The built-in screen has a **Documents** button on
-  each record.
-- **PDF**: not from the server yet. The HTML carries print styles (A4
-  margins, a table header repeated on each page, rows kept whole, "Page N of
-  M" in browsers that support page margin boxes); the browser's Print → Save
-  as PDF makes the PDF.
+  document's name is made from what the person opening it may read. A
+  layout's HTML is served as `.html` and its PDF as `.pdf`, whatever the
+  pattern ends with.
+- `GET /api/v1/documents/{Entity}/{id}` lists the record's documents
+  (`pdf: true` for a layout) and their kept versions; a version the caller
+  may not open shows only its number, date and issuer (`may_open: false`),
+  not its file name, hash or size. `GET /api/v1/documents/{Entity}/{id}/{doc}`
+  gives the HTML: the latest kept version, `?version=N` an older one,
+  `?preview=1` a draft from the record as it is now; add `format=pdf` for
+  the PDF (a layout only: a template answers `415 pdf_not_available`), or
+  `format=json` for the data the document sees, for a front-end or an AI.
+  MCP: `list_documents`, `get_document_data`. The built-in screen has a
+  **Documents** button on each record; a layout opens as its PDF (with
+  Print), a template as HTML.
+
+**Advanced: a free HTML template** (`template:` instead of `layout:`), for
+a page the blocks cannot describe. It is MiniJinja (Jinja2):
+`{{ record.field }}`, `{% for line in lines %}{{ line.title }}{% endfor %}`,
+`{% if %}`, filters such as `|upper`, `|trim`, `|lines`, `|default('-')`.
+Everything is HTML-escaped. Helpers: `money(v)`; `date(v, 'DD/MM/YYYY')`;
+`asset('logo')` → the image as a `data:` URL for `<img src="...">`;
+`image(record.signature)` → a file field's image; `nl2br(text)`. `doc.final`,
+`doc.version`, `doc.issued_at`, `doc.title` describe the document. No
+includes, files, network or scripts (served with a CSP that blocks them); a
+render that runs too long stops (`render_failed`). Keelson makes no PDF of a
+template: its HTML carries print styles, and the browser's Print → Save as
+PDF makes one. Writing it is harder for admins: prefer a layout.
 
 A full quotation in Anchor Sprint's layout (logo, company block with its
 registration number, ADDRESS and QUOTATION # / DATE boxes, lines with a bold
 title, details and bullets, tax columns when a rate applies, totals, terms
-and conditions, an About box, and the stamp once issued), with an internal
-costing sheet beside it:
+and conditions, the stamp once issued, and an About box at the foot of the
+last page), with an internal costing sheet beside it as a template:
 
 ```yaml
 keelson: 1
@@ -717,78 +760,48 @@ entities:
         title: Quotation
         audience: customer
         lines: { entity: QuotationLine, via: quotation, sort: position }
-        filename: "{number}.html"
+        filename: "{number}.pdf"
         freeze_on: issue
-        template: |
-          <!doctype html>
-          <html><head><meta charset="utf-8"><title>Quotation {{ record.number }}</title>
-          <style>
-          @page { size: A4; margin: 14mm 14mm 18mm;
-            @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8pt Arial, sans-serif; color: #555; } }
-          body { font: 9.5pt/1.4 Arial, Helvetica, sans-serif; color: #222; margin: 0; }
-          .sheet { max-width: 182mm; margin: 0 auto; padding: 8mm 0; }
-          .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; }
-          .top img { max-height: 22mm; max-width: 60mm; }
-          h1 { font-size: 22pt; letter-spacing: 3px; margin: 0 0 2mm; color: #1d3557; text-align: right; }
-          .company { text-align: right; font-size: 8.5pt; }
-          .boxes { display: flex; gap: 5mm; margin: 6mm 0 5mm; }
-          .box { border: 1px solid #1d3557; }
-          .box h2 { background: #1d3557; color: #fff; font-size: 8pt; letter-spacing: 1px; margin: 0; padding: 1.5mm 2mm; }
-          .box div { padding: 2mm; }
-          table { width: 100%; border-collapse: collapse; }
-          thead { display: table-header-group; }
-          .lines th { background: #1d3557; color: #fff; font-size: 8pt; text-align: left; padding: 1.5mm 2mm; }
-          .lines td { border-bottom: 1px solid #ccc; padding: 2mm; vertical-align: top; }
-          .lines ul { margin: 1mm 0 0 4mm; padding: 0; }
-          tr { break-inside: avoid; page-break-inside: avoid; }
-          .num { text-align: right; white-space: nowrap; }
-          .total td { font-weight: bold; border-top: 2px solid #1d3557; border-bottom: 0; }
-          h3 { font-size: 9pt; letter-spacing: 1px; color: #1d3557; margin: 6mm 0 2mm; }
-          .terms td { border: 1px solid #ccc; padding: 1.5mm 2mm; vertical-align: top; }
-          .terms td:first-child { width: 32%; font-weight: bold; background: #f3f5f8; }
-          .about { border: 1px solid #1d3557; padding: 2mm 3mm; margin-top: 6mm; font-size: 8.5pt; break-inside: avoid; }
-          .about b { color: #1d3557; }
-          .stamp { margin-top: 6mm; } .stamp img { max-height: 28mm; }
-          @media print { .sheet { padding: 0; } }
-          </style></head>
-          <body><div class="sheet">
-          <div class="top">
-            <div><img src="{{ asset('logo') }}" alt="{{ record.company_name }}"></div>
-            <div class="company"><h1>QUOTATION</h1>
-              <b>{{ record.company_name }}</b>{% if record.company_registration %} ({{ record.company_registration }}){% endif %}<br>
-              {{ record.company_address|nl2br }}{% if record.company_contact %}<br>{{ record.company_contact }}{% endif %}</div>
-          </div>
-          <div class="boxes">
-            <div class="box" style="flex:2"><h2>ADDRESS</h2><div><b>{{ record.customer_name }}</b><br>{{ record.customer_address|nl2br }}
-              {% if record.attention %}<br>Attn: {{ record.attention }}{% endif %}</div></div>
-            <div class="box" style="flex:1"><h2>QUOTATION #</h2><div>{{ record.number or "DRAFT" }}</div>
-              <h2>DATE</h2><div>{{ date(record.date, 'DD/MM/YYYY') }}</div></div>
-          </div>
-          {% set taxed = record.tax_rate and record.tax_rate > 0 %}
-          <table class="lines">
-            <thead><tr><th>DESCRIPTION</th><th class="num">QTY</th><th class="num">UNIT PRICE</th><th class="num">AMOUNT</th>
-              {% if taxed %}<th class="num">TAX</th><th class="num">NET PRICE</th>{% endif %}</tr></thead>
-            <tbody>
-            {% for line in lines %}<tr>
-              <td><b>{{ line.title }}</b>{% if line.detail %}<br>{{ line.detail|nl2br }}{% endif %}
-                {% if line.bullets %}<ul>{% for b in line.bullets|lines if b|trim %}<li>{{ b|trim }}</li>{% endfor %}</ul>{% endif %}</td>
-              <td class="num">{{ line.quantity }}</td><td class="num">{{ money(line.unit_price) }}</td><td class="num">{{ money(line.amount) }}</td>
-              {% if taxed %}<td class="num">{{ money(line.tax) }}</td><td class="num">{{ money(line.net) }}</td>{% endif %}
-            </tr>{% endfor %}
-            <tr class="total"><td colspan="3">TOTAL (MYR)</td><td class="num">{{ money(record.subtotal) }}</td>
-              {% if taxed %}<td class="num">{{ money(record.tax) }}</td><td class="num">{{ money(record.total) }}</td>{% endif %}</tr>
-            </tbody>
-          </table>
-          <h3>TERMS AND CONDITIONS</h3>
-          <table class="terms">
-            <tr><td>Validity</td><td>{{ record.validity }}</td></tr>
-            <tr><td>Payment terms</td><td>{{ record.payment_terms }}</td></tr>
-            {% if record.delivery %}<tr><td>Delivery</td><td>{{ record.delivery|nl2br }}</td></tr>{% endif %}
-            <tr><td>Prices</td><td>In Malaysian Ringgit (MYR){% if taxed %}, tax at {{ record.tax_rate }}% shown per line{% endif %}</td></tr>
-          </table>
-          {% if record.company_about %}<div class="about"><b>About {{ record.company_name }}</b><br>{{ record.company_about|nl2br }}</div>{% endif %}
-          {% if doc.final %}<div class="stamp"><img src="{{ asset('stamp') }}" alt="Company stamp"></div>{% endif %}
-          </div></body></html>
+        page: { size: A4, margin: 14mm 14mm 18mm, footer: "Page {page} of {pages}" }
+        style: { color: "#1d3557" }
+        layout:
+          - header:
+              logo: logo
+              title: QUOTATION
+              text:
+                - "**{company_name}**"
+                - "({company_registration})"
+                - "{company_address}"
+                - "{company_contact}"
+          - boxes:
+              - title: ADDRESS
+                width: 2
+                text: ["**{customer_name}**", "{customer_address}", "Attn: {attention}"]
+              - title: "QUOTATION #"
+                text: ["{number|or:DRAFT}"]
+                then: { title: DATE, text: ["{date|DD/MM/YYYY}"] }
+          - table:
+              rows: lines
+              columns:
+                - { title: DESCRIPTION, text: ["**{title}**", "{detail}"], bullets: bullets }
+                - { title: QTY, value: quantity, align: right }
+                - { title: UNIT PRICE, value: unit_price, money: true }
+                - { title: AMOUNT, value: amount, money: true }
+                - { title: TAX, value: tax, money: true, when: "tax_rate > 0" }
+                - { title: NET PRICE, value: net, money: true, when: "tax_rate > 0" }
+              total: { label: "TOTAL (MYR)", sums: { amount: subtotal, tax: tax, net: total } }
+          - terms:
+              title: TERMS AND CONDITIONS
+              rows:
+                - { label: Validity, value: "{validity}" }
+                - { label: Payment terms, value: "{payment_terms}" }
+                - { label: Delivery, value: "{delivery}" }
+                - label: Prices
+                  value: ["In Malaysian Ringgit (MYR)", { text: "Tax at {tax_rate}% shown per line", when: "tax_rate > 0" }]
+          - image: { asset: stamp, height: 28mm }
+            when: doc.final
+          - box: { title: "ABOUT {company_name|upper}", text: ["{company_about}"], at: bottom }
+            when: company_about
       costing:
         title: Costing sheet
         audience: internal
@@ -900,8 +913,10 @@ that puts the app on the internet, so ask the person first.
   computed fields and numbers can read through links; see Expressions.)
 - Serving your front-end from Keelson: build it as its own app.
 - File attachments on the Cloudflare Worker (the native program and container support them).
-- PDF from the server, emailing a document, or making many at once: documents
-  are HTML printed to PDF by the browser. Asset kinds other than images (fonts).
+- Emailing a document, or making many at once. A PDF from a free HTML
+  `template` (Keelson draws PDFs of `layout` documents only; a template is
+  printed to PDF by the browser). Text shaping for scripts that join letters
+  (Tamil, Arabic) in a PDF.
 
 ## Do not
 

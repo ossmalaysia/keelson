@@ -6,6 +6,7 @@ pub mod access;
 pub mod approvals;
 pub mod assets;
 pub mod auth;
+pub mod blocks;
 pub mod changes;
 pub mod db;
 pub mod documents;
@@ -17,6 +18,7 @@ pub mod numbering;
 pub mod oauth;
 pub mod openapi;
 pub mod parts;
+pub mod pdf;
 pub mod users;
 
 use auth::{Actor, Scope};
@@ -173,6 +175,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         }
     }
     db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
+    documents::migrate(db);
     ensure_indexes(db, contract);
     Ok(())
 }
@@ -1401,11 +1404,15 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["documents", rest @ ..]) => Ok((200, documents::route(app, actor, rest, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("GET", ["meta"]) => {
             let mut m = access::contract_for(&app.contract, actor);
-            // templates stay out of /meta: a screen needs a document's name and title, not its HTML
+            // templates and layouts stay out of /meta: a screen needs a document's name and title, not how it is drawn
             for (_, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
                 for (_, d) in e.get_mut("documents").and_then(|d| d.as_object_mut()).into_iter().flatten() {
                     if let Some(o) = d.as_object_mut() {
-                        o.remove("template");
+                        let pdf = o.contains_key("layout");
+                        for k in ["template", "layout", "page", "style"] {
+                            o.remove(k);
+                        }
+                        o.insert("pdf".into(), json!(pdf));
                     }
                 }
             }

@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "keelson"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "keelson-core",
  "keelson-engine",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "keelson-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "getrandom 0.2.17",
  "js-sys",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "keelson-engine"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "keelson-expr",
  "serde_json",
@@ -792,14 +792,14 @@ dependencies = [
 
 [[package]]
 name = "keelson-expr"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "keelson-worker"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "keelson-core",
  "serde_json",

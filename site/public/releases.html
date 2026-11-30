@@ -88,9 +88,9 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
-    <section class="release" id="next">
-      <h2>Next release <span class="tag">Not released yet</span></h2>
-      <p class="summary">Merged and tested; included in the next release.</p>
+    <section class="release" id="v0.0.8">
+      <h2><a href="#v0.0.8">0.0.8</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">Quotations end to end: values through linked records, quotations saved with their lines, an asset library, and documents Keelson turns into PDFs itself.</p>
       <ul>
         <li><b>Values through a link</b>: rules and computed fields can read a linked record, such as <code>quantity * product.price</code> or <code>amount &lt;= customer.credit_limit</code>, up to three links deep. A value read through a link is hidden from anyone who may not read it.</li>
         <li>A move's <code>set:</code> can copy a linked value, such as <code>unit_price: product.price</code>, so the price at the time of the order stays when the product's price changes later.</li>
@@ -103,10 +103,11 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li>With <code>freeze_on: issue</code>, a document is kept exactly as it was when the record makes that move, and issuing again after a revision keeps a new version; older versions stay readable. A document that cannot be made refuses the move.</li>
         <li><b>Asset library</b>: an admin uploads a logo, stamp or signature once on <b>Build → Assets</b>, and documents use it by name. Every replacement is kept as a version that can be restored. Only real PNG, JPEG or WebP images are accepted, and a stamp marked <code>use: documents</code> cannot be downloaded.</li>
       </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.8">Downloads and checksums</a></p>
     </section>
 
     <section class="release" id="v0.0.7">
-      <h2><a href="#v0.0.7">0.0.7</a> <span class="meta">30 Nov 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.7">0.0.7</a> <span class="meta">30 Nov 2026</span></h2>
       <p class="summary">Business rules for real processes: dates and conditions in rules, approvals by role, totals over some child records, and automatic document numbers.</p>
       <ul>
         <li><b>Dates in rules</b>: <code>today()</code>, <code>now()</code>, <code>days_between</code>, <code>hours_between</code>, <code>add_days</code>, <code>add_hours</code> and <code>date(value, 'Do MMMM YYYY')</code>, so a contract can flag overdue tasks, SLAs past due or leave days taken. <code>if(condition, a, b)</code> handles tiers such as a tax rate above an amount.</li>

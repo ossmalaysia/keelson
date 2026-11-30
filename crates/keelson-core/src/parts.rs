@@ -409,6 +409,11 @@ fn deferred_checks(db: &Connection, contract: &Value, actor: &Actor, checks: Vec
         }
     }
     todo.sort_by_key(|d| d.op);
+    // every check runs, and a failure whose rule the caller may not see is
+    // reported only if nothing else failed: otherwise the order of failures
+    // would tell a hidden value apart, with nothing saved (a free probe)
+    let mut shown: Option<(usize, ApiErr)> = None;
+    let mut withheld: Option<(usize, ApiErr)> = None;
     for d in todo {
         let Some(edef) = entity(contract, &d.entity) else { continue };
         let loader = lookups::Loader::new(db, contract);
@@ -418,16 +423,25 @@ fn deferred_checks(db: &Connection, contract: &Value, actor: &Actor, checks: Vec
                 work_out(&loader, &d.entity, edef, Some(&d.id), &mut rec);
                 if let Some(v) = keelson_engine::check_invariants(edef, &rec).into_iter().next() {
                     let code = if v.code == "invariant_failed" { "invariant_failed" } else { "rule_error" };
-                    return Err((d.op, (422, code, v.message, v.field)));
+                    shown.get_or_insert((d.op, (422, code, v.message, v.field)));
                 }
             }
             Some((part, via)) => {
                 let p = Parent { entity: d.entity.clone(), id: d.id.clone(), via: via.clone() };
-                check_rules(&loader, actor, part, &[p]).map_err(|e| (d.op, e))?;
+                if let Err(e) = check_rules(&loader, actor, part, &[p]) {
+                    if e.2.ends_with(" it belongs to") {
+                        withheld.get_or_insert((d.op, e));
+                    } else {
+                        shown.get_or_insert((d.op, e));
+                    }
+                }
             }
         }
     }
-    Ok(())
+    match shown.or(withheld) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

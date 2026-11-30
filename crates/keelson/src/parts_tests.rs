@@ -221,3 +221,22 @@ fn part_of_is_checked_in_the_contract() {
     let errs = changes::parse_and_check(&bad).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("QuotationLine.description: `part_of` is only for `ref` fields")), "{:?}", errs);
 }
+
+#[test]
+fn a_batch_cannot_probe_a_hidden_rule_by_the_order_of_failures() {
+    let (db, c) = setup();
+    let (q, line) = quotation(&db, &c);
+    call(&db, &c, "PATCH", &format!("records/Quotation/{}", q), json!({"approved_amount": 1_000_000_000})).unwrap();
+    let l2 = id(&call(&db, &c, "POST", "records/QuotationLine", json!({"quotation": q, "quantity": 1, "unit_price": 10})).unwrap());
+    let vic = who("vic", &["viewer"]);
+    // op 0 may or may not break the hidden cap; op 1 always breaks a visible rule
+    for price in [10, 60_000] {
+        let (s, r) = batch_as(&db, &c, &vic, json!([
+            {"method": "PATCH", "path": format!("/api/v1/records/QuotationLine/{}", line), "body": {"unit_price": price}},
+            {"method": "PATCH", "path": format!("/api/v1/records/QuotationLine/{}", l2), "body": {"quantity": -1}},
+        ]));
+        assert_eq!(s, 422, "{r}");
+        assert_eq!(r["error"]["operation"], 1, "price {}: the same answer whatever the cap: {r}", price);
+        assert_eq!(r["error"]["message"], "Quantity must be more than zero");
+    }
+}

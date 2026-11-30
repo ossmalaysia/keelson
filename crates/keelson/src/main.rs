@@ -4,6 +4,8 @@
 mod approvals_tests;
 #[cfg(test)]
 mod rollup_tests;
+#[cfg(test)]
+mod numbering_tests;
 mod backends;
 mod filestore;
 mod help;

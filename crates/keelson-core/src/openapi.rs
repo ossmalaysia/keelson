@@ -70,6 +70,14 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             if f.get("type").and_then(|t| t.as_str()) == Some("file") {
                 output.insert(k.clone(), file_output(f));
             }
+            // a numbered field is given by its series: read-only, never sent
+            if let Some(n) = f.get("numbering") {
+                input.remove(k);
+                let mut s = field_schema(f);
+                s["readOnly"] = json!(true);
+                s["description"] = json!(format!("numbered automatically: {} (on {})", n.get("pattern").and_then(|p| p.as_str()).unwrap_or(""), n.get("on").and_then(|o| o.as_str()).unwrap_or("create")));
+                output.insert(k.clone(), s);
+            }
         }
         for k in ["id", "created_at", "updated_at"] {
             output.insert(k.into(), json!({"type": "string", "readOnly": true}));

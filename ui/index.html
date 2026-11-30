@@ -356,7 +356,9 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
  for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,(f.label||k)+(f.required?' *':''));let i,pre;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
   ({i,pre}=fieldInput(k,f,v,rec,lc,fl));
   // fields a move fills in (approved_by, approved_on, ...) are not typed in
-  if(f.computed||f.readonly||f.read_only||filled.has(k)||(rec&&!cando.update))i.disabled=true;
+  // a numbered field gets its value from its series, never from the form
+  if(f.numbering&&!v){i.placeholder='Numbered automatically '+(f.numbering.on&&f.numbering.on!=='create'?'on '+f.numbering.on:'when saved')}
+  if(f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update))i.disabled=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);fm.append(w)}
  // computed values: worked out by Keelson on every save, shown read-only
  for(const[k,c]of Object.entries(meta.entities[cur].computed||{})){const w=$('div',{className:'f'}),v=rec?rec[k]:null;

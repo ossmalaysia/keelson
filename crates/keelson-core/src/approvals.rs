@@ -94,6 +94,33 @@ pub fn refusal(contract: &Value, edef: &Value, t: &Value) -> String {
     format!("Only {} may {}", if who.is_empty() { "an admin".to_string() } else { who.join(" or ") }, move_name(edef, t))
 }
 
+/// A field that a move's `set` fills belongs to that move: any other write that
+/// would change it is refused, so an approval record cannot be rewritten
+/// afterwards. Sending the value it already has (a form sends every field) is
+/// fine. `t` is the move this write makes, if any.
+pub fn protect_set_fields(edef: &Value, t: Option<&Value>, old: Option<&Value>, rec: &Value) -> Result<(), ApiErr> {
+    let filled_now: Vec<&String> = t.and_then(|t| t.get("set")).and_then(|s| s.as_object()).map(|s| s.keys().collect()).unwrap_or_default();
+    for mv in transitions(edef) {
+        for name in mv.get("set").and_then(|s| s.as_object()).into_iter().flat_map(|s| s.keys()) {
+            if filled_now.contains(&name) {
+                continue;
+            }
+            let before = old.and_then(|o| o.get(name)).cloned().unwrap_or(Value::Null);
+            let after = rec.get(name).cloned().unwrap_or(Value::Null);
+            if before != after {
+                let fdef = edef.pointer(&format!("/fields/{}", name)).cloned().unwrap_or(Value::Null);
+                return Err((
+                    403,
+                    "not_allowed",
+                    format!("{} is filled in by {}; it cannot be changed directly", label(name, &fdef), move_name(edef, mv)),
+                    Some(name.clone()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The fields a write would have the engine fill: those in the `set` of the
 /// move that `input` makes from `cur`. The caller may send them without
 /// write permission; their value is replaced anyway.
@@ -121,7 +148,7 @@ pub fn apply(db: &Connection, contract: &Value, edef: &Value, t: &Value, actor: 
     for (name, keyword) in t.get("set").and_then(|s| s.as_object()).into_iter().flatten() {
         let keyword = keyword.as_str().unwrap_or("");
         // like `default: current_user`, this needs a person with an account
-        if keyword == "current_user" && !users::exists(db, &actor.name) {
+        if keyword == "current_user" && (actor.key || !users::exists(db, &actor.name)) {
             let fdef = edef.pointer(&format!("/fields/{}", name)).cloned().unwrap_or(Value::Null);
             return Err((
                 422,
@@ -289,7 +316,7 @@ mod tests {
     }
 
     fn who(name: &str, roles: &[&str]) -> Actor {
-        Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+        Actor { key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
     }
 
     fn approve(c: &Value) -> &Value {

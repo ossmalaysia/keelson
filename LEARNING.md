@@ -7,3 +7,6 @@ docs now enforce. Hooks in `.claude/settings.json` prompt for entries.
 
 - git: assumed branch was current -> `git fetch origin main` and compare before claiming a gap (concurrency had already merged)
 - agents: parallel subagents hit the 5-hour usage limit -> resume them with SendMessage after reset, never respawn (work is kept)
+- git: commits without `Signed-off-by` fail the `dco` check -> PR needs the owner's sign-off; the session may not add it on its own
+- shell: `rm` in compound commands is blocked by the safety check -> write to a fresh file name instead of deleting
+- approvals: `set` fields were editable after the move -> engine refuses changes to them outside their move

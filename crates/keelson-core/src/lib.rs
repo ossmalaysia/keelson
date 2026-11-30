@@ -616,9 +616,11 @@ pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> 
 pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>, actor: &Actor) -> Result<Map<String, Value>, ApiErr> {
     let mut rec = Value::Object(data);
     // who may make this move, and what it fills in (before anything reads those fields)
-    if let Some(t) = keelson_engine::find_move(edef, old, &rec) {
+    let mv = keelson_engine::find_move(edef, old, &rec);
+    if let Some(t) = mv {
         approvals::apply(db, contract, edef, t, actor, &mut rec)?;
     }
+    approvals::protect_set_fields(edef, mv, old, &rec)?;
     // totals first, so guards and invariants can use them
     apply_rollups(db, contract, ent, edef, id, &mut rec);
     keelson_engine::apply_computed(edef, &mut rec);
@@ -1093,6 +1095,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 writes_blocked(&input)?;
                 for (k, d) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
                     if d.get("default").and_then(|x| x.as_str()) == Some("current_user") && !input.contains_key(k) {
+                        if actor.key {
+                            return Err((422, "invalid_user", format!("{} is filled with the person creating the record, so someone signed in must create it, not an API key", label(k, d)), Some(k.clone())));
+                        }
                         input.insert(k.clone(), json!(actor.name));
                     }
                 }
@@ -1191,7 +1196,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     set_clock(&app.contract);
     match (method, p.as_slice()) {
         ("GET", ["whoami"]) => Ok((200, json!({
-            "actor": actor.name, "scope": actor.scope.as_str(), "is_user": users::exists(&app.db, &actor.name),
+            "actor": actor.name, "scope": actor.scope.as_str(), "is_user": !actor.key && users::exists(&app.db, &actor.name),
             "roles": access::effective(&app.contract, &actor.roles), "sees_all_data": actor.all_data,
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),

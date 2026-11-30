@@ -181,6 +181,10 @@ entities:
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
 - Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
+- **Rules with `today()` or `now()` in invariants** are checked on every save,
+  so a record can become impossible to edit as time passes (e.g. `due >=
+  today()`). Put time checks in a guard on the move that needs them, or in a
+  computed flag such as `overdue`.
 - `app.timezone` is the workspace's time zone as a fixed offset from UTC, e.g. `"+08:00"` (default `"+00:00"`). `today()` and `date()` use it. Names such as `Asia/Kuala_Lumpur` and daylight saving are not supported yet; a fixed offset is exact for places without daylight saving, such as Malaysia.
 - A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
@@ -317,6 +321,8 @@ entities:
   field). It replaces whatever the client
   sent for them, and works even when the person may not write those fields.
   A move that sets `current_user` must be made by a person, not an API key.
+  A field a move fills can only be changed by that move afterwards (no one
+  can rewrite who approved or when), so leave such fields out of forms.
 - `/meta` marks each transition `allowed: true|false` for the caller (from
   `roles`; a guard is only known when the move is tried). Show only the
   allowed moves. `/api/v1/access` lists `restricted_moves`.

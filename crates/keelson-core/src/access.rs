@@ -356,7 +356,7 @@ pub fn summary(contract: &Value) -> Value {
     let defs = role_defs(contract).unwrap_or(&empty);
     let mut roles = Map::new();
     for (role, def) in defs {
-        let actor = Actor { name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
+        let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
         let mine = effective(contract, &actor.roles);
         let mut ents = Map::new();
         for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
@@ -432,7 +432,7 @@ mod tests {
     }
 
     fn who(name: &str, roles: &[&str]) -> Actor {
-        Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+        Actor { key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
     }
 
     fn deal(c: &Value) -> &Value {

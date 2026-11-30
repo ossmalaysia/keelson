@@ -436,7 +436,7 @@ pub fn lookup(db: &Connection, bearer: &str) -> Option<Actor> {
     let role = users::list(db).into_iter().find(|u| u.0 == actor).and_then(|u| Scope::parse(&u.1))?;
     // An AI client can never approve (capped at build), but it sees the same
     // records as the person it acts for.
-    Some(Actor { roles: users::roles_of(db, &actor), all_data: role == Scope::Owner, name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
+    Some(Actor { key: false, roles: users::roles_of(db, &actor), all_data: role == Scope::Owner, name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

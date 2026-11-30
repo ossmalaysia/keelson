@@ -55,11 +55,11 @@ fn setup() -> (Db, Value) {
 }
 
 fn who(name: &str, roles: &[&str]) -> Actor {
-    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false }
+    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
 }
 
 fn admin() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true }
+    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 const PR: &str = "/api/v1/records/PurchaseRequest";
@@ -136,7 +136,7 @@ fn a_move_fills_its_set_fields_over_the_client_and_without_write_permission() {
 fn an_api_key_carries_roles_but_cannot_fill_current_user() {
     let (db, c) = setup();
     let id = submitted(&db, &c, &who("sam", &["staff"]), 100);
-    let key = Actor { name: "erp-sync".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false };
+    let key = Actor { name: "erp-sync".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
     let e = patch(&db, &c, &key, &id, json!({"status": "Approved"})).unwrap_err();
     assert_eq!((e.0, e.1.as_str()), (422, "invalid_user"), "{}", e.2);
     assert!(e.2.contains("not an API key"), "{}", e.2);
@@ -163,4 +163,34 @@ fn the_contract_is_checked() {
     // `user` belongs to guards, not to invariants or computed fields
     let inv = CONTRACT.replacen("    lifecycle:\n", "    invariants:\n      - { id: x, expr: \"requested_by != user.name\" }\n    lifecycle:\n", 1);
     assert!(changes::parse_and_check(&inv).err().unwrap_or_default().join("\n").contains("`user` is not a field"));
+}
+
+#[test]
+fn what_a_move_filled_cannot_be_rewritten_afterwards() {
+    let (db, c) = setup();
+    let sam = who("sam", &["staff"]);
+    let id = submitted(&db, &c, &sam, 100);
+    let r = patch(&db, &c, &who("mei", &["manager"]), &id, json!({"status": "Approved"})).unwrap();
+    // the requester may still edit the record, but not the approval date it was given
+    let e = patch(&db, &c, &sam, &id, json!({"approved_on": "2001-01-01"})).unwrap_err();
+    assert_eq!((e.0, e.1.as_str()), (403, "not_allowed"), "{}", e.2);
+    assert!(e.2.contains("filled in by approve"), "{}", e.2);
+    // nor may a director who holds `write` on approved_by
+    let e = patch(&db, &c, &who("dan", &["director"]), &id, json!({"approved_by": "dan"})).unwrap_err();
+    assert_eq!(e.1, "not_allowed", "{}", e.2);
+    // sending the value it already has is fine (a form sends every field)
+    let same = patch(&db, &c, &sam, &id, json!({"approved_on": r["approved_on"], "title": "Laptop stand"})).unwrap();
+    assert_eq!(same["title"], "Laptop stand");
+    // and it cannot be filled in early, before the move
+    let id2 = submitted(&db, &c, &sam, 100);
+    assert_eq!(patch(&db, &c, &sam, &id2, json!({"approved_on": "2001-01-01"})).unwrap_err().1, "not_allowed");
+}
+
+#[test]
+fn a_key_named_like_a_person_is_still_a_key() {
+    let (db, c) = setup();
+    let id = submitted(&db, &c, &who("sam", &["staff"]), 100);
+    let key = Actor { name: "mei".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
+    let e = patch(&db, &c, &key, &id, json!({"status": "Approved"})).unwrap_err();
+    assert_eq!((e.0, e.1.as_str()), (422, "invalid_user"), "{}", e.2);
 }

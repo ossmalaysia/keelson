@@ -258,7 +258,7 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
         }
     };
     // a local tool on the server machine is trusted with the data, but still cannot approve
-    let actor = Actor { name: "stdio".to_string(), scope, roles: vec![], all_data: true };
+    let actor = Actor { key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();

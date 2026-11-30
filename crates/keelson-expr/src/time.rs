@@ -261,12 +261,17 @@ fn format(t: T, off: i64, pattern: &str) -> String {
     let month = MONTHS[(m - 1) as usize];
     let mut out = String::new();
     let mut rest = pattern;
+    // once no `]` is left, later `[` are plain text: never search again (keeps this linear)
+    let mut closes = true;
     'outer: while let Some(c) = rest.chars().next() {
-        if c == '[' {
-            if let Some(end) = rest.find(']') {
-                out.push_str(&rest[1..end]);
-                rest = &rest[end + 1..];
-                continue;
+        if c == '[' && closes {
+            match rest.find(']') {
+                Some(end) => {
+                    out.push_str(&rest[1..end]);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+                None => closes = false,
             }
         }
         for tok in ["YYYY", "MMMM", "MMM", "MM", "M", "dddd", "ddd", "Do", "DD", "D", "HH", "mm", "ss"] {
@@ -365,6 +370,16 @@ mod tests {
     }
     fn fails(src: &str) -> String {
         eval(&parse_expr(src).unwrap(), &at(480, json!({}))).unwrap_err().0
+    }
+
+    #[test]
+    fn an_unclosed_bracket_in_a_long_pattern_stays_fast() {
+        let pattern = "[".repeat(200_000);
+        let b = at(480, json!({"p": pattern}));
+        let started = std::time::Instant::now();
+        let out = eval(&parse_expr("date(today(), p)").unwrap(), &b).unwrap();
+        assert_eq!(out.as_str().map(|s| s.len()), Some(200_000), "unmatched `[` are copied as is");
+        assert!(started.elapsed().as_secs() < 2, "took {:?}", started.elapsed());
     }
 
     #[test]

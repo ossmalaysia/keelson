@@ -326,22 +326,26 @@ async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+
   for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
 // A record's documents: each opens in the viewer (a draft until it is issued), with every issued version listed.
+// A layout document opens as the PDF Keelson draws (its HTML a click away); a template as HTML.
 async function documents(rec,box){try{const j=await api('GET','/documents/'+cur+'/'+rec.id);const d=$('div',{className:'box'});
   // a link opens the document in a viewer on this page; ctrl/cmd-click still opens a tab
-  const open=(u,t)=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent)};return a};
-  for(const x of j.items){const h=$('div',{className:'row'}),o=open(A+x.url.slice(A.length),x.title);o.textContent='Open '+x.title+(x.versions.length?'':' (draft)');
-   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.versions.length){const p=open(A+x.url.slice(A.length)+'?preview=1',x.title);p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
-   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(A+x.url.slice(A.length)+'?version='+v.version,x.title);a.textContent='Version '+v.version;
+  const open=(u,t,pdf)=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent,pdf)};return a};
+  const q=(x,p)=>{const v=[p,x.pdf?'format=pdf':''].filter(Boolean).join('&');return A+x.url.slice(A.length)+(v?'?'+v:'')};
+  for(const x of j.items){const h=$('div',{className:'row'}),o=open(q(x,''),x.title,x.pdf);o.textContent='Open '+x.title+(x.pdf?' (PDF)':'')+(x.versions.length?'':' (draft)');
+   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.pdf){const w=open(A+x.url.slice(A.length),x.title,false);w.textContent='HTML';h.append(w)}
+   if(x.versions.length){const p=open(q(x,'preview=1'),x.title,x.pdf);p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
+   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(q(x,'version='+v.version),x.title,x.pdf);a.textContent='Version '+v.version;
      li.append(a,$('span',{className:'mut'},' · issued '+when(v.rendered_at)+' by '+(v.rendered_by||'?')));u.append(li)}d.append(u)}
    else if(x.freeze_on)d.append($('p',{className:'mut'},'Kept for good when the record makes the move "'+x.freeze_on+'".'))}
-  d.append($('p',{className:'mut'},'Print from the browser (Save as PDF) for a PDF.'));box.replaceChildren(d)}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
+  if(j.items.some(x=>!x.pdf))d.append($('p',{className:'mut'},'An HTML template document: print it from the browser (Save as PDF) for a PDF.'));box.replaceChildren(d)}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
 // The document viewer: the document in a frame over the page, with Print (the
 // browser's print, which can save a PDF) and a link to open it in its own tab.
-// The frame runs no script: the document's own policy forbids it and so does `sandbox`.
-function viewDoc(url,title){let dv=document.getElementById('dv');
+// An HTML frame runs no script: the document's own policy forbids it and so does `sandbox`.
+// A PDF (Keelson's own, with no script or actions) gets no `sandbox`: browsers refuse to show PDFs in one.
+function viewDoc(url,title,pdf){let dv=document.getElementById('dv');
  if(!dv){dv=$('div',{id:'dv'});dv.onclick=e=>{if(e.target===dv)closeDoc()};document.body.append(dv)}
- const f=$('iframe',{src:url,title:title});f.setAttribute('sandbox','allow-same-origin allow-modals');
- const pr=$('button',{type:'button',className:'p sm'},'Print / Save as PDF');pr.onclick=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){window.open(url,'_blank','noopener')}cl.focus()};
+ const f=$('iframe',{src:url,title:title});if(!pdf)f.setAttribute('sandbox','allow-same-origin allow-modals');
+ const pr=$('button',{type:'button',className:'p sm'},pdf?'Print':'Print / Save as PDF');pr.onclick=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){window.open(url,'_blank','noopener')}cl.focus()};
  const tab=$('a',{href:url,target:'_blank',rel:'noopener',className:'sm'},'Open in new tab'),cl=$('button',{type:'button',className:'sm'},'Close');cl.onclick=closeDoc;
  const bar=$('div',{className:'bar'});bar.append($('b',0,title),pr,tab,cl);
  const pane=$('div',{className:'pane'});pane.append(bar,f);dv.replaceChildren(pane);dv.className='on';cl.focus()}
@@ -349,19 +353,20 @@ function closeDoc(){const dv=document.getElementById('dv');if(dv){dv.className='
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.getElementById('dv')?.className==='on'){e.stopPropagation();closeDoc()}},true);
 // Build → Assets: the named images documents use. Anyone may look; only an admin uploads or restores.
 async function assetsPage(){const j=await api('GET','/assets');const er=$('p',{className:'er'}),bar=$('div',{className:'bar'});bar.append($('h2',0,'Assets'));
- main.replaceChildren(bar,$('p',{className:'mut'},'Logos, stamps and signatures that documents use by name. The contract says which the app needs; every replacement is kept as a version that can be restored. PNG, JPEG or WebP, up to '+Math.round(j.max_bytes/1048576)+' MB.'),er);
+ main.replaceChildren(bar,$('p',{className:'mut'},'Logos, stamps, signatures and fonts that documents use by name. The contract says which the app needs; every replacement is kept as a version that can be restored. Images: PNG, JPEG or WebP, up to '+Math.round(j.max_bytes/1048576)+' MB. Fonts: TTF or OTF, up to '+Math.round((j.max_font_bytes||0)/1048576)+' MB.'),er);
  if(!j.items.length){main.append($('p',{className:'mut'},'This app declares no assets. Add them under `assets:` in the contract, e.g. logo: { kind: image, title: Company logo }.'));return}
  const t=$('table'),th=$('thead'),hr=$('tr'),tb=$('tbody');for(const c of['','Name','Title','Version','Used by',''])hr.append($('th',0,c));th.append(hr);t.append(th,tb);
  const run=async f=>{er.textContent='';try{await f();show('Assets')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
  const put=async(name,file)=>{const r=await fetch(A+'/assets/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':file.type||'application/octet-stream','X-Filename':encodeURIComponent(file.name)},body:file});let x=null;try{x=await r.json()}catch(e){}
   if(!r.ok)throw new Error((x&&x.error&&x.error.message)||r.statusText)};
  for(const a of j.items){const tr=$('tr'),pic=$('td');
-  if(a.current_version&&a.use!=='documents'){const i=$('img',{src:A+'/assets/'+encodeURIComponent(a.name)+'?v='+a.current_version,alt:''});i.className='thumb';pic.append(i)}
+  if(a.kind==='font')pic.append($('span',{className:'badge'},'font'));
+  else if(a.current_version&&a.use!=='documents'){const i=$('img',{src:A+'/assets/'+encodeURIComponent(a.name)+'?v='+a.current_version,alt:''});i.className='thumb';pic.append(i)}
   else pic.append($('span',{className:'badge'},a.current_version?'documents only':'none'));
   const nm=$('td',0,a.name);if(a.missing)nm.append(' ',$('span',{className:'badge warn'},a.required?'missing, required':'missing'));if(!a.declared)nm.append(' ',$('span',{className:'badge'},'not in contract'));
   const act=$('td');const hist=$('tr'),htd=$('td',{colSpan:6});hist.append(htd);hist.hidden=true;
   if(a.versions.length){const h=$('button',{type:'button',className:'sm'},'History');h.onclick=()=>{hist.hidden=!hist.hidden};act.append(h,' ')}
-  if(can('owner')&&a.declared){const f=$('input',{type:'file',accept:'image/png,image/jpeg,image/webp'});f.hidden=true;const b=$('button',{type:'button',className:'sm p'},a.current_version?'Replace':'Upload');
+  if(can('owner')&&a.declared){const f=$('input',{type:'file',accept:a.kind==='font'?'.ttf,.otf,font/ttf,font/otf':'image/png,image/jpeg,image/webp'});f.hidden=true;const b=$('button',{type:'button',className:'sm p'},a.current_version?'Replace':'Upload');
    b.onclick=()=>f.click();f.onchange=()=>{if(f.files[0])run(()=>put(a.name,f.files[0]))};act.append(b,f)}
   const u=$('ul');for(const v of a.versions.slice().reverse()){const li=$('li',0,'v'+v.version+' · '+(v.file_name||'')+' · '+Math.ceil(v.size/1024)+' KB · '+(v.uploaded_by||'?')+' · '+when(v.uploaded_at)+(v.current?' (current)':''));
    if(!v.current&&can('owner')){const r=$('button',{type:'button',className:'sm'},'Restore');r.onclick=()=>{if(confirm('Make version '+v.version+' of '+a.name+' current again? Issued documents keep the version they used.'))run(()=>api('POST','/assets/'+encodeURIComponent(a.name)+'/restore',{version:v.version}))};li.append(' ',r)}u.append(li)}

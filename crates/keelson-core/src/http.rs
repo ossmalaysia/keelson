@@ -266,6 +266,11 @@ impl Server {
                             serve_file = file_id;
                             (200, "text/html; charset=utf-8", body.unwrap_or_default())
                         }
+                        Ok(documents::Served::Pdf { body, file_id, filename, warnings, .. }) => {
+                            headers.extend(documents::pdf_headers(&filename, &warnings));
+                            serve_file = file_id;
+                            (200, "application/pdf", body.unwrap_or_default())
+                        }
                         Ok(documents::Served::Json(v)) => json_out(200, v),
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }

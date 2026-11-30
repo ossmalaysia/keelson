@@ -32,18 +32,25 @@ acting, other records, or time passing.
 5. **Asset library.** Done in its first form: a logo, stamp or signature is
    uploaded once by name, every replacement is kept as a version that can be
    restored, each asset shows which documents use it, and stamps and
-   signatures can be limited to documents (no download). Remaining: fonts
-   and letterheads, and a way for an AI client or builder to propose a
+   signatures can be limited to documents (no download). Fonts (`kind:
+   font`, TTF or OTF) are assets too, for PDFs in scripts the built-in Latin
+   font lacks. Remaining: letterheads, and a way for an AI client or builder to propose a
    replacement for an admin to approve (today only an admin uploads).
 6. **Documents: quotations, invoices, orders, certificates.** Done in its
-   first form: templates kept in the contract and approved like any other
-   change; an audience per document (internal, customer, supplier), so
+   first form: described in the contract as a layout of blocks (header,
+   boxes, table with totals, terms, images, text) that admins and AI clients
+   can read and write, or as a free HTML template for the advanced case, and
+   approved like any other change; a PDF drawn by Keelson itself from a
+   layout (no browser, on every host including the Cloudflare Worker), with
+   real font metrics, a table header repeated on each page, Page N of M,
+   A4/A5/Letter/80 mm receipt pages, PNG and JPEG images, and a subset of
+   the built-in Latin font or a font asset embedded; an audience per document (internal, customer, supplier), so
    internal fields such as cost or margin never appear on what goes out,
    whoever prints it; the document kept exactly as it was when the record
    makes a move such as Issued, with a new version on a re-issue; images from
-   a record; a print view with A4 page styles. Remaining: PDF from the
-   program and container, page size, language and number formats per
-   document, QR codes, emailing a document, many at once (such as 50
+   a record. Remaining: text shaping in PDFs for scripts that join letters
+   (Tamil, Arabic), a PDF of a free HTML template, language and number
+   formats per document, QR codes, emailing a document, many at once (such as 50
    certificates), appending a terms PDF, and the invoice and credit note
    rebuilt from Anchor Sprint's own.
 7. **Team-based access.** Rules such as "my team's deals" or "my manager

@@ -266,11 +266,69 @@ a `ref` to its parent, then:
   leave balances, amount paid, open jobs per technician, stock in and out.
 - Rollups are worked out before other computed fields, guards and invariants,
   so all of those can use them. They are always current when a record is read.
-- A parent's invariants are checked when the parent is saved, not when a
-  child changes.
+- A parent's invariants are checked when the parent is saved, and when a
+  child changes only if the child's link is `part_of: true` (next section).
 - **`lock_terminal: true`** makes a record read-only once it reaches a
   terminal state: any edit or delete is refused with `409 record_locked`.
   Without it, `terminal` only stops the lifecycle field from changing.
+
+### Header and lines
+
+Mark a line's link to its header `part_of: true` when the line belongs to it:
+
+```yaml
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true, part_of: true }
+```
+
+- **The header's rules hold after every line change.** Creating, changing,
+  moving or deleting a line re-checks the header's invariants with the totals
+  as they would be (both headers when a line moves); one that would fail
+  refuses the line with `422 invariant_failed`, e.g. "this change to the
+  QuotationLine would break a rule of its Quotation: The total is more than
+  the approved amount". Someone who cannot read the header, or a value the
+  rule reads, gets the message without the rule's text. Guards are not re-run
+  (they are about the header's moves).
+- **Lines of a locked header are locked.** With `lock_terminal: true` on the
+  header, its lines cannot be added, changed, moved or deleted once it is in a
+  terminal state: `409 record_locked`, "this Quotation is Accepted and its
+  QuotationLine records can no longer be changed".
+- Both follow the chain up: a part of a part counts for the grandparent.
+- `part_of` is only for `ref` fields; an entity may have several. A `ref`
+  without it is only a link: a rollup over it is current on every read, but
+  the parent's rules are not re-checked when it changes.
+- A header with lines still cannot be deleted (`409 in_use`): delete the
+  lines first (in one batch, below).
+- A header with a rule such as `line_count > 0` cannot be created alone:
+  create it with its lines in one batch.
+
+**Saving several records in one step**: `POST /api/v1/batch` (MCP
+`batch_records`), at most 200 operations, all or nothing:
+
+```json
+{ "operations": [
+  { "method": "POST", "path": "/api/v1/records/Quotation", "body": { "customer": "c1" }, "ref": "q" },
+  { "method": "POST", "path": "/api/v1/records/QuotationLine", "body": { "quotation": "$q.id", "quantity": 2, "unit_price": 100 } },
+  { "method": "PATCH", "path": "/api/v1/records/Quotation/$q.id", "body": { "status": "Sent" } }
+] }
+```
+
+- `method` is `POST`, `PATCH` or `DELETE`; only record paths. A string that is
+  exactly `$<ref>.<field>` (a body value, or a whole path segment) takes that
+  field from the result of the earlier operation named by `ref`: `$q.id`,
+  `$q.number`. Use it to turn a quotation into an invoice: read the quotation
+  and its lines, then one batch that creates the invoice (`ref: inv`) and each
+  line with `"invoice": "$inv.id"`.
+- Every operation runs as the caller with all the checks of a single request.
+  Invariants (each record's own, and its header's) are checked once, at the
+  end, on the records as the batch leaves them; guards and access as each
+  operation runs, so a move's guard sees the lines added before it.
+- Success: `200 { "results": [ { "status": 201, "body": {...} }, ... ] }`.
+  Any failure saves nothing (no audit entry, no document number used) and
+  answers with that operation's status and error plus `"operation": <index>`.
+- Not available on the Cloudflare Worker (`501 batch_not_supported`): there,
+  send the writes one by one.
 
 ### Roles: who sees which records and fields
 
@@ -454,6 +512,7 @@ A misspelt field, an unknown function or a wrong number of arguments to
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
+| `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
 | `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON; OpenAPI 3.1 |
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
@@ -554,8 +613,8 @@ that puts the app on the internet, so ask the person first.
 
 ## Not possible yet (say so rather than work around silently)
 
-- Locking the child records of a locked parent (lines of an accepted
-  quotation can still be edited unless the line has its own rule).
+- Saving several records in one step on the Cloudflare Worker (it works on
+  the native program and container).
 - Rules that depend on a team or reporting line ("my team's records"); only
   the person's own name and roles are available in `where`.
 - Access rules that follow a link to another record ("technicians see only

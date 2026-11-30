@@ -10,6 +10,8 @@ mod numbering_tests;
 mod oauth_tests;
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod parts_tests;
 mod backends;
 mod filestore;
 mod help;

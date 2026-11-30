@@ -20,10 +20,12 @@ acting, other records, or time passing.
    lookup only from the records a person cannot read rather than from anyone
    who cannot read all of them.
 2. **Document numbers through a link.** Done with item 1.
-3. **Header and lines kept together.** Re-check a parent's rules when one of
-   its lines changes, lock the lines of a locked record, and save several
-   records in one step: a quotation with its lines, a quotation turned into an
-   invoice, a goods receipt that updates stock.
+3. **Header and lines kept together.** Done: a line marked `part_of` its
+   header re-checks the header's rules when it changes and is locked with it,
+   and `POST /api/v1/batch` saves several records in one step (a quotation
+   with its lines, a quotation turned into an invoice). What remains: batches
+   on the Cloudflare Worker, and copying a quotation's lines into an invoice
+   in one move rather than one operation per line.
 4. **Automations, webhooks and reminders.** Run a step or call another system
    when a record is created or moves to a new stage, and on a schedule:
    notify the manager when a deal is won, escalate a job past its SLA.

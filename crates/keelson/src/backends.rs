@@ -187,6 +187,9 @@ impl Backend for Sqlite {
     fn rollback(&self) -> Result<(), DbErr> {
         self.0.execute_batch("ROLLBACK").or_else(fail)
     }
+    fn transactional(&self) -> bool {
+        true
+    }
     /// A consistent copy of the database file while it is in use.
     fn backup_to(&self, dest: &str) -> Result<(), DbErr> {
         self.0.execute("VACUUM INTO ?1", rusqlite::params![dest]).map(|_| ()).or_else(fail)
@@ -266,6 +269,9 @@ impl Backend for Postgres {
         self.in_tx.set(false);
         self.tx_failed.set(false);
         self.with(|c| c.batch_execute("ROLLBACK"))
+    }
+    fn transactional(&self) -> bool {
+        true
     }
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {
         let boxed = Self::boxed(params);

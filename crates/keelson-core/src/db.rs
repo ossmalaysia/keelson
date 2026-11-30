@@ -180,6 +180,12 @@ pub trait Backend {
     fn rollback(&self) -> Result<(), DbErr> {
         Ok(())
     }
+    /// Does `rollback` really undo what was written since `begin`? Backends
+    /// that leave the defaults above cannot, so all-or-nothing batches are
+    /// refused on them.
+    fn transactional(&self) -> bool {
+        false
+    }
     /// A consistent copy of the whole database, where the backend can make one.
     fn backup_to(&self, _dest: &str) -> Result<(), DbErr> {
         fail("this database is backed up by its provider, not by `keelson backup`")
@@ -271,6 +277,11 @@ impl Db {
 
     pub fn prepare(&self, sql: &str) -> Result<Stmt<'_>, DbErr> {
         Ok(Stmt { db: self, sql: sql.to_string() })
+    }
+
+    /// Can this database undo a failed transaction? (Not on the Cloudflare Worker.)
+    pub fn transactional(&self) -> bool {
+        self.backend.transactional()
     }
 
     pub fn backup_to(&self, dest: &str) -> Result<(), DbErr> {

@@ -95,6 +95,8 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li><b>Values through a link</b>: rules and computed fields can read a linked record, such as <code>quantity * product.price</code> or <code>amount &lt;= customer.credit_limit</code>, up to three links deep. A value read through a link is hidden from anyone who may not read it.</li>
         <li>A move's <code>set:</code> can copy a linked value, such as <code>unit_price: product.price</code>, so the price at the time of the order stays when the product's price changes later.</li>
         <li>Document numbers can use a linked value: <code>{customer.code}-{yyyy}-Q{seq:4}</code> gives <code>SMA-2026-Q0001</code>, and each customer counts on its own.</li>
+        <li><b>Header and lines kept together</b>: mark a line's link <code>part_of: true</code> and a change to a line must keep its header's rules, such as a total within the approved amount, and the lines of an accepted quotation can no longer be added, changed or deleted.</li>
+        <li><b>Save several records in one step</b>: <code>POST /api/v1/batch</code> (and the MCP <code>batch_records</code> tool) creates a quotation with its lines, or an invoice from a quotation, all or nothing; later steps refer to earlier ones as <code>$q.id</code>. Not yet on the Cloudflare Worker.</li>
       </ul>
     </section>
 

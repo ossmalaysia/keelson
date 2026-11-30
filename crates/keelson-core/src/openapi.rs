@@ -53,7 +53,8 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         "Error".into(),
         json!({"type": "object", "properties": {"error": {"type": "object", "properties": {
             "code": {"type": "string", "description": "e.g. transition_not_allowed, invariant_failed, guard_failed, unknown_field, conflict"},
-            "message": {"type": "string"}, "field": {"type": ["string", "null"]}}}}}),
+            "message": {"type": "string"}, "field": {"type": ["string", "null"]},
+            "operation": {"type": "integer", "description": "in a batch: the index of the operation that failed"}}}}}),
     );
     for (name, def) in ents {
         let fields = def.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -137,6 +138,19 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         "get": {"operationId": "downloadFile", "tags": ["files"],
             "description": "Download as an attachment. 404 if the caller cannot read the record or field the file is attached to.",
             "responses": {"200": {"description": "File bytes", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}, "404": err.clone(), "501": err.clone()}},
+    }));
+    paths.insert("/api/v1/batch".into(), json!({
+        "post": {"operationId": "batch", "tags": ["batch"],
+            "description": "Several record writes in one all-or-nothing step, e.g. a quotation with its lines. Each operation runs as the caller with every check a single request has. A string that is exactly `$<ref>.<field>`, in a body value or as a whole path segment, takes that field from the result of the earlier operation named by `ref` (e.g. `$q.id`). Invariants, a record's own and those of the parents of every part (`part_of`) written, are checked once at the end, on the records as the batch leaves them. Any failure undoes everything and answers with that operation's status and error, plus `operation` (its index). At most 200 operations. Not available on the Cloudflare Worker (501 batch_not_supported).",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["operations"], "properties": {
+                "operations": {"type": "array", "maxItems": crate::parts::BATCH_MAX, "items": {"type": "object", "required": ["method", "path"], "properties": {
+                    "method": {"type": "string", "enum": ["POST", "PATCH", "DELETE"]},
+                    "path": {"type": "string", "description": "/api/v1/records/{Entity} for POST, /api/v1/records/{Entity}/{id} for PATCH and DELETE"},
+                    "body": {"type": "object", "description": "field values, as for the single request"},
+                    "ref": {"type": "string", "description": "a name later operations use to refer to this one's result: $<ref>.<field>"}}}}}}}}},
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"results": {"type": "array", "items": {"type": "object", "properties": {
+                "status": {"type": "integer"}, "body": {"type": "object"}}}}}})),
+                "400": err.clone(), "403": err.clone(), "404": err.clone(), "409": err.clone(), "413": err.clone(), "422": err.clone(), "501": err.clone()}},
     }));
     json!({
         "openapi": "3.1.0",

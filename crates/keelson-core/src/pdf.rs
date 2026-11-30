@@ -5,10 +5,15 @@
 //!   (pieces that are not split: a line of text, a table row, a box), and
 //!   atoms are placed on pages. A table's header is drawn again on each page
 //!   it continues on; a row that does not fit goes to the next page whole,
-//!   and only a row taller than a page is cut (drawn across pages, clipped).
+//!   and only a row or box taller than a page is cut: between its lines of
+//!   text, each page drawing only what falls on it (clipped to it).
 //!   `at: bottom` boxes go at the foot of the last page; the footer gets its
 //!   page numbers once the page count is known. An `80mm` page is a receipt
-//!   roll: one page as long as its content.
+//!   roll: one page as long as its content, up to 200 inches (`MAX_PAGE_H`,
+//!   the most PDF readers show), then a new page.
+//! - Limits, checked before the work they bound: `MAX_CHARS` of text,
+//!   `MAX_OPS` drawing commands, `MAX_PAGES` pages, and images of at most
+//!   `MAX_PIXELS` (decoded a row at a time, never held uncompressed).
 //! - Text is measured with the real metrics of the font it is drawn in
 //!   (`ttf-parser`), wrapped at spaces (and between CJK characters), and
 //!   written as glyph ids of a font embedded as a subset of only the glyphs
@@ -24,7 +29,7 @@
 //!   are). WebP is not drawn in a PDF and is reported.
 //! - The output is deterministic: the same document gives the same bytes.
 use crate::blocks::{Align, Block, BoxDef, Cell, Column, Doc, Img, Line, Run, Width, DRAFT_TEXT, MM};
-use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, TextRenderingMode, UnicodeCmap};
+use pdf_writer::types::{CidFontType, FontFlags, Predictor, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,8 +39,21 @@ static BOLD: &[u8] = include_bytes!("../fonts/KeelsonSans-Bold.ttf");
 
 /// The most pages a document may have.
 pub const MAX_PAGES: usize = 2000;
-/// The largest image decoded, in pixels.
-const MAX_PIXELS: u64 = 40_000_000;
+/// The largest image drawn, in pixels (4096 x 4096). Decoding is streamed
+/// (see `decode_png`), so Keelson's own memory does not grow with it; the
+/// cap bounds the time a render takes and what a reader must hold to show
+/// the page (4 bytes a pixel: 64 MB), on a Worker of 128 MB as anywhere.
+const MAX_PIXELS: u64 = 4096 * 4096;
+/// The most pixels of all the images in one document together.
+const MAX_DOC_PIXELS: u64 = 2 * MAX_PIXELS;
+/// The most characters of text in one document: about 400 pages of dense
+/// text. More is refused before anything is laid out.
+pub const MAX_CHARS: usize = 1_000_000;
+/// The most drawing commands in one document (a line of text, a rule, a box).
+pub const MAX_OPS: usize = 1_000_000;
+/// The longest page there is: PDF readers (Acrobat) show nothing taller than
+/// 200 inches. A receipt roll longer than that continues on a new page.
+pub const MAX_PAGE_H: f32 = 14_400.0;
 
 /// A PDF made, with what drawing it noted.
 pub struct Output {
@@ -144,6 +162,22 @@ impl Op {
         }
         o
     }
+
+    /// How far up and down it reaches (from its own top left), to place a
+    /// piece of something taller than a page on the pages it falls on.
+    fn extent(&self) -> (f32, f32) {
+        match self {
+            // the line box of a line of text, `y` its baseline (see `Lay::baseline`)
+            Op::Text { y, size, .. } => (y - size * 1.04, y + size * 0.35),
+            Op::Rect { y, h, stroke, .. } => {
+                let s = stroke.map(|s| s.1).unwrap_or(0.0);
+                (y - s, y + h + s)
+            }
+            Op::Rule { y1, y2, width, .. } => (y1.min(*y2) - width, y1.max(*y2) + width),
+            Op::Image { y, h, .. } | Op::Clip { y, h, .. } => (*y, y + h),
+            Op::Unclip => (f32::NEG_INFINITY, f32::INFINITY),
+        }
+    }
 }
 
 /// A piece of the page flow that is not split: its height and what it draws
@@ -183,10 +217,86 @@ fn deflate(b: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(b, 6)
 }
 
+/// A zlib stream written as it goes, so a picture is never held uncompressed.
+struct Zout {
+    c: Box<miniz_oxide::deflate::core::CompressorOxide>,
+    out: Vec<u8>,
+    buf: Vec<u8>,
+}
+
+impl Zout {
+    fn new() -> Self {
+        let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(6, 1, 0);
+        Zout { c: Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags)), out: vec![], buf: vec![0; 32 * 1024] }
+    }
+
+    fn push(&mut self, mut input: &[u8], finish: bool) -> Result<(), String> {
+        use miniz_oxide::{MZFlush, MZStatus};
+        loop {
+            if input.is_empty() && !finish {
+                return Ok(());
+            }
+            let r = miniz_oxide::deflate::stream::deflate(&mut self.c, input, &mut self.buf, if finish { MZFlush::Finish } else { MZFlush::None });
+            let st = r.status.map_err(|_| "the image could not be compressed".to_string())?;
+            input = &input[r.bytes_consumed..];
+            self.out.extend_from_slice(&self.buf[..r.bytes_written]);
+            if finish && st == MZStatus::StreamEnd {
+                return Ok(());
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        self.push(&[], true)?;
+        Ok(self.out)
+    }
+}
+
+/// The PNG predictor of row filter `f`, for one byte: `a` left, `up` above, `c` above left.
+fn png_pred(f: u8, a: u8, up: u8, c: u8) -> u8 {
+    let (a, up, c) = (a as i32, up as i32, c as i32);
+    (match f {
+        1 => a,
+        2 => up,
+        3 => (a + up) / 2,
+        4 => {
+            let p = a + up - c;
+            let (pa, pb, pc) = ((p - a).abs(), (p - up).abs(), (p - c).abs());
+            if pa <= pb && pa <= pc {
+                a
+            } else if pb <= pc {
+                up
+            } else {
+                c
+            }
+        }
+        _ => 0,
+    }) as u8
+}
+
+/// Filters `row` with filter `f` (against the row above, `prev`) into `out`,
+/// the filter byte first: the PNG predictors a PDF's FlateDecode undoes.
+fn png_filter(f: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.push(f);
+    for x in 0..row.len() {
+        let a = if x >= bpp { row[x - bpp] } else { 0 };
+        let c = if x >= bpp { prev[x - bpp] } else { 0 };
+        out.push(row[x].wrapping_sub(png_pred(f, a, prev[x], c)));
+    }
+}
+
 /// Decodes a PNG (any bit depth and colour type, not interlaced) into 8-bit
 /// samples: a small reader of our own on `miniz_oxide`, rather than a whole
-/// image crate in every build (WebAssembly included).
+/// image crate in every build (WebAssembly included). It works a row at a
+/// time: the image data is inflated one row at a time (never past the size
+/// the header promises), unfiltered against the row above, brought to 8
+/// bits, filtered again and compressed as it goes. So what it holds is the
+/// PNG, two rows, and the compressed result, never the image uncompressed
+/// (a 280 KB 6000x6000 16-bit PNG is 288 MB of samples).
 fn decode_png(b: &[u8]) -> Result<Picture, String> {
+    use miniz_oxide::inflate::stream::{inflate, InflateState};
+    use miniz_oxide::{DataFormat, MZFlush, MZStatus};
     if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("not a PNG".into());
     }
@@ -194,9 +304,16 @@ fn decode_png(b: &[u8]) -> Result<Picture, String> {
     while i + 8 <= b.len() {
         let len = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
         let kind = &b[i + 4..i + 8];
-        let data = b.get(i + 8..i + 8 + len).ok_or("a PNG chunk runs past the end")?;
+        let data = b.get(i + 8..(i + 8).saturating_add(len)).ok_or("a PNG chunk runs past the end")?;
         match kind {
-            b"IHDR" if len >= 13 => hdr = Some((u32::from_be_bytes([data[0], data[1], data[2], data[3]]), u32::from_be_bytes([data[4], data[5], data[6], data[7]]), data[8], data[9], data[12])),
+            b"IHDR" if len >= 13 => {
+                let h = (u32::from_be_bytes([data[0], data[1], data[2], data[3]]), u32::from_be_bytes([data[4], data[5], data[6], data[7]]), data[8], data[9], data[12]);
+                // refuse a size it will not draw before reading any image data
+                if h.0 == 0 || h.1 == 0 || h.0 as u64 * h.1 as u64 > MAX_PIXELS {
+                    return Err(too_many_pixels(h.0, h.1));
+                }
+                hdr = Some(h);
+            }
             b"PLTE" => plte = data,
             b"tRNS" => trns = data,
             b"IDAT" => idat.extend_from_slice(data),
@@ -209,9 +326,6 @@ fn decode_png(b: &[u8]) -> Result<Picture, String> {
     if interlace != 0 {
         return Err("interlaced PNGs are not supported; save it without interlacing".into());
     }
-    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
-        return Err(format!("{}x{} pixels is not a size Keelson draws", w, h));
-    }
     let chans: usize = match ctype {
         0 | 3 => 1,
         2 => 3,
@@ -222,47 +336,16 @@ fn decode_png(b: &[u8]) -> Result<Picture, String> {
     if ![1, 2, 4, 8, 16].contains(&depth) || (ctype != 0 && ctype != 3 && depth < 8) || (ctype == 3 && depth == 16) {
         return Err("an unsupported PNG bit depth".into());
     }
+    let (wu, hu) = (w as usize, h as usize);
     let bits = chans * depth as usize;
-    let stride = (w as usize * bits).div_ceil(8);
+    let stride = (wu * bits).div_ceil(8);
     let bpp = bits.div_ceil(8).max(1);
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, (stride + 1) * h as usize).map_err(|_| "the PNG's image data is damaged")?;
-    if raw.len() < (stride + 1) * h as usize {
+    // zlib cannot expand more than about 1032 to 1: data that could not hold
+    // the rows the header promises is refused before inflating any of it
+    let expected = (stride as u64 + 1) * h as u64;
+    if expected / 1032 > idat.len() as u64 + 64 {
         return Err("the PNG's image data is short".into());
     }
-    // undo the row filters
-    let mut px = vec![0u8; stride * h as usize];
-    for y in 0..h as usize {
-        let f = raw[y * (stride + 1)];
-        let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
-        let (done, rest) = px.split_at_mut(y * stride);
-        let prev = if y > 0 { &done[(y - 1) * stride..] } else { &[][..] };
-        let row = &mut rest[..stride];
-        for x in 0..stride {
-            let a = if x >= bpp { row[x - bpp] as i32 } else { 0 };
-            let up = prev.get(x).copied().unwrap_or(0) as i32;
-            let c = if x >= bpp { prev.get(x - bpp).copied().unwrap_or(0) as i32 } else { 0 };
-            let pred = match f {
-                0 => 0,
-                1 => a,
-                2 => up,
-                3 => (a + up) / 2,
-                4 => {
-                    let p = a + up - c;
-                    let (pa, pb, pc) = ((p - a).abs(), (p - up).abs(), (p - c).abs());
-                    if pa <= pb && pa <= pc {
-                        a
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        c
-                    }
-                }
-                _ => return Err("the PNG has an unknown row filter".into()),
-            };
-            row[x] = (src[x] as i32 + pred) as u8;
-        }
-    }
-    // to 8-bit gray or RGB, and alpha
     let sample = |row: &[u8], k: usize| -> u8 {
         match depth {
             16 => row[k * 2],
@@ -279,32 +362,78 @@ fn decode_png(b: &[u8]) -> Result<Picture, String> {
         }
     };
     let gray = ctype == 0 || ctype == 4;
-    let (mut out, mut alpha) = (Vec::with_capacity((w * h) as usize * if gray { 1 } else { 3 }), Vec::new());
-    for y in 0..h as usize {
-        let row = &px[y * stride..(y + 1) * stride];
-        for x in 0..w as usize {
+    let oc = if gray { 1 } else { 3 };
+    let mut inf = InflateState::new_boxed(DataFormat::Zlib);
+    let mut input = &idat[..];
+    // the row being read (its filter byte first) and the one above, unfiltered
+    let (mut cur, mut prev) = (vec![0u8; stride + 1], vec![0u8; stride]);
+    // 8-bit samples of this row and the one above, and the filtered row
+    let (mut out_row, mut out_prev, mut a_row, mut a_prev, mut filtered) = (vec![0u8; wu * oc], vec![0u8; wu * oc], vec![0u8; wu], vec![0u8; wu], Vec::with_capacity(wu * oc + 1));
+    let (mut zout, mut zalpha, mut any_alpha) = (Zout::new(), Zout::new(), false);
+    for _ in 0..hu {
+        let mut filled = 0;
+        while filled < cur.len() {
+            let r = inflate(&mut inf, input, &mut cur[filled..], MZFlush::None);
+            input = &input[r.bytes_consumed..];
+            filled += r.bytes_written;
+            match r.status {
+                Ok(MZStatus::StreamEnd) if filled < cur.len() => return Err("the PNG's image data is short".into()),
+                Ok(_) if r.bytes_written == 0 && r.bytes_consumed == 0 => return Err("the PNG's image data is short".into()),
+                Ok(_) => {}
+                Err(miniz_oxide::MZError::Buf) => return Err("the PNG's image data is short".into()),
+                Err(_) => return Err("the PNG's image data is damaged".into()),
+            }
+        }
+        let f = cur[0];
+        if f > 4 {
+            return Err("the PNG has an unknown row filter".into());
+        }
+        // undo the row filter, in place, against the row above
+        for x in 0..stride {
+            let a = if x >= bpp { cur[1 + x - bpp] } else { 0 };
+            let c = if x >= bpp { prev[x - bpp] } else { 0 };
+            cur[1 + x] = cur[1 + x].wrapping_add(png_pred(f, a, prev[x], c));
+        }
+        prev.copy_from_slice(&cur[1..]);
+        // to 8-bit gray or RGB, and alpha
+        let row = &prev[..];
+        for x in 0..wu {
             let s = |c: usize| sample(row, x * chans + c);
             match ctype {
                 3 => {
                     let idx = s(0) as usize;
-                    out.extend_from_slice(plte.get(idx * 3..idx * 3 + 3).unwrap_or(&[0, 0, 0]));
-                    alpha.push(trns.get(idx).copied().unwrap_or(255));
+                    out_row[x * 3..x * 3 + 3].copy_from_slice(plte.get(idx * 3..idx * 3 + 3).unwrap_or(&[0, 0, 0]));
+                    a_row[x] = trns.get(idx).copied().unwrap_or(255);
                 }
-                0 => out.push(s(0)),
+                0 => out_row[x] = s(0),
                 4 => {
-                    out.push(s(0));
-                    alpha.push(s(1));
+                    out_row[x] = s(0);
+                    a_row[x] = s(1);
                 }
-                2 => out.extend_from_slice(&[s(0), s(1), s(2)]),
+                2 => out_row[x * 3..x * 3 + 3].copy_from_slice(&[s(0), s(1), s(2)]),
                 _ => {
-                    out.extend_from_slice(&[s(0), s(1), s(2)]);
-                    alpha.push(s(3));
+                    out_row[x * 3..x * 3 + 3].copy_from_slice(&[s(0), s(1), s(2)]);
+                    a_row[x] = s(3);
                 }
             }
         }
+        // compressed with the row's own filter, which a PDF reader undoes (Predictor 15)
+        png_filter(f, &out_row, &out_prev, oc, &mut filtered);
+        zout.push(&filtered, false)?;
+        std::mem::swap(&mut out_row, &mut out_prev);
+        if matches!(ctype, 3 | 4 | 6) {
+            any_alpha |= a_row.iter().any(|a| *a != 255);
+            png_filter(f, &a_row, &a_prev, 1, &mut filtered);
+            zalpha.push(&filtered, false)?;
+            std::mem::swap(&mut a_row, &mut a_prev);
+        }
     }
-    let alpha = alpha.iter().any(|a| *a != 255).then(|| deflate(&alpha));
-    Ok(Picture { w, h, kind: PicKind::Raw { data: deflate(&out), gray, alpha } })
+    let alpha = if any_alpha { Some(zalpha.finish()?) } else { None };
+    Ok(Picture { w, h, kind: PicKind::Raw { data: zout.finish()?, gray, alpha } })
+}
+
+fn too_many_pixels(w: u32, h: u32) -> String {
+    format!("{}x{} pixels is not a size Keelson draws in a PDF (at most {} million pixels; scale it down)", w, h, MAX_PIXELS / 1_000_000)
 }
 
 /// A JPEG's size and components, from its frame header.
@@ -335,6 +464,7 @@ fn decode(img: &Img) -> Result<Picture, String> {
     match img.mime.as_str() {
         "image/png" => decode_png(&img.bytes),
         "image/jpeg" => match jpeg_info(&img.bytes) {
+            Some((w, h, _)) if w as u64 * h as u64 > MAX_PIXELS => Err(too_many_pixels(w, h)),
             Some((w, h, comps)) if [1, 3, 4].contains(&comps) => Ok(Picture { w, h, kind: PicKind::Jpeg { data: img.bytes.to_vec(), comps } }),
             _ => Err("not a JPEG Keelson can read".into()),
         },
@@ -371,6 +501,8 @@ struct Lay<'a> {
     w: f32,
     pics: Vec<Picture>,
     pic_of: HashMap<usize, Option<usize>>,
+    /// Pixels of the images decoded so far.
+    pixels: u64,
     warnings: Vec<String>,
 }
 
@@ -518,7 +650,12 @@ impl<'a> Lay<'a> {
             return *p;
         }
         let r = match decode(img) {
+            Ok(p) if self.pixels + p.w as u64 * p.h as u64 > MAX_DOC_PIXELS => {
+                self.warnings.push(format!("image `{}` is not drawn: the document's images together would be more than {} million pixels", img.name, MAX_DOC_PIXELS / 1_000_000));
+                None
+            }
             Ok(p) => {
+                self.pixels += p.w as u64 * p.h as u64;
                 self.pics.push(p);
                 Some(self.pics.len() - 1)
             }
@@ -798,6 +935,8 @@ struct Pager {
     left: f32,
     width: f32,
     fresh: bool,
+    /// Drawing commands placed so far (`MAX_OPS`).
+    ops: usize,
 }
 
 impl Pager {
@@ -811,9 +950,19 @@ impl Pager {
         Ok(())
     }
 
-    fn emit(&mut self, a: &Atom, dy: f32) {
+    fn count(&mut self, n: usize) -> Result<(), String> {
+        self.ops += n;
+        if self.ops > MAX_OPS {
+            return Err(too_much(format!("more than {} drawing commands (lines of text, rules, boxes)", MAX_OPS)));
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, a: &Atom, dy: f32) -> Result<(), String> {
+        self.count(a.ops.len())?;
         let (left, y) = (self.left, self.y);
         self.pages.last_mut().unwrap().extend(a.ops.iter().map(|o| o.moved(left, y - dy)));
+        Ok(())
     }
 
     fn place(&mut self, a: &Atom, headers: &[Atom]) -> Result<(), String> {
@@ -822,25 +971,66 @@ impl Pager {
             self.repeat(a, headers)?;
         }
         if self.y + a.h <= self.bottom + 0.01 {
-            self.emit(a, 0.0);
+            self.emit(a, 0.0)?;
             self.y += a.h;
             self.fresh = false;
             return Ok(());
         }
-        // taller than a page: drawn across pages, clipped to each
-        let mut done = 0.0;
+        self.place_tall(a, headers)
+    }
+
+    /// Something taller than a page (a box or a row with a long text) goes
+    /// across pages, cut between its lines of text where it can be. Each
+    /// page draws only what falls on it, clipped to it, so the work grows
+    /// with the content, not with content times pages.
+    fn place_tall(&mut self, a: &Atom, headers: &[Atom]) -> Result<(), String> {
+        // every command's reach, by where it starts
+        let mut ext: Vec<(f32, f32, usize)> = a.ops.iter().enumerate().map(|(i, o)| {
+            let (t, b) = o.extent();
+            (t, b, i)
+        }).collect();
+        ext.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
+        let (mut next, mut active, mut done) = (0usize, Vec::<usize>::new(), 0.0f32);
         loop {
             let room = self.bottom - self.y;
+            if room < 1.0 {
+                return Err("a table header leaves no room on the page for its rows".into());
+            }
+            let last = done + room >= a.h - 0.01;
+            let mut end = if last { a.h } else { done + room };
+            while next < ext.len() && ext[next].0 < end {
+                active.push(next);
+                next += 1;
+            }
+            if !last {
+                // a line of text the page end would cut goes to the next page
+                // whole, when that leaves at least half the page used
+                // (again from where it moved: another line may reach past that)
+                loop {
+                    let cut = active.iter().map(|k| ext[*k]).filter(|(t, b, i)| matches!(a.ops[*i], Op::Text { .. }) && *t < end && *b > end + 0.01 && *t > done + room / 2.0).map(|e| e.0).fold(end, f32::min);
+                    if cut >= end {
+                        break;
+                    }
+                    end = cut;
+                }
+            }
+            let used = end - done;
+            // in the order they were made: fills under text
+            let mut here: Vec<usize> = active.iter().map(|k| ext[*k]).filter(|(t, b, _)| *t < end && *b > done).map(|e| e.2).collect();
+            here.sort_unstable();
+            self.count(here.len() + 2)?;
+            let (left, y) = (self.left, self.y);
             let page = self.pages.last_mut().unwrap();
-            page.push(Op::Clip { x: self.left - 2.0, y: self.y, w: self.width + 4.0, h: room });
-            self.emit(a, done);
-            self.pages.last_mut().unwrap().push(Op::Unclip);
-            done += room;
-            if done >= a.h {
-                self.y += room - (done - a.h);
+            page.push(Op::Clip { x: left - 2.0, y, w: self.width + 4.0, h: used });
+            page.extend(here.iter().map(|i| a.ops[*i].moved(left, y - done)));
+            page.push(Op::Unclip);
+            done = end;
+            if last {
+                self.y += used;
                 self.fresh = false;
                 return Ok(());
             }
+            active.retain(|k| ext[*k].1 > end);
             self.new_page()?;
             self.repeat(a, headers)?;
         }
@@ -849,11 +1039,35 @@ impl Pager {
     /// A table's header above a row that starts a new page.
     fn repeat(&mut self, a: &Atom, headers: &[Atom]) -> Result<(), String> {
         if let Some(h) = a.header.and_then(|i| headers.get(i)) {
-            self.emit(h, 0.0);
+            self.emit(h, 0.0)?;
             self.y += h.h;
         }
         Ok(())
     }
+}
+
+fn too_much(what: String) -> String {
+    format!("the document is too large to draw: {}; split it into smaller documents", what)
+}
+
+/// The characters of text a document draws.
+fn chars(d: &Doc) -> usize {
+    let lines = |ls: &[Line]| -> usize { ls.iter().flatten().map(|r| r.text.len()).sum() };
+    let block = |b: &Block| -> usize {
+        match b {
+            Block::Header { title, lines: ls, .. } => title.len() + lines(ls),
+            Block::Boxes(bs) => bs.iter().flat_map(|b| &b.sections).map(|s| s.title.as_ref().map(|t| t.len()).unwrap_or(0) + lines(&s.lines)).sum(),
+            Block::Text { lines: ls, .. } => lines(ls),
+            Block::Table { columns, rows, total } => {
+                columns.iter().map(|c| c.title.len()).sum::<usize>()
+                    + rows.iter().flatten().map(|c| lines(&c.lines) + c.bullets.iter().map(|b| b.len()).sum::<usize>()).sum::<usize>()
+                    + total.as_ref().map(|(l, cs)| l.len() + cs.iter().flatten().map(|c| c.len()).sum::<usize>()).unwrap_or(0)
+            }
+            Block::Terms { title, rows } => title.as_ref().map(|t| t.len()).unwrap_or(0) + rows.iter().map(|(l, v)| l.len() + lines(v)).sum::<usize>(),
+            Block::Image { .. } | Block::Spacer(_) | Block::PageBreak => 0,
+        }
+    };
+    d.blocks.iter().chain(&d.bottom).map(block).sum::<usize>() + d.footer.as_ref().map(|f| f.len()).unwrap_or(0)
 }
 
 fn sum_h(items: &[Item]) -> f32 {
@@ -869,11 +1083,16 @@ fn sum_h(items: &[Item]) -> f32 {
 
 /// Draws a document as a PDF.
 pub fn render(d: &Doc) -> Result<Output, String> {
+    // refused before any of it is laid out (bytes of UTF-8, which is at least the characters)
+    let n = chars(d);
+    if n > MAX_CHARS {
+        return Err(too_much(format!("{} characters of text, more than {}", n, MAX_CHARS)));
+    }
     let fonts = Fonts::new(d.font.as_ref().map(|f| f.bytes.as_slice()))?;
     let (pw, ph) = d.page;
     let [mt, mr, mb, ml] = d.margin;
     let width = (pw - ml - mr).max(20.0);
-    let mut lay = Lay { f: &fonts, d, w: width, pics: vec![], pic_of: HashMap::new(), warnings: vec![] };
+    let mut lay = Lay { f: &fonts, d, w: width, pics: vec![], pic_of: HashMap::new(), pixels: 0, warnings: vec![] };
     let mut items: Vec<Item> = vec![];
     let mut headers: Vec<Atom> = vec![];
     if d.draft {
@@ -898,8 +1117,13 @@ pub fn render(d: &Doc) -> Result<Output, String> {
         }
         lay.block(b, &mut bottom_items, &mut headers);
     }
+    let laid: usize = items.iter().chain(&bottom_items).map(|i| if let Item::Atom(a) = i { a.ops.len() } else { 0 }).sum();
+    if laid > MAX_OPS {
+        return Err(too_much(format!("more than {} drawing commands (lines of text, rules, boxes)", MAX_OPS)));
+    }
     let roll = ph <= 0.0;
-    let mut pager = Pager { pages: vec![], y: mt, top: mt, bottom: if roll { f32::INFINITY } else { ph - mb }, left: ml, width, fresh: true };
+    // a receipt roll is as long as its content, up to the longest page there is
+    let mut pager = Pager { pages: vec![], y: mt, top: mt, bottom: if roll { MAX_PAGE_H - mb } else { ph - mb }, left: ml, width, fresh: true, ops: 0 };
     pager.new_page()?;
     place_all(&mut pager, &items, &headers)?;
     if !bottom_items.is_empty() {
@@ -918,15 +1142,16 @@ pub fn render(d: &Doc) -> Result<Output, String> {
         }
         place_all(&mut pager, &bottom_items, &headers)?;
     }
-    let page_h = if roll { (pager.y + mb).max(pw) } else { ph };
     let n = pager.pages.len();
+    // every page of a roll is full length but its last
+    let heights: Vec<f32> = (0..n).map(|i| if !roll { ph } else if i + 1 < n { MAX_PAGE_H } else { (pager.y + mb).clamp(pw, MAX_PAGE_H) }).collect();
     // footers, now that the page count is known
     if let Some(f) = &d.footer {
         let st = Style { size: 8.0, color: MUTED, spacing: 0.0, bold: false };
         for (i, page) in pager.pages.iter_mut().enumerate() {
             let text = f.replace("{pages}", &n.to_string()).replace("{page}", &(i + 1).to_string());
             let w = lay.text_w(&text, st);
-            let top = page_h - mb + (mb - lay.line_h(8.0)) / 2.0;
+            let top = heights[i] - mb + (mb - lay.line_h(8.0)) / 2.0;
             let y = top + lay.baseline(8.0);
             page.push(Op::Text { x: pw - mr - w, y, size: 8.0, bold: false, color: MUTED, spacing: 0.0, text });
         }
@@ -943,7 +1168,7 @@ pub fn render(d: &Doc) -> Result<Output, String> {
     }
     let pics = std::mem::take(&mut lay.pics);
     let warnings = std::mem::take(&mut lay.warnings);
-    let bytes = write(&fonts, &pager.pages, &pics, pw, page_h, &d.title)?;
+    let bytes = write(&fonts, &pager.pages, &heights, &pics, pw, &d.title)?;
     Ok(Output { bytes, pages: n, warnings })
 }
 
@@ -996,7 +1221,7 @@ impl Refs {
     }
 }
 
-fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, title: &str) -> Result<Vec<u8>, String> {
+fn write(fonts: &Fonts, pages: &[Vec<Op>], heights: &[f32], pics: &[Picture], pw: f32, title: &str) -> Result<Vec<u8>, String> {
     let mut refs = Refs(0);
     let catalog = refs.next();
     let tree = refs.next();
@@ -1007,7 +1232,7 @@ fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, t
     let mut used_fonts = BTreeSet::new();
     let mut used_pics = BTreeSet::new();
     let mut streams = vec![];
-    for ops in pages {
+    for (ops, &ph) in pages.iter().zip(heights) {
         let mut c = Content::new();
         for op in ops {
             match op {
@@ -1094,7 +1319,9 @@ fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, t
                         }
                         used_fonts.insert(i);
                         let new = remap[i].remap(gid);
-                        unicode[i].entry(new).or_insert(if ch == '\t' || ch == '\u{a0}' { ' ' } else { ch });
+                        // the empty box stands for every character no font has: it
+                        // reads as U+FFFD, not as the first of them
+                        unicode[i].entry(new).or_insert(if gid == 0 { '\u{fffd}' } else if ch == '\t' || ch == '\u{a0}' { ' ' } else { ch });
                         run.extend_from_slice(&new.to_be_bytes());
                     }
                     flush(&mut c, &mut run, face);
@@ -1202,6 +1429,7 @@ fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, t
                 let mask = alpha.as_ref().map(|_| refs.next());
                 let mut im = pdf.image_xobject(id, data);
                 im.filter(Filter::FlateDecode);
+                im.decode_parms().predictor(Predictor::PngOptimum).colors(if *gray { 1 } else { 3 }).bits_per_component(8).columns(p.w as i32);
                 im.width(p.w as i32).height(p.h as i32).bits_per_component(8);
                 if *gray {
                     im.color_space().device_gray();
@@ -1215,6 +1443,7 @@ fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, t
                 if let (Some(m), Some(a)) = (mask, alpha) {
                     let mut sm = pdf.image_xobject(m, a);
                     sm.filter(Filter::FlateDecode);
+                    sm.decode_parms().predictor(Predictor::PngOptimum).colors(1).bits_per_component(8).columns(p.w as i32);
                     sm.width(p.w as i32).height(p.h as i32).bits_per_component(8);
                     sm.color_space().device_gray();
                     sm.finish();
@@ -1226,7 +1455,7 @@ fn write(fonts: &Fonts, pages: &[Vec<Op>], pics: &[Picture], pw: f32, ph: f32, t
     let page_refs: Vec<(Ref, Ref)> = streams.iter().map(|_| (refs.next(), refs.next())).collect();
     pdf.catalog(catalog).pages(tree);
     pdf.pages(tree).kids(page_refs.iter().map(|p| p.0)).count(page_refs.len() as i32);
-    for ((page, content), data) in page_refs.iter().zip(&streams) {
+    for (((page, content), data), &ph) in page_refs.iter().zip(&streams).zip(heights) {
         let mut pg = pdf.page(*page);
         pg.media_box(Rect::new(0.0, 0.0, pw, ph)).parent(tree).contents(*content);
         let mut res = pg.resources();
@@ -1276,7 +1505,7 @@ mod tests {
     fn long_text_wraps_and_breaks_pages() {
         let f = Fonts::new(None).unwrap();
         let d = doc(vec![]);
-        let lay = Lay { f: &f, d: &d, w: 100.0, pics: vec![], pic_of: HashMap::new(), warnings: vec![] };
+        let lay = Lay { f: &f, d: &d, w: 100.0, pics: vec![], pic_of: HashMap::new(), pixels: 0, warnings: vec![] };
         let st = Style { size: 10.0, color: INK, spacing: 0.0, bold: false };
         let v = lay.wrap(&vec![Run { text: "one two three four five six seven eight nine ten".into(), bold: false }], st, 100.0);
         assert!(v.len() > 2 && v.iter().all(|l| l.w <= 100.01), "{}", v.len());
@@ -1293,9 +1522,137 @@ mod tests {
         assert!(out.warnings[0].contains("U+62A5"), "{:?}", out.warnings);
     }
 
+    /// Samples as a PDF reader sees them: inflated, the PNG predictors undone.
+    fn unpredict(data: &[u8], w: usize, comps: usize) -> Vec<u8> {
+        let z = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+        let stride = w * comps;
+        assert_eq!(z.len() % (stride + 1), 0);
+        let mut out: Vec<u8> = vec![];
+        for (y, row) in z.chunks(stride + 1).enumerate() {
+            for x in 0..stride {
+                let a = if x >= comps { out[y * stride + x - comps] } else { 0 };
+                let up = if y > 0 { out[(y - 1) * stride + x] } else { 0 };
+                let c = if y > 0 && x >= comps { out[(y - 1) * stride + x - comps] } else { 0 };
+                out.push(row[1 + x].wrapping_add(png_pred(row[0], a, up, c)));
+            }
+        }
+        out
+    }
+
+    fn lines_box(n: usize) -> Block {
+        let lines = (0..n).map(|i| vec![Run { text: format!("w{}", i), bold: false }]).collect();
+        Block::Boxes(vec![BoxDef { share: 1.0, sections: vec![Section { title: Some("NOTES".into()), lines }] }])
+    }
+
+    #[test]
+    fn a_box_taller_than_a_page_draws_each_page_once() {
+        // 40,000 lines in one box: each page draws only its own lines (was
+        // every line on every page: 66 s, 3 GB and a 228 MB PDF)
+        let out = render(&doc(vec![lines_box(40_000)])).unwrap();
+        assert!(out.pages > 600 && out.pages < 800, "{}", out.pages);
+        assert!(out.bytes.len() < 2_000_000, "{} bytes", out.bytes.len());
+        // each line is drawn once, whole, on one page: never cut by the page end
+        let f = Fonts::new(None).unwrap();
+        let d = doc(vec![]);
+        let mut lay = Lay { f: &f, d: &d, w: 500.0, pics: vec![], pic_of: HashMap::new(), pixels: 0, warnings: vec![] };
+        let (mut items, mut headers) = (vec![], vec![]);
+        lay.block(&lines_box(120), &mut items, &mut headers);
+        let mut pager = Pager { pages: vec![], y: 40.0, top: 40.0, bottom: 800.0, left: 40.0, width: 500.0, fresh: true, ops: 0 };
+        pager.new_page().unwrap();
+        place_all(&mut pager, &items, &headers).unwrap();
+        assert_eq!(pager.pages.len(), 3);
+        let mut texts = 0;
+        for page in &pager.pages {
+            let Some(Op::Clip { y, h, .. }) = page.first() else { panic!("clipped") };
+            for o in page.iter().filter(|o| matches!(o, Op::Text { .. })) {
+                let (t, b) = o.extent();
+                assert!(t >= y - 0.01 && b <= y + h + 0.01, "a line cut at a page end: {:?} in {}..{}", o, y, y + h);
+                texts += 1;
+            }
+        }
+        assert_eq!(texts, 121, "the title and 120 lines, once each");
+        // too much text is refused before it is laid out
+        let e = render(&doc(vec![text(&"x".repeat(MAX_CHARS + 1))])).err().unwrap();
+        assert!(e.contains("too large to draw") && e.contains("characters"), "{}", e);
+        // and a document over the page cap says so
+        let e = render(&doc(vec![lines_box(150_000)])).err().unwrap();
+        assert!(e.contains("more than 2000 pages"), "{}", e);
+    }
+
+    #[test]
+    fn a_receipt_roll_stops_at_the_longest_page_readers_show() {
+        let mut d = doc((0..5000).map(|i| text(&format!("line {}", i))).collect());
+        d.page = page_size("80mm");
+        let out = render(&d).unwrap();
+        let s = String::from_utf8_lossy(&out.bytes);
+        let full = s.matches("/MediaBox [0 0 226.77167 14400]").count();
+        assert!(out.pages > 1 && full == out.pages - 1, "{} pages, {} full", out.pages, full);
+        assert_eq!(s.matches("/MediaBox").count(), out.pages);
+        // a short one is still one page as long as its content
+        d.blocks.truncate(10);
+        let out = render(&d).unwrap();
+        assert_eq!(out.pages, 1);
+        assert!(!String::from_utf8_lossy(&out.bytes).contains(" 14400]"));
+    }
+
+    #[test]
+    fn the_empty_box_reads_as_a_replacement_character() {
+        // 报 and 价 are both drawn as glyph 0; neither may claim it (报价 read as 报报)
+        let out = render(&doc(vec![text("报价 abc")])).unwrap();
+        let s = String::from_utf8_lossy(&out.bytes);
+        assert!(s.contains("<0000> <FFFD>"), "{}", &s[s.find("beginbfchar").unwrap_or(0)..][..200]);
+        assert!(!s.contains("<62A5>") && !s.contains("<4EF7>"));
+    }
+
+    fn png_of(w: u32, h: u32, depth: u8, ctype: u8, idat: &[u8]) -> Vec<u8> {
+        let chunk = |kind: &[u8], data: &[u8]| {
+            let mut v = (data.len() as u32).to_be_bytes().to_vec();
+            v.extend(kind);
+            v.extend(data);
+            v.extend([0; 4]);
+            v
+        };
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut hd = w.to_be_bytes().to_vec();
+        hd.extend(h.to_be_bytes());
+        hd.extend([depth, ctype, 0, 0, 0]);
+        b.extend(chunk(b"IHDR", &hd));
+        b.extend(chunk(b"IDAT", idat));
+        b.extend(chunk(b"IEND", &[]));
+        b
+    }
+
+    #[test]
+    fn a_png_too_large_to_draw_is_refused_before_it_is_inflated() {
+        // 6000x6000 16-bit RGBA: 288 MB of samples from a 280 KB file (was ~714 MB per view)
+        let e = decode_png(&png_of(6000, 6000, 16, 6, &deflate(&[0; 1000]))).err().unwrap();
+        assert!(e.contains("6000x6000") && e.contains("16 million"), "{}", e);
+        // under the cap, but its data cannot hold the rows it promises
+        let e = decode_png(&png_of(4096, 4096, 16, 6, &deflate(&[0; 1000]))).err().unwrap();
+        assert!(e.contains("short"), "{}", e);
+        // a JPEG is held to the same size
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0x17, 0x70, 0x17, 0x70, 3, 0, 0, 0, 0];
+        let e = decode(&Img { name: "j".into(), mime: "image/jpeg".into(), bytes: std::sync::Arc::new(jpeg) }).err().unwrap();
+        assert!(e.contains("6000x6000"), "{}", e);
+        // a large one that is allowed is decoded a row at a time and comes out compressed
+        let (w, h) = (1500usize, 1000usize);
+        let mut rows = vec![];
+        for y in 0..h {
+            rows.push(2u8);
+            rows.extend((0..w * 8).map(|x| if y == 0 { (x % 251) as u8 } else { 0 }));
+        }
+        let p = decode_png(&png_of(w as u32, h as u32, 16, 6, &deflate(&rows))).unwrap();
+        let PicKind::Raw { data, alpha, .. } = &p.kind else { panic!() };
+        assert!(data.len() < 100_000 && alpha.as_ref().unwrap().len() < 100_000);
+        let (px, a, _) = raw(p);
+        assert_eq!((px.len(), a.unwrap().len()), (w * h * 3, w * h));
+        assert_eq!(&px[w * 3..w * 3 + 3], &px[..3], "the Up filter carried the first row down");
+    }
+
     fn raw(p: Picture) -> (Vec<u8>, Option<Vec<u8>>, bool) {
+        let w = p.w as usize;
         match p.kind {
-            PicKind::Raw { data, gray, alpha } => (miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap(), alpha.map(|a| miniz_oxide::inflate::decompress_to_vec_zlib(&a).unwrap()), gray),
+            PicKind::Raw { data, gray, alpha } => (unpredict(&data, w, if gray { 1 } else { 3 }), alpha.map(|a| unpredict(&a, w, 1)), gray),
             _ => panic!("not raw"),
         }
     }

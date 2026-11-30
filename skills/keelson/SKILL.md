@@ -553,8 +553,13 @@ assets:
 
 - `kind: image`: PNG, JPEG or WebP, checked from the bytes (SVG and HTML
   are refused; at most 2 MB). `kind: font`: a TrueType or OpenType font
-  (.ttf, .otf; at most 20 MB) for PDF documents in scripts the built-in
-  Latin font lacks, named by a layout's `style: { font: name }`.
+  (.ttf, .otf; at most 20 MB, accepted up to that size even when
+  `KEELSON_MAX_UPLOAD_MB` is lower) for PDF documents in scripts the
+  built-in Latin font lacks, named by a layout's `style: { font: name }`.
+  On a Cloudflare Worker (128 MB) a 20 MB font is about 60 MB while it is
+  uploaded, and a write that may issue a document reads ahead only the
+  assets of documents that freeze on a move (a font only when a layout
+  names it); prefer a font cut down to the script you need.
 - `use: documents`: only documents show it; nobody can download it (stamps,
   signatures). Without it, anyone signed in may download it.
 - Only an admin uploads, replaces or restores (Build → Assets, or
@@ -630,14 +635,20 @@ print only.
 - **PDF**: `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf`. Text is
   measured with real font metrics and wrapped; a table's header repeats on
   every page and a row is not split across pages (unless it is taller than a
-  page); `Page {page} of {pages}`; PNG (with transparency) and JPEG images
-  (WebP is not drawn in a PDF and is reported). The built-in font (Keelson
+  page: then it is cut between its lines); `Page {page} of {pages}`; PNG
+  (with transparency) and JPEG images up to 16 million pixels (4096 x 4096;
+  32 million in one document), a larger one is left out and reported (WebP
+  is not drawn in a PDF and is reported). An `80mm` receipt is one page as
+  long as its content, up to 200 inches (14,400 pt), then a new page.
+  Limits: 1,000,000 characters of text, 1,000,000 drawing commands and
+  2,000 pages per PDF; past one the PDF is refused (422 `render_failed`,
+  "too large to draw") before it is drawn. The built-in font (Keelson
   Sans, Latin only) is embedded as a subset of the letters used. For
   Chinese, Tamil or other scripts, declare a font asset and name it:
   `assets: { cjk: { kind: font, title: Chinese font } }`, `style: { font:
   cjk }`; an admin uploads a .ttf or .otf (up to 20 MB) and each PDF embeds
-  only the letters it uses. Text the font lacks is drawn as empty boxes and
-  reported in the `Keelson-Warnings` response header. Scripts that need
+  only the letters it uses. Text the font lacks is drawn as empty boxes
+  (copied as U+FFFD) and reported in the `Keelson-Warnings` response header. Scripts that need
   shaping (Tamil, Arabic) show their letters but not their joins.
 - The contract check refuses an unknown block or option, an unknown field,
   asset or format, a bad expression, and (customer and supplier documents)
@@ -786,7 +797,7 @@ entities:
               title: QUOTATION
               text:
                 - "**{company_name}**"
-                - "({company_registration})"
+                - "Reg. No. {company_registration}"
                 - "{company_address}"
                 - "{company_contact}"
           - boxes:

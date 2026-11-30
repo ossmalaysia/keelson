@@ -533,6 +533,31 @@ pub fn doc_asset_names(ddef: &Value) -> Vec<String> {
     }
 }
 
+/// The file ids of the assets a write to `path` may embed, for a host that
+/// fetches bytes ahead of a request (the Cloudflare Worker): only those of
+/// documents kept when a record moves (`freeze_on`), of the entity written
+/// (`/api/v1/records/{entity}/...`) or of every entity for any other write
+/// (a batch, MCP). A font is among them only when a layout names it. Anything
+/// missed is still fetched on demand (`fetch_needed`), so this only saves a
+/// second run; reading less keeps a Worker's memory for the request.
+pub fn prefetch_file_ids(db: &Connection, contract: &Value, path: &str) -> Vec<String> {
+    let only = path.strip_prefix("/api/v1/records/").map(|r| r.split('/').next().unwrap_or(""));
+    let mut names: Vec<String> = vec![];
+    for (ent, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+        if only.is_some_and(|o| o != ent) {
+            continue;
+        }
+        for ddef in defs(edef).values().filter(|d| d.get("freeze_on").is_some()) {
+            for n in doc_asset_names(ddef) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    names.iter().filter_map(|n| crate::assets::version(db, n, None)).map(|v| v.file_id).collect()
+}
+
 fn wants_images(ddef: &Value) -> bool {
     if is_layout(ddef) {
         crate::blocks::wants_images(ddef)

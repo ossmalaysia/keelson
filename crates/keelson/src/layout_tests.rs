@@ -168,9 +168,10 @@ fn a_layout_is_drawn_as_a_pdf_by_keelson_itself() {
     let d = pdf_doc(&r.body);
     assert_eq!(d.get_pages().len(), 1);
     let text = page_text(&d, 1);
-    for want in ["DRAFT", "QUOTATION", "Sinar Maju Sdn Bhd", "Keelson platform setup", "Training for 10 users", "28,500.00", "38,982.60", "Page 1 of 1", "30/11/2026"] {
+    for want in ["DRAFT", "QUOTATION", "Sinar Maju Sdn Bhd", "Keelson platform setup", "Training for 10 users", "28,500.00", "38,982.60", "Page 1 of 1", "30/11/2026", "Reg. No. 202101012345 (1234567-X)"] {
         assert!(text.contains(want), "`{}` not in the PDF text:\n{}", want, text);
     }
+    assert!(!text.contains("(("), "brackets once: {}", text);
     assert!(r.body.len() < 120_000, "a one-page quotation with two small images is {} bytes", r.body.len());
     // issue: the PDF is kept beside the HTML, with the number, and never drawn again
     let (c, rec) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
@@ -284,7 +285,10 @@ fn a_font_asset_draws_text_the_built_in_font_lacks() {
     assert_eq!(r.status, 200);
     let w = T::header(&r, "Keelson-Warnings");
     assert!(w.contains("U+62A5") && w.contains("font"), "{}", w);
-    assert!(!page_text(&pdf_doc(&r.body), 1).contains("??? Sdn"));
+    let text = page_text(&pdf_doc(&r.body), 1);
+    assert!(!text.contains("??? Sdn"));
+    // the empty box reads (and copies) as U+FFFD, not as the first missing letter (报报报)
+    assert!(text.contains("\u{fffd}\u{fffd}\u{fffd} Sdn") && !text.contains("报"), "{}", text);
     // with a font asset named in the style: drawn in it, nothing to report
     let yaml = SAMPLE
         .replace("  stamp: { kind: image, title: Company stamp, use: documents }\n", "  stamp: { kind: image, title: Company stamp, use: documents }\n  cjk:   { kind: font, title: Chinese font }\n")

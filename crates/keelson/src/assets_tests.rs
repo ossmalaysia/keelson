@@ -105,3 +105,27 @@ fn a_documents_only_asset_cannot_be_downloaded() {
     let html = String::from_utf8_lossy(&r.body);
     assert!(html.contains(&keelson_core::assets::data_url("image/png", &png("stamp"))));
 }
+
+#[test]
+fn a_write_prefetches_only_the_assets_its_documents_may_embed() {
+    // a font that is declared but no layout names is never fetched ahead
+    let yaml = SAMPLE.replacen("assets:\n", "assets:\n  cjk: { kind: font, use: documents }\n", 1);
+    let mut t = workspace(&yaml);
+    let admin = t.admin.clone();
+    assert_eq!(t.upload_asset(&admin, "logo", png("logo")).0, 201);
+    assert_eq!(t.upload_asset(&admin, "stamp", png("stamp")).0, 201);
+    let (c, f) = t.upload_asset(&admin, "cjk", include_bytes!("../tests-fixtures/test-cjk.ttf").to_vec());
+    assert_eq!(c, 201, "{}", f);
+    let id_of = |t: &T, n: &str| keelson_core::assets::version(&t.s.app.db, n, None).unwrap().file_id;
+    let (logo, stamp, cjk) = (id_of(&t, "logo"), id_of(&t, "stamp"), id_of(&t, "cjk"));
+    let ids = |t: &T, path: &str| keelson_core::documents::prefetch_file_ids(&t.s.app.db, &t.s.app.contract, path);
+    // a quotation's write may issue the quotation: its logo and stamp
+    let q = ids(&t, "/api/v1/records/Quotation/abc");
+    assert!(q.contains(&logo) && q.contains(&stamp) && !q.contains(&cjk), "{:?}", q);
+    // a company keeps no document: nothing
+    assert!(ids(&t, "/api/v1/records/Company").is_empty());
+    // a batch may move anything: every kept document's assets, still not the unused font
+    let b = ids(&t, "/api/v1/batch");
+    assert_eq!(b.len(), 2, "{:?}", b);
+    assert!(!b.contains(&cjk));
+}

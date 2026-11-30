@@ -17,3 +17,5 @@ docs now enforce. Hooks in `.claude/settings.json` prompt for entries.
 - worker: a refusal after `numbering::assign` skips a number (no rollback) -> check, prefetch and dry-render before assigning (`documents::prepare`)
 - pdf tests: lopdf `extract_text` returns nothing for CID (Identity-H) fonts -> read text back through each font's ToUnicode map (layout_tests `page_text`); `pdftotext` is the second opinion
 - pdf viewer: a PDF in a `sandbox` iframe, or served with CSP `sandbox`/`object-src 'none'`, is blocked by browsers' viewers -> PDFs get `frame-ancestors 'self'` only and an unsandboxed frame (documents.rs `pdf_headers`, ui `viewDoc`)
+- pdf: a row/box taller than a page emitted all its ops on every page it spans (quadratic: 40k lines = 66 s, 3 GB) -> each page takes only the ops whose extent meets it (`Pager::place_tall`), and chars/ops/pages are capped before the work
+- pdf images: decoding a whole PNG into memory let a 280 KB file take ~714 MB -> refuse by header size first, inflate/convert/re-deflate a row at a time (Predictor 15), never hold samples uncompressed

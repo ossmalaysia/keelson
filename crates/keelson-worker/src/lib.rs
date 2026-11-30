@@ -271,10 +271,25 @@ impl DurableObject for Workspace {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        // the same cap on request bodies, uploads included, as the native program
+        {
+            let mut slot = self.server.borrow_mut();
+            if slot.is_none() {
+                match self.open() {
+                    Ok(s) => *slot = Some(s),
+                    Err(e) => return Response::error(format!("Keelson could not open its workspace: {}", e), 500),
+                }
+            }
+        }
+        // the same cap on request bodies, uploads included, as the native
+        // program; a font asset may be larger (`assets::body_limit`). The
+        // body, the core's copy and the R2 put each hold it once: a 20 MB
+        // font is about 60 MB of the Worker's 128 MB while it is uploaded.
+        let url = req.url()?;
         let max_mb = self.env.var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.to_string().trim().parse::<f64>().ok()).filter(|n| *n > 0.0).unwrap_or(10.0);
-        let max = (max_mb * 1024.0 * 1024.0) as usize;
-        let too_large = || json_error(413, "too_large", &format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_mb));
+        let host_max = (max_mb * 1024.0 * 1024.0) as u64;
+        let limit = self.server.borrow().as_ref().map(|s| keelson_core::assets::body_limit(&s.app.contract, &req.method().to_string(), url.path(), host_max)).unwrap_or(host_max);
+        let max = limit as usize;
+        let too_large = || json_error(413, "too_large", &keelson_core::assets::too_large_message(limit, host_max, max_mb));
         if req.headers().get("Content-Length")?.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n > max).unwrap_or(false) {
             return too_large();
         }
@@ -282,7 +297,6 @@ impl DurableObject for Workspace {
         if body.len() > max {
             return too_large();
         }
-        let url = req.url()?;
         let mut headers: Vec<(String, String)> = req.headers().entries().collect();
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-proto")) {
             headers.push(("X-Forwarded-Proto".to_string(), url.scheme().to_string()));
@@ -296,19 +310,11 @@ impl DurableObject for Workspace {
             // nothing reaches a Worker "from this machine"
             peer_loopback: false,
         };
-        {
-            let mut slot = self.server.borrow_mut();
-            if slot.is_none() {
-                match self.open() {
-                    Ok(s) => *slot = Some(s),
-                    Err(e) => return Response::error(format!("Keelson could not open its workspace: {}", e), 500),
-                }
-            }
-        }
-        // A write may issue a document, which embeds the current assets:
-        // fetch them first, so the write does not have to run twice.
+        // A write may issue a document, which embeds its assets: fetch those
+        // first (only the assets of documents this write may keep, a font
+        // only when a layout uses it), so the write does not have to run twice.
         if request.method != "GET" && request.method != "HEAD" {
-            let ids = self.server.borrow().as_ref().map(|s| keelson_core::assets::current_file_ids(&s.app.db)).unwrap_or_default();
+            let ids = self.server.borrow().as_ref().map(|s| keelson_core::documents::prefetch_file_ids(&s.app.db, &s.app.contract, &request.path)).unwrap_or_default();
             self.fetch_into_memory(ids).await;
         }
         let _ = keelson_core::files::take_fetch_refused();

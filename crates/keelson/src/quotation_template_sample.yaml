@@ -95,7 +95,7 @@ entities:
           <div class="top">
             <div><img src="{{ asset('logo') }}" alt="{{ record.company_name }}"></div>
             <div class="company"><h1>QUOTATION</h1>
-              <b>{{ record.company_name }}</b>{% if record.company_registration %} ({{ record.company_registration }}){% endif %}<br>
+              <b>{{ record.company_name }}</b>{% if record.company_registration %}<br>Reg. No. {{ record.company_registration }}{% endif %}<br>
               {{ record.company_address|nl2br }}{% if record.company_contact %}<br>{{ record.company_contact }}{% endif %}</div>
           </div>
           <div class="boxes">

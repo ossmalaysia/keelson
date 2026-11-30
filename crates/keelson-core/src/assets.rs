@@ -226,16 +226,26 @@ pub fn version(db: &Connection, name: &str, version: Option<i64>) -> Option<Vers
     db.query_row(&format!("SELECT {} FROM _asset_versions WHERE name = ?1 AND version = ?2", COLS), params![name, v], version_row).ok()
 }
 
-/// The file ids of every asset's current version, for a host that has to
-/// fetch bytes ahead of a request (the Cloudflare Worker).
-pub fn current_file_ids(db: &Connection) -> Vec<String> {
-    let mut out = vec![];
-    if let Ok(mut st) = db.prepare("SELECT v.file_id FROM _asset_versions v JOIN _assets a ON a.name = v.name AND a.current_version = v.version") {
-        if let Ok(rows) = st.query_map(params![], |r| r.get::<_, String>(0)) {
-            out.extend(rows.flatten());
-        }
+/// The largest request body a host accepts for this request: the upload of
+/// an asset the contract declares as a font may be as large as a font
+/// (`MAX_FONT_BYTES`) even when the host's own cap (`KEELSON_MAX_UPLOAD_MB`)
+/// is lower; every other request keeps the host's cap.
+pub fn body_limit(contract: &Value, method: &str, path: &str, host_max: u64) -> u64 {
+    let font = method == "PUT" && path.strip_prefix("/api/v1/assets/").and_then(|n| declared(contract).get(n).cloned()).and_then(|d| d.get("kind").and_then(|k| k.as_str()).map(|k| k == "font")).unwrap_or(false);
+    if font {
+        host_max.max(MAX_FONT_BYTES as u64)
+    } else {
+        host_max
     }
-    out
+}
+
+/// The message for a body over `body_limit`.
+pub fn too_large_message(limit: u64, host_max: u64, host_max_mb: f64) -> String {
+    if limit > host_max {
+        format!("a font asset may be at most {} MB", limit / (1024 * 1024))
+    } else {
+        format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", host_max_mb)
+    }
 }
 
 fn no_store() -> ApiErr {
@@ -401,6 +411,18 @@ mod tests {
             assert_eq!(unbase64(&base64(s)).unwrap(), s);
         }
         assert_eq!(unbase64("!!"), None);
+    }
+
+    #[test]
+    fn a_font_upload_may_be_larger_than_the_request_cap() {
+        let c = json!({"assets": {"cjk": {"kind": "font"}, "logo": {"kind": "image"}}});
+        let ten = 10 * 1024 * 1024;
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/cjk", ten), MAX_FONT_BYTES as u64);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/logo", ten), ten);
+        assert_eq!(body_limit(&c, "POST", "/api/v1/assets/cjk", ten), ten);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/nope", ten), ten);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/cjk", 64 * 1024 * 1024), 64 * 1024 * 1024, "a higher host cap stands");
+        assert!(too_large_message(MAX_FONT_BYTES as u64, ten, 10.0).contains("font asset may be at most 20 MB"));
     }
 
     #[test]

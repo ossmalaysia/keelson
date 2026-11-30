@@ -318,6 +318,10 @@ pub fn length(v: &Value) -> Option<f32> {
 /// `#1d3557` or `#fff`.
 pub fn color(s: &str) -> Option<[u8; 3]> {
     let h = s.strip_prefix('#')?;
+    // ASCII hex digits only, before any slicing (a multi-byte letter would split)
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let h: String = if h.len() == 3 { h.chars().flat_map(|c| [c, c]).collect() } else { h.to_string() };
     if h.len() != 6 {
         return None;
@@ -1106,9 +1110,27 @@ fn img_html(img: &Img, style: &str, alt: &str) -> String {
     format!("<img src=\"{}\" alt=\"{}\" style=\"{}\">", crate::assets::data_url(&img.mime, &img.bytes), esc(alt), style)
 }
 
+/// One character inside a CSS string: as it is, or as a hex escape (`\22 `)
+/// for every control character (`\r` and `\f` end a string as `\n` does),
+/// quote, backslash, and anything that means something to CSS or HTML
+/// around it. A NUL becomes U+FFFD.
+fn css_char(c: char, out: &mut String) {
+    let c = if c == '\0' { '\u{fffd}' } else { c };
+    if c.is_control() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | '&' | '{' | '}' | ';' | '\u{2028}' | '\u{2029}') {
+        out.push_str(&format!("\\{:X} ", c as u32));
+    } else {
+        out.push(c);
+    }
+}
+
 /// A CSS string for the footer: `"Page " counter(page) " of " counter(pages)`.
 fn footer_css(f: &str) -> String {
-    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('<', "\\3C ").replace('\n', " "));
+    let q = |s: &str| {
+        let mut o = String::from("\"");
+        s.chars().for_each(|c| css_char(c, &mut o));
+        o.push('"');
+        o
+    };
     let mut parts = vec![];
     let mut rest = f;
     while !rest.is_empty() {
@@ -1337,6 +1359,10 @@ mod tests {
         assert_eq!(color("#1d3557"), Some([0x1d, 0x35, 0x57]));
         assert_eq!(color("#fff"), Some([255, 255, 255]));
         assert_eq!(color("red"), None);
+        // not ASCII: refused, not a panic on a split letter
+        assert_eq!(color("#aébcd"), None);
+        assert_eq!(color("#ééé"), None);
+        assert_eq!(color("#12345g"), None);
         assert_eq!(margins(&json!("1pt 2pt 3pt")), Some([1.0, 2.0, 3.0, 2.0]));
     }
 
@@ -1354,8 +1380,12 @@ mod tests {
     #[test]
     fn html_escapes_and_footer_css() {
         assert_eq!(footer_css("Page {page} of {pages}"), "\"Page \" counter(page) \" of \" counter(pages)");
-        assert!(footer_css("a\"</style>").contains("\\\""));
+        assert_eq!(footer_css("a\"</style>"), "\"a\\22 \\3C /style\\3E \"");
         assert!(!footer_css("x</style>").contains("</style>"));
+        // nothing a value holds ends the string: \r and \f end a line as \n does
+        let f = footer_css("R1\r} } body{background:#ff0000} .x{\u{c}\0'\\\" {page}");
+        assert_eq!(f, "\"R1\\D \\7D  \\7D  body\\7B background:#ff0000\\7D  .x\\7B \\C \u{fffd}\\27 \\5C \\22  \" counter(page)");
+        assert!(!f.chars().any(|c| c.is_control()) && f.matches('"').count() == 2, "{}", f);
         let d = Doc { title: "<T>".into(), page: page_size("A4"), margin: [10.0; 4], footer: None, color: [0, 0, 0], size: 9.0, font: None, blocks: vec![Block::Text { lines: vec![vec![Run { text: "<script>".into(), bold: true }]], size: None, align: Align::Left, color: None }], bottom: vec![], draft: false };
         let h = html(&d);
         assert!(h.contains("<b>&lt;script&gt;</b>") && h.contains("&lt;T&gt;") && !h.contains("<script>"));

@@ -67,7 +67,7 @@ entities:
               title: QUOTATION
               text:
                 - "**{company_name}**"
-                - "({company_registration})"
+                - "Reg. No. {company_registration}"
                 - "{company_address}"
                 - "{company_contact}"
           - boxes:

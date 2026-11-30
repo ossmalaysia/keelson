@@ -522,14 +522,18 @@ to one is proposed and approved like any other change.
           <h1>QUOTATION {{ record.number }}</h1> ...
 ```
 
-- **Audience decides what is shown, not the viewer.** A `customer` or
-  `supplier` document leaves out every field with a `read` list, and every
-  computed value, rollup or lookup worked out from one, even when an admin
-  opens it. The contract is refused if its template names such a field
-  (`record.cost`, `line.cost_amount`). An `internal` document shows what the
-  person opening it may read. Either way they must be able to read the
-  record (404 otherwise). A customer document lists every line of the
-  record; an internal one only the lines the viewer may read.
+- **What a document shows.** Never more than the person opening it may
+  read: fields, computed values, totals (rollups) and lookups follow their
+  read rules, entity `access` included (a total over records they cannot
+  all read, or a value looked up in a record they cannot read, is left
+  out), and `lines` are only the lines they may read. A `customer` or
+  `supplier` document also leaves out every field with a `read` list, and
+  every computed value, rollup or lookup worked out from one, even when an
+  admin opens it; the contract is refused if its template names such a
+  field (`record.cost`, `line.cost_amount`). They must be able to read the
+  record (404 otherwise). The HTML, `?format=json` and MCP
+  `get_document_data` carry exactly the same data, so a template that
+  prints `record|items` shows nothing more.
 - **Template language: MiniJinja (Jinja2).** `{{ record.field }}` (fields,
   computed values, totals and lookups; `record.id` too), `{% for line in
   lines %}{{ line.title }}{% endfor %}` (each line with its computed
@@ -549,9 +553,14 @@ to one is proposed and approved like any other change.
   document is rendered from the record as it is now, with a DRAFT banner.
   On that move it is rendered once and kept exactly: later changes to the
   record, the contract or an asset do not change it. Making the move again
-  (revise, then issue) keeps version 2; version 1 stays readable. If it
-  cannot be rendered (an asset not uploaded, a template error), the move is
-  refused with `422 render_failed` and the record stays where it was.
+  (revise, then issue) keeps version 2; version 1 stays readable. It is
+  rendered with the rights of whoever makes the move, and a kept version
+  opens (`403 not_allowed` otherwise) only for someone who may read every
+  field and line it shows; a line deleted since is judged by the copy the
+  document kept. If it cannot be rendered (an asset not uploaded, a
+  template error), the move is refused with `422 render_failed` and the
+  record stays where it was. Deleting the record keeps its issued documents
+  stored, but they can no longer be opened (404).
 - `GET /api/v1/documents/{Entity}/{id}` lists the record's documents and
   their kept versions. `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the
   HTML: the latest kept version, `?version=N` an older one, `?preview=1` a

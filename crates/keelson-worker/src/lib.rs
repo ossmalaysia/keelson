@@ -33,8 +33,13 @@ enum FileOp {
 struct Fetched {
     bytes: HashMap<String, Vec<u8>>,
     total: usize,
-    /// Ids the core asked for that were not here: fetched, then the request is run again.
+    /// Ids the core asked for that were not here. If the core refused the
+    /// request for them (`fetch_needed`, before writing anything), they are
+    /// fetched and the request is run again.
     wanted: Vec<String>,
+    /// Ids R2 did not have when fetched: read answers that they are missing
+    /// (no second fetch, no second run).
+    missing: std::collections::HashSet<String>,
 }
 
 /// Keep at most this much in memory; past it the copies are dropped and fetched again when needed.
@@ -52,10 +57,16 @@ impl FileStore for R2Store {
         if let Some(b) = f.bytes.get(id) {
             return Ok(b.clone());
         }
+        if f.missing.contains(id) {
+            return Err("its stored copy is missing from file storage (R2)".to_string());
+        }
         if !f.wanted.iter().any(|w| w == id) {
             f.wanted.push(id.to_string());
         }
         Err("its bytes are being fetched from R2".to_string())
+    }
+    fn fetching(&self, id: &str) -> bool {
+        self.1.borrow().wanted.iter().any(|w| w == id)
     }
     fn put(&self, id: &str, bytes: &[u8]) -> std::result::Result<(), String> {
         self.0.borrow_mut().push(FileOp::Put(id.to_string(), bytes.to_vec()));
@@ -66,7 +77,14 @@ impl FileStore for R2Store {
         Ok(None)
     }
     fn delete(&self, id: &str) -> std::result::Result<(), String> {
-        self.0.borrow_mut().push(FileOp::Delete(id.to_string()));
+        let mut ops = self.0.borrow_mut();
+        // a put this request queued (a kept document of a write that was then
+        // refused) is simply dropped: nothing reaches R2
+        let before = ops.len();
+        ops.retain(|op| !matches!(op, FileOp::Put(p, _) if p == id));
+        if ops.len() == before {
+            ops.push(FileOp::Delete(id.to_string()));
+        }
         Ok(())
     }
 }
@@ -224,9 +242,18 @@ impl Workspace {
         }
         let Ok(bucket) = self.env.bucket(FILES_BINDING) else { return };
         for id in missing {
-            let Ok(Some(obj)) = bucket.get(&id).execute().await else { continue };
-            let Some(body) = obj.body() else { continue };
-            let Ok(bytes) = body.bytes().await else { continue };
+            let got = match bucket.get(&id).execute().await {
+                Ok(Some(obj)) => match obj.body() {
+                    Some(body) => body.bytes().await.ok(),
+                    None => None,
+                },
+                _ => None,
+            };
+            let Some(bytes) = got else {
+                console_error!("keelson: object {} is missing from the R2 bucket (or could not be read); a document that needs it will say so", id);
+                self.fetched.borrow_mut().missing.insert(id);
+                continue;
+            };
             let mut f = self.fetched.borrow_mut();
             if f.total + bytes.len() > FETCHED_MAX {
                 f.bytes.clear();
@@ -284,30 +311,39 @@ impl DurableObject for Workspace {
             let ids = self.server.borrow().as_ref().map(|s| keelson_core::assets::current_file_ids(&s.app.db)).unwrap_or_default();
             self.fetch_into_memory(ids).await;
         }
+        let _ = keelson_core::files::take_fetch_refused();
         let mut out = self.server.borrow_mut().as_mut().unwrap().handle(&request);
-        // The core needed bytes it did not have (a document's images): what it
-        // tried was refused and left nothing behind, so fetch them and run it once more.
+        // The core needed bytes it did not have (a document's images) and
+        // refused the request with `fetch_needed` before writing anything: fetch
+        // them and run it once more. A request that was not refused that way is
+        // never run again (it may have written), whatever it asked for.
         let wanted = std::mem::take(&mut self.fetched.borrow_mut().wanted);
-        if !wanted.is_empty() {
+        if keelson_core::files::take_fetch_refused() && !wanted.is_empty() {
             self.file_ops.borrow_mut().clear();
             self.fetch_into_memory(wanted).await;
             out = self.server.borrow_mut().as_mut().unwrap().handle(&request);
-            self.fetched.borrow_mut().wanted.clear();
+            let _ = keelson_core::files::take_fetch_refused();
         }
+        self.fetched.borrow_mut().wanted.clear();
         // No borrow of the server is held from here on: other requests may run
         // while R2 is awaited.
         let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
         if !ops.is_empty() || out.serve_file.is_some() {
             let bucket = self.env.bucket(FILES_BINDING)?;
+            // The database has already committed. A put that fails is repaired
+            // there (`forget_unstored`) so no row points at a missing object:
+            // an upload or asset version is removed and the request fails; a
+            // kept document is moved into its database row and the write stands.
+            let mut failed: Option<String> = None;
             for op in ops {
                 match op {
                     FileOp::Put(id, bytes) => {
-                        if let Err(e) = bucket.put(&id, bytes).execute().await {
-                            // not stored, so forget the upload: its id must not be attachable
-                            if let Some(s) = self.server.borrow().as_ref() {
-                                let _ = s.app.db.execute("DELETE FROM _files WHERE id = ?1", params![id]);
+                        if let Err(e) = bucket.put(&id, bytes.clone()).execute().await {
+                            let what = self.server.borrow().as_ref().map(|s| keelson_core::files::forget_unstored(&s.app.db, &id, &bytes));
+                            console_error!("keelson: could not store object {} in R2 ({}): {:?}", id, e, what);
+                            if !matches!(what, Some(keelson_core::files::Unstored::Document)) && failed.is_none() {
+                                failed = Some(format!("could not store the file: {}", e));
                             }
-                            return json_error(500, "file_store_error", &format!("could not store the file: {}", e));
                         }
                     }
                     FileOp::Delete(id) => {
@@ -315,13 +351,19 @@ impl DurableObject for Workspace {
                     }
                 }
             }
+            if let Some(msg) = failed {
+                return json_error(500, "file_store_error", &msg);
+            }
             if let Some(id) = out.serve_file.take() {
                 let body = match bucket.get(&id).execute().await? {
                     Some(obj) => match obj.body() {
                         Some(b) => b.bytes().await?,
                         None => Vec::new(),
                     },
-                    None => return json_error(404, "not_found", &format!("file `{}` not found", id)),
+                    None => {
+                        console_error!("keelson: object {} is recorded but missing from the R2 bucket", id);
+                        return json_error(500, "file_missing", &format!("the stored copy of `{}` is missing from file storage (R2); it may not have been stored. See the Worker's logs.", id));
+                    }
                 };
                 out.body = body;
             }

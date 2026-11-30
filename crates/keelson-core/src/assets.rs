@@ -230,9 +230,7 @@ pub fn upload(app: &App, actor: &Actor, name: &str, raw_file_name: &str, bytes: 
     let title = def.get("title").and_then(|t| t.as_str()).unwrap_or(name).to_string();
     let flags = json!({"use": def.get("use").cloned().unwrap_or(Value::Null)}).to_string();
     let at = now();
-    let v = app
-        .db
-        .transaction(|| -> Result<i64, ApiErr> {
+    let v = app.db.transaction(|| -> Result<i64, ApiErr> {
             let v: i64 = app.db.query_row("SELECT COALESCE(MAX(version), 0) FROM _asset_versions WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).map_err(crate::dberr)? + 1;
             app.db
                 .execute(
@@ -247,8 +245,12 @@ pub fn upload(app: &App, actor: &Actor, name: &str, raw_file_name: &str, bytes: 
             }
             audit(&app.db, "_asset", name, &format!("upload version {} ({}, {} bytes)", v, file_name, bytes.len()));
             Ok(v)
-        })
-        .map_err(crate::dberr)??;
+        });
+    if !matches!(v, Ok(Ok(_))) {
+        // not recorded, so its bytes are not kept either
+        let _ = store.delete(&file_id);
+    }
+    let v = v.map_err(crate::dberr)??;
     Ok(json!({"name": name, "version": v, "mime": mime, "size": bytes.len(), "sha256": sha}))
 }
 

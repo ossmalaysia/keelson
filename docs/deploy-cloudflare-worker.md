@@ -115,6 +115,18 @@ Keelson (the caller must be able to read the record and the field) and served
 through the Worker; the bucket itself stays private. Uploads are capped at
 10 MB; set `KEELSON_MAX_UPLOAD_MB` under `[vars]` to change it.
 
+Assets and issued documents live in the same bucket. R2 is written after the
+database has committed, so a write to R2 that fails cannot undo it; Keelson
+repairs the database instead and logs `could not store object` in the
+Worker's logs: an upload or a new asset version is removed and the request
+answers `500 file_store_error`; an issued document is kept in its database
+row, so the issue stands. An object deleted from the bucket by hand is
+answered with `500 file_missing` (downloads, kept documents) or a
+`render_failed` naming the asset. A document that embeds an asset or image
+the Worker has not read yet is refused with `fetch_needed` before anything is
+written, and the Worker fetches the bytes and runs it once more; it never
+runs a request again that was not refused that way.
+
 ## Things to know
 
 - **Plan.** Signing in hashes the password, which takes a few hundred

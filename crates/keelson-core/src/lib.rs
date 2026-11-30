@@ -935,13 +935,15 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     }
     // the move this write makes decides whether a number is due
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
-    db.transaction(|| {
+    // files a kept document wrote, deleted again if the write does not commit
+    let mut kept: Vec<String> = vec![];
+    let done = db.transaction(|| {
         numbering::assign(db, contract, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
         // documents kept on this move are made before anything is stored, so one that fails refuses it
-        documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
+        kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
         match target {
             None => {
                 let t = now();
@@ -972,8 +974,11 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         }
         files::apply(db, ent, &id, &plan);
         Ok(())
-    })
-    .map_err(dberr)??;
+    });
+    if !matches!(done, Ok(Ok(()))) {
+        documents::forget(&kept);
+    }
+    done.map_err(dberr)??;
     get_one(db, ent, &id)
 }
 

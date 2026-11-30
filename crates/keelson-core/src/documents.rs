@@ -18,18 +18,27 @@
 //! - The template language is MiniJinja (Jinja2), HTML-escaped by default,
 //!   with a fuel limit (a runaway loop stops) and no loader: no includes, no
 //!   files, no network. Helpers: `money`, `date`, `asset`, `image`, `nl2br`.
-//! - **Audience.** What a document shows is decided by who it is *for*, not by
-//!   who prints it. For `customer` and `supplier`, a field with any `read`
-//!   list is left out, and so is everything worked out from one (the same
-//!   rule access.rs applies to someone with no role), even when an admin
-//!   renders it. For `internal`, the viewer's own read rules apply. Either
-//!   way the viewer must be able to read the record.
+//! - **What it shows.** A document never shows the viewer anything they could
+//!   not read themselves: fields, computed values, rollups and lookups follow
+//!   the viewer's read rules (entity `access` included), and `lines` are only
+//!   the lines the viewer may read. For `customer` and `supplier` documents,
+//!   a field with any `read` list is left out as well, and so is everything
+//!   worked out from one (what someone with no role could not read, entity
+//!   `access` set aside), even when an admin renders it. The HTML, the data
+//!   object (`?format=json`) and MCP `get_document_data` carry exactly the
+//!   same filtered data.
 //! - **Freeze.** When the record makes the `freeze_on` move, the document is
-//!   rendered once, inside the write, and kept: the HTML in the file store (or
-//!   in the database on a host without one) and a `_documents` row saying
-//!   which contract and asset versions it used. A render that fails refuses
-//!   the move. Making the move again (a revised quotation re-issued) keeps a
-//!   new version; older ones stay readable.
+//!   rendered once, inside the write, with the rights of whoever makes the
+//!   move, and kept: the HTML in the file store (or in the database on a host
+//!   without one) and a `_documents` row saying which contract and asset
+//!   versions it used. A render that fails refuses the move, and nothing is
+//!   written to the file store until every document of the move is rendered.
+//!   Making the move again (a revised quotation re-issued) keeps a new
+//!   version; older ones stay readable. A kept version opens only for someone
+//!   who could read every field and line it shows (see `may_open`).
+//! - **Deleted records.** Their kept documents stay in `_documents` and the
+//!   file store, as the record of what was sent, but no route reaches them
+//!   once the record is gone (404).
 use crate::auth::{Actor, Scope};
 use crate::files::FileStore;
 use crate::{access, audit, get_one, lookups, new_id, now, params, ApiErr, App, Connection};
@@ -44,9 +53,13 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _documents (id TEXT PRIMARY KE
 file_id TEXT, html TEXT, sha256 TEXT NOT NULL, size BIGINT NOT NULL, contract_version INTEGER, assets TEXT, data TEXT, hidden TEXT, filename TEXT, rendered_at TEXT NOT NULL, rendered_by TEXT, \
 UNIQUE (entity, record_id, doc, version));";
 
-/// Instructions a render may run (MiniJinja fuel). A quotation with a few
-/// hundred lines uses a small part of it; a loop that never ends uses it up.
+/// Instructions a render may run (MiniJinja fuel): this much, plus
+/// `FUEL_PER_LINE` for each line the document lists. The sample quotation uses
+/// about 120 a line and 200 besides (measured in `fuel_scales_with_lines`), so
+/// this leaves more than a hundredfold headroom at any length, for templates
+/// that do more per line; a loop that never ends still uses it up.
 pub const FUEL: u64 = 2_000_000;
+pub const FUEL_PER_LINE: u64 = 20_000;
 /// The largest template a contract may hold.
 pub const MAX_TEMPLATE: usize = 256 * 1024;
 pub const AUDIENCES: [&str; 3] = ["internal", "customer", "supplier"];
@@ -80,13 +93,13 @@ fn outsider() -> Actor {
     Actor { key: false, name: String::new(), scope: Scope::Use, roles: vec![], all_data: false }
 }
 
-/// The fields of `ent` a customer or supplier document leaves out: those an
-/// outsider (no role) may not read, worked out by access.rs. Entity `access`
-/// rules are set aside for this: they decide which *records* someone works
-/// with, and the viewer must be able to read the record anyway, whereas a
-/// field's `read` list says the value is internal, and that is what an
-/// outside audience must never see (directly, through a computed field, a
-/// rollup or a lookup).
+/// The fields of `ent` a customer or supplier document leaves out whoever
+/// prints it: those with a `read` list, and everything worked out from one,
+/// as access.rs works it out for someone with no role. Entity `access` rules
+/// are set aside here (they decide which records someone works with, and a
+/// no-role actor reads no record of an entity with rules, which would hide
+/// every lookup and rollup); they are applied with the viewer's own rights in
+/// `hidden_for`, which adds the viewer's hidden fields to these.
 fn outside_hidden(contract: &Value, ent: &str) -> BTreeSet<String> {
     let mut open = contract.clone();
     for (_, e) in open.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
@@ -361,10 +374,19 @@ struct Embeds {
     missing: HashMap<String, String>,
 }
 
+/// The fuel a render of a document with this many lines may use.
+fn fuel_for(lines: usize) -> u64 {
+    FUEL.saturating_add(FUEL_PER_LINE.saturating_mul(lines as u64))
+}
+
 fn environment(embeds: Arc<Embeds>) -> minijinja::Environment<'static> {
+    environment_with(embeds, FUEL)
+}
+
+fn environment_with(embeds: Arc<Embeds>, fuel: u64) -> minijinja::Environment<'static> {
     let mut env = minijinja::Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
-    env.set_fuel(Some(FUEL));
+    env.set_fuel(Some(fuel));
     env.set_recursion_limit(100);
     // escaped here and marked safe, so `30/11/2026` is not written as `30&#x2f;11&#x2f;2026`
     let money_of = |v: minijinja::Value| minijinja::Value::from_safe_string(number_of(&v).map(money).unwrap_or_default());
@@ -428,17 +450,29 @@ fn render_err(doc: &str, e: impl std::fmt::Display) -> ApiErr {
 }
 
 /// Renders a document from its data object. Returns the HTML and the asset
-/// versions it used.
+/// versions it used. Bytes the host is still fetching (Cloudflare R2) refuse
+/// it with `fetch_needed` before anything is written; the host fetches them
+/// and runs the request again.
 fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &str, data: &Value, draft: bool) -> Result<(String, Map<String, Value>), ApiErr> {
     let mut embeds = Embeds::default();
     let mut used = Map::new();
+    // what the host is still fetching: noted for every asset and image first,
+    // so one fetch brings them all, then the render is refused
+    let mut fetching: Vec<String> = vec![];
     // read every asset the template names; one that is missing only fails the
     // render if the template really uses it (a stamp shown only once issued)
     for name in asset_names(template) {
         let found = match (crate::assets::version(db, &name, None), store) {
             (None, _) => Err(format!("asset `{}` has not been uploaded yet; an admin uploads it on Build → Assets", name)),
             (Some(_), None) => Err("this server has no file storage, so it cannot read assets".to_string()),
-            (Some(v), Some(s)) => s.read(&v.file_id).map(|b| (v, b)).map_err(|e| format!("could not read asset `{}`: {}", name, e)),
+            (Some(v), Some(s)) => match s.read(&v.file_id) {
+                Ok(b) => Ok((v, b)),
+                Err(_) if s.fetching(&v.file_id) => {
+                    fetching.push(format!("asset `{}`", name));
+                    continue;
+                }
+                Err(e) => Err(format!("could not read asset `{}`: {}", name, e)),
+            },
         };
         match found {
             Ok((v, bytes)) => {
@@ -458,14 +492,25 @@ fn render(db: &Connection, store: Option<&dyn FileStore>, doc: &str, template: &
             if f.detached || f.size as usize > crate::assets::MAX_BYTES * 5 {
                 continue;
             }
-            let bytes = s.read(&id).map_err(|e| render_err(doc, format!("could not read image {}: {}", f.name, e)))?;
+            let bytes = match s.read(&id) {
+                Ok(b) => b,
+                Err(_) if s.fetching(&id) => {
+                    fetching.push(format!("image {}", f.name));
+                    continue;
+                }
+                Err(e) => return Err(render_err(doc, format!("could not read image {}: {}", f.name, e))),
+            };
             // only images the bytes say are images; anything else is left out
             if let Some(m) = crate::assets::sniff(&bytes) {
                 embeds.images.insert(id, crate::assets::data_url(m, &bytes));
             }
         }
     }
-    let env = environment(Arc::new(embeds));
+    if !fetching.is_empty() {
+        return Err(crate::files::fetch_needed(&fetching.join(", ")));
+    }
+    let lines = data.get("lines").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
+    let env = environment_with(Arc::new(embeds), fuel_for(lines));
     let tmpl = env.template_from_str(template).map_err(|e| render_err(doc, e))?;
     let ctx: BTreeMap<String, minijinja::Value> = data.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), to_mj(v))).collect();
     let mut html = tmpl.render(ctx).map_err(|e| render_err(doc, e))?;
@@ -491,13 +536,19 @@ fn with_banner(html: &str) -> String {
 
 // ---- the data a document shows
 
-/// The fields left out of a document, for the record and for its lines.
+/// The fields left out of a document, for the record and for its lines:
+/// what the viewer may not read (entity `access` included, so a rollup over
+/// records they cannot all read, or a lookup into one, is left out), and for
+/// a customer or supplier document also what `outside_hidden` leaves out.
 fn hidden_for(contract: &Value, ent: &str, edef: &Value, ddef: &Value, viewer: &Actor) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut rec = access::hidden(contract, edef, viewer);
+    let mut lines = line_entity(contract, ddef).map(|(_, ld, _)| access::hidden(contract, ld, viewer)).unwrap_or_default();
     if audience(ddef) != "internal" {
-        return (outside_hidden(contract, ent), line_entity(contract, ddef).map(|(le, _, _)| outside_hidden(contract, le)).unwrap_or_default());
+        rec.extend(outside_hidden(contract, ent));
+        if let Some((le, _, _)) = line_entity(contract, ddef) {
+            lines.extend(outside_hidden(contract, le));
+        }
     }
-    let rec = access::hidden(contract, edef, viewer);
-    let lines = line_entity(contract, ddef).map(|(_, ld, _)| access::hidden(contract, ld, viewer)).unwrap_or_default();
     (rec, lines)
 }
 
@@ -540,9 +591,8 @@ fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef:
         if let Ok(mut st) = db.prepare(&sql) {
             if let Ok(rows) = st.query_map(params![id], |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
                 for l in rows.flatten() {
-                    // an internal document shows the viewer only the lines they may read;
-                    // an outside audience's document shows every line of the record
-                    if audience(ddef) == "internal" && !access::can(contract, ldef, viewer, "read", &l) {
+                    // every document shows the viewer only the lines they may read
+                    if !access::can(contract, ldef, viewer, "read", &l) {
                         continue;
                     }
                     let mut l = crate::fresh_with(&loader, lent, ldef, l);
@@ -597,17 +647,31 @@ fn filename(ddef: &Value, name: &str, record: &Value) -> String {
 /// Renders and keeps every document whose `freeze_on` is the move this write
 /// makes. Runs inside the write's transaction, after numbers are given and
 /// every check has passed and before the record is stored, so a document that
-/// cannot be made refuses the move and nothing is half done. `data` is the
-/// record as it is about to be stored.
+/// cannot be made refuses the move and nothing is half done: every document is
+/// rendered before any is written to the file store. `data` is the record as
+/// it is about to be stored. Returns the file ids it stored, for the caller to
+/// delete if the write is rolled back after all.
 #[allow(clippy::too_many_arguments)]
-pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str, mv: Option<&Value>, data: &Map<String, Value>, actor: &Actor) -> Result<(), ApiErr> {
-    let Some(move_name) = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()) else { return Ok(()) };
+pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str, mv: Option<&Value>, data: &Map<String, Value>, actor: &Actor) -> Result<Vec<String>, ApiErr> {
+    let Some(move_name) = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str()) else { return Ok(vec![]) };
     let docs = defs(edef);
     let due: Vec<(&String, &Value)> = docs.iter().filter(|(_, d)| d.get("freeze_on").and_then(|f| f.as_str()) == Some(move_name)).collect();
     if due.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let store = store();
+    struct Made {
+        name: String,
+        version: i64,
+        at: String,
+        html: String,
+        used: Map<String, Value>,
+        data: Value,
+        hidden: Value,
+        filename: String,
+    }
+    // render them all first: one that fails refuses the move with nothing stored
+    let mut made = vec![];
     for (name, ddef) in due {
         let version: i64 = db
             .query_row("SELECT COALESCE(MAX(version), 0) FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3", params![ent, id, name], |r| r.get::<_, i64>(0))
@@ -619,42 +683,69 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
         let (data_obj, hidden) = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)));
         let template = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
         let (html, used) = render(db, store.as_deref(), name, template, &data_obj, false)?;
-        let sha: String = Sha256::digest(html.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
+        let filename = filename(ddef, name, &data_obj["record"]);
+        made.push(Made { name: name.clone(), version, at, html, used, data: data_obj, hidden, filename });
+    }
+    let mut stored: Vec<String> = vec![];
+    let undo = |stored: &[String]| {
+        if let Some(s) = &store {
+            for f in stored {
+                let _ = s.delete(f);
+            }
+        }
+    };
+    for m in made {
+        let sha: String = Sha256::digest(m.html.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
         let (file_id, inline) = match &store {
             Some(s) => {
                 let fid = new_id();
-                s.put(&fid, html.as_bytes()).map_err(|e| (500, "file_store_error", format!("could not keep document `{}`: {}", name, e), None))?;
+                if let Err(e) = s.put(&fid, m.html.as_bytes()) {
+                    undo(&stored);
+                    return Err((500, "file_store_error", format!("could not keep document `{}`: {}", m.name, e), None));
+                }
+                stored.push(fid.clone());
                 (Some(fid), None)
             }
-            None => (None, Some(html.clone())),
+            None => (None, Some(m.html.clone())),
         };
-        let fname = filename(ddef, name, &data_obj["record"]);
-        db.execute(
+        let r = db.execute(
             "INSERT INTO _documents (id, entity, record_id, doc, version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 new_id(),
                 ent,
                 id,
-                name,
-                version,
+                m.name,
+                m.version,
                 file_id,
                 inline,
                 sha,
-                html.len(),
+                m.html.len(),
                 crate::changes::current_version(db),
-                Value::Object(used).to_string(),
-                data_obj.to_string(),
-                hidden.to_string(),
-                fname,
-                at,
+                Value::Object(m.used).to_string(),
+                m.data.to_string(),
+                m.hidden.to_string(),
+                m.filename,
+                m.at,
                 actor.name
             ],
-        )
-        .map_err(crate::dberr)?;
-        audit(db, ent, id, &format!("issue document {} version {}", name, version));
+        );
+        if let Err(e) = r {
+            undo(&stored);
+            return Err(crate::dberr(e));
+        }
+        audit(db, ent, id, &format!("issue document {} version {}", m.name, m.version));
     }
-    Ok(())
+    Ok(stored)
+}
+
+/// Deletes files `freeze` stored for a write that was then rolled back.
+pub fn forget(stored: &[String]) {
+    if let Some(s) = store() {
+        for f in stored {
+            let _ = s.delete(f);
+        }
+    }
 }
 
 // ---- reading documents
@@ -731,11 +822,15 @@ fn readable<'a>(contract: &'a Value, db: &Connection, actor: &Actor, ent: &str, 
     Ok((edef, rec))
 }
 
-/// May this person open a kept internal document? It was made with the
-/// rights of whoever made the move, so they must not miss a field it shows,
-/// nor a line it lists.
+/// May this person open a kept document? It was made with the rights of
+/// whoever made the move, so they must not miss a field it shows, nor a line
+/// it lists. A line is judged as it is now; a line deleted since is judged by
+/// the copy the document kept (its values as shown then), so deleting a line
+/// never locks out someone who could read it, and a line whose read rule
+/// needs a value the copy does not hold is refused (it cannot be shown to be
+/// readable).
 fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &Value, actor: &Actor, f: &Frozen) -> bool {
-    if audience(ddef) != "internal" || actor.all_data {
+    if actor.all_data {
         return true;
     }
     let shown_hidden = |k: &str| -> BTreeSet<String> { f.hidden.get(k).and_then(|h| h.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
@@ -746,9 +841,13 @@ fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &V
     if let Some((lent, ldef, _)) = line_entity(contract, ddef) {
         for l in f.data.get("lines").and_then(|l| l.as_array()).into_iter().flatten() {
             let lid = l.get("id").and_then(|i| i.as_str()).unwrap_or("");
-            match get_one(db, lent, lid) {
-                Ok(cur) if access::can(contract, ldef, actor, "read", &cur) => {}
-                _ => return false,
+            let readable = match get_one(db, lent, lid) {
+                Ok(cur) => access::can(contract, ldef, actor, "read", &cur),
+                Err((404, ..)) => access::can(contract, ldef, actor, "read", l),
+                Err(_) => false,
+            };
+            if !readable {
+                return false;
             }
         }
     }
@@ -890,6 +989,33 @@ mod tests {
         let t = env.template_from_str("{{ record.name }}|{{ record.note|nl2br }}|{{ money(record.total) }}|{{ record.due|date('DD/MM/YYYY') }}|{{ money(record.missing) }}").unwrap();
         let ctx: BTreeMap<String, minijinja::Value> = data.as_object().unwrap().iter().map(|(k, v)| (k.clone(), to_mj(v))).collect();
         assert_eq!(t.render(ctx).unwrap(), "&lt;b&gt;Acme&lt;&#x2f;b&gt;|a<br>\nb&lt;c|1,234.50|30/11/2026|");
+    }
+
+    /// The fuel the sample quotation uses for `n` lines.
+    fn sample_fuel(n: usize) -> u64 {
+        let yaml = include_str!("../../keelson/src/quotation_sample.yaml");
+        let contract = crate::changes::parse_and_check(yaml).unwrap();
+        let t = contract.pointer("/entities/Quotation/documents/quotation/template").and_then(|t| t.as_str()).unwrap().to_string() + "{{ fuel_used() }}";
+        let embeds = Embeds { assets: [("logo".to_string(), "data:image/png;base64,AA".to_string()), ("stamp".to_string(), "data:image/png;base64,AA".to_string())].into_iter().collect(), ..Default::default() };
+        let mut env = environment_with(Arc::new(embeds), fuel_for(n));
+        env.add_function("fuel_used", |st: &minijinja::State| st.fuel_levels().map(|f| f.0).unwrap_or(0));
+        let line = json!({"title": "Keelson setup", "detail": "Contract\nroles", "bullets": "Workshop\nTraining\nSupport", "quantity": 2, "unit_price": 4500.5, "amount": 9001.0, "tax": 720.08, "net": 9721.08});
+        let data = json!({"record": {"number": "Q-2026-0001", "company_name": "A", "company_registration": "1", "company_address": "x\ny", "company_contact": "c", "company_about": "about",
+            "customer_name": "B", "customer_address": "p\nq", "attention": "Jazz", "date": "2026-11-30", "tax_rate": 8, "validity": "30 days", "payment_terms": "30 days", "delivery": "d",
+            "subtotal": 1.0, "tax": 1.0, "total": 2.0}, "lines": vec![line; n], "doc": {"final": true}});
+        let ctx: BTreeMap<String, minijinja::Value> = data.as_object().unwrap().iter().map(|(k, v)| (k.clone(), to_mj(v))).collect();
+        let out = env.template_from_str(&t).unwrap().render(ctx).unwrap();
+        out.rsplit('>').next().unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn fuel_scales_with_lines() {
+        let (base, per) = (sample_fuel(0), (sample_fuel(100) - sample_fuel(0)) / 100);
+        // what the FUEL docs say, with room to spare
+        assert!(base < FUEL / 10 && per * 10 < FUEL_PER_LINE, "base {} per line {}", base, per);
+        // a thousand lines renders, and so would ten thousand
+        assert!(sample_fuel(1000) < fuel_for(1000) / 10);
+        assert!(sample_fuel(10_000) < fuel_for(10_000));
     }
 
     #[test]

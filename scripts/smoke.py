@@ -401,6 +401,10 @@ entities:
       unit_price: { type: money, required: true }
     computed:
       line_total: { type: money, expr: "quantity * unit_price" }
+  Receipt:
+    fields:
+      ref: { type: text, numbering: { pattern: "R-{seq:3}" } }
+      note: { type: text }
 """
 open(DEVC, "w").write(QUOTE)
 def dj(method, path, body=None):
@@ -417,6 +421,10 @@ dj("PATCH", f"/api/v1/records/QuotationLine/{l2['id']}", {"unit_price": 1000})
 c, r = dj("GET", QP); check("rollup where: follows a line that starts to match", r["big_lines"] == 2, str(r))
 c, r = dj("GET", "/api/v1/records/Quotation"); check("rollup: list view is current after a line changes", r["items"][0]["subtotal"] == 8000)
 c, r = dj("GET", f"/api/v1/explain/Quotation/{q['id']}"); check("explain says where a total comes from", r["rollups"]["subtotal"]["result"] == 8000 and r["computed"]["total"]["result"] == 8640)
+c, r1 = dj("POST", "/api/v1/records/Receipt", {"note": "first"}); c, r2 = dj("POST", "/api/v1/records/Receipt", {"note": "second"})
+check("numbering: records get the next number of their series", (r1["ref"], r2["ref"]) == ("R-001", "R-002"), f"{r1} {r2}")
+c, r = dj("PATCH", f"/api/v1/records/Receipt/{r1['id']}", {"ref": "R-999"}); check("numbering: a number cannot be changed", c == 403 and r["error"]["code"] == "not_allowed", str(r))
+c, r = dj("GET", "/api/v1/sequences"); check("numbering: the series is listed for admins", c == 200 and any(x["series"] == "R-{seq}" and x["last"] == 2 for x in r["items"]), str(r))
 c, r = dj("PATCH", QP, {"status": "Sent"}); check("guard passes once there are lines", c == 200)
 c, r = dj("PATCH", QP, {"status": "Accepted"}); check("accept", c == 200 and r["status"] == "Accepted")
 c, r = dj("PATCH", QP, {"number": "Q-999"}); check("final record is locked against edits", c == 409 and r["error"]["code"] == "record_locked")

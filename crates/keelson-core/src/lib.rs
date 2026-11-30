@@ -10,6 +10,7 @@ pub mod db;
 pub mod files;
 pub mod http;
 pub mod mcp;
+pub mod numbering;
 pub mod oauth;
 pub mod openapi;
 pub mod users;
@@ -156,6 +157,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", params![]);
     }
     ddl.push_str(files::DDL);
+    ddl.push_str(numbering::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -176,7 +178,7 @@ pub fn indexed_fields(edef: &Value) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for (name, f) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
         let flag = |k: &str| f.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-        if f.get("type").and_then(|t| t.as_str()) == Some("ref") || flag("unique") || flag("searchable") || flag("index") {
+        if f.get("type").and_then(|t| t.as_str()) == Some("ref") || flag("unique") || flag("searchable") || flag("index") || numbering::is_numbered(f) {
             out.push(name.clone());
         }
     }
@@ -366,7 +368,7 @@ pub fn is_iso_date(s: &str) -> bool {
 pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String, Value>, own_id: Option<&str>) -> Result<(), ApiErr> {
     let Some(fields) = edef.get("fields").and_then(|f| f.as_object()) else { return Ok(()) };
     for (name, def) in fields {
-        if !def.get("unique").and_then(|u| u.as_bool()).unwrap_or(false) {
+        if !def.get("unique").and_then(|u| u.as_bool()).unwrap_or(false) && !numbering::is_numbered(def) {
             continue;
         }
         let Some(v) = data.get(name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
@@ -643,6 +645,7 @@ pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, ede
         approvals::apply(db, contract, edef, t, actor, &mut rec)?;
     }
     approvals::protect_set_fields(edef, mv, old, &rec)?;
+    numbering::protect(edef, old, &rec)?;
     // totals first, so guards and invariants can use them
     apply_rollups(db, contract, ent, edef, id, &mut rec);
     keelson_engine::apply_computed(edef, &mut rec);
@@ -863,8 +866,9 @@ fn items_len(v: &Value) -> i64 {
 fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, actor: &Actor, input: Map<String, Value>, target: Option<(&str, &Value)>) -> Result<Value, ApiErr> {
     let mut validated;
     let plan;
-    let data;
+    let mut data;
     let id: String;
+    let mut old_rec: Option<Value> = None;
     match target {
         None => {
             validated = validate(edef, &input, None)?;
@@ -890,6 +894,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             validated = validate(edef, &input, Some(base))?;
             plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
             data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
+            old_rec = Some(old);
             // the result must still be something this person is allowed to hold
             if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
                 return Err(denied(&format!("make this change to the {}", ent)));
@@ -897,7 +902,10 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             id = rid.to_string();
         }
     }
+    // the move this write makes decides whether a number is due
+    let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
     db.transaction(|| {
+        numbering::assign(db, ent, edef, target.is_none(), mv.as_ref(), &mut data)?;
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
@@ -1223,6 +1231,15 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- admin: where each automatic number series stands
+        ("GET", ["sequences"]) => {
+            need(actor, Scope::Owner)?;
+            Ok((200, numbering::list(&app.db)))
+        }
+        ("PUT", ["sequences", ent, field]) => {
+            need(actor, Scope::Owner)?;
+            Ok((200, numbering::set_next(&app.db, &app.contract, actor, ent, field, &parse_body(body)?)?))
+        }
         // ---- admin: people and API keys
         ("GET", ["users"]) => {
             need(actor, Scope::Owner)?;

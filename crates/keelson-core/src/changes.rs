@@ -47,6 +47,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     let mut errs = crate::check_contract(&c);
     errs.extend(crate::access::check(&c));
     errs.extend(crate::approvals::check(&c));
+    errs.extend(crate::numbering::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
             let mut exprs: Vec<(String, String)> = vec![];

@@ -17,8 +17,9 @@ acting, other records, or time passing.
    when it moves to a stage (the price or tax rate at the time of the order),
    so later changes do not alter it. Dates in rules, `if()`, totals over only
    some child records and approvals are done (see the release notes).
-2. **Automatic document numbers.** Numbers such as `INV-2026-0001` for
-   quotations, orders and invoices, unique even when two people save at once.
+2. **Document numbers through a link.** Patterns such as
+   `{customer.code}-{yyyy}-Q{seq:4}`. Numbering with dates, a sequence and
+   the record's own fields is done.
 3. **Header and lines kept together.** Re-check a parent's rules when one of
    its lines changes, lock the lines of a locked record, and save several
    records in one step: a quotation with its lines, a quotation turned into an

@@ -245,8 +245,11 @@ and answers 501 without one. Uploads are limited to 10 MB unless you set
 
 ### Documents and assets
 
-An entity can declare documents, such as a quotation or an invoice, as an
-HTML template in the contract. Each says who it is for: a `customer` or
+An entity can declare documents, such as a quotation or an invoice, as a
+short `layout` of blocks in the contract (header, boxes, a table of lines
+with totals, terms, images, text), which Keelson draws as HTML and as a PDF
+of its own making, with no browser; a free HTML `template` is the advanced
+option. Each says who it is for: a `customer` or
 `supplier` document never shows a field with a `read` list (such as cost),
 whoever prints it. On a move such as `issue` the document is kept exactly as
 it was, and a re-issue keeps a new version.
@@ -257,15 +260,24 @@ assets:
 entities:
   Quotation:
     documents:
-      quotation: { title: Quotation, audience: customer, freeze_on: issue, lines: { entity: QuotationLine, via: quotation, sort: position }, template: "..." }
+      quotation:
+        title: Quotation
+        audience: customer
+        freeze_on: issue
+        lines: { entity: QuotationLine, via: quotation, sort: position }
+        layout:
+          - header: { logo: logo, title: QUOTATION, text: ["**{company_name}**"] }
+          - table:
+              rows: lines
+              columns: [{ title: DESCRIPTION, text: ["**{title}**"] }, { title: AMOUNT, value: amount, money: true }]
+              total: { label: TOTAL, sums: { amount: subtotal } }
 ```
 
 `GET /api/v1/documents/{Entity}/{id}/{doc}` gives the HTML (a draft until it
-is issued; print it from the browser for a PDF), `?format=json` the data it
-shows. Logos, stamps and signatures are uploaded once by an admin on
+is issued), `?format=pdf` the PDF, `?format=json` the data it shows. Logos, stamps and signatures are uploaded once by an admin on
 **Build → Assets** (`PUT /api/v1/assets/{name}`), kept as versions that can be
-restored. See the [skill](skills/keelson/SKILL.md#documents) for the template
-language and a full quotation.
+restored. See the [skill](skills/keelson/SKILL.md#documents) for the blocks,
+the template language and a full quotation.
 
 ### Commands
 
@@ -357,8 +369,9 @@ What we may build next is in the [roadmap](docs/roadmap.md).
 - A parent's rules are re-checked when one of its lines changes only when the
   line's link says `part_of: true`; saving several records in one step
   (`POST /api/v1/batch`) is not available on the Cloudflare Worker.
-- PDF output from the server, emailing documents, and making many at once.
-  Documents are HTML with print styles; the browser saves them as PDF.
+- Emailing documents, and making many at once. A free HTML template has no
+  PDF from the server (the browser saves it as PDF); layouts do. PDFs do not
+  shape scripts that join letters (Tamil, Arabic).
 - The full contract format in the specification (this build uses a simplified
   single file), commands, decision tables, automations, views, webhooks.
 - Moving an existing SQLite workspace into PostgreSQL.

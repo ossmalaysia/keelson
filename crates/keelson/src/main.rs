@@ -7,6 +7,8 @@ mod assets_tests;
 #[cfg(test)]
 mod documents_tests;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod rollup_tests;
 #[cfg(test)]
 mod numbering_tests;
@@ -227,12 +229,14 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
     let mut body = Vec::new();
-    let too_big = req.body_length().map(|n| n as u64 > max_upload).unwrap_or(false) || {
-        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_upload + 1), &mut body);
-        body.len() as u64 > max_upload
+    // a font asset may be larger than the cap (`assets::body_limit`)
+    let limit = keelson_core::assets::body_limit(&core.app.contract, req.method().as_str(), &path, max_upload);
+    let too_big = req.body_length().map(|n| n as u64 > limit).unwrap_or(false) || {
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), limit + 1), &mut body);
+        body.len() as u64 > limit
     };
     if too_big {
-        let msg = format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", max_upload_mb);
+        let msg = keelson_core::assets::too_large_message(limit, max_upload, max_upload_mb);
         let resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
             .with_status_code(413)
             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());

@@ -14,6 +14,12 @@ sha2 = "0.10"
 # Document templates: HTML-escaped, with a fuel limit and no loader (no files, no includes).
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "fuel"] }
 pbkdf2 = "0.12"
+# Documents drawn as PDF by Keelson itself (no browser): small, pure-Rust
+# crates from the Typst ecosystem that build for WebAssembly too.
+pdf-writer = "0.15"
+subsetter = { version = "0.2", default-features = false }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+miniz_oxide = "0.8"
 getrandom = "0.2"
 
 # WebAssembly has no system clock or random source of its own: both come from the host.

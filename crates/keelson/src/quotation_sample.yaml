@@ -57,78 +57,48 @@ entities:
         title: Quotation
         audience: customer
         lines: { entity: QuotationLine, via: quotation, sort: position }
-        filename: "{number}.html"
+        filename: "{number}.pdf"
         freeze_on: issue
-        template: |
-          <!doctype html>
-          <html><head><meta charset="utf-8"><title>Quotation {{ record.number }}</title>
-          <style>
-          @page { size: A4; margin: 14mm 14mm 18mm;
-            @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8pt Arial, sans-serif; color: #555; } }
-          body { font: 9.5pt/1.4 Arial, Helvetica, sans-serif; color: #222; margin: 0; }
-          .sheet { max-width: 182mm; margin: 0 auto; padding: 8mm 0; }
-          .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; }
-          .top img { max-height: 22mm; max-width: 60mm; }
-          h1 { font-size: 22pt; letter-spacing: 3px; margin: 0 0 2mm; color: #1d3557; text-align: right; }
-          .company { text-align: right; font-size: 8.5pt; }
-          .boxes { display: flex; gap: 5mm; margin: 6mm 0 5mm; }
-          .box { border: 1px solid #1d3557; }
-          .box h2 { background: #1d3557; color: #fff; font-size: 8pt; letter-spacing: 1px; margin: 0; padding: 1.5mm 2mm; }
-          .box div { padding: 2mm; }
-          table { width: 100%; border-collapse: collapse; }
-          thead { display: table-header-group; }
-          .lines th { background: #1d3557; color: #fff; font-size: 8pt; text-align: left; padding: 1.5mm 2mm; }
-          .lines td { border-bottom: 1px solid #ccc; padding: 2mm; vertical-align: top; }
-          .lines ul { margin: 1mm 0 0 4mm; padding: 0; }
-          tr { break-inside: avoid; page-break-inside: avoid; }
-          .num { text-align: right; white-space: nowrap; }
-          .total td { font-weight: bold; border-top: 2px solid #1d3557; border-bottom: 0; }
-          h3 { font-size: 9pt; letter-spacing: 1px; color: #1d3557; margin: 6mm 0 2mm; }
-          .terms td { border: 1px solid #ccc; padding: 1.5mm 2mm; vertical-align: top; }
-          .terms td:first-child { width: 32%; font-weight: bold; background: #f3f5f8; }
-          .about { border: 1px solid #1d3557; padding: 2mm 3mm; margin-top: 6mm; font-size: 8.5pt; break-inside: avoid; }
-          .about b { color: #1d3557; }
-          .stamp { margin-top: 6mm; } .stamp img { max-height: 28mm; }
-          @media print { .sheet { padding: 0; } }
-          </style></head>
-          <body><div class="sheet">
-          <div class="top">
-            <div><img src="{{ asset('logo') }}" alt="{{ record.company_name }}"></div>
-            <div class="company"><h1>QUOTATION</h1>
-              <b>{{ record.company_name }}</b>{% if record.company_registration %} ({{ record.company_registration }}){% endif %}<br>
-              {{ record.company_address|nl2br }}{% if record.company_contact %}<br>{{ record.company_contact }}{% endif %}</div>
-          </div>
-          <div class="boxes">
-            <div class="box" style="flex:2"><h2>ADDRESS</h2><div><b>{{ record.customer_name }}</b><br>{{ record.customer_address|nl2br }}
-              {% if record.attention %}<br>Attn: {{ record.attention }}{% endif %}</div></div>
-            <div class="box" style="flex:1"><h2>QUOTATION #</h2><div>{{ record.number or "DRAFT" }}</div>
-              <h2>DATE</h2><div>{{ date(record.date, 'DD/MM/YYYY') }}</div></div>
-          </div>
-          {% set taxed = record.tax_rate and record.tax_rate > 0 %}
-          <table class="lines">
-            <thead><tr><th>DESCRIPTION</th><th class="num">QTY</th><th class="num">UNIT PRICE</th><th class="num">AMOUNT</th>
-              {% if taxed %}<th class="num">TAX</th><th class="num">NET PRICE</th>{% endif %}</tr></thead>
-            <tbody>
-            {% for line in lines %}<tr>
-              <td><b>{{ line.title }}</b>{% if line.detail %}<br>{{ line.detail|nl2br }}{% endif %}
-                {% if line.bullets %}<ul>{% for b in line.bullets|lines if b|trim %}<li>{{ b|trim }}</li>{% endfor %}</ul>{% endif %}</td>
-              <td class="num">{{ line.quantity }}</td><td class="num">{{ money(line.unit_price) }}</td><td class="num">{{ money(line.amount) }}</td>
-              {% if taxed %}<td class="num">{{ money(line.tax) }}</td><td class="num">{{ money(line.net) }}</td>{% endif %}
-            </tr>{% endfor %}
-            <tr class="total"><td colspan="3">TOTAL (MYR)</td><td class="num">{{ money(record.subtotal) }}</td>
-              {% if taxed %}<td class="num">{{ money(record.tax) }}</td><td class="num">{{ money(record.total) }}</td>{% endif %}</tr>
-            </tbody>
-          </table>
-          <h3>TERMS AND CONDITIONS</h3>
-          <table class="terms">
-            <tr><td>Validity</td><td>{{ record.validity }}</td></tr>
-            <tr><td>Payment terms</td><td>{{ record.payment_terms }}</td></tr>
-            {% if record.delivery %}<tr><td>Delivery</td><td>{{ record.delivery|nl2br }}</td></tr>{% endif %}
-            <tr><td>Prices</td><td>In Malaysian Ringgit (MYR){% if taxed %}, tax at {{ record.tax_rate }}% shown per line{% endif %}</td></tr>
-          </table>
-          {% if record.company_about %}<div class="about"><b>About {{ record.company_name }}</b><br>{{ record.company_about|nl2br }}</div>{% endif %}
-          {% if doc.final %}<div class="stamp"><img src="{{ asset('stamp') }}" alt="Company stamp"></div>{% endif %}
-          </div></body></html>
+        page: { size: A4, margin: 14mm 14mm 18mm, footer: "Page {page} of {pages}" }
+        style: { color: "#1d3557" }
+        layout:
+          - header:
+              logo: logo
+              title: QUOTATION
+              text:
+                - "**{company_name}**"
+                - "Reg. No. {company_registration}"
+                - "{company_address}"
+                - "{company_contact}"
+          - boxes:
+              - title: ADDRESS
+                width: 2
+                text: ["**{customer_name}**", "{customer_address}", "Attn: {attention}"]
+              - title: "QUOTATION #"
+                text: ["{number|or:DRAFT}"]
+                then: { title: DATE, text: ["{date|DD/MM/YYYY}"] }
+          - table:
+              rows: lines
+              columns:
+                - { title: DESCRIPTION, text: ["**{title}**", "{detail}"], bullets: bullets }
+                - { title: QTY, value: quantity, align: right }
+                - { title: UNIT PRICE, value: unit_price, money: true }
+                - { title: AMOUNT, value: amount, money: true }
+                - { title: TAX, value: tax, money: true, when: "tax_rate > 0" }
+                - { title: NET PRICE, value: net, money: true, when: "tax_rate > 0" }
+              total: { label: "TOTAL (MYR)", sums: { amount: subtotal, tax: tax, net: total } }
+          - terms:
+              title: TERMS AND CONDITIONS
+              rows:
+                - { label: Validity, value: "{validity}" }
+                - { label: Payment terms, value: "{payment_terms}" }
+                - { label: Delivery, value: "{delivery}" }
+                - label: Prices
+                  value: ["In Malaysian Ringgit (MYR)", { text: "Tax at {tax_rate}% shown per line", when: "tax_rate > 0" }]
+          - image: { asset: stamp, height: 28mm }
+            when: doc.final
+          - box: { title: "ABOUT {company_name|upper}", text: ["{company_about}"], at: bottom }
+            when: company_about
       costing:
         title: Costing sheet
         audience: internal

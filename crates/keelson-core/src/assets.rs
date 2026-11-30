@@ -19,6 +19,10 @@
 //!   signatures): then only the document renderer reads it.
 //! - Images must really be PNG, JPEG or WebP: the bytes are checked, not the
 //!   name or the type the client claims, so SVG or HTML is refused.
+//! - Fonts (`kind: font`, TrueType or OpenType, checked by reading them) are
+//!   for documents drawn as PDF (`style: { font: name }`), for scripts the
+//!   built-in Latin font lacks (Chinese, Tamil). A document embeds only the
+//!   letters it uses. They may be larger than images (`MAX_FONT_BYTES`).
 use crate::auth::{Actor, Scope};
 use crate::{audit, need, new_id, now, params, ApiErr, App, Connection};
 use serde_json::{json, Map, Value};
@@ -31,8 +35,21 @@ CREATE TABLE IF NOT EXISTS _asset_versions (name TEXT NOT NULL, version INTEGER 
 /// them (as `data:` URLs), so they are kept small.
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Kinds an asset may be. Fonts come later.
-pub const KINDS: [&str; 1] = ["image"];
+/// The largest font accepted: a CJK font is several megabytes.
+pub const MAX_FONT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Kinds an asset may be.
+pub const KINDS: [&str; 2] = ["image", "font"];
+
+/// What the bytes really are, for a font: TrueType or OpenType that parses.
+pub fn sniff_font(bytes: &[u8]) -> Option<&'static str> {
+    let mime = match bytes.get(0..4)? {
+        [0, 1, 0, 0] | b"true" => "font/ttf",
+        b"OTTO" => "font/otf",
+        _ => return None,
+    };
+    ttf_parser::Face::parse(bytes, 0).ok().map(|_| mime)
+}
 
 /// One stored version of an asset.
 #[derive(Debug, Clone)]
@@ -130,6 +147,27 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Reads what `base64` wrote.
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| B64.iter().position(|x| *x == c).map(|p| p as u32);
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for c in s.chunks(4) {
+        let mut n = 0u32;
+        for (i, b) in c.iter().enumerate() {
+            n |= val(*b)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if c.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if c.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 pub fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -188,16 +226,26 @@ pub fn version(db: &Connection, name: &str, version: Option<i64>) -> Option<Vers
     db.query_row(&format!("SELECT {} FROM _asset_versions WHERE name = ?1 AND version = ?2", COLS), params![name, v], version_row).ok()
 }
 
-/// The file ids of every asset's current version, for a host that has to
-/// fetch bytes ahead of a request (the Cloudflare Worker).
-pub fn current_file_ids(db: &Connection) -> Vec<String> {
-    let mut out = vec![];
-    if let Ok(mut st) = db.prepare("SELECT v.file_id FROM _asset_versions v JOIN _assets a ON a.name = v.name AND a.current_version = v.version") {
-        if let Ok(rows) = st.query_map(params![], |r| r.get::<_, String>(0)) {
-            out.extend(rows.flatten());
-        }
+/// The largest request body a host accepts for this request: the upload of
+/// an asset the contract declares as a font may be as large as a font
+/// (`MAX_FONT_BYTES`) even when the host's own cap (`KEELSON_MAX_UPLOAD_MB`)
+/// is lower; every other request keeps the host's cap.
+pub fn body_limit(contract: &Value, method: &str, path: &str, host_max: u64) -> u64 {
+    let font = method == "PUT" && path.strip_prefix("/api/v1/assets/").and_then(|n| declared(contract).get(n).cloned()).and_then(|d| d.get("kind").and_then(|k| k.as_str()).map(|k| k == "font")).unwrap_or(false);
+    if font {
+        host_max.max(MAX_FONT_BYTES as u64)
+    } else {
+        host_max
     }
-    out
+}
+
+/// The message for a body over `body_limit`.
+pub fn too_large_message(limit: u64, host_max: u64, host_max_mb: f64) -> String {
+    if limit > host_max {
+        format!("a font asset may be at most {} MB", limit / (1024 * 1024))
+    } else {
+        format!("the request is larger than the {} MB limit (KEELSON_MAX_UPLOAD_MB)", host_max_mb)
+    }
 }
 
 fn no_store() -> ApiErr {
@@ -217,11 +265,17 @@ pub fn upload(app: &App, actor: &Actor, name: &str, raw_file_name: &str, bytes: 
     if bytes.is_empty() {
         return Err((400, "empty_file", "the upload is empty: send the image's bytes as the request body".to_string(), None));
     }
-    if bytes.len() > MAX_BYTES {
-        return Err((413, "file_too_large", format!("an asset may be at most {} MB", MAX_BYTES / (1024 * 1024)), None));
+    let font = def.get("kind").and_then(|k| k.as_str()) == Some("font");
+    let max = if font { MAX_FONT_BYTES } else { MAX_BYTES };
+    if bytes.len() > max {
+        return Err((413, "file_too_large", format!("{} asset may be at most {} MB", if font { "a font" } else { "an image" }, max / (1024 * 1024)), None));
     }
     // what the bytes are, never what the client says they are
-    let mime = sniff(bytes).ok_or((422, "file_type_not_allowed", "an image asset must be a PNG, JPEG or WebP image (SVG and other types are refused)".to_string(), None))?;
+    let mime = if font {
+        sniff_font(bytes).ok_or((422, "file_type_not_allowed", "a font asset must be a TrueType (.ttf) or OpenType (.otf) font; collections (.ttc) and web fonts (.woff) are refused".to_string(), None))?
+    } else {
+        sniff(bytes).ok_or((422, "file_type_not_allowed", "an image asset must be a PNG, JPEG or WebP image (SVG and other types are refused)".to_string(), None))?
+    };
     let file_name = crate::files::clean_name(raw_file_name);
     let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{:02x}", b)).collect();
     let file_id = new_id();
@@ -272,8 +326,7 @@ pub fn used_by(contract: &Value, name: &str) -> Vec<String> {
     let mut out = vec![];
     for (ent, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
         for (doc, ddef) in edef.get("documents").and_then(|d| d.as_object()).into_iter().flatten() {
-            let t = ddef.get("template").and_then(|t| t.as_str()).unwrap_or("");
-            if crate::documents::asset_names(t).iter().any(|a| a == name) {
+            if crate::documents::doc_asset_names(ddef).iter().any(|a| a == name) {
                 out.push(format!("{}.{}", ent, doc));
             }
         }
@@ -317,7 +370,7 @@ pub fn list(db: &Connection, contract: &Value) -> Value {
             })
         })
         .collect();
-    json!({"items": items, "max_bytes": MAX_BYTES})
+    json!({"items": items, "max_bytes": MAX_BYTES, "max_font_bytes": MAX_FONT_BYTES})
 }
 
 /// An asset's bytes for a direct download. Anyone signed in may download a
@@ -354,6 +407,22 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        for s in [&b""[..], b"f", b"fo", b"foo", b"foob", b"\xff\x00\x10"] {
+            assert_eq!(unbase64(&base64(s)).unwrap(), s);
+        }
+        assert_eq!(unbase64("!!"), None);
+    }
+
+    #[test]
+    fn a_font_upload_may_be_larger_than_the_request_cap() {
+        let c = json!({"assets": {"cjk": {"kind": "font"}, "logo": {"kind": "image"}}});
+        let ten = 10 * 1024 * 1024;
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/cjk", ten), MAX_FONT_BYTES as u64);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/logo", ten), ten);
+        assert_eq!(body_limit(&c, "POST", "/api/v1/assets/cjk", ten), ten);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/nope", ten), ten);
+        assert_eq!(body_limit(&c, "PUT", "/api/v1/assets/cjk", 64 * 1024 * 1024), 64 * 1024 * 1024, "a higher host cap stands");
+        assert!(too_large_message(MAX_FONT_BYTES as u64, ten, 10.0).contains("font asset may be at most 20 MB"));
     }
 
     #[test]
@@ -361,7 +430,8 @@ mod tests {
         let ok = json!({"assets": {"logo": {"kind": "image", "title": "Logo", "required": true}, "stamp": {"kind": "image", "use": "documents"}}});
         assert!(check(&ok).is_empty(), "{:?}", check(&ok));
         assert_eq!(check(&json!({"assets": {"Logo": {"kind": "image"}}})).len(), 1);
-        assert_eq!(check(&json!({"assets": {"font": {"kind": "font"}}})).len(), 1);
+        assert!(check(&json!({"assets": {"font": {"kind": "font"}}})).is_empty());
+        assert_eq!(check(&json!({"assets": {"x": {"kind": "video"}}})).len(), 1);
         assert_eq!(check(&json!({"assets": {"x": {"kind": "image", "use": "everyone"}}})).len(), 1);
         assert_eq!(check(&json!({"assets": ["logo"]})).len(), 1);
     }

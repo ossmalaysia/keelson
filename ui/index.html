@@ -91,6 +91,13 @@ form.plain{background:none;border:0;padding:0;box-shadow:none}
 form h3{margin:0 0 var(--s-3)}
 #ov{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}
 #ov.on{display:flex}
+#dv{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:60}
+#dv.on{display:flex}
+#dv .pane{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);width:min(960px,96vw);height:92vh;display:flex;flex-direction:column;overflow:hidden}
+#dv .bar{display:flex;align-items:center;gap:var(--s-2);padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--border);margin:0}
+#dv .bar b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#dv iframe{flex:1;border:0;width:100%;background:var(--paper)}
+@media (max-width:768px){#dv .pane{width:100%;height:100%;border:0;border-radius:0}}
 pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
 .row{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;max-width:860px;margin:var(--s-2) 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
 
@@ -318,15 +325,28 @@ async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+
   for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
   box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
-// A record's documents: each opens in a new tab (a draft until it is issued), with every issued version listed.
+// A record's documents: each opens in the viewer (a draft until it is issued), with every issued version listed.
 async function documents(rec,box){try{const j=await api('GET','/documents/'+cur+'/'+rec.id);const d=$('div',{className:'box'});
-  const open=u=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});return a};
-  for(const x of j.items){const h=$('div',{className:'row'}),o=open(A+x.url.slice(A.length));o.textContent='Open '+x.title+(x.versions.length?'':' (draft)');
-   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.versions.length){const p=open(A+x.url.slice(A.length)+'?preview=1');p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
-   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(A+x.url.slice(A.length)+'?version='+v.version);a.textContent='Version '+v.version;
+  // a link opens the document in a viewer on this page; ctrl/cmd-click still opens a tab
+  const open=(u,t)=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent)};return a};
+  for(const x of j.items){const h=$('div',{className:'row'}),o=open(A+x.url.slice(A.length),x.title);o.textContent='Open '+x.title+(x.versions.length?'':' (draft)');
+   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.versions.length){const p=open(A+x.url.slice(A.length)+'?preview=1',x.title);p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
+   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(A+x.url.slice(A.length)+'?version='+v.version,x.title);a.textContent='Version '+v.version;
      li.append(a,$('span',{className:'mut'},' · issued '+when(v.rendered_at)+' by '+(v.rendered_by||'?')));u.append(li)}d.append(u)}
    else if(x.freeze_on)d.append($('p',{className:'mut'},'Kept for good when the record makes the move "'+x.freeze_on+'".'))}
   d.append($('p',{className:'mut'},'Print from the browser (Save as PDF) for a PDF.'));box.replaceChildren(d)}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
+// The document viewer: the document in a frame over the page, with Print (the
+// browser's print, which can save a PDF) and a link to open it in its own tab.
+// The frame runs no script: the document's own policy forbids it and so does `sandbox`.
+function viewDoc(url,title){let dv=document.getElementById('dv');
+ if(!dv){dv=$('div',{id:'dv'});dv.onclick=e=>{if(e.target===dv)closeDoc()};document.body.append(dv)}
+ const f=$('iframe',{src:url,title:title});f.setAttribute('sandbox','allow-same-origin allow-modals');
+ const pr=$('button',{type:'button',className:'p sm'},'Print / Save as PDF');pr.onclick=()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){window.open(url,'_blank','noopener')}cl.focus()};
+ const tab=$('a',{href:url,target:'_blank',rel:'noopener',className:'sm'},'Open in new tab'),cl=$('button',{type:'button',className:'sm'},'Close');cl.onclick=closeDoc;
+ const bar=$('div',{className:'bar'});bar.append($('b',0,title),pr,tab,cl);
+ const pane=$('div',{className:'pane'});pane.append(bar,f);dv.replaceChildren(pane);dv.className='on';cl.focus()}
+function closeDoc(){const dv=document.getElementById('dv');if(dv){dv.className='';dv.replaceChildren()}}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.getElementById('dv')?.className==='on'){e.stopPropagation();closeDoc()}},true);
 // Build → Assets: the named images documents use. Anyone may look; only an admin uploads or restores.
 async function assetsPage(){const j=await api('GET','/assets');const er=$('p',{className:'er'}),bar=$('div',{className:'bar'});bar.append($('h2',0,'Assets'));
  main.replaceChildren(bar,$('p',{className:'mut'},'Logos, stamps and signatures that documents use by name. The contract says which the app needs; every replacement is kept as a version that can be restored. PNG, JPEG or WebP, up to '+Math.round(j.max_bytes/1048576)+' MB.'),er);

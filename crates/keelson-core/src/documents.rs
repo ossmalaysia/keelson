@@ -844,7 +844,7 @@ pub fn headers(filename: &str) -> Vec<(String, String)> {
         ("Content-Disposition".into(), d),
         ("X-Content-Type-Options".into(), "nosniff".into()),
         ("Cache-Control".into(), "private, no-store".into()),
-        ("Content-Security-Policy".into(), "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into()),
+        ("Content-Security-Policy".into(), "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'".into()),
         ("Referrer-Policy".into(), "no-referrer".into()),
     ]
 }

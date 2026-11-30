@@ -671,8 +671,15 @@ OFFER = """    documents:
         audience: customer
         template: |
           <html><body><img src="{{ asset('logo') }}"><h1>{{ record.title }}</h1><p>RM {{ money(record.amount) }}</p></body></html>
+      sheet:
+        title: Offer sheet
+        audience: customer
+        page: { size: A5, footer: "Page {page} of {pages}" }
+        layout:
+          - header: { logo: logo, title: OFFER, text: ["**{title}**"] }
+          - text: "Amount: RM {amount|money}"
 """
-DOCS = "assets:\n  logo: { kind: image, title: Company logo }\n" + FILES.replace("    access:\n      - { roles: [sales]", OFFER + "    access:\n      - { roles: [sales]", 1)
+DOCS = "assets:\n  logo: { kind: image, title: Company logo }\n  font: { kind: font, title: Document font }\n" + FILES.replace("    access:\n      - { roles: [sales]", OFFER + "    access:\n      - { roles: [sales]", 1)
 check("fixture edited (documents)", "documents:" in DOCS and DOCS.startswith("assets:"))
 c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace("{{ record.title }}", "{{ record.cost }}")})
 check("a customer document that shows cost is refused", c == 422 and "not shown to a customer" in r["error"]["message"], str(r))
@@ -687,7 +694,23 @@ st2, _, _ = raw("GET", f"/api/v1/documents/Deal/{d['id']}/offer", None, {"Cookie
 c, data = http("GET", f"/api/v1/documents/Deal/{d['id']}/offer?format=json", session=mei)
 check("documents: a draft with a banner, the logo inside, no cost, no scripts; 404 for someone who cannot read the deal",
       st == 200 and "DRAFT" in text and "data:image/png;base64," in text and "cost" not in data["record"] and "margin" not in data["record"] and "default-src 'none'" in hd.get("content-security-policy", "") and st2 == 404, f"{st} {st2} {text[:300]}")
-err, r = tool("list_assets"); check("mcp lists assets (read only)", not err and r["items"][0]["name"] == "logo" and r["items"][0]["used_by"] == ["Deal.offer"], str(r))
+# --- the same offer as a layout of blocks, drawn as a PDF by Keelson itself
+c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace('"Amount: RM {amount|money}"', '"Cost: {cost}"')})
+check("a customer layout that shows cost is refused", c == 422 and "`cost` is not shown to a customer" in r["error"]["message"], str(r))
+st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/sheet", None, {"Cookie": mei})
+check("layout: a draft served as HTML", st == 200 and "OFFER" in text and "DRAFT" in text and "Amount: RM" in text, f"{st} {text[:300]}")
+req = urllib.request.Request(f"{BASE}/api/v1/documents/Deal/{d['id']}/sheet?format=pdf", headers={"Cookie": mei})
+with urllib.request.urlopen(req, timeout=30) as resp:
+    pdf, ph = resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+check("layout: a PDF made by Keelson (valid, small, inline, framed only by Keelson)",
+      pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF") and len(pdf) < 60_000 and ph.get("content-type") == "application/pdf"
+      and ph.get("content-disposition", "").startswith("inline") and "frame-ancestors 'self'" in ph.get("content-security-policy", ""), f"{len(pdf)} {ph}")
+check("layout: what the PDF could not draw is reported (the smoke logo is not a real PNG)", "logo" in ph.get("keelson-warnings", ""), str(ph))
+st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/offer?format=pdf", None, {"Cookie": mei})
+check("a template document has no PDF from Keelson (415)", st == 415 and "pdf_not_available" in text, f"{st} {text[:200]}")
+st, hd, text = raw("PUT", "/api/v1/assets/font", b"\x89PNG\r\n\x1a\nsmoke", {"Cookie": cookie, "X-Filename": "font.ttf", "Content-Type": "font/ttf"})
+check("a font asset must really be a font", st == 422 and "TrueType" in text, f"{st} {text[:200]}")
+err, r = tool("list_assets"); check("mcp lists assets (read only)", not err and r["items"][0]["name"] == "logo" and r["items"][0]["used_by"] == ["Deal.offer", "Deal.sheet"], str(r))
 if not PG:
     bk = os.path.join(tempfile.mkdtemp(prefix="keelson-bk-"), "backup")
     r = cli("backup", "--out", bk, "--db", DB, "--contract", CONTRACT)

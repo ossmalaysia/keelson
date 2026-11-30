@@ -79,8 +79,10 @@ flowchart TB
 | `…core/src/parts.rs` | Header and lines: `part_of` links, the parent's locks and rules re-checked when a part changes, and `POST /api/v1/batch` (one transaction, rules checked at the end). |
 | `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
 | `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
-| `…core/src/assets.rs` | The asset library: named, versioned images (logo, stamp) uploaded by an admin, bytes in the file store. |
-| `…core/src/documents.rs` | Documents: MiniJinja templates from the contract (escaped, fuel-limited, no loader), the data object per audience, freezing a version on a move inside the write. |
+| `…core/src/assets.rs` | The asset library: named, versioned images (logo, stamp) and fonts uploaded by an admin, bytes in the file store. |
+| `…core/src/documents.rs` | Documents: layouts or MiniJinja templates from the contract (escaped, fuel-limited, no loader), the data object per audience, freezing a version (HTML, and PDF for a layout) on a move inside the write. |
+| `…core/src/blocks.rs` | Block layouts: the contract check, filling text from the data object (`{field|format}`, `**bold**`, `when:`), the resolved `Doc`, and its HTML. |
+| `…core/src/pdf.rs` | Keelson's own PDF writer for a resolved `Doc`: text measured and wrapped with real font metrics (`ttf-parser`), pagination with repeated table headers, PNG/JPEG images, fonts embedded as subsets (`subsetter`), written with `pdf-writer`. Pure Rust, so the Worker draws PDFs too. Built-in font: `fonts/` (Liberation Sans cut down to Latin, OFL). |
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
 | `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
 | `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
@@ -145,7 +147,7 @@ tables are the same on both. Tables starting with `_` belong to the engine.
 | `_contract_versions` | every contract that has been live, in order |
 | `_files` | uploaded attachments: who uploaded each and which record field holds it |
 | `_assets`, `_asset_versions` | each asset's current version; every version ever uploaded (never deleted) |
-| `_documents` | each kept document version: the file holding its HTML, contract and asset versions used, the data it showed |
+| `_documents` | each kept document version: the files holding its HTML (and a layout's PDF), contract and asset versions used, the data it showed |
 
 Storing records as JSON documents is what makes contract changes cheap and
 non-destructive: adding a field needs no migration, and removing one loses
@@ -261,5 +263,5 @@ request. See [the skill](../skills/keelson/SKILL.md).
   Worker's Durable Object SQLite rejects `BEGIN`/`ROLLBACK` as SQL and the
   `worker` crate does not expose `transactionSync`, so batches answer
   `501 batch_not_supported` there.
-- Documents are HTML; there is no server-side PDF yet. On the Cloudflare Worker, assets and images a document embeds are read from R2 into memory first (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
+- PDFs are drawn for layout documents only (a free HTML template is printed by the browser), with no text shaping (scripts that join letters, such as Tamil or Arabic, show unjoined letters). A font asset is read whole for every PDF that uses it, and on the Cloudflare Worker every write first reads all current assets from R2, so a large CJK font makes writes slower there. On the Cloudflare Worker, assets and images a document embeds are read from R2 into memory first (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
 - No structured logging or metrics; Windows service mode has no log file.

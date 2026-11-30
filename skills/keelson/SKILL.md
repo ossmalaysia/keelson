@@ -551,8 +551,10 @@ assets:
   stamp: { kind: image, title: Company stamp, use: documents }
 ```
 
-- `kind: image` is the only kind for now (PNG, JPEG or WebP, checked from the
-  bytes: SVG and HTML are refused; at most 2 MB).
+- `kind: image`: PNG, JPEG or WebP, checked from the bytes (SVG and HTML
+  are refused; at most 2 MB). `kind: font`: a TrueType or OpenType font
+  (.ttf, .otf; at most 20 MB) for PDF documents in scripts the built-in
+  Latin font lacks, named by a layout's `style: { font: name }`.
 - `use: documents`: only documents show it; nobody can download it (stamps,
   signatures). Without it, anyone signed in may download it.
 - Only an admin uploads, replaces or restores (Build → Assets, or
@@ -571,8 +573,10 @@ assets:
 An entity's `documents` are quotations, invoices, orders or certificates
 described in the contract, so a change to one is proposed and approved like
 any other change. **Describe a document as a `layout` of blocks** (the
-default): Keelson draws it as HTML for the screen and the browser's print.
-A free HTML `template` is the advanced option (see below).
+default): Keelson draws it as HTML for the screen and as a PDF of its own
+making (no browser, on every host including the Cloudflare Worker). A free
+HTML `template` is the advanced option (see below): screen and browser
+print only.
 
 ```yaml
     documents:
@@ -623,6 +627,18 @@ A free HTML `template` is the advanced option (see below).
   field, not `customer.name`.
 - **Lengths**: `14mm`, `1.5cm`, `12pt`, `0.5in` (a bare number is mm).
   `margin` takes one to four, as in CSS.
+- **PDF**: `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf`. Text is
+  measured with real font metrics and wrapped; a table's header repeats on
+  every page and a row is not split across pages (unless it is taller than a
+  page); `Page {page} of {pages}`; PNG (with transparency) and JPEG images
+  (WebP is not drawn in a PDF and is reported). The built-in font (Keelson
+  Sans, Latin only) is embedded as a subset of the letters used. For
+  Chinese, Tamil or other scripts, declare a font asset and name it:
+  `assets: { cjk: { kind: font, title: Chinese font } }`, `style: { font:
+  cjk }`; an admin uploads a .ttf or .otf (up to 20 MB) and each PDF embeds
+  only the letters it uses. Text the font lacks is drawn as empty boxes and
+  reported in the `Keelson-Warnings` response header. Scripts that need
+  shaping (Tamil, Arabic) show their letters but not their joins.
 - The contract check refuses an unknown block or option, an unknown field,
   asset or format, a bad expression, and (customer and supplier documents)
   any field the audience may not see, as for templates.

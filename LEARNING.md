@@ -15,3 +15,5 @@ docs now enforce. Hooks in `.claude/settings.json` prompt for entries.
 - documents: a freeze worked values out with a plain `Loader`, so lines read the stored parent, not the write -> render inside a write with `Loader::with_pending` (as parts.rs does); in a batch, render at the end from the final records
 - documents: anything shown for a kept version (list: filename, hash, size) leaks like the version itself -> gate it with `may_open`, as serving is
 - worker: a refusal after `numbering::assign` skips a number (no rollback) -> check, prefetch and dry-render before assigning (`documents::prepare`)
+- pdf tests: lopdf `extract_text` returns nothing for CID (Identity-H) fonts -> read text back through each font's ToUnicode map (layout_tests `page_text`); `pdftotext` is the second opinion
+- pdf viewer: a PDF in a `sandbox` iframe, or served with CSP `sandbox`/`object-src 'none'`, is blocked by browsers' viewers -> PDFs get `frame-ancestors 'self'` only and an unsandboxed frame (documents.rs `pdf_headers`, ui `viewDoc`)

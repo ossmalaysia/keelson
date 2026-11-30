@@ -867,7 +867,7 @@ pub fn prepare(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &
     }
     if dry_run {
         for (name, ddef, embeds, data) in made {
-            render_with(embeds, name, ddef, &data, false, false)?;
+            render_with(embeds, name, ddef, &data, false, is_layout(ddef))?;
         }
     }
     Ok(())
@@ -915,7 +915,7 @@ pub fn freeze(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &s
         rec.insert("id".into(), json!(id));
         let d = data_object(db, contract, ent, edef, ddef, Value::Object(rec), actor, doc_meta(name, ddef, true, Some(version), Some(&at)), true);
         may_issue(contract, ent, edef, name, ddef, actor, move_name, d.lines_left_out)?;
-        let (r, used) = render(db, store.as_deref(), name, ddef, &d.data, false, false)?;
+        let (r, used) = render(db, store.as_deref(), name, ddef, &d.data, false, is_layout(ddef))?;
         let filename = filename(ddef, name, &d.data["record"]);
         made.push(Made { name: name.clone(), version, at, html: r.html, pdf: r.pdf, used, data: d.data, hidden: d.hidden, filename });
     }

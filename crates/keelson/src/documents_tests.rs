@@ -541,7 +541,7 @@ fn a_move_refused_by_its_second_document_leaves_no_file_behind() {
     assert_eq!(n, 0);
     t.upload_asset(&admin, "stamp", png("s"));
     assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"})).0, 200);
-    assert_eq!(files_in(&t), before + 3, "the stamp and two documents");
+    assert_eq!(files_in(&t), before + 4, "the stamp, the quotation's HTML and PDF, and the costing sheet");
 }
 
 /// A store like the Worker's: bytes it is "fetching" cannot be read yet.

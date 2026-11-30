@@ -18,6 +18,9 @@ use serde_json::{json, Map, Value};
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _sequences (entity TEXT NOT NULL, field TEXT NOT NULL, series TEXT NOT NULL, last BIGINT NOT NULL, PRIMARY KEY (entity, field, series));";
 
+/// The highest number an admin can set a series to carry on from.
+const MAX_NEXT: i64 = 1_000_000_000_000;
+
 const DATE_TOKENS: [&str; 4] = ["yyyy", "yy", "mm", "dd"];
 
 #[derive(Debug, PartialEq)]
@@ -101,10 +104,21 @@ pub fn check(contract: &Value) -> Vec<String> {
                             None => errs.push(format!("{}.pattern: `{{{}}}` is not a field of {}", at, f, ename)),
                             Some(_) if f == *fname => errs.push(format!("{}.pattern: the number cannot contain itself", at)),
                             Some(d) if is_numbered(d) => errs.push(format!("{}.pattern: `{{{}}}` is itself numbered", at, f)),
-                            Some(_) => {}
+                            Some(d) => {
+                                if d.get("required").and_then(|r| r.as_bool()) != Some(true) && d.get("default").is_none() {
+                                    errs.push(format!("{}.pattern: `{{{}}}` must be `required` (or have a `default`), or numbers would have a gap where it is empty", at, f));
+                                }
+                                if !reads_within(fdef, d) {
+                                    errs.push(format!("{}.pattern: `{{{}}}` may be read only by some roles, so the number would show it to others; give `{}` a `read` list within `{}`'s", at, f, fname, f));
+                                }
+                            }
                         }
                     }
                 }
+            }
+            let set_by_move = edef.pointer("/lifecycle/transitions").and_then(|t| t.as_array()).into_iter().flatten().any(|t| t.pointer(&format!("/set/{}", fname)).is_some());
+            if set_by_move {
+                errs.push(format!("{}: a numbered field cannot also be filled by a move's `set`", at));
             }
             if on != "create" && !moves.contains(&on) {
                 errs.push(format!("{}.on: `{}` is not a move of {}; use `create` or one of: {}", at, on, ename, moves.join(", ")));
@@ -112,6 +126,18 @@ pub fn check(contract: &Value) -> Vec<String> {
         }
     }
     errs
+}
+
+/// Can only people allowed to read `inner` read the number that contains it?
+/// True when `inner` has no `read` list, or the number's `read` list is a
+/// subset of it.
+fn reads_within(number: &Value, inner: &Value) -> bool {
+    let list = |d: &Value| d.get("read").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(String::from).collect::<Vec<_>>());
+    match (list(number), list(inner)) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(n), Some(i)) => !n.is_empty() && n.iter().all(|r| i.contains(r)),
+    }
 }
 
 /// The workspace's date now (`app.timezone`), as `YYYY-MM-DD`.
@@ -193,14 +219,27 @@ pub fn assign(db: &Connection, ent: &str, edef: &Value, creating: bool, mv: Opti
         let parts = parse(pattern).map_err(|e| (500, "rule_error", e, Some(fname.clone())))?;
         let (before, after, width) = series(&parts, data, &today());
         let key = format!("{}{{seq}}{}", before, after);
-        let n: i64 = db
-            .query_row(
-                "INSERT INTO _sequences (entity, field, series, last) VALUES (?1, ?2, ?3, 1) ON CONFLICT (entity, field, series) DO UPDATE SET last = _sequences.last + 1 RETURNING last",
-                params![ent, fname, key],
-                |r| r.get(0),
-            )
-            .map_err(|e| (500, "db_error", e.to_string(), None))?;
-        data.insert(fname.clone(), json!(format!("{}{:0w$}{}", before, n, after, w = width)));
+        // a number some record already holds (another series' text can look the
+        // same, or values carried over from before) is skipped, not reused
+        let mut tries = 0;
+        let number = loop {
+            let n: i64 = db
+                .query_row(
+                    "INSERT INTO _sequences (entity, field, series, last) VALUES (?1, ?2, ?3, 1) ON CONFLICT (entity, field, series) DO UPDATE SET last = _sequences.last + 1 RETURNING last",
+                    params![ent, fname, key],
+                    |r| r.get(0),
+                )
+                .map_err(|e| (500, "db_error", e.to_string(), None))?;
+            let candidate = format!("{}{:0w$}{}", before, n, after, w = width);
+            let taken: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1", ent, db.data_field(fname)), params![candidate], |r| r.get(0))
+                .unwrap_or(0);
+            tries += 1;
+            if taken == 0 || tries >= 1000 {
+                break candidate;
+            }
+        };
+        data.insert(fname.clone(), json!(number));
     }
     Ok(())
 }
@@ -225,16 +264,20 @@ pub fn set_next(db: &Connection, contract: &Value, actor: &Actor, ent: &str, fie
         return Err((404, "not_found", format!("{}.{} is not a numbered field", ent, field), None));
     }
     let series = body.get("series").and_then(|s| s.as_str()).filter(|s| s.contains("{seq}")).ok_or((422, "invalid_series", "give `series` as listed by GET /api/v1/sequences, e.g. \"INV-2026-{seq}\"".to_string(), Some("series".into())))?;
-    let next = body.get("next").and_then(|n| n.as_i64()).filter(|n| *n >= 1).ok_or((422, "invalid_next", "`next` must be a whole number from 1".to_string(), Some("next".into())))?;
-    let last: Option<i64> = db.query_row("SELECT last FROM _sequences WHERE entity = ?1 AND field = ?2 AND series = ?3", params![ent, field, series], |r| r.get(0)).ok();
-    if let Some(l) = last.filter(|l| next <= *l) {
-        return Err((409, "already_used", format!("{} has already been given in this series; the next number must be above it", l), Some("next".into())));
-    }
-    db.execute(
-        "INSERT INTO _sequences (entity, field, series, last) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (entity, field, series) DO UPDATE SET last = ?4",
-        params![ent, field, series, next - 1],
-    )
-    .map_err(|e| (500, "db_error", e.to_string(), None))?;
+    let next = body.get("next").and_then(|n| n.as_i64()).filter(|n| (1..=MAX_NEXT).contains(n)).ok_or((422, "invalid_next", format!("`next` must be a whole number from 1 to {}", MAX_NEXT), Some("next".into())))?;
+    db.transaction(|| {
+        let last: Option<i64> = db.query_row("SELECT last FROM _sequences WHERE entity = ?1 AND field = ?2 AND series = ?3", params![ent, field, series], |r| r.get(0)).ok();
+        if let Some(l) = last.filter(|l| next <= *l) {
+            return Err((409, "already_used", format!("{} has already been given in this series; the next number must be above it", l), Some("next".to_string())));
+        }
+        db.execute(
+            "INSERT INTO _sequences (entity, field, series, last) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (entity, field, series) DO UPDATE SET last = ?4",
+            params![ent, field, series, next - 1],
+        )
+        .map_err(|e| (500, "db_error", e.to_string(), None))?;
+        Ok(())
+    })
+    .map_err(|e| (500, "db_error", e.to_string(), None))??;
     crate::audit(db, ent, field, &format!("numbering: next in {} set to {} by {}", series, next, actor.name));
     Ok(json!({"entity": ent, "field": field, "series": series, "next": next}))
 }
@@ -259,7 +302,7 @@ mod tests {
     #[test]
     fn the_contract_is_checked() {
         let c = |num: Value, extra: Value| {
-            let mut fields = json!({"number": {"type": "text", "numbering": num}, "branch": {"type": "text"}, "status": {"type": "enum", "values": ["Draft", "Issued"]}});
+            let mut fields = json!({"number": {"type": "text", "numbering": num}, "branch": {"type": "text", "required": true}, "status": {"type": "enum", "values": ["Draft", "Issued"]}});
             if let (Some(f), Some(x)) = (fields.as_object_mut(), extra.as_object()) {
                 for (k, v) in x {
                     f.insert(k.clone(), v.clone());
@@ -273,5 +316,12 @@ mod tests {
         assert!(c(json!({"pattern": "{number}-{seq}"}), json!({})).contains("cannot contain itself"));
         assert!(c(json!("INV"), json!({})).contains("must be a map"));
         assert!(c(json!({"pattern": "{seq}"}), json!({"number": {"type": "number", "numbering": {"pattern": "{seq}"}}})).contains("only a `text` field"));
+        assert!(c(json!({"pattern": "{note}-{seq}"}), json!({"note": {"type": "text"}})).contains("must be `required`"));
+        // a number must not show a field to people who may not read it
+        let secret = json!({"cc": {"type": "text", "required": true, "read": ["finance"]}});
+        assert!(c(json!({"pattern": "{cc}-{seq}"}), secret.clone()).contains("may be read only by some roles"));
+        let mut both = secret.clone();
+        both["number"] = json!({"type": "text", "read": ["finance"], "numbering": {"pattern": "{cc}-{seq}"}});
+        assert_eq!(c(json!({"pattern": "{cc}-{seq}"}), both), "");
     }
 }

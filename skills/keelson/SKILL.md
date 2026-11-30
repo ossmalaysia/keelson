@@ -203,12 +203,15 @@ entities:
   that lifecycle move, so drafts have no number and leave no gaps.
 - Pattern parts: `{seq}` or `{seq:4}` (exactly once; zero-padded), `{yyyy}`
   `{yy}` `{mm}` `{dd}` (the date it is given, in `app.timezone`), and
-  `{field}` for another field of the record, e.g. `{branch}`.
+  `{field}` for another field of the record, e.g. `{branch}`. A `{field}`
+  must be `required` (or have a `default`); if it has a `read` list, give the
+  number the same or a narrower `read` list, or the number would show it.
 - Each different text around `{seq}` is its own series: `INV-2026-` restarts
   at 0001 in 2027, and `{branch}` gives each branch its own count.
 - A numbered field is unique and read-only: setting or changing it is refused
   (`403 not_allowed`); sending back the value it has is fine. A refused save
-  uses no number, and two saves at once never get the same one.
+  uses no number, and two saves at once never get the same one. A number some record
+  already holds is skipped.
 - To carry on from another system, an admin sets the next number:
   `GET /api/v1/sequences` lists each series and its last number;
   `PUT /api/v1/sequences/{Entity}/{field}` with `{"series": "INV-2026-{seq}", "next": 158}`.

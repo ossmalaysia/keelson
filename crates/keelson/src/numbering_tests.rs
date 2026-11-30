@@ -99,3 +99,15 @@ fn an_admin_sets_where_a_series_carries_on() {
     assert_eq!(items[0]["series"], "Q-2026-{seq}");
     assert_eq!(items[0]["last"], 158);
 }
+
+#[test]
+fn a_number_already_held_is_skipped_and_huge_starts_are_refused() {
+    let (db, c) = setup();
+    let body = |v: Value| v.as_object().unwrap().clone();
+    // pretend Q-2026-0002 is already held (e.g. carried over): the series steps past it
+    call(&db, &c, "POST", "Quotation", json!({"title": "A"})).unwrap();
+    db.execute("INSERT INTO \"Quotation\" (id, data, version) VALUES ('x', '{\"number\": \"Q-2026-0002\", \"title\": \"old\"}', 1)", keelson_core::params![]).unwrap();
+    assert_eq!(call(&db, &c, "POST", "Quotation", json!({"title": "B"})).unwrap()["number"], "Q-2026-0003");
+    let e = numbering::set_next(&db, &c, &root(), "Quotation", "number", &body(json!({"series": "Q-2026-{seq}", "next": 9_223_372_036_854_775_807i64}))).unwrap_err();
+    assert_eq!(e.1, "invalid_next");
+}

@@ -73,9 +73,13 @@ fn granting<'a>(edef: &'a Value, mine: &BTreeSet<String>, action: &str) -> Optio
 }
 
 /// Would showing this expression, or a value worked out from it, give away one
-/// of the `hidden` fields? An expression that cannot be read is assumed to.
+/// of the `hidden` fields? `hidden` holds field names and, for values read
+/// through a link, whole paths (`customer.credit_limit`; see `hidden_paths`).
+/// An expression that cannot be read is assumed to.
 pub fn expr_reveals(src: &str, hidden: &BTreeSet<String>) -> bool {
-    keelson_expr::parse(src).map(|x| keelson_expr::references(&x).0.iter().any(|f| hidden.contains(f))).unwrap_or(true)
+    keelson_expr::parse(src)
+        .map(|x| keelson_expr::paths(&x).iter().any(|p| (1..=p.len()).any(|k| hidden.contains(&p[..k].join(".")))))
+        .unwrap_or(true)
 }
 
 /// What `user` means in an expression: the caller's name and effective roles.
@@ -122,9 +126,83 @@ fn field_blocked(contract: &Value, fdef: &Value, actor: &Actor, key: &str) -> bo
 }
 
 /// Fields (and computed fields) this person must never see. A computed field
-/// worked out from a hidden value is hidden too, or it would give the value away.
+/// worked out from a hidden value is hidden too, or it would give the value away,
+/// and so is one that reads a value through a link they could not read there.
 pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
     hidden_at(contract, edef, actor, 0)
+}
+
+/// `hidden`, plus every lookup path the entity's rules read (`customer.credit_limit`)
+/// whose value this person may not see. For `expr_reveals`: an invariant,
+/// guard or explanation that reads one is not shown to them.
+pub fn hidden_paths(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
+    hidden_with_paths(contract, edef, actor, 0).1
+}
+
+/// Would reading `path` from a record of `edef` show this person something they
+/// may not see? It does unless they can read every link on the way, every
+/// record of each entity it passes through (as with a rollup, a `where` that
+/// limits which records they read is not enough), and the field it ends on.
+pub fn lookup_hidden(contract: &Value, edef: &Value, actor: &Actor, path: &[String]) -> bool {
+    lookup_hidden_at(contract, edef, actor, path, 0)
+}
+
+fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[String], depth: usize) -> bool {
+    if actor.all_data {
+        return false;
+    }
+    let mut def = edef;
+    for (i, seg) in path.iter().enumerate() {
+        if i == path.len() - 1 {
+            if let Some(f) = def.get("fields").and_then(|f| f.get(seg)) {
+                return field_blocked(contract, f, actor, "read");
+            }
+            if def.get("computed").and_then(|f| f.get(seg)).is_some() {
+                // past a sane depth (links that loop), assume the worst
+                return depth > 8 || hidden_at(contract, def, actor, depth + 1).contains(seg);
+            }
+            return true;
+        }
+        let Some(link) = def.get("fields").and_then(|f| f.get(seg)) else { return true };
+        if field_blocked(contract, link, actor, "read") {
+            return true;
+        }
+        let Some(next) = crate::lookups::ref_target(def, seg).and_then(|t| contract.get("entities").and_then(|e| e.get(t))) else { return true };
+        if !reads_all(contract, next, actor) {
+            return true;
+        }
+        def = next;
+    }
+    true
+}
+
+/// Some combination of roles (none, one, or two; enough, since reading a field
+/// needs at most two grants: the entity's and the field's) that can read
+/// `field` of `edef` but not the value `path` reads through a link, described
+/// for a message. `None` when everyone who can read the field can read it.
+pub fn lookup_leak(contract: &Value, edef: &Value, field: &str, path: &[String]) -> Option<String> {
+    let roles: Vec<String> = role_defs(contract).map(|r| r.keys().cloned().collect()).unwrap_or_default();
+    let mut sets: Vec<Vec<String>> = vec![vec![]];
+    for (i, a) in roles.iter().enumerate() {
+        sets.push(vec![a.clone()]);
+        for b in &roles[i + 1..] {
+            sets.push(vec![a.clone(), b.clone()]);
+        }
+    }
+    for set in sets {
+        let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: set.clone(), all_data: false };
+        if !may_ever(contract, edef, &actor, "read") || hidden(contract, edef, &actor).contains(field) {
+            continue;
+        }
+        if lookup_hidden(contract, edef, &actor, path) {
+            return Some(match set.as_slice() {
+                [] => "someone with no role".to_string(),
+                [r] => format!("role `{}`", r),
+                _ => format!("someone with roles `{}`", set.join("` and `")),
+            });
+        }
+    }
+    None
 }
 
 /// Can this person read every record of the entity, whatever it holds?
@@ -141,12 +219,16 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
     if depth > 8 || !reads_all(contract, cdef, actor) {
         return true;
     }
-    let hidden = hidden_at(contract, cdef, actor, depth + 1);
-    // a `where` on a hidden field tells, through the total, what that field holds
+    let (hidden, blocked) = hidden_with_paths(contract, cdef, actor, depth + 1);
+    // a `where` on a hidden field (or a hidden value read through a link) tells,
+    // through the total, what that field holds
     let filter_reveals = rollup
         .get("where")
         .and_then(|w| w.as_str())
-        .map(|w| keelson_expr::parse(w).map(|e| keelson_expr::references(&e).0.iter().any(|f| hidden.contains(f))).unwrap_or(true))
+        .map(|w| {
+            expr_reveals(w, &blocked)
+                || keelson_expr::parse(w).map(|e| keelson_expr::paths(&e).iter().any(|p| p.len() > 1 && lookup_hidden_at(contract, cdef, actor, p, depth + 1))).unwrap_or(true)
+        })
         .unwrap_or(false);
     filter_reveals
         || match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
@@ -156,9 +238,14 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
 }
 
 fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTreeSet<String> {
+    hidden_with_paths(contract, edef, actor, depth).0
+}
+
+/// The hidden fields, and those plus the hidden lookup paths.
+fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut out = BTreeSet::new();
     if actor.all_data {
-        return out;
+        return (out.clone(), out);
     }
     for part in ["fields", "computed"] {
         for (name, fdef) in edef.get(part).and_then(|f| f.as_object()).into_iter().flatten() {
@@ -174,6 +261,13 @@ fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTr
             }
         }
     }
+    // values read through a link that this person could not read where they are
+    let mut blocked = out.clone();
+    for p in crate::lookups::paths(edef) {
+        if lookup_hidden_at(contract, edef, actor, &p, depth) {
+            blocked.insert(p.join("."));
+        }
+    }
     loop {
         let mut grew = false;
         for (name, cdef) in edef.get("computed").and_then(|f| f.as_object()).into_iter().flatten() {
@@ -182,16 +276,17 @@ fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTr
             }
             let depends = match cdef.get("expr").and_then(|e| e.as_str()) {
                 // an expression that cannot be read is treated as revealing
-                Some(src) => expr_reveals(src, &out),
+                Some(src) => expr_reveals(src, &blocked),
                 None => false,
             };
             if depends {
                 out.insert(name.clone());
+                blocked.insert(name.clone());
                 grew = true;
             }
         }
         if !grew {
-            return out;
+            return (out, blocked);
         }
     }
 }
@@ -230,6 +325,7 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
             continue;
         }
         let (hide, no_write) = (hidden(contract, &edef, actor), unwritable(contract, &edef, actor));
+        let blocked = hidden_paths(contract, &edef, actor);
         let e = ents.get_mut(&name).unwrap();
         for part in ["fields", "computed"] {
             if let Some(f) = e.get_mut(part).and_then(|f| f.as_object_mut()) {
@@ -242,7 +338,7 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
             }
         }
         // rules that mention a hidden field would reveal it
-        let reveals = |src: Option<&Value>| src.and_then(|s| s.as_str()).map(|s| expr_reveals(s, &hide)).unwrap_or(false);
+        let reveals = |src: Option<&Value>| src.and_then(|s| s.as_str()).map(|s| expr_reveals(s, &blocked)).unwrap_or(false);
         if let Some(c) = e.get_mut("computed").and_then(|f| f.as_object_mut()) {
             c.retain(|_, d| !reveals(d.get("expr")));
         }
@@ -346,6 +442,10 @@ pub fn check(contract: &Value) -> Vec<String> {
                         }
                         for c in calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())) {
                             errs.push(format!("{}.where: unknown function `{}`", at, c));
+                        }
+                        // who may see a record cannot depend on another record they may not see
+                        for p in keelson_expr::paths(&ast).iter().filter(|p| p.len() > 1 && p[0] != "user") {
+                            errs.push(format!("{}.where: `{}` reads through a link; an access rule can use only the record's own fields and `user`", at, p.join(".")));
                         }
                     }
                     Some(Err(e)) => errs.push(format!("{}.where: does not parse: {}", at, e.0)),

@@ -13,6 +13,7 @@
 //! at a time two saves never get the same one. Once given, a number is fixed.
 use crate::auth::Actor;
 use crate::db::Db as Connection;
+use crate::lookups;
 use crate::{label, params, ApiErr};
 use serde_json::{json, Map, Value};
 
@@ -50,8 +51,8 @@ fn parse(pattern: &str) -> Result<Vec<Part>, String> {
                     Some(("seq", w)) => Part::Seq(w.parse().ok().filter(|w| (1..=12).contains(w)).ok_or("`{seq:N}` needs N from 1 to 12")?),
                     _ if tok == "seq" => Part::Seq(0),
                     _ if DATE_TOKENS.contains(&tok) => Part::Date(tok.to_string()),
-                    _ if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => Part::Field(tok.to_string()),
-                    _ => return Err(format!("`{{{}}}` is not a known part; use {{seq}}, {{seq:4}}, {{yyyy}}, {{yy}}, {{mm}}, {{dd}} or {{field}}", tok)),
+                    _ if !tok.is_empty() && tok.split('.').all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) => Part::Field(tok.to_string()),
+                    _ => return Err(format!("`{{{}}}` is not a known part; use {{seq}}, {{seq:4}}, {{yyyy}}, {{yy}}, {{mm}}, {{dd}}, {{field}} or {{link.field}}", tok)),
                 });
                 rest = &rest[close + 1..];
             }
@@ -100,6 +101,10 @@ pub fn check(contract: &Value) -> Vec<String> {
                 Ok(parts) => {
                     for p in parts {
                         let Part::Field(f) = p else { continue };
+                        if f.contains('.') {
+                            errs.extend(check_linked(contract, edef, fname, fdef, &f).into_iter().map(|e| format!("{}.pattern: {}", at, e)));
+                            continue;
+                        }
                         match edef.pointer(&format!("/fields/{}", f)) {
                             None => errs.push(format!("{}.pattern: `{{{}}}` is not a field of {}", at, f, ename)),
                             Some(_) if f == *fname => errs.push(format!("{}.pattern: the number cannot contain itself", at)),
@@ -125,6 +130,47 @@ pub fn check(contract: &Value) -> Vec<String> {
             }
         }
     }
+    errs
+}
+
+/// `{customer.code}`: every link on the way must always be filled (`required`
+/// or a `default`), the value read must be a stored field that is too, and no
+/// one who can read the number may be unable to read the linked value.
+fn check_linked(contract: &Value, edef: &Value, fname: &str, fdef: &Value, f: &str) -> Vec<String> {
+    let path: Vec<String> = f.split('.').map(String::from).collect();
+    let target = match lookups::resolve(contract, edef, &path) {
+        Ok(t) => t,
+        Err(e) => return vec![e],
+    };
+    let filled = |d: &Value| d.get("required").and_then(|r| r.as_bool()) == Some(true) || d.get("default").is_some();
+    let mut errs = vec![];
+    // the links on the way, then the value
+    let mut def = edef;
+    for seg in &path[..path.len() - 1] {
+        let Some(link) = def.pointer(&format!("/fields/{}", seg)) else { break };
+        if !filled(link) {
+            errs.push(format!("`{{{}}}`: the link `{}` must be `required` (or have a `default`), or numbers would have a gap where it is empty", f, seg));
+        }
+        let Some(next) = lookups::ref_target(def, seg).and_then(|t| contract.pointer(&format!("/entities/{}", t))) else { break };
+        def = next;
+    }
+    if target.computed {
+        errs.push(format!("`{{{}}}`: a number can use a stored field of {}, not a computed one", f, target.entity));
+    } else if is_numbered(target.def) {
+        // numbered when created is always there; numbered by a move may not be yet
+        if numbering(target.def).map(|(_, on)| on) != Some("create") {
+            errs.push(format!("`{{{}}}`: `{}` of {} is numbered by a move, so it may still be empty", f, path[path.len() - 1], target.entity));
+        }
+    } else if !filled(target.def) {
+        errs.push(format!("`{{{}}}`: `{}` of {} must be `required` (or have a `default`), or numbers would have a gap where it is empty", f, path[path.len() - 1], target.entity));
+    }
+    if let Some(role) = crate::access::lookup_leak(contract, edef, fname, &path) {
+        errs.push(format!(
+            "`{{{}}}` is not visible to everyone who can read `{}` ({} cannot read it), so the number would show it to them; give `{}` a `read` list that only allows people who can read {}.{}",
+            f, fname, role, fname, target.entity, path[path.len() - 1]
+        ));
+    }
+    let _ = fdef;
     errs
 }
 
@@ -208,7 +254,7 @@ pub fn protect(edef: &Value, old: Option<&Value>, rec: &Value) -> Result<(), Api
 /// Gives each numbered field that is due its next number: on create, or when
 /// `mv` (the move this write makes) is the one named in `on`. Run inside the
 /// write's transaction, after the rules, so a refused write uses nothing.
-pub fn assign(db: &Connection, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>) -> Result<(), ApiErr> {
+pub fn assign(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>) -> Result<(), ApiErr> {
     let move_name = mv.and_then(|t| t.get("name")).and_then(|n| n.as_str());
     for (fname, fdef) in numbered(edef) {
         let (pattern, on) = numbering(fdef).unwrap_or(("", "create"));
@@ -217,7 +263,18 @@ pub fn assign(db: &Connection, ent: &str, edef: &Value, creating: bool, mv: Opti
             continue;
         }
         let parts = parse(pattern).map_err(|e| (500, "rule_error", e, Some(fname.clone())))?;
-        let (before, after, width) = series(&parts, data, &today());
+        // `{customer.code}`: the linked value as it is now, read once per number
+        let mut values = data.clone();
+        let loader = lookups::Loader::new(db, contract);
+        for p in &parts {
+            if let Part::Field(f) = p {
+                if f.contains('.') {
+                    let path: Vec<String> = f.split('.').map(String::from).collect();
+                    values.insert(f.clone(), loader.value(edef, &Value::Object(data.clone()), &path));
+                }
+            }
+        }
+        let (before, after, width) = series(&parts, &values, &today());
         let key = format!("{}{{seq}}{}", before, after);
         // a number some record already holds (another series' text can look the
         // same, or values carried over from before) is skipped, not reused
@@ -297,6 +354,8 @@ mod tests {
         assert!(parse("{seq:0}").unwrap_err().contains("N from 1 to 12"));
         assert!(parse("{seq").unwrap_err().contains("closing"));
         assert!(parse("{a-b}{seq}").unwrap_err().contains("not a known part"));
+        assert!(parse("{a.}{seq}").unwrap_err().contains("not a known part"));
+        assert_eq!(parse("{customer.code}-{seq}").unwrap()[0], Part::Field("customer.code".into()));
     }
 
     #[test]

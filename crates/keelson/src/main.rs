@@ -8,6 +8,8 @@ mod rollup_tests;
 mod numbering_tests;
 #[cfg(test)]
 mod oauth_tests;
+#[cfg(test)]
+mod lookup_tests;
 mod backends;
 mod filestore;
 mod help;

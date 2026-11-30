@@ -12,14 +12,14 @@ acting, other records, or time passing.
 
 ## Next
 
-1. **Reading values through a link.** Use `product.price` or
-   `customer.credit_limit` in a rule, and copy a linked value onto a record
-   when it moves to a stage (the price or tax rate at the time of the order),
-   so later changes do not alter it. Dates in rules, `if()`, totals over only
-   some child records and approvals are done (see the release notes).
-2. **Document numbers through a link.** Patterns such as
-   `{customer.code}-{yyyy}-Q{seq:4}`. Numbering with dates, a sequence and
-   the record's own fields is done.
+1. **Reading values through a link: access rules.** Lookups are done:
+   `product.price` and `customer.credit_limit` in computed fields, rules,
+   guards and a rollup's `where`, copying a linked value when a record moves
+   to a stage, and numbers such as `{customer.code}-{yyyy}-Q{seq:4}`. What
+   remains is letting an access rule follow a link (see item 7), and hiding a
+   lookup only from the records a person cannot read rather than from anyone
+   who cannot read all of them.
+2. **Document numbers through a link.** Done with item 1.
 3. **Header and lines kept together.** Re-check a parent's rules when one of
    its lines changes, lock the lines of a locked record, and save several
    records in one step: a quotation with its lines, a quotation turned into an

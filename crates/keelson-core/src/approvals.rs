@@ -24,10 +24,13 @@
 //! - A guard sees `user.name` and `user.roles`, exactly as an access `where`
 //!   does. Guards are business rules: they apply to admins too.
 //! - `set` fills fields when the move happens, whatever the client sent for
-//!   them, and whether or not the caller may write those fields.
+//!   them, and whether or not the caller may write those fields. Besides the
+//!   keywords in `SET_VALUES`, it can copy a value through a link
+//!   (`unit_price: product.price`): the value at the moment of the move is
+//!   stored, so a later change to the product does not alter it.
 use crate::access;
 use crate::auth::Actor;
-use crate::db::Db as Connection;
+use crate::lookups::{self, Loader};
 use crate::{label, users, ApiErr};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -138,8 +141,14 @@ pub fn set_fields(edef: &Value, cur: &Value, input: &Map<String, Value>) -> BTre
         .unwrap_or_default()
 }
 
+/// `product.price` in a move's `set`: a value copied through a link.
+fn copied_path(v: &str) -> Option<Vec<String>> {
+    v.contains('.').then(|| v.split('.').map(String::from).collect())
+}
+
 /// Checks that `actor` may make move `t`, then fills its `set` fields in `rec`.
-pub fn apply(db: &Connection, contract: &Value, edef: &Value, t: &Value, actor: &Actor, rec: &mut Value) -> Result<(), ApiErr> {
+pub fn apply(loader: &Loader, edef: &Value, t: &Value, actor: &Actor, rec: &mut Value) -> Result<(), ApiErr> {
+    let (db, contract) = (loader.db, loader.contract);
     let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).map(String::from);
     if !may_move(contract, actor, t) {
         return Err((403, "not_allowed", refusal(contract, edef, t), field));
@@ -147,6 +156,18 @@ pub fn apply(db: &Connection, contract: &Value, edef: &Value, t: &Value, actor: 
     let now = crate::now();
     for (name, keyword) in t.get("set").and_then(|s| s.as_object()).into_iter().flatten() {
         let keyword = keyword.as_str().unwrap_or("");
+        // a value read through a link, as it is at the moment of the move;
+        // `''` (an empty text) is stored as no value
+        if let Some(path) = copied_path(keyword) {
+            let value = match loader.value(edef, rec, &path) {
+                Value::String(s) if s.is_empty() => Value::Null,
+                v => v,
+            };
+            if let Some(o) = rec.as_object_mut() {
+                o.insert(name.clone(), value);
+            }
+            continue;
+        }
         // like `default: current_user`, this needs a person with an account
         if keyword == "current_user" && (actor.key || !users::exists(db, &actor.name)) {
             let fdef = edef.pointer(&format!("/fields/{}", name)).cloned().unwrap_or(Value::Null);
@@ -238,11 +259,19 @@ pub fn check(contract: &Value) -> Vec<String> {
         for (i, t) in transitions(edef).iter().enumerate() {
             let at = format!("{}.lifecycle.{}", ename, t.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| format!("transitions[{}]", i)));
             check_roles(t, roles, &at, &mut errs);
-            check_set(t, ename, edef, &at, &mut errs);
+            check_set(contract, t, ename, edef, &at, &mut errs);
             check_guard_user(t, ename, edef, &at, &mut errs);
         }
     }
     errs
+}
+
+/// Can a lookup's value be stored in this field? The same type, a number into
+/// money or back, or any text-like value into plain text.
+fn copy_fits(from: &str, to: &str) -> bool {
+    const NUMERIC: [&str; 2] = ["number", "money"];
+    const TEXT: [&str; 5] = ["text", "email", "phone", "url", "enum"];
+    from == to || (NUMERIC.contains(&from) && NUMERIC.contains(&to)) || (to == "text" && TEXT.contains(&from))
 }
 
 fn check_roles(t: &Value, roles: Option<&Map<String, Value>>, at: &str, errs: &mut Vec<String>) {
@@ -259,7 +288,7 @@ fn check_roles(t: &Value, roles: Option<&Map<String, Value>>, at: &str, errs: &m
     }
 }
 
-fn check_set(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {
+fn check_set(contract: &Value, t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {
     let s = match t.get("set") {
         None => return,
         Some(Value::Object(s)) => s,
@@ -270,16 +299,49 @@ fn check_set(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<Stri
     for (fname, v) in s {
         let fdef = edef.pointer(&format!("/fields/{}", fname));
         let ftype = fdef.and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
+        if fname == lc_field {
+            errs.push(format!("{}.set: cannot set `{}`, the lifecycle field itself", at, fname));
+        }
+        if let (Some(_), Some(path)) = (fdef, v.as_str().and_then(copied_path)) {
+            check_copy(contract, ename, edef, fname, ftype, &path, &format!("{}.set.{}", at, fname), errs);
+            continue;
+        }
         match (fdef, v.as_str().and_then(|v| SET_VALUES.iter().find(|(k, _)| *k == v))) {
             (None, _) => errs.push(format!("{}.set: `{}` is not a field of {}", at, fname, ename)),
             (_, None) => errs.push(format!("{}.set.{}: `{}` is not a value a move can set; use {}", at, fname, v.as_str().unwrap_or("?"), known.join(" or "))),
             (Some(_), Some((k, need))) if *need != ftype => errs.push(format!("{}.set.{}: `{}` needs a `{}` field, but {} is `{}`", at, fname, k, need, fname, ftype)),
             _ => {}
         }
-        if fname == lc_field {
-            errs.push(format!("{}.set: cannot set `{}`, the lifecycle field itself", at, fname));
-        }
     }
+}
+
+/// `set: { unit_price: product.price }`: the path must lead to a stored field
+/// of a type the field can hold, and copying it must not show the value to
+/// someone who could not read it where it came from.
+#[allow(clippy::too_many_arguments)]
+fn check_copy(contract: &Value, ename: &str, edef: &Value, fname: &str, ftype: &str, path: &[String], at: &str, errs: &mut Vec<String>) {
+    let target = match lookups::resolve(contract, edef, path) {
+        Ok(t) => t,
+        Err(e) => return errs.push(format!("{}: {}", at, e)),
+    };
+    let from = target.def.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if ftype == "file" || from == "file" {
+        return errs.push(format!("{}: a file cannot be copied by a move", at));
+    }
+    if (ftype == "ref" || from == "ref") && (from != ftype || target.def.get("entity") != edef.pointer(&format!("/fields/{}/entity", fname))) {
+        return errs.push(format!("{}: `{}` is a `{}`, which `{}` (a `{}` field) cannot hold", at, path.join("."), from, fname, ftype));
+    }
+    if !copy_fits(from, ftype) {
+        let what = if target.computed && from.is_empty() { "a computed field with no `type`".to_string() } else { format!("a `{}`", from) };
+        return errs.push(format!("{}: `{}` is {}, which `{}` (a `{}` field) cannot hold", at, path.join("."), what, fname, ftype));
+    }
+    if let Some(role) = access::lookup_leak(contract, edef, fname, path) {
+        errs.push(format!(
+            "{}: `{}` is not visible to everyone who can read `{}` ({} cannot read it), so copying it would show it to them; give `{}` a `read` list that only allows people who can read {}.{}",
+            at, path.join("."), fname, role, fname, target.entity, path[path.len() - 1]
+        ));
+    }
+    let _ = ename;
 }
 
 fn check_guard_user(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {
@@ -404,6 +466,7 @@ mod tests {
         assert!(bad(&|t| t["set"] = json!({"approved_by": "me"})).contains("`me` is not a value a move can set"));
         assert!(bad(&|t| t["set"] = json!({"status": "today"})).contains("lifecycle field itself"));
         assert!(bad(&|t| t["set"] = json!(["approved_by"])).contains("must be a map"));
+        assert!(bad(&|t| t["set"] = json!({"note": "amount.x"})).contains("`amount` is not a link"));
         assert!(bad(&|t| t["guard"] = json!("user.email != ''")).contains("`user.email` is not known"));
         assert!(bad(&|t| t["guard"] = json!("user != null")).contains("`user` is not known"));
         c["entities"]["PurchaseRequest"]["fields"]["user"] = json!({"type": "text"});

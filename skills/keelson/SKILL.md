@@ -202,10 +202,18 @@ entities:
   numbers a record when it is created; `on: <move>` numbers it when it makes
   that lifecycle move, so drafts have no number and leave no gaps.
 - Pattern parts: `{seq}` or `{seq:4}` (exactly once; zero-padded), `{yyyy}`
-  `{yy}` `{mm}` `{dd}` (the date it is given, in `app.timezone`), and
-  `{field}` for another field of the record, e.g. `{branch}`. A `{field}`
+  `{yy}` `{mm}` `{dd}` (the date it is given, in `app.timezone`),
+  `{field}` for another field of the record, e.g. `{branch}`, and
+  `{link.field}` for a field of a linked record, e.g.
+  `"{customer.code}-{yyyy}-Q{seq:4}"` gives `SMA-2026-Q0001`. A `{field}`
   must be `required` (or have a `default`); if it has a `read` list, give the
   number the same or a narrower `read` list, or the number would show it.
+- For `{customer.code}` the link (`customer`) and the linked field (`code`)
+  must both be `required` (or have a `default`), and the linked field must be
+  stored, not computed. The value is read when the number is given. If some
+  role that can read the number could not read `code` (its `read` list, or
+  `Customer` access rules that do not let them read every customer), the
+  contract is refused: give the number a `read` list for those who can.
 - Each different text around `{seq}` is its own series: `INV-2026-` restarts
   at 0001 in 2027, and `{branch}` gives each branch its own count.
 - A numbered field is unique and read-only: setting or changing it is refused
@@ -215,7 +223,6 @@ entities:
 - To carry on from another system, an admin sets the next number:
   `GET /api/v1/sequences` lists each series and its last number;
   `PUT /api/v1/sequences/{Entity}/{field}` with `{"series": "INV-2026-{seq}", "next": 158}`.
-- Numbers through a link (`{customer.code}`) are not possible yet.
 
 ### Totals across child records (rollups)
 
@@ -350,8 +357,16 @@ entities:
 - **Guards see `user.name` and `user.roles`**, as `where` does. Guards apply
   to admins too. Invariants and computed fields do not see `user`.
 - **`set`** fills fields when the move happens: `current_user` (a `user`
-  field), `today` (a `date` field, in `app.timezone`) or `now` (a `datetime`
-  field). It replaces whatever the client
+  field), `today` (a `date` field, in `app.timezone`), `now` (a `datetime`
+  field), or a value read through a link, such as `set: { unit_price:
+  product.price, tax_rate: customer.tax_rate }`. A copied value is the one
+  at the moment of the move, so a later change to the product does not alter
+  the order: use it for the price or tax rate at the time of the order, and
+  `product.price` in a computed field for one that always follows the
+  product. The field must hold the same type (`number` and `money` mix; any
+  text-like value fits a `text` field), and it must not be readable by
+  someone who could not read the linked value (or the contract is refused).
+  It replaces whatever the client
   sent for them, and works even when the person may not write those fields.
   A move that sets `current_user` must be made by a person, not an API key.
   A field a move fills can only be changed by that move afterwards (no one
@@ -369,6 +384,25 @@ Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
 A misspelt field, an unknown function or a wrong number of arguments to
 `if` or a date function is rejected when the contract loads.
 
+- **Lookups: `ref.field` reads a field of the linked record.** For
+  `customer: { type: ref, entity: Customer }`, `customer.credit_limit` and
+  `customer.name` read the customer's values, and `customer.region.code`
+  follows two links (at most 3). They work in computed fields
+  (`line_total: "quantity * product.price"`), invariants
+  (`amount <= customer.credit_limit`), guards and a rollup's `where`, and may
+  read the linked record's computed fields and totals. `customer` alone is
+  still the id. An empty link reads as a record with no values: text `''`,
+  everything else `null`. A misspelt field (`customer.credt_limit`) or a
+  path through a field that is not a `ref` is refused when the contract
+  loads. Values are read fresh on every read and write, so a change to the
+  customer shows at once; copy a value with a move's `set` to keep it fixed.
+  Access `where` rules cannot use lookups yet (refused when the contract loads).
+- **A lookup never shows what the person cannot read.** A computed field that
+  reads a linked value is hidden from anyone who cannot read that field, or
+  cannot read every record of the linked entity (an entity whose `access`
+  gives them no `read`, or only `read` with a `where`), as with rollups.
+  Invariants and guards still use the real value for everyone, and their
+  refusals never include it.
 - `if(cond, a, b)`: `a` when `cond` is exactly `true`, otherwise `b` (also
   when `cond` is `null`). Only the chosen value is worked out. Tiered tax:
   `amount * if(amount > 10000, 0.08, 0.06)`.
@@ -517,9 +551,10 @@ that puts the app on the internet, so ask the person first.
   quotation can still be edited unless the line has its own rule).
 - Rules that depend on a team or reporting line ("my team's records"); only
   the person's own name and roles are available in `where`.
-- Rules that follow a link to another record ("technicians see only the
-  customers of their own jobs"): `where` sees only the record's own fields.
-  Say so; a role can read all customers or none.
+- Access rules that follow a link to another record ("technicians see only
+  the customers of their own jobs"): `where` sees only the record's own
+  fields and `user`. Say so; a role can read all customers or none. (Rules,
+  computed fields and numbers can read through links; see Expressions.)
 - Serving your front-end from Keelson: build it as its own app.
 - File attachments on the Cloudflare Worker (the native program and container support them).
 

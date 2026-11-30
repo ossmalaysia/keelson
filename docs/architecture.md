@@ -65,8 +65,8 @@ flowchart TB
 
 | Crate / file | Responsibility |
 |---|---|
-| `crates/keelson-expr` | Expression language: lexer, parser, evaluator over a JSON record, and a step-by-step trace used by Explain. No dependencies beyond `serde_json`. |
-| `crates/keelson-engine` | Applies a contract's rules to a record: computed fields, invariants, lifecycle transitions and guards, and the explain report. Pure functions; no I/O. |
+| `crates/keelson-expr` | Expression language: lexer, parser, evaluator over a JSON record, and a step-by-step trace used by Explain. Date functions do their own calendar arithmetic and have no clock: the time and time zone arrive in the bindings under `$clock`, a name no expression can write. No dependencies beyond `serde_json`. |
+| `crates/keelson-engine` | Applies a contract's rules to a record: computed fields, invariants, lifecycle transitions and guards, and the explain report. No I/O; core gives it the current time and the workspace time zone once per request (`set_clock`), and bindings carry them to the expressions. |
 | `crates/keelson-core` | **Everything that is not tied to a platform.** No web server, no database driver, no threads; it asks its host only for the time and random numbers. Compiles to WebAssembly. |
 | `…core/src/lib.rs` | Record CRUD and validation, rollups, `route()`, templates, embedded portal assets. |
 | `…core/src/http.rs` | One request in, one response out: sign-in endpoints, OAuth endpoints, health, the portal, and dispatch to `route()` and MCP. Both hosts call this. |

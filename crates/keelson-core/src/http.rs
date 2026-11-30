@@ -52,6 +52,7 @@ impl Server {
     }
 
     pub fn handle(&mut self, req: &Request) -> Response {
+        crate::set_clock(&self.app.contract);
         let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
         let host_hdr = req.header("Host").unwrap_or_default();
         let origin = req.header("Origin");
@@ -193,7 +194,7 @@ impl Server {
             // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
             let actor = match bearer.as_deref() {
                 Some(b) => oauth::lookup(&self.app.db, b).ok_or(()).or_else(|_| auth::authenticate(&self.app.db, Some(b))),
-                None if self.dev && local => Ok(Actor { name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
+                None if self.dev && local => Ok(Actor { key: false, name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
                 None => session_actor.clone().ok_or(()),
             };
             match actor {

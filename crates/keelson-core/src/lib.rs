@@ -3,6 +3,7 @@
 //! Cloudflare Worker build both sit on top of this crate, so the rules, access
 //! checks, change flow, MCP and sign-in behave identically on each.
 pub mod access;
+pub mod approvals;
 pub mod auth;
 pub mod changes;
 pub mod db;
@@ -68,6 +69,26 @@ pub fn now() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, month, day, rem / 3600, rem % 3600 / 60, rem % 60, ms)
+}
+
+/// The workspace's offset from UTC in minutes, from `app.timezone` (a fixed
+/// offset such as `"+08:00"`; `"+00:00"` when not set). Names such as
+/// `Asia/Kuala_Lumpur` are not supported yet.
+pub fn timezone_offset(contract: &Value) -> Result<i32, String> {
+    match contract.get("app").and_then(|a| a.get("timezone")) {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => v.as_str().and_then(keelson_expr::parse_offset).ok_or_else(|| {
+            format!("app.timezone: must be a fixed offset from UTC such as \"+08:00\" or \"-05:00\", not {} (time zone names are not supported yet)", v)
+        }),
+    }
+}
+
+/// Gives the rules on this thread the current time and the workspace's time
+/// zone. Called at the start of every request, so all rules in one request
+/// see the same instant.
+pub fn set_clock(contract: &Value) {
+    let offset_min = timezone_offset(contract).unwrap_or(0);
+    keelson_engine::set_clock(Some(keelson_engine::Clock { now_ms: unix_millis() as i64, offset_min }));
 }
 
 /// A new record id: time first, so ids sort in creation order, then random.
@@ -235,6 +256,9 @@ pub fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Res
 
 pub fn check_contract(c: &Value) -> Vec<String> {
     let mut errs = vec![];
+    if let Err(e) = timezone_offset(c) {
+        errs.push(e);
+    }
     match c.get("entities").and_then(|e| e.as_object()) {
         None => errs.push("missing `entities` map".to_string()),
         Some(ents) => {
@@ -283,7 +307,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
 
 /// Every field type a contract may use. `email`, `phone` and `url` are text
 /// that must also look like what they say.
-pub const FIELD_TYPES: [&str; 12] = ["text", "email", "phone", "url", "number", "money", "date", "enum", "ref", "bool", "user", "file"];
+pub const FIELD_TYPES: [&str; 13] = ["text", "email", "phone", "url", "number", "money", "date", "datetime", "enum", "ref", "bool", "user", "file"];
 
 /// One address, `name@domain.tld`, with no spaces.
 pub fn is_email(s: &str) -> bool {
@@ -414,6 +438,13 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
                     return Err((422, "invalid_date", format!("{} must be a date written as YYYY-MM-DD", label(k, fdef)), Some(k.clone())));
                 }
             }
+            "datetime" => match val.as_str().and_then(keelson_expr::normalize_datetime) {
+                // kept in UTC, so text order is time order
+                Some(utc) => {
+                    out.insert(k.clone(), Value::String(utc));
+                }
+                None => return Err((422, "invalid_datetime", format!("{} must be a date and time with a time zone, such as 2026-11-29T09:30:00+08:00 or 2026-11-29T01:30:00Z", label(k, fdef)), Some(k.clone()))),
+            },
             "bool" => {
                 if !val.is_boolean() {
                     return Err((422, "invalid_bool", format!("{} must be true or false", label(k, fdef)), Some(k.clone())));
@@ -582,12 +613,18 @@ pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>) -> Result<Map<String, Value>, ApiErr> {
+pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, edef: &Value, old: Option<&Value>, data: Map<String, Value>, actor: &Actor) -> Result<Map<String, Value>, ApiErr> {
     let mut rec = Value::Object(data);
+    // who may make this move, and what it fills in (before anything reads those fields)
+    let mv = keelson_engine::find_move(edef, old, &rec);
+    if let Some(t) = mv {
+        approvals::apply(db, contract, edef, t, actor, &mut rec)?;
+    }
+    approvals::protect_set_fields(edef, mv, old, &rec)?;
     // totals first, so guards and invariants can use them
     apply_rollups(db, contract, ent, edef, id, &mut rec);
     keelson_engine::apply_computed(edef, &mut rec);
-    let mut v = keelson_engine::check_transition(edef, old, &rec);
+    let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
     v.extend(keelson_engine::check_invariants(edef, &rec));
     if let Some(x) = v.into_iter().next() {
         let code = match x.code.as_str() {
@@ -650,7 +687,17 @@ pub fn pct(s: &str) -> String {
 
 /// Field types whose values are stored as JSON text, so an exact-match filter
 /// on them can run in the database against the field's index.
-pub const TEXT_LIKE: [&str; 8] = ["text", "email", "phone", "url", "enum", "ref", "user", "date"];
+pub const TEXT_LIKE: [&str; 9] = ["text", "email", "phone", "url", "enum", "ref", "user", "date", "datetime"];
+
+/// A filter value as it is stored: a datetime filter may be written with any
+/// offset and still matches the UTC value kept for it.
+pub fn filter_value(edef: &Value, field: &str, v: String) -> String {
+    let ty = edef.get("fields").and_then(|f| f.get(field)).and_then(|f| f.get("type")).and_then(|t| t.as_str());
+    match ty {
+        Some("datetime") => keelson_expr::normalize_datetime(&v).unwrap_or(v),
+        _ => v,
+    }
+}
 
 /// Does this list request look at computed values (rollups included) before
 /// paging? A search (`q`) can match them, and a sort or filter can name one.
@@ -731,6 +778,7 @@ pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<V
         if is_file_field(edef, &k) {
             return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is a file field", k), Some(k)));
         }
+        let v = filter_value(edef, &k, v);
         items.retain(|r| match r.get(&k) {
             Some(Value::String(s)) => *s == v,
             Some(Value::Null) | None => v.is_empty(),
@@ -799,7 +847,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         None => {
             validated = validate(edef, &input, None)?;
             plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
-            data = rules(db, contract, ent, None, edef, None, validated)?;
+            data = rules(db, contract, ent, None, edef, None, validated, actor)?;
             if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
                 return Err(denied(&format!("create this {}", ent)));
             }
@@ -819,7 +867,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             let old = Value::Object(base.clone());
             validated = validate(edef, &input, Some(base))?;
             plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
-            data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated)?;
+            data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
             // the result must still be something this person is allowed to hold
             if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
                 return Err(denied(&format!("make this change to the {}", ent)));
@@ -978,7 +1026,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     let (k, v) = (pct(k), pct(v));
                     let ty = edef.get("fields").and_then(|f| f.get(&k)).and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
                     if !v.is_empty() && !hide.contains(&k) && TEXT_LIKE.contains(&ty) {
-                        binds.push(v);
+                        binds.push(filter_value(edef, &k, v));
                         wheres.push(format!("{} = ?{}", db.data_field(&k), binds.len()));
                     }
                 }
@@ -1047,6 +1095,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 writes_blocked(&input)?;
                 for (k, d) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
                     if d.get("default").and_then(|x| x.as_str()) == Some("current_user") && !input.contains_key(k) {
+                        if actor.key {
+                            return Err((422, "invalid_user", format!("{} is filled with the person creating the record, so someone signed in must create it, not an API key", label(k, d)), Some(k.clone())));
+                        }
                         input.insert(k.clone(), json!(actor.name));
                     }
                 }
@@ -1068,7 +1119,10 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     return Err(denied(&format!("change this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
-                let input = parse_body(body)?;
+                let mut input = parse_body(body)?;
+                // fields the move fills in itself: the client's value is replaced, not refused
+                let engine_set = approvals::set_fields(edef, &cur, &input);
+                input.retain(|k, _| !engine_set.contains(k));
                 writes_blocked(&input)?;
                 if let Some(v) = input.get("version").and_then(|v| v.as_i64()) {
                     if Some(v) != cur.get("version").and_then(|x| x.as_i64()) {
@@ -1139,9 +1193,10 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let p: Vec<&str> = if parts.len() >= 2 && parts[0] == "api" && parts[1] == "v1" { parts[2..].to_vec() } else { vec![] };
     let setup = app.contract.is_null();
+    set_clock(&app.contract);
     match (method, p.as_slice()) {
         ("GET", ["whoami"]) => Ok((200, json!({
-            "actor": actor.name, "scope": actor.scope.as_str(), "is_user": users::exists(&app.db, &actor.name),
+            "actor": actor.name, "scope": actor.scope.as_str(), "is_user": !actor.key && users::exists(&app.db, &actor.name),
             "roles": access::effective(&app.contract, &actor.roles), "sees_all_data": actor.all_data,
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
@@ -1233,6 +1288,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
         ("GET", ["meta"]) => {
             let mut m = access::contract_for(&app.contract, actor);
+            approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
         }
@@ -1452,5 +1508,62 @@ mod list_query_tests {
         let mut f = indexed_fields(&edef);
         f.sort();
         assert_eq!(f, ["co", "code", "name", "region", "stage"]);
+    }
+
+    #[test]
+    fn datetimes_are_kept_in_utc_and_bad_ones_refused() {
+        let edef = json!({"fields": {"opened_at": {"type": "datetime", "label": "Opened"}}});
+        let ok = |v: &str| validate(&edef, json!({ "opened_at": v }).as_object().unwrap(), None).map(|m| m["opened_at"].clone());
+        assert_eq!(ok("2026-11-29T09:30:00+08:00").unwrap(), json!("2026-11-29T01:30:00Z"));
+        assert_eq!(ok("2026-11-29T01:30:00.250Z").unwrap(), json!("2026-11-29T01:30:00Z"));
+        for bad in ["2026-11-29", "2026-11-29T09:30:00", "yesterday", "2026-02-30T00:00:00Z"] {
+            let e = ok(bad).unwrap_err();
+            assert_eq!((e.0, e.1), (422, "invalid_datetime"), "{bad}");
+            assert!(e.2.starts_with("Opened must be a date and time"));
+        }
+        assert!(validate(&edef, json!({"opened_at": null}).as_object().unwrap(), None).is_ok(), "empty is allowed");
+        // a filter written with an offset finds the UTC value
+        let items = vec![json!({"id": "a", "opened_at": "2026-11-29T01:30:00Z"}), json!({"id": "b", "opened_at": "2026-11-30T01:30:00Z"})];
+        let (page, _) = apply_query(&edef, "opened_at=2026-11-29T09%3A30%3A00%2B08%3A00", items.clone()).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0]["id"], "a");
+        let (page, _) = apply_query(&edef, "sort=-opened_at", items).unwrap();
+        assert_eq!(page[0]["id"], "b");
+        assert!(FIELD_TYPES.contains(&"datetime") && TEXT_LIKE.contains(&"datetime"));
+    }
+
+    #[test]
+    fn the_time_zone_is_a_checked_fixed_offset() {
+        let with = |tz: Value| json!({"app": {"timezone": tz}, "entities": {"Task": {"fields": {"due": {"type": "date"}}}}});
+        assert_eq!(timezone_offset(&json!({"entities": {}})), Ok(0));
+        assert_eq!(timezone_offset(&with(json!("+08:00"))), Ok(480));
+        assert_eq!(timezone_offset(&with(json!("-05:30"))), Ok(-330));
+        assert!(check_contract(&with(json!("+08:00"))).is_empty());
+        for bad in [json!("Asia/Kuala_Lumpur"), json!("8"), json!("+08"), json!(8)] {
+            let errs = check_contract(&with(bad.clone()));
+            assert!(errs.iter().any(|e| e.starts_with("app.timezone:")), "{bad}: {errs:?}");
+        }
+    }
+
+    #[test]
+    fn contracts_with_date_rules_load_and_wrong_argument_counts_are_refused() {
+        let yaml = |expr: &str| format!("app: {{timezone: \"+08:00\"}}\nentities:\n  Task:\n    fields:\n      status: {{type: text}}\n      due: {{type: date}}\n      opened_at: {{type: datetime}}\n    computed:\n      flag: {{type: bool, expr: \"{}\"}}\n", expr);
+        for good in ["status != 'Done' && due < today()", "hours_between(opened_at, now()) > 8", "if(days_between(due, today()) > 3, true, false)", "date(add_days(due, 1), 'Do MMM') != ''"] {
+            assert!(changes::parse_and_check(&yaml(good)).is_ok(), "{good}");
+        }
+        let errs = changes::parse_and_check(&yaml("if(due < today(), true)")).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("if() takes 3 arguments, not 2")), "{errs:?}");
+        let errs = changes::parse_and_check(&yaml("today(due)")).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("today() takes 0 arguments")), "{errs:?}");
+    }
+
+    #[test]
+    fn each_request_gives_the_rules_the_clock_in_the_workspace_zone() {
+        set_clock(&json!({"app": {"timezone": "+08:00"}}));
+        let c = keelson_engine::clock().unwrap();
+        assert_eq!(c.offset_min, 480);
+        assert!((c.now_ms - unix_millis() as i64).abs() < 60_000);
+        set_clock(&json!({}));
+        assert_eq!(keelson_engine::clock().unwrap().offset_min, 0);
     }
 }

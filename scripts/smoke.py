@@ -523,6 +523,25 @@ c, r = http("GET", f"/api/v1/records/Company/{co['id']}", session=sam); check("s
 c, r = http("GET", f"/api/v1/explain/Company/{co['id']}", session=sam); check("nor through explain", c == 200 and "deal_cost" not in json.dumps(r) and "deal_count" not in json.dumps(r), str(r))
 c, chg = http("POST", "/api/v1/changes", {"contract": ROLES, "summary": "back"}); http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
 
+# --- approvals: a move only some roles may make, a guard on the person, fields the move fills in
+APPR = ROLES.replace("        - { name: win, from: [Proposal], to: Won }\n", "        - { name: win, from: [Proposal], to: Won, roles: [manager], guard: \"owner != user.name\", message: \"You cannot close your own deal\", set: { won_by: current_user } }\n", 1)
+APPR = APPR.replace("      owner: { type: user, default: current_user }\n", "      owner: { type: user, default: current_user }\n      won_by: { type: user, write: [manager] }\n", 1)
+check("fixture edited (approvals)", "roles: [manager], guard" in APPR and "won_by: { type: user" in APPR)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": APPR.replace("to: Won, roles: [manager]", "to: Won, roles: [boss]")}); check("a move limited to an unknown role is rejected", c == 422 and "is not a role" in r["error"]["message"], str(r))
+c, r = http("POST", "/api/v1/changes/validate", {"contract": APPR.replace("won_by: current_user", "won_by: today")}); check("a move setting a field of the wrong type is rejected", c == 422 and "needs a `date` field" in r["error"]["message"], str(r))
+c, chg = http("POST", "/api/v1/changes", {"contract": APPR, "summary": "Only managers win deals"}); c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("approvals contract applied", c == 200, str(r))
+c, ad = http("POST", DEALS, {"title": "Approval deal", "company": co["id"], "amount": 500, "source": "Event"}, session=sam)
+for st in ["Qualified", "Proposal"]:
+    c, ad = http("PATCH", f"{DEALS}/{ad['id']}", {"stage": st}, session=sam)
+check("sales moves their deal along the open moves", c == 200 and ad["stage"] == "Proposal", str(ad))
+c, r = http("GET", "/api/v1/meta", session=sam); win = [t for t in r["entities"]["Deal"]["lifecycle"]["transitions"] if t["name"] == "win"][0]
+check("/meta tells sales they may not win", win["allowed"] is False and win["roles"] == ["manager"] and win["set"] == {"won_by": "current_user"}, str(win))
+c, r = http("GET", "/api/v1/meta", session=mei); check("and tells the manager they may", [t for t in r["entities"]["Deal"]["lifecycle"]["transitions"] if t["name"] == "win"][0]["allowed"] is True)
+c, r = http("PATCH", f"{DEALS}/{ad['id']}", {"stage": "Won"}, session=sam); check("a move outside your role is refused in plain words", c == 403 and r["error"]["code"] == "not_allowed" and r["error"]["message"] == "Only Sales manager may win", str(r))
+c, r = http("PATCH", f"{DEALS}/{ad['id']}", {"stage": "Won", "won_by": "sam"}, session=mei); check("the manager wins it; the move records who, over the client's value", c == 200 and r["stage"] == "Won" and r["won_by"] == "mei", str(r))
+c, r = http("GET", "/api/v1/access"); check("access summary lists who may make the move", r["restricted_moves"]["Deal"]["win"]["roles"] == ["manager"], str(r.get("restricted_moves")))
+c, chg = http("POST", "/api/v1/changes", {"contract": ROLES, "summary": "back"}); http("POST", f"/api/v1/changes/{chg['id']}/approve", {})
+
 # --- file attachments: upload, attach, download follows the record's access rules
 FILES = ROLES.replace("      owner: { type: user, default: current_user }\n", "      owner: { type: user, default: current_user }\n      quote: { type: file, accept: [pdf], max_mb: 0.001 }\n", 1)
 check("fixture edited (file field)", "type: file" in FILES)

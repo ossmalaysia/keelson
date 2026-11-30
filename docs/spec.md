@@ -497,6 +497,8 @@ What Keelson builds on top (the crate does not provide these):
 
 `date(x)`, `days_between(a,b)`, `days_since(x)`, `add_days(d,n)`, `round(x,n)`, `min`, `max`, `abs`, `coalesce`, `contains`, `starts_with`, `lower`, `upper`, `len`, `money(amount,'MYR')`, `decide(name, map)`, `count()/sum()/avg()/min()/max()` (views only), `start_of_month(d)`, `end_of_month(d)`, `start_of_week(d)`. Cross-record values such as `last_activity_at` are **rollups** (§4.5.1), not expressions.
 
+Implemented so far (see skills/keelson/SKILL.md, "Expressions"): `if(c,a,b)` (lazy), `today()`, `now()`, `days_between(a,b)`, `hours_between(a,b)`, `add_days(d,n)`, `add_hours(dt,n)` and `date(value, format)`, which formats rather than converts. `today()` uses `app.timezone`, a fixed UTC offset; time zone names are not supported yet.
+
 Money arithmetic uses decimal semantics; mixing currencies is a type error.
 
 ### 5.4 SQL-translatable subset

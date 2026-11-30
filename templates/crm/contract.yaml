@@ -4,9 +4,9 @@ app:
   title: CRM
   version: "1.1.0"
   description: "Sales CRM: companies, contacts, deals and tasks"
+  timezone: "+08:00"
 settings:
   currency_default: MYR
-  timezone: Asia/Kuala_Lumpur
 entities:
   Company:
     description: An organisation we sell to.

@@ -78,6 +78,16 @@ pub fn expr_reveals(src: &str, hidden: &BTreeSet<String>) -> bool {
     keelson_expr::parse(src).map(|x| keelson_expr::references(&x).0.iter().any(|f| hidden.contains(f))).unwrap_or(true)
 }
 
+/// What `user` means in an expression: the caller's name and effective roles.
+/// An API key is `user` too, named after the key, with the key's roles.
+pub fn user_binding(contract: &Value, actor: &Actor) -> Value {
+    user_value(actor, &effective(contract, &actor.roles))
+}
+
+fn user_value(actor: &Actor, mine: &BTreeSet<String>) -> Value {
+    json!({"name": actor.name, "roles": mine.iter().collect::<Vec<_>>()})
+}
+
 /// May this person perform `action` on this record?
 pub fn can(contract: &Value, edef: &Value, actor: &Actor, action: &str, record: &Value) -> bool {
     if actor.all_data {
@@ -87,7 +97,7 @@ pub fn can(contract: &Value, edef: &Value, actor: &Actor, action: &str, record: 
     let Some(rules) = granting(edef, &mine, action) else { return true };
     let mut bindings = keelson_engine::bindings(edef, record);
     if let Some(o) = bindings.as_object_mut() {
-        o.insert("user".into(), json!({"name": actor.name, "roles": mine.iter().collect::<Vec<_>>()}));
+        o.insert("user".into(), user_value(actor, &mine));
     }
     rules.iter().any(|rule| match rule.get("where") {
         None => true,
@@ -346,7 +356,7 @@ pub fn summary(contract: &Value) -> Value {
     let defs = role_defs(contract).unwrap_or(&empty);
     let mut roles = Map::new();
     for (role, def) in defs {
-        let actor = Actor { name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
+        let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
         let mine = effective(contract, &actor.roles);
         let mut ents = Map::new();
         for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
@@ -373,7 +383,8 @@ pub fn summary(contract: &Value) -> Value {
         }
         roles.insert(role.clone(), json!({"title": def.get("title"), "includes": mine, "entities": ents}));
     }
-    json!({"roles": roles, "note": "Admins can see and do everything. An entity with no access rules is open to everyone who can sign in."})
+    json!({"roles": roles, "restricted_moves": crate::approvals::restricted_moves(contract),
+        "note": "Admins can see and do everything. An entity with no access rules is open to everyone who can sign in. A lifecycle move not listed under restricted_moves is open to anyone who may update the record."})
 }
 
 #[cfg(test)]
@@ -421,7 +432,7 @@ mod tests {
     }
 
     fn who(name: &str, roles: &[&str]) -> Actor {
-        Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+        Actor { key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
     }
 
     fn deal(c: &Value) -> &Value {

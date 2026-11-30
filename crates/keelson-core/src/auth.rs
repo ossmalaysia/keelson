@@ -44,6 +44,9 @@ pub struct Actor {
     pub roles: Vec<String>,
     /// Admins and trusted local tools are not limited by access rules.
     pub all_data: bool,
+    /// Acting through an API key, not as a signed-in person. A key may share a
+    /// name with an account, so the name alone does not tell.
+    pub key: bool,
 }
 
 pub fn parse_roles(stored: Option<String>) -> Vec<String> {
@@ -102,5 +105,5 @@ pub fn authenticate(db: &Connection, bearer: Option<&str>) -> Result<Actor, ()> 
         .query_row("SELECT name, scope, roles FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(|_| ())?;
     let scope = Scope::parse(&scope).ok_or(())?;
-    Ok(Actor { name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner })
+    Ok(Actor { name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner, key: true })
 }

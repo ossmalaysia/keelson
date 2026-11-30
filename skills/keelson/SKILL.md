@@ -146,7 +146,7 @@ keelson user list
 
 ```yaml
 keelson: 1
-app: { name: procurement, title: Procurement, description: "Suppliers and purchase orders" }
+app: { name: procurement, title: Procurement, description: "Suppliers and purchase orders", timezone: "+08:00" }
 entities:
   Supplier:
     fields:
@@ -177,10 +177,15 @@ entities:
         - { name: cancel, from: [Draft, Approved], to: Cancelled, guard: "trim(cancel_reason) != ''", message: "Give a reason before cancelling" }
 ```
 
-- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
+- Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
 - Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
+- **Rules with `today()` or `now()` in invariants** are checked on every save,
+  so a record can become impossible to edit as time passes (e.g. `due >=
+  today()`). Put time checks in a guard on the move that needs them, or in a
+  computed flag such as `overdue`.
+- `app.timezone` is the workspace's time zone as a fixed offset from UTC, e.g. `"+08:00"` (default `"+00:00"`). `today()` and `date()` use it. Names such as `Asia/Kuala_Lumpur` and daylight saving are not supported yet; a fixed offset is exact for places without daylight saving, such as Malaysia.
 - A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
 - Removing a field or entity hides it; stored data is kept.
@@ -273,16 +278,92 @@ entities:
   Read it before proposing a change to access rules, and tell the admin what
   each role gains or loses.
 
+#### Approvals: who may make a move
+
+```yaml
+roles:
+  staff:    { title: Staff }
+  manager:  { title: Manager, inherits: [staff] }
+  director: { title: Director, inherits: [manager] }
+entities:
+  PurchaseRequest:
+    fields:
+      title: { type: text, required: true }
+      amount: { type: money, required: true }
+      requested_by: { type: user, default: current_user }
+      approved_by: { type: user, write: [director] }
+      approved_on: { type: date }
+      status: { type: enum, values: [Draft, Submitted, Approved], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Submitted, Approved]
+      terminal: [Approved]
+      transitions:
+        - { name: submit, from: [Draft], to: Submitted }
+        - name: approve
+          from: [Submitted]
+          to: Approved
+          roles: [manager]
+          guard: "requested_by != user.name && (amount <= 10000 || 'director' in user.roles)"
+          message: "You cannot approve your own request, and above RM10,000 a director must approve"
+          set: { approved_by: current_user, approved_on: today }
+```
+
+- **`roles`** on a transition: only someone holding one of them (inherited
+  roles count) may make the move; others get `403 not_allowed`, e.g. "Only
+  Manager may approve". Admins may make any move. A move without `roles` is
+  open to anyone who may update the record.
+- **Guards see `user.name` and `user.roles`**, as `where` does. Guards apply
+  to admins too. Invariants and computed fields do not see `user`.
+- **`set`** fills fields when the move happens: `current_user` (a `user`
+  field), `today` (a `date` field, in `app.timezone`) or `now` (a `datetime`
+  field). It replaces whatever the client
+  sent for them, and works even when the person may not write those fields.
+  A move that sets `current_user` must be made by a person, not an API key.
+  A field a move fills can only be changed by that move afterwards (no one
+  can rewrite who approved or when), so leave such fields out of forms.
+- `/meta` marks each transition `allowed: true|false` for the caller (from
+  `roles`; a guard is only known when the move is tried). Show only the
+  allowed moves. `/api/v1/access` lists `restricted_moves`.
+
 ### Expressions
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
 `== != < <= > >=`, `&& || !`, `in [..]`, and these functions only:
-`abs round min max len coalesce trim lower upper starts_with contains`.
-A misspelt field or an unknown function is rejected when the contract loads.
+`abs round min max len coalesce trim lower upper starts_with contains`
+`if today now days_between hours_between add_days add_hours date`.
+A misspelt field, an unknown function or a wrong number of arguments to
+`if` or a date function is rejected when the contract loads.
+
+- `if(cond, a, b)`: `a` when `cond` is exactly `true`, otherwise `b` (also
+  when `cond` is `null`). Only the chosen value is worked out. Tiered tax:
+  `amount * if(amount > 10000, 0.08, 0.06)`.
+- `today()`: the date in the workspace time zone, `'YYYY-MM-DD'`. Overdue:
+  `status != 'Done' && due < today()`.
+- `now()`: the current instant in UTC, `'YYYY-MM-DDTHH:MM:SSZ'`. All rules in
+  one request see the same instant.
+- `days_between(a, b)`: whole days from `a` to `b` (negative if `b` is
+  earlier); a datetime counts by its date in the workspace time zone.
+  `days_between(due, today()) > 30`.
+- `hours_between(a, b)`: hours from `a` to `b`, may be fractional; a date
+  counts as its midnight in the workspace time zone. SLA:
+  `hours_between(opened_at, now()) > 8`.
+- `add_days(d, n)`, `add_hours(dt, n)`: a date stays a date (whole days
+  only), a datetime stays a datetime; `add_hours` on a date starts from its
+  midnight. `due <= add_days(today(), 7)`.
+- `date(value, format)`: text such as `date(due, 'Do MMMM YYYY')` →
+  `1st November 2026`. Tokens: `YYYY MM M DD D Do MMM MMMM ddd dddd HH mm ss`;
+  text in `[brackets]` and other characters are copied. English names;
+  datetimes are shown in the workspace time zone.
+- Dates and datetimes are text, so `<` and `>` compare them correctly (a
+  datetime is kept in UTC). A malformed one makes the rule an error.
+- Computed values that use `today()` or `now()` are worked out on every read.
 
 - **A text field with no value reads as `''`**, so `note != ''` works on
   optional text. Use `trim(note) != ''` to refuse spaces-only text.
-- **Any other field with no value reads as `null`.** Arithmetic and `< <= > >=`
+- **Any other field with no value reads as `null`** (dates and datetimes
+  too; the date functions give `null` for a `null` argument). Arithmetic and `< <= > >=`
   on `null` give `null`. An invariant that comes out `null` passes (the value
   is not filled in yet); one that comes out `false` fails. To make a value
   compulsory, mark the field `required`.

@@ -157,7 +157,7 @@ pub fn set_roles(db: &Connection, name: &str, roles: &[String]) -> Result<(), St
 }
 
 fn actor(db: &Connection, name: &str, scope: Scope) -> Actor {
-    Actor { name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
+    Actor { key: false, name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
 }
 
 pub fn remove(db: &Connection, name: &str) -> Result<(), String> {

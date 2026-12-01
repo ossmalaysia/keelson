@@ -79,6 +79,8 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
     crate::set_clock(&app.contract);
     crate::documents::set_store(app.files.clone());
     let saved = crate::ctx();
+    // the clock first: backfills of date automations, and schedule slots that have come
+    super::clock::tick(app);
     let start = unix_millis();
     let mut slice = Slice::default();
     'outer: while slice.ran < max_runs {
@@ -99,7 +101,7 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
     }
     crate::set_ctx(&saved.0, &saved.1);
     set_chain(None);
-    slice.more = next_due(&app.db).map(|d| d <= unix_millis()).unwrap_or(false);
+    slice.more = next_due(&app.db, &app.contract).map(|d| d <= unix_millis()).unwrap_or(false);
     slice
 }
 
@@ -190,6 +192,11 @@ fn eval(app: &App, ent: &str, edef: &Value, rec: &Value, src: &str) -> Result<Va
     let mut r = rec.clone();
     Loader::new(&app.db, &app.contract).attach_for(ent, edef, &mut r, 0, Some(src));
     keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &keelson_engine::bindings(edef, &r))).map_err(|e| format!("`{}` could not be worked out: {}", src, e.0))
+}
+
+/// Is `src` (a schedule's `where`) true of record `id`? Not when it cannot be worked out.
+pub(super) fn matches(app: &App, ent: &str, edef: &Value, id: &str, src: &str) -> bool {
+    load(app, ent, edef, id).map(|rec| eval(app, ent, edef, &rec, src) == Ok(Value::Bool(true))).unwrap_or(false)
 }
 
 fn condition(app: &App, ent: &str, edef: &Value, rec: &Value, def: &Value) -> Result<bool, String> {

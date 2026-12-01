@@ -262,7 +262,7 @@ fn run_automations(core: &mut keelson_core::http::Server, lock: Option<&std::syn
     for _ in 0..50 {
         let _writing = lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let slice = core.run_automations(RUN_SLICE.0, RUN_SLICE.1);
-        if slice.ran == 0 || !slice.more {
+        if !slice.more {
             return;
         }
     }
@@ -347,7 +347,7 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
 fn run_all_due(app: &keelson_core::App) {
     for _ in 0..50 {
         let slice = keelson_core::automations::run_due(app, RUN_SLICE.0, RUN_SLICE.1);
-        if slice.ran == 0 || !slice.more {
+        if !slice.more {
             break;
         }
     }

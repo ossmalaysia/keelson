@@ -53,9 +53,23 @@ pub fn ctx() -> (String, String) {
     CTX.with(|c| c.borrow().clone())
 }
 
+thread_local! {
+    /// A time fixed with `set_time`, instead of the platform's.
+    static FIXED_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fixes the time on this thread (`None`: the platform's clock again). For
+/// tests of what happens at a time: date triggers, schedules, retries.
+pub fn set_time(millis: Option<u64>) {
+    FIXED_TIME.with(|t| t.set(millis));
+}
+
 /// Milliseconds since 1970. The one place that asks the platform for the time
 /// (WebAssembly has no system clock of its own).
 pub fn unix_millis() -> u64 {
+    if let Some(t) = FIXED_TIME.with(std::cell::Cell::get) {
+        return t;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         js_sys::Date::now() as u64
@@ -187,8 +201,12 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     }
     db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
     documents::migrate(db);
-    // databases created by an early build of automations, before def_hash
-    let _ = db.execute("ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT", params![]);
+    // databases created by an earlier build of automations
+    for m in automations::MIGRATIONS {
+        let _ = db.execute(m, params![]);
+    }
+    // date automations and schedules added or changed are armed from now
+    automations::clock::sync(db, contract);
     ensure_indexes(db, contract);
     Ok(())
 }
@@ -1273,6 +1291,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     }
                     db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
                     audit(db, ent, id, "delete");
+                    automations::clock::on_delete(db, ent, id);
                     files::detach_record(db, ent, id);
                     Ok(())
                 })

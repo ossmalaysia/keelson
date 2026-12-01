@@ -303,7 +303,7 @@ impl Workspace {
 
     /// Sets the alarm to when the earliest queued automation run is due.
     async fn schedule_automations(&self) {
-        let next = self.server.borrow().as_ref().and_then(|s| keelson_core::automations::next_due(&s.app.db));
+        let next = self.server.borrow().as_ref().and_then(|s| keelson_core::automations::next_due(&s.app.db, &s.app.contract));
         if let Some(at) = next {
             let offset = (at as i64 - keelson_core::unix_millis() as i64).max(0);
             if let Err(e) = self.state.storage().set_alarm(offset).await {

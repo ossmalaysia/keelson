@@ -472,8 +472,8 @@ fn the_contract_refuses_automations_that_cannot_run() {
         (one("{ entity: Deal, changed: [nope] }", task), "`nope` is not a field of Deal"),
         (one("{ entity: Deal, moves: fly }", task), "`fly` is not a move of Deal"),
         (one("{ entity: Deal, moves: { to: Gone } }", task), "\"Gone\" is not a state of Deal"),
-        (one("{ entity: Deal, created: true, moves: win }", task), "exactly one of created, changed or moves"),
-        (one("{ entity: Deal, date: amount, after: 1d }", task), "date and schedule triggers come in a later version"),
+        (one("{ entity: Deal, created: true, moves: win }", task), "exactly one of created, changed, moves or date"),
+        (one("{ entity: Deal, date: amount, after: 1d }", task), "`amount` is a `money` field"),
         (one(deal, "create: { entity: Task, data: { title: \"name +\" } }"), "does not parse"),
         (one(deal, "create: { entity: Task, data: { title: \"nme\" } }"), "`nme` is not a field of Deal"),
         (one(deal, "create: { entity: Task, data: { titel: \"name\" } }"), "`titel` is not a field of Task"),
@@ -487,8 +487,6 @@ fn the_contract_refuses_automations_that_cannot_run() {
         let got = errors(&yaml);
         assert!(got.contains(want), "{}\nwanted: {}\ngot: {}", yaml, want, got);
     }
-    let every = "  s:\n    run_as: ops_bot\n    every: hourly\n    for: { entity: Deal }\n    do:\n      - move: win\n";
-    assert!(errors(every).contains("automations.s.every: date and schedule triggers come in a later version"));
     let no_role = "  a:\n    when: { entity: Deal, created: true }\n    do:\n      - move: win\n";
     assert!(errors(no_role).contains("run_as: name the role"));
     assert!(errors(&one(deal, task).replace("ops_bot", "boss")).contains("`boss` is not a role declared under `roles`"));
@@ -544,4 +542,225 @@ fn a_change_review_says_who_an_automation_acts_as() {
     assert!(text.contains("Change automation kickoff") && text.contains("acts as role sales"), "{}", text);
     let gone = changes::report(&db, &new, &old)["changes"].to_string();
     assert!(gone.contains("Remove automation kickoff"), "{}", gone);
+}
+
+// ---- date triggers and schedules
+
+use keelson_core::automations::clock::{self, parse_every, Every};
+use keelson_core::set_time;
+
+/// Milliseconds since 1970 for a written time.
+fn at(t: &str) -> u64 {
+    clock::moment(&json!(t), 0).unwrap() as u64
+}
+
+/// The test app at a fixed time, its contract loaded as an approval loads it.
+fn app_at(t: &str, autos: &str) -> App {
+    set_time(Some(at(t)));
+    app(autos)
+}
+
+/// Loads a new contract the way approving a change does.
+fn approve(app: &mut App, autos: &str) {
+    app.contract = changes::parse_and_check(&contract_with(autos)).unwrap();
+    keelson_core::ensure_tables(&app.db, &app.contract).unwrap();
+}
+
+fn queued(app: &App) -> Vec<Value> {
+    runs(app).into_iter().filter(|r| r["status"] == "queued").collect()
+}
+
+const ON_DATES: &str = r#"
+  expiry:
+    run_as: ops_bot
+    when: { entity: Quotation, date: valid_until, after: 1d }
+    if: "status != 'Expired'"
+    do:
+      - move: expire
+  renewal:
+    run_as: ops_bot
+    when: { entity: Quotation, date: valid_until, before: 2d }
+    do:
+      - create: { entity: Task, data: { title: "'Renew ' + title" } }
+  sla:
+    run_as: ops_bot
+    when: { entity: Job, date: opened_at, after: 24h }
+    do:
+      - update: { set: { escalations: "coalesce(escalations, 0) + 1" } }
+"#;
+
+#[test]
+fn a_date_trigger_fires_once_at_its_time_in_app_time() {
+    let app = app_at("2026-11-20T10:00:00+08:00", ON_DATES);
+    let q = id(&post(&app, "Quotation", json!({"title": "Q1", "valid_until": "2026-12-01"})));
+    let j = id(&post(&app, "Job", json!({"title": "fix", "opened_at": "2026-11-21T09:30:00+08:00"})));
+    let mut due: Vec<(String, String)> = queued(&app).iter().map(|r| (r["automation"].as_str().unwrap().to_string(), r["due_at"].as_str().unwrap().to_string())).collect();
+    due.sort();
+    // a date is 00:00 in app time (+08:00): 2026-12-01 starts at 2026-11-30T16:00Z
+    assert_eq!(due, [("expiry".into(), "2026-12-01T16:00:00.000Z".into()), ("renewal".into(), "2026-11-28T16:00:00.000Z".into()), ("sla".into(), "2026-11-22T01:30:00.000Z".into())]);
+    assert_eq!(run(&app), 0, "nothing is due yet");
+    assert_eq!(automations::next_due(&app.db, &app.contract), Some(at("2026-11-22T01:30:00Z")), "a host's timer wakes for the earliest date");
+    set_time(Some(at("2026-11-22T01:29:00Z")));
+    assert_eq!(run(&app), 0);
+    set_time(Some(at("2026-11-22T01:30:00Z")));
+    assert_eq!(run(&app), 1);
+    assert_eq!(get(&app, "Job", &j)["escalations"], 1);
+    set_time(Some(at("2026-12-05T00:00:00Z")));
+    assert_eq!(run(&app), 2, "renewal and expiry, each once");
+    assert_eq!(run(&app), 0);
+    assert_eq!(get(&app, "Quotation", &q)["status"], "Expired");
+    assert_eq!(all(&app, "Task").len(), 1);
+    assert!(runs(&app).iter().all(|r| r["status"] == "done" && r["fired_by"] == "clock"));
+    set_time(None);
+}
+
+#[test]
+fn a_changed_date_rearms_and_a_deleted_record_takes_its_rows_with_it() {
+    let app = app_at("2026-11-20T10:00:00+08:00", ON_DATES);
+    let q = id(&post(&app, "Quotation", json!({"title": "Q1", "valid_until": "2026-12-01"})));
+    patch(&app, "Quotation", &q, json!({"title": "Q1 v2"}));
+    assert_eq!(queued(&app).len(), 2, "a write that leaves the date alone changes nothing");
+    patch(&app, "Quotation", &q, json!({"valid_until": "2026-12-10"}));
+    let rows = queued(&app);
+    assert_eq!(rows.len(), 2, "the rows for the old date are replaced");
+    assert!(rows.iter().any(|r| r["automation"] == "expiry" && r["due_at"] == "2026-12-10T16:00:00.000Z"));
+    patch(&app, "Quotation", &q, json!({"valid_until": null}));
+    assert_eq!(queued(&app).len(), 0, "no date, nothing to fire");
+    patch(&app, "Quotation", &q, json!({"valid_until": "2026-12-10"}));
+    assert_eq!(queued(&app).len(), 2);
+    handle(&app.db, &app.contract, &root(), "DELETE", &format!("/api/v1/records/Quotation/{}", q), "").unwrap();
+    assert_eq!(runs(&app).len(), 0);
+    set_time(None);
+}
+
+#[test]
+fn adding_a_date_automation_arms_only_what_is_still_to_come() {
+    let mut app = app_at("2026-11-20T10:00:00+08:00", "");
+    let past = id(&post(&app, "Quotation", json!({"title": "old", "valid_until": "2026-11-01"})));
+    let future = id(&post(&app, "Quotation", json!({"title": "new", "valid_until": "2026-12-01"})));
+    assert_eq!(runs(&app).len(), 0);
+    approve(&mut app, ON_DATES);
+    run(&app); // the backfill pass
+    let rows = queued(&app);
+    assert_eq!(rows.len(), 2, "{:?}", rows);
+    assert!(rows.iter().all(|r| r["record_id"] == future.as_str()));
+    set_time(Some(at("2026-12-05T00:00:00Z")));
+    run(&app);
+    assert_eq!(get(&app, "Quotation", &past)["status"], "Draft", "no firing for history");
+    assert_eq!(get(&app, "Quotation", &future)["status"], "Expired");
+    // approving the same automations again arms nothing new
+    approve(&mut app, ON_DATES);
+    run(&app);
+    assert_eq!(runs(&app).len(), 2);
+    set_time(None);
+}
+
+#[test]
+fn schedule_slots_are_worked_out_in_app_time() {
+    assert_eq!(parse_every("hourly"), Some(Every { period: 3_600_000, anchor: 0 }));
+    assert!(parse_every("weekly on Mon at 08:30").is_some());
+    for bad in ["daily at 9:00", "daily at 24:00", "every day", "weekly on funday at 08:00", "weekly at 08:00"] {
+        assert!(parse_every(bad).is_none(), "{bad}");
+    }
+    let now = at("2026-12-01T00:30:00Z") as i64; // Tuesday 08:30 at +08:00
+    let slot = |e: &str| keelson_core::iso(parse_every(e).unwrap().latest(now, 480) as u64);
+    assert_eq!(slot("hourly"), "2026-12-01T00:00:00.000Z");
+    assert_eq!(slot("daily at 09:00"), "2026-11-30T01:00:00.000Z", "09:00 today has not come yet");
+    assert_eq!(slot("daily at 08:00"), "2026-12-01T00:00:00.000Z");
+    assert_eq!(slot("weekly on monday at 08:30"), "2026-11-30T00:30:00.000Z");
+    assert_eq!(slot("weekly on tuesday at 08:30"), "2026-12-01T00:30:00.000Z");
+    assert_eq!(slot("weekly on wednesday at 08:30"), "2026-11-25T00:30:00.000Z");
+    assert_eq!(keelson_core::iso(parse_every("daily at 09:00").unwrap().next(now, 480) as u64), "2026-12-01T01:00:00.000Z");
+}
+
+const SLA_HOURLY: &str = r#"
+  escalate:
+    run_as: ops_bot
+    every: hourly
+    for: { entity: Job, where: "status == 'Open'" }
+    do:
+      - update: { set: { escalations: "coalesce(escalations, 0) + 1" } }
+"#;
+
+#[test]
+fn a_schedule_runs_each_slot_once_and_catches_up_once_after_downtime_or_a_pause() {
+    let mut app = app_at("2026-12-01T10:10:00+08:00", SLA_HOURLY);
+    let open = id(&post(&app, "Job", json!({"title": "a", "status": "Open"})));
+    let closed = id(&post(&app, "Job", json!({"title": "b", "status": "Closed"})));
+    assert_eq!(run(&app), 0, "a new schedule starts at its next slot");
+    assert_eq!(automations::next_due(&app.db, &app.contract), Some(at("2026-12-01T11:00:00+08:00")));
+    set_time(Some(at("2026-12-01T11:00:00+08:00")));
+    assert_eq!(run(&app), 1);
+    assert_eq!(run(&app), 0, "the same slot once");
+    // five hours down: one run for the latest slot, not five
+    set_time(Some(at("2026-12-01T16:20:00+08:00")));
+    assert_eq!(run(&app), 1);
+    assert_eq!(get(&app, "Job", &open)["escalations"], 2);
+    assert_eq!(get(&app, "Job", &closed)["escalations"], Value::Null);
+    let pause = |app: &mut App, on: bool| route(app, &root(), "PUT", "/api/v1/automations/escalate/paused", &json!({"paused": on}).to_string()).unwrap();
+    pause(&mut app, true);
+    set_time(Some(at("2026-12-01T19:00:00+08:00")));
+    assert_eq!(run(&app), 0);
+    assert_eq!(automations::next_due(&app.db, &app.contract), None, "a paused schedule wakes no one");
+    pause(&mut app, false);
+    assert_eq!(run(&app), 1, "resumed: caught up once");
+    assert_eq!(get(&app, "Job", &open)["escalations"], 3);
+    let keys: Vec<String> = app.db.prepare("SELECT \"key\" FROM _automation_runs").unwrap().query_map(params![], |r| r.get::<_, String>(0)).unwrap().flatten().collect();
+    assert!(keys.iter().all(|k| k.starts_with("escalate/slot:")), "{:?}", keys);
+    set_time(None);
+}
+
+#[test]
+fn a_schedule_goes_through_many_records_a_page_at_a_time() {
+    let app = app_at("2026-12-01T10:10:00+08:00", SLA_HOURLY);
+    for i in 0..1000 {
+        post(&app, "Job", json!({"title": format!("job {}", i), "status": "Open"}));
+    }
+    set_time(Some(at("2026-12-01T11:00:00+08:00")));
+    let count = |app: &App| -> i64 { app.db.query_row("SELECT COUNT(*) FROM _automation_runs", params![], |r| r.get(0)).unwrap() };
+    let mut seen = vec![];
+    for _ in 0..5 {
+        run_due(&app, 0, 0); // the clock only: one page
+        seen.push(count(&app));
+    }
+    assert_eq!(seen, [300, 600, 900, 1000, 1000], "a page per tick; the same slot never queues a record twice");
+    // the pass is over: running the same slot again from the start adds nothing
+    app.db.execute("UPDATE _automation_settings SET scan_cursor = '' WHERE name = 'escalate'", params![]).unwrap();
+    for _ in 0..4 {
+        run_due(&app, 0, 0);
+    }
+    assert_eq!(count(&app), 1000);
+    run(&app);
+    assert!(all(&app, "Job").iter().all(|j| j["escalations"] == 1));
+    set_time(None);
+}
+
+#[test]
+fn the_contract_checks_dates_and_schedules() {
+    let ok = "  s:\n    run_as: ops_bot\n    every: daily at 09:00\n    for: { entity: Job, where: \"status == 'Open'\" }\n    do:\n      - update: { set: { escalations: \"1\" } }\n";
+    assert_eq!(errors(ok), "");
+    assert_eq!(errors(ON_DATES), "");
+    let cases = [
+        (ok.replace("daily at 09:00", "daily at 9am"), "`daily at 9am` is not a schedule"),
+        (ok.replace("status == 'Open'", "status =="), "for.where: expression"),
+        (ok.replace("entity: Job", "entity: Nope"), "`Nope` is not an entity"),
+        (ok.replace("    every:", "    when: { entity: Job, created: true }\n    every:"), "a schedule (`every`) has no `when`"),
+        (ON_DATES.replace("after: 1d", "after: 1w"), "`\"1w\"` is not a time"),
+        (ON_DATES.replace("after: 1d", "after: 1d, before: 1d"), "not both"),
+        (ON_DATES.replace("date: valid_until, after: 1d", "date: title, after: 1d"), "`title` is a `text` field"),
+        (ON_DATES.replace("date: valid_until, after: 1d", "date: valid_until, created: true"), "exactly one of created, changed, moves or date"),
+    ];
+    for (yaml, want) in cases {
+        let got = errors(&yaml);
+        assert!(got.contains(want), "wanted: {}\ngot: {}", want, got);
+    }
+    // a `where` on a value hidden from readers of what it writes
+    let secret = BASE.replace("      opened_at: { type: datetime }\n", "      opened_at: { type: datetime }\n      cost: { type: money, read: [limited_bot] }\n");
+    let leak = format!("{}\nautomations:\n{}", secret, ok.replace("status == 'Open'", "cost > 100"));
+    let e = changes::parse_and_check(&leak).unwrap_err().join("\n");
+    assert!(e.contains("automations.s.for.where: the `where` reads `cost` of Job"), "{}", e);
+    // the change review lists them
+    let (db, _) = open(BASE);
+    let rep = changes::report(&db, &changes::parse_and_check(BASE).unwrap(), &changes::parse_and_check(&contract_with(ok)).unwrap());
+    assert!(rep["changes"].to_string().contains("Add automation s (every daily at 09:00 for Job)"), "{}", rep["changes"]);
 }

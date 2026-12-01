@@ -1,0 +1,47 @@
+# The app the automation tests run on. Each test adds its own `automations:`.
+app: { title: Automation tests, timezone: "+08:00" }
+roles:
+  sales: { title: Sales }
+  ops_bot: { title: Automations }
+  limited_bot: { title: Limited automations }
+entities:
+  Deal:
+    fields:
+      name: { type: text, required: true }
+      amount: { type: money }
+      note: { type: text }
+      touched: { type: number }
+      stage: { type: enum, values: [Lead, Won, Lost], default: Lead }
+    lifecycle:
+      field: stage
+      initial: Lead
+      states: [Lead, Won, Lost]
+      transitions:
+        - { name: win, from: [Lead], to: Won, guard: "note != 'hold'", message: "This deal is on hold" }
+        - { name: lose, from: [Lead], to: Lost }
+        - { name: reopen, from: [Won, Lost], to: Lead }
+  Task:
+    fields:
+      title: { type: text, required: true }
+      deal: { type: ref, entity: Deal }
+      due: { type: date }
+    access:
+      - { roles: [sales, ops_bot], allow: [all] }
+  Quotation:
+    fields:
+      title: { type: text }
+      line_changes: { type: number }
+      status: { type: enum, values: [Draft, Sent], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Sent]
+      transitions:
+        - { name: send, from: [Draft], to: Sent }
+  QuotationLine:
+    fields:
+      quotation: { type: ref, entity: Quotation, required: true, part_of: true }
+      qty: { type: number }
+  Counter:
+    fields:
+      n: { type: number }

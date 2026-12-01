@@ -265,20 +265,88 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Opens the workspace if this object has not yet.
+    fn ensure_open(&self) -> std::result::Result<(), String> {
+        let mut slot = self.server.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(self.open()?);
+        }
+        Ok(())
+    }
+
+    /// Carries out the file changes the core asked for, in R2. The database
+    /// has already committed: a put that fails is repaired there
+    /// (`forget_unstored`) so no row points at a missing object. Returns the
+    /// error to report when an upload or asset version had to be removed; a
+    /// kept document is moved into its database row and the write stands.
+    async fn apply_file_ops(&self, bucket: &Bucket, ops: Vec<FileOp>) -> Option<String> {
+        let mut failed: Option<String> = None;
+        for op in ops {
+            match op {
+                FileOp::Put(id, bytes) => {
+                    if let Err(e) = bucket.put(&id, bytes.clone()).execute().await {
+                        let what = self.server.borrow().as_ref().map(|s| keelson_core::files::forget_unstored(&s.app.db, &id, &bytes));
+                        console_error!("keelson: could not store object {} in R2 ({}): {:?}", id, e, what);
+                        if !matches!(what, Some(keelson_core::files::Unstored::Document)) && failed.is_none() {
+                            failed = Some(format!("could not store the file: {}", e));
+                        }
+                    }
+                }
+                FileOp::Delete(id) => {
+                    let _ = bucket.delete(&id).await;
+                }
+            }
+        }
+        failed
+    }
+
+    /// Sets the alarm to when the earliest queued automation run is due.
+    async fn schedule_automations(&self) {
+        let next = self.server.borrow().as_ref().and_then(|s| keelson_core::automations::next_due(&s.app.db));
+        if let Some(at) = next {
+            let offset = (at as i64 - keelson_core::unix_millis() as i64).max(0);
+            if let Err(e) = self.state.storage().set_alarm(offset).await {
+                console_error!("keelson: could not set the automation alarm: {}", e);
+            }
+        }
+    }
+}
+
 impl DurableObject for Workspace {
     fn new(state: State, env: Env) -> Self {
         Workspace { state, env, server: RefCell::new(None), file_ops: Rc::new(RefCell::new(Vec::new())), fetched: Rc::new(RefCell::new(Fetched::default())) }
     }
 
-    async fn fetch(&self, mut req: Request) -> Result<Response> {
-        {
-            let mut slot = self.server.borrow_mut();
-            if slot.is_none() {
-                match self.open() {
-                    Ok(s) => *slot = Some(s),
-                    Err(e) => return Response::error(format!("Keelson could not open its workspace: {}", e), 500),
-                }
+    /// Automations: one slice of the queued runs that are due (about 200 ms or
+    /// 100 runs), then the alarm is set again for the next one due. A run that
+    /// needs file bytes (a document it issues) waits while they are fetched.
+    async fn alarm(&self) -> Result<Response> {
+        if let Err(e) = self.ensure_open() {
+            return Response::error(format!("Keelson could not open its workspace: {}", e), 500);
+        }
+        for _ in 0..2 {
+            let _ = keelson_core::files::take_fetch_refused();
+            let slice = self.server.borrow_mut().as_mut().map(|s| s.run_automations(100, 200)).unwrap_or_default();
+            let wanted = std::mem::take(&mut self.fetched.borrow_mut().wanted);
+            if !(slice.fetch && !wanted.is_empty()) {
+                break;
             }
+            self.fetch_into_memory(wanted).await;
+        }
+        let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
+        if let (false, Ok(bucket)) = (ops.is_empty(), self.env.bucket(FILES_BINDING)) {
+            if let Some(e) = self.apply_file_ops(&bucket, ops).await {
+                console_error!("keelson: an automation's file was not stored: {}", e);
+            }
+        }
+        self.schedule_automations().await;
+        Response::ok("")
+    }
+
+    async fn fetch(&self, mut req: Request) -> Result<Response> {
+        if let Err(e) = self.ensure_open() {
+            return Response::error(format!("Keelson could not open its workspace: {}", e), 500);
         }
         // the same cap on request bodies, uploads included, as the native
         // program; a font asset may be larger (`assets::body_limit`). The
@@ -335,30 +403,13 @@ impl DurableObject for Workspace {
         // No borrow of the server is held from here on: other requests may run
         // while R2 is awaited.
         let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
+        // a write that queued automation runs: the alarm runs them
+        if keelson_core::automations::take_queued() {
+            self.schedule_automations().await;
+        }
         if !ops.is_empty() || out.serve_file.is_some() {
             let bucket = self.env.bucket(FILES_BINDING)?;
-            // The database has already committed. A put that fails is repaired
-            // there (`forget_unstored`) so no row points at a missing object:
-            // an upload or asset version is removed and the request fails; a
-            // kept document is moved into its database row and the write stands.
-            let mut failed: Option<String> = None;
-            for op in ops {
-                match op {
-                    FileOp::Put(id, bytes) => {
-                        if let Err(e) = bucket.put(&id, bytes.clone()).execute().await {
-                            let what = self.server.borrow().as_ref().map(|s| keelson_core::files::forget_unstored(&s.app.db, &id, &bytes));
-                            console_error!("keelson: could not store object {} in R2 ({}): {:?}", id, e, what);
-                            if !matches!(what, Some(keelson_core::files::Unstored::Document)) && failed.is_none() {
-                                failed = Some(format!("could not store the file: {}", e));
-                            }
-                        }
-                    }
-                    FileOp::Delete(id) => {
-                        let _ = bucket.delete(&id).await;
-                    }
-                }
-            }
-            if let Some(msg) = failed {
+            if let Some(msg) = self.apply_file_ops(&bucket, ops).await {
                 return json_error(500, "file_store_error", &msg);
             }
             if let Some(id) = out.serve_file.take() {

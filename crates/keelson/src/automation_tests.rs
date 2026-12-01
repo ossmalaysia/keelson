@@ -1,0 +1,480 @@
+//! Automations end to end on a real SQLite database: each trigger and action,
+//! `if`, who the automation acts as, the queue's keys, steps, retries, loop
+//! limits, contract changes, batches and the pause switch; then the contract
+//! checks.
+use crate::test_support::{open, root, who};
+use keelson_core::automations::{self, run_due, Slice};
+use keelson_core::{changes, handle, params, route, App};
+use serde_json::{json, Value};
+
+const BASE: &str = include_str!("automation_contract.yaml");
+
+/// The test app with these automations (YAML, indented under `automations:`).
+fn app(autos: &str) -> App {
+    let (db, contract) = open(&contract_with(autos));
+    App { db, contract, contract_path: String::new(), throttle: Default::default(), files: None }
+}
+
+fn contract_with(autos: &str) -> String {
+    format!("{}\nautomations:\n{}", BASE, autos)
+}
+
+fn post(app: &App, ent: &str, body: Value) -> Value {
+    handle(&app.db, &app.contract, &root(), "POST", &format!("/api/v1/records/{}", ent), &body.to_string()).unwrap_or_else(|e| panic!("{:?}", e)).1
+}
+
+fn patch(app: &App, ent: &str, id: &str, body: Value) -> Value {
+    handle(&app.db, &app.contract, &root(), "PATCH", &format!("/api/v1/records/{}/{}", ent, id), &body.to_string()).unwrap_or_else(|e| panic!("{:?}", e)).1
+}
+
+fn get(app: &App, ent: &str, id: &str) -> Value {
+    handle(&app.db, &app.contract, &root(), "GET", &format!("/api/v1/records/{}/{}", ent, id), "").unwrap().1
+}
+
+fn all(app: &App, ent: &str) -> Vec<Value> {
+    handle(&app.db, &app.contract, &root(), "GET", &format!("/api/v1/records/{}", ent), "").unwrap().1["items"].as_array().unwrap().clone()
+}
+
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+/// Runs everything that is due until nothing is.
+fn run(app: &App) -> usize {
+    let mut n = 0;
+    loop {
+        let s = run_due(app, 100, 60_000);
+        n += s.ran;
+        if s.ran == 0 || !s.more {
+            return n;
+        }
+    }
+}
+
+/// Every run, newest first.
+fn runs(app: &App) -> Vec<Value> {
+    automations::runs(&app.db, &root(), "").unwrap()["items"].as_array().unwrap().clone()
+}
+
+fn statuses(app: &App) -> Vec<String> {
+    let mut s: Vec<String> = runs(app).iter().map(|r| format!("{}:{}", r["automation"].as_str().unwrap(), r["status"].as_str().unwrap())).collect();
+    s.sort();
+    s
+}
+
+const KICKOFF: &str = r#"
+  kickoff:
+    title: Kick off a new deal
+    run_as: ops_bot
+    when: { entity: Deal, created: true }
+    do:
+      - create:
+          entity: Task
+          data: { deal: "id", title: "'Kick-off for ' + name", due: "add_days(today(), 7)" }
+"#;
+
+#[test]
+fn created_fires_a_run_that_creates_a_record_as_the_automation() {
+    let app = app(KICKOFF);
+    let deal = post(&app, "Deal", json!({"name": "ERP"}));
+    assert!(automations::take_queued(), "the host is told to wake its runner");
+    assert_eq!(statuses(&app), ["kickoff:queued"]);
+    assert_eq!(all(&app, "Task").len(), 0, "nothing runs inside the request");
+    assert_eq!(run(&app), 1);
+    let tasks = all(&app, "Task");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["title"], "Kick-off for ERP");
+    assert_eq!(tasks[0]["deal"], deal["id"]);
+    assert!(tasks[0]["due"].as_str().unwrap().len() == 10);
+    let r = &runs(&app)[0];
+    assert_eq!((r["status"].as_str(), r["step"].as_i64(), r["fired_by"].as_str(), r["trigger"].as_str()), (Some("done"), Some(1), Some("local"), Some("created")));
+    // the audit log names the automation and the run
+    let (actor, surface): (String, String) = app.db.query_row("SELECT actor, surface FROM _audit WHERE entity = 'Task'", params![], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(actor, "automation:kickoff");
+    assert_eq!(surface, format!("automation run {}", r["id"].as_str().unwrap()));
+}
+
+#[test]
+fn changed_fires_only_for_the_fields_it_names() {
+    let app = app(r#"
+  bump:
+    run_as: ops_bot
+    when: { entity: Deal, changed: [amount] }
+    do:
+      - update: { set: { touched: "coalesce(touched, 0) + 1" } }
+  any:
+    run_as: ops_bot
+    when: { entity: Counter, changed: true }
+    do:
+      - create: { entity: Task, data: { title: "'counter changed'" } }
+"#);
+    let d = id(&post(&app, "Deal", json!({"name": "ERP", "amount": 10})));
+    patch(&app, "Deal", &d, json!({"note": "call back"}));
+    assert_eq!(runs(&app).len(), 0, "created, or a field it does not watch: nothing");
+    patch(&app, "Deal", &d, json!({"amount": 20}));
+    run(&app);
+    assert_eq!(get(&app, "Deal", &d)["touched"], 1);
+    let c = id(&post(&app, "Counter", json!({"n": 1})));
+    assert_eq!(runs(&app).len(), 1, "`changed: true` is about updates, not creates");
+    patch(&app, "Counter", &c, json!({"n": 1}));
+    assert_eq!(runs(&app).len(), 1, "a write that changes nothing fires nothing");
+    patch(&app, "Counter", &c, json!({"n": 2}));
+    run(&app);
+    assert_eq!(all(&app, "Task").len(), 1);
+}
+
+const ON_MOVES: &str = r#"
+  by_name:
+    run_as: ops_bot
+    when: { entity: Deal, moves: win }
+    do:
+      - create: { entity: Task, data: { title: "'won ' + name", deal: "id" } }
+  by_state:
+    run_as: ops_bot
+    when: { entity: Deal, moves: { to: Lost } }
+    do:
+      - create: { entity: Task, data: { title: "'lost ' + name" } }
+"#;
+
+#[test]
+fn moves_fire_by_name_or_by_the_state_reached_and_a_deal_won_twice_fires_twice() {
+    let app = app(ON_MOVES);
+    let d = id(&post(&app, "Deal", json!({"name": "ERP"})));
+    patch(&app, "Deal", &d, json!({"stage": "Won"}));
+    patch(&app, "Deal", &d, json!({"stage": "Lead"}));
+    patch(&app, "Deal", &d, json!({"stage": "Won"}));
+    let l = id(&post(&app, "Deal", json!({"name": "CRM"})));
+    patch(&app, "Deal", &l, json!({"stage": "Lost"}));
+    assert_eq!(run(&app), 3);
+    let mut titles: Vec<String> = all(&app, "Task").iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+    titles.sort();
+    assert_eq!(titles, ["lost CRM", "won ERP", "won ERP"]);
+}
+
+#[test]
+fn if_is_checked_when_the_run_starts() {
+    let app = app(r#"
+  big_win:
+    run_as: ops_bot
+    when: { entity: Deal, created: true }
+    if: "amount > 50000"
+    do:
+      - move: win
+"#);
+    let small = id(&post(&app, "Deal", json!({"name": "small", "amount": 100})));
+    let big = id(&post(&app, "Deal", json!({"name": "big", "amount": 60000})));
+    let shrunk = id(&post(&app, "Deal", json!({"name": "shrunk", "amount": 60000})));
+    patch(&app, "Deal", &shrunk, json!({"amount": 5}));
+    run(&app);
+    assert_eq!(get(&app, "Deal", &small)["stage"], "Lead");
+    assert_eq!(get(&app, "Deal", &big)["stage"], "Won", "a move on the record itself");
+    assert_eq!(get(&app, "Deal", &shrunk)["stage"], "Lead", "the record as it is when the run starts");
+    assert_eq!(statuses(&app), ["big_win:done", "big_win:skipped", "big_win:skipped"]);
+}
+
+#[test]
+fn an_action_can_update_and_move_the_record_it_is_part_of() {
+    let app = app(r#"
+  line_added:
+    run_as: ops_bot
+    when: { entity: QuotationLine, created: true }
+    do:
+      - update: { record: quotation, set: { line_changes: "coalesce(quotation.line_changes, 0) + qty" } }
+      - move: send
+        record: quotation
+"#);
+    let q = id(&post(&app, "Quotation", json!({"title": "Q1"})));
+    post(&app, "QuotationLine", json!({"quotation": q, "qty": 3}));
+    run(&app);
+    let q = get(&app, "Quotation", &q);
+    assert_eq!((q["line_changes"].as_i64(), q["status"].as_str()), (Some(3), Some("Sent")));
+}
+
+#[test]
+fn the_automation_has_only_its_run_as_role() {
+    let app = app(r#"
+  no_rights:
+    run_as: limited_bot
+    when: { entity: Deal, created: true }
+    do:
+      - create: { entity: Task, data: { title: "name" } }
+"#);
+    post(&app, "Deal", json!({"name": "ERP"}));
+    run(&app);
+    assert_eq!(all(&app, "Task").len(), 0);
+    let r = &runs(&app)[0];
+    assert_eq!((r["status"].as_str(), r["error_count"].as_i64(), r["attempts"].as_i64()), (Some("failed"), Some(1), Some(1)));
+    assert!(r["error"].as_str().unwrap().contains("not_allowed"), "{}", r["error"]);
+}
+
+#[test]
+fn a_refused_step_fails_once_and_run_again_continues_without_repeating_a_create() {
+    let app = app(r#"
+  close:
+    run_as: ops_bot
+    when: { entity: Deal, changed: [amount] }
+    do:
+      - create: { entity: Task, data: { title: "'close ' + name" } }
+      - move: win
+"#);
+    let d = id(&post(&app, "Deal", json!({"name": "ERP", "note": "hold"})));
+    patch(&app, "Deal", &d, json!({"amount": 5}));
+    run(&app);
+    let r = runs(&app)[0].clone();
+    assert_eq!((r["status"].as_str(), r["step"].as_i64(), r["error_count"].as_i64()), (Some("failed"), Some(1), Some(1)));
+    assert!(r["error"].as_str().unwrap().contains("on hold"));
+    let rid = r["id"].as_str().unwrap();
+    // run again without a fix: the same error counts up on the same row
+    automations::retry(&app.db, &root(), rid).unwrap();
+    run(&app);
+    let again = runs(&app);
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0]["status"].as_str(), again[0]["error_count"].as_i64()), (Some("failed"), Some(2)));
+    // fixed (a field it does not watch), run again: it carries on at the move
+    patch(&app, "Deal", &d, json!({"note": ""}));
+    automations::retry(&app.db, &root(), rid).unwrap();
+    run(&app);
+    assert_eq!(runs(&app)[0]["status"], "done");
+    assert_eq!(get(&app, "Deal", &d)["stage"], "Won");
+    assert_eq!(all(&app, "Task").len(), 1, "the create was not made again");
+    let e = automations::retry(&app.db, &root(), rid).unwrap_err();
+    assert_eq!(e.1, "not_failed");
+}
+
+#[test]
+fn only_server_and_database_errors_are_retried_and_then_later_each_time() {
+    use automations::run::{retry_delay, transient};
+    assert!(transient(&(503, "db_error", String::new(), None)) && transient(&(400, "db_error", String::new(), None)) && transient(&(500, "x", String::new(), None)));
+    assert!(!transient(&(422, "guard_failed", String::new(), None)) && !transient(&(403, "not_allowed", String::new(), None)));
+    assert_eq!((retry_delay(1), retry_delay(2), retry_delay(3), retry_delay(4)), (Some(60_000), Some(600_000), Some(3_600_000), None));
+}
+
+#[test]
+fn a_chain_of_automations_stops_at_depth_five() {
+    let app = app(r#"
+  next:
+    run_as: ops_bot
+    when: { entity: Counter, created: true }
+    do:
+      - create: { entity: Counter, data: { n: "n + 1" } }
+"#);
+    post(&app, "Counter", json!({"n": 0}));
+    run(&app);
+    let mut ns: Vec<i64> = all(&app, "Counter").iter().map(|c| c["n"].as_i64().unwrap()).collect();
+    ns.sort();
+    assert_eq!(ns, [0, 1, 2, 3, 4, 5]);
+    let failed: Vec<Value> = runs(&app).into_iter().filter(|r| r["status"] == "failed").collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["depth"], 6);
+    assert!(failed[0]["error"].as_str().unwrap().contains("at most 5 deep"));
+}
+
+#[test]
+fn an_automation_never_fires_itself_again_on_the_same_record() {
+    let app = app(r#"
+  shout:
+    run_as: ops_bot
+    when: { entity: Deal, changed: [note] }
+    do:
+      - update: { set: { note: "note + '!'" } }
+"#);
+    let d = id(&post(&app, "Deal", json!({"name": "ERP"})));
+    patch(&app, "Deal", &d, json!({"note": "hi"}));
+    assert_eq!(run(&app), 1);
+    assert_eq!(get(&app, "Deal", &d)["note"], "hi!");
+    assert_eq!(runs(&app).len(), 1);
+}
+
+#[test]
+fn one_change_may_start_at_most_a_hundred_writes() {
+    let steps = "      - update: { set: { touched: \"coalesce(touched, 0) + 1\" } }\n".repeat(101);
+    let app = app(&format!("  busy:\n    run_as: ops_bot\n    when: {{ entity: Deal, created: true }}\n    do:\n{}", steps));
+    let d = id(&post(&app, "Deal", json!({"name": "ERP"})));
+    run(&app);
+    let r = &runs(&app)[0];
+    assert_eq!((r["status"].as_str(), r["step"].as_i64()), (Some("failed"), Some(100)));
+    assert!(r["error"].as_str().unwrap().contains("at most 100 writes"));
+    assert_eq!(get(&app, "Deal", &d)["touched"], 100);
+}
+
+#[test]
+fn a_run_is_cancelled_when_its_automation_leaves_the_contract_and_skipped_when_its_record_is_gone() {
+    let mut app = app(KICKOFF);
+    post(&app, "Deal", json!({"name": "ERP"}));
+    let renamed = KICKOFF.replace("kickoff:", "kickoff_v2:");
+    app.contract = changes::parse_and_check(&contract_with(&renamed)).unwrap();
+    run(&app);
+    assert_eq!(statuses(&app), ["kickoff:cancelled"]);
+    let gone = id(&post(&app, "Deal", json!({"name": "gone"})));
+    handle(&app.db, &app.contract, &root(), "DELETE", &format!("/api/v1/records/Deal/{}", gone), "").unwrap();
+    run(&app);
+    assert_eq!(statuses(&app), ["kickoff:cancelled", "kickoff_v2:skipped"]);
+    assert_eq!(all(&app, "Task").len(), 0);
+}
+
+#[test]
+fn a_batch_fires_once_per_automation_and_record_from_its_final_state() {
+    let app = app(&format!("{}{}", KICKOFF, ON_MOVES));
+    let ops = json!({"operations": [
+        {"method": "POST", "path": "/api/v1/records/Deal", "body": {"name": "ERP"}, "ref": "d"},
+        {"method": "PATCH", "path": "/api/v1/records/Deal/$d.id", "body": {"note": "x"}},
+        {"method": "PATCH", "path": "/api/v1/records/Deal/$d.id", "body": {"stage": "Won"}},
+        {"method": "PATCH", "path": "/api/v1/records/Deal/$d.id", "body": {"stage": "Lead"}},
+        {"method": "PATCH", "path": "/api/v1/records/Deal/$d.id", "body": {"stage": "Won"}}
+    ]});
+    let (status, _) = keelson_core::parts::batch(&app.db, &app.contract, &root(), &ops.to_string()).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(statuses(&app), ["by_name:queued", "kickoff:queued"]);
+    run(&app);
+    assert_eq!(all(&app, "Task").len(), 2);
+    // a batch that fails queues nothing
+    let bad = json!({"operations": [
+        {"method": "POST", "path": "/api/v1/records/Deal", "body": {"name": "CRM"}},
+        {"method": "POST", "path": "/api/v1/records/Deal", "body": {}}
+    ]});
+    let (status, _) = keelson_core::parts::batch(&app.db, &app.contract, &root(), &bad.to_string()).unwrap();
+    assert_eq!(status, 422);
+    assert_eq!(runs(&app).len(), 2);
+}
+
+#[test]
+fn the_same_write_is_queued_once() {
+    let app = app(KICKOFF);
+    let data = json!({"name": "ERP"});
+    for _ in 0..2 {
+        automations::on_write(&app.db, &app.contract, "Deal", "d1", None, data.as_object().unwrap(), None, 1).unwrap();
+    }
+    assert_eq!(runs(&app).len(), 1, "same automation, record and version: one run");
+    automations::on_write(&app.db, &app.contract, "Deal", "d1", None, data.as_object().unwrap(), None, 2).unwrap();
+    assert_eq!(runs(&app).len(), 2);
+}
+
+#[test]
+fn a_paused_automation_queues_nothing_and_its_queued_runs_wait() {
+    let mut app = app(KICKOFF);
+    post(&app, "Deal", json!({"name": "queued before"}));
+    let pause = |app: &mut App, on: bool| route(app, &root(), "PUT", "/api/v1/automations/kickoff/paused", &json!({"paused": on}).to_string()).unwrap();
+    pause(&mut app, true);
+    post(&app, "Deal", json!({"name": "while paused"}));
+    assert_eq!(run_due(&app, 100, 60_000), Slice { ran: 0, more: false, fetch: false });
+    assert_eq!(statuses(&app), ["kickoff:queued"]);
+    assert_eq!(automations::list(&app.db, &app.contract)["items"][0]["paused"], true);
+    pause(&mut app, false);
+    run(&app);
+    assert_eq!(statuses(&app), ["kickoff:done"]);
+    assert_eq!(all(&app, "Task").len(), 1);
+    let e = route(&mut app, &root(), "PUT", "/api/v1/automations/nope/paused", r#"{"paused": true}"#).unwrap_err();
+    assert_eq!(e.0, 404);
+}
+
+#[test]
+fn runs_are_read_by_builders_with_errors_for_admins_only_and_run_again_by_admins() {
+    let mut app = app(r#"
+  no_rights:
+    run_as: limited_bot
+    when: { entity: Deal, created: true }
+    do:
+      - create: { entity: Task, data: { title: "name" } }
+"#);
+    post(&app, "Deal", json!({"name": "ERP"}));
+    run(&app);
+    let builder = keelson_core::auth::Actor { scope: keelson_core::auth::Scope::Build, ..who("bea", &[]) };
+    let (_, out) = route(&mut app, &builder, "GET", "/api/v1/automations/runs?status=failed", "").unwrap();
+    assert_eq!(out["total"], 1);
+    assert_eq!(out["items"][0]["error"], "(the message is shown to admins only)");
+    let (_, out) = route(&mut app, &root(), "GET", "/api/v1/automations/runs?status=failed", "").unwrap();
+    assert!(out["items"][0]["error"].as_str().unwrap().contains("not_allowed"));
+    let rid = out["items"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(route(&mut app, &builder, "POST", &format!("/api/v1/automations/runs/{}/retry", rid), "").unwrap_err().0, 403);
+    assert_eq!(route(&mut app, &who("sam", &["sales"]), "GET", "/api/v1/automations/runs", "").unwrap_err().0, 403);
+    assert_eq!(route(&mut app, &root(), "GET", "/api/v1/automations/runs?status=odd", "").unwrap_err().0, 400);
+    let (_, r) = route(&mut app, &root(), "POST", &format!("/api/v1/automations/runs/{}/retry", rid), "").unwrap();
+    assert_eq!(r["status"], "queued");
+    let (_, list) = route(&mut app, &builder, "GET", "/api/v1/automations", "").unwrap();
+    assert_eq!(list["items"][0]["runs"], json!({"queued": 1}));
+    // the same over MCP
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_automation_runs", "arguments": {"status": "queued"}}});
+    let resp = keelson_core::mcp::handle(&mut app, &root(), &msg).unwrap();
+    assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains(&rid), "{}", resp);
+}
+
+// ---- contract checks
+
+fn errors(autos: &str) -> String {
+    changes::parse_and_check(&contract_with(autos)).err().map(|e| e.join("\n")).unwrap_or_default()
+}
+
+#[test]
+fn the_contract_refuses_automations_that_cannot_run() {
+    let one = |when: &str, do_: &str| format!("  a:\n    run_as: ops_bot\n    when: {}\n    do:\n      - {}\n", when, do_);
+    let deal = "{ entity: Deal, created: true }";
+    let task = "create: { entity: Task, data: { title: \"name\" } }";
+    assert_eq!(errors(&one(deal, task)), "");
+    let cases = [
+        (one("{ entity: Nope, created: true }", task), "`Nope` is not an entity"),
+        (one("{ entity: Deal, changed: [nope] }", task), "`nope` is not a field of Deal"),
+        (one("{ entity: Deal, moves: fly }", task), "`fly` is not a move of Deal"),
+        (one("{ entity: Deal, moves: { to: Gone } }", task), "\"Gone\" is not a state of Deal"),
+        (one("{ entity: Deal, created: true, moves: win }", task), "exactly one of created, changed or moves"),
+        (one("{ entity: Deal, date: amount, after: 1d }", task), "date and schedule triggers come in a later version"),
+        (one(deal, "create: { entity: Task, data: { title: \"name +\" } }"), "does not parse"),
+        (one(deal, "create: { entity: Task, data: { title: \"nme\" } }"), "`nme` is not a field of Deal"),
+        (one(deal, "create: { entity: Task, data: { titel: \"name\" } }"), "`titel` is not a field of Task"),
+        (one(deal, "create: { entity: Nope, data: {} }"), "`Nope` is not an entity"),
+        (one(deal, "update: { set: { stage: \"'Won'\" } }"), "use a `move:` action"),
+        (one(deal, "move: fly"), "`fly` is not a move of Deal"),
+        (one(deal, "update: { record: name, set: { note: \"'x'\" } }"), "must be a `part_of` field of Deal"),
+        (one(deal, "delete: true"), "exactly one of update, move or create"),
+    ];
+    for (yaml, want) in cases {
+        let got = errors(&yaml);
+        assert!(got.contains(want), "{}\nwanted: {}\ngot: {}", yaml, want, got);
+    }
+    let every = "  s:\n    run_as: ops_bot\n    every: hourly\n    for: { entity: Deal }\n    do:\n      - move: win\n";
+    assert!(errors(every).contains("automations.s.every: date and schedule triggers come in a later version"));
+    let no_role = "  a:\n    when: { entity: Deal, created: true }\n    do:\n      - move: win\n";
+    assert!(errors(no_role).contains("run_as: name the role"));
+    assert!(errors(&one(deal, task).replace("ops_bot", "boss")).contains("`boss` is not a role declared under `roles`"));
+    let computed = BASE.replace("      touched: { type: number }\n", "      touched: { type: number }\n    computed:\n      big: { type: bool, expr: \"amount > 10\" }\n");
+    let e = changes::parse_and_check(&format!("{}\nautomations:\n{}", computed, one("{ entity: Deal, changed: [big] }", task))).unwrap_err().join("\n");
+    assert!(e.contains("`big` is computed and cannot be watched"), "{}", e);
+}
+
+#[test]
+fn an_automation_is_not_a_person() {
+    let with_user = BASE.replace("      due: { type: date }\n", "      due: { type: date }\n      owner: { type: user, default: current_user }\n");
+    let yaml = |autos: &str| format!("{}\nautomations:\n{}", with_user, autos);
+    let e = changes::parse_and_check(&yaml("  a:\n    run_as: ops_bot\n    when: { entity: Deal, created: true }\n    do:\n      - create: { entity: Task, data: { title: \"name\" } }\n")).unwrap_err().join("\n");
+    assert!(e.contains("Task.owner is filled with the person creating the record"), "{}", e);
+    let e = changes::parse_and_check(&yaml("  a:\n    run_as: ops_bot\n    when: { entity: Task, created: true }\n    do:\n      - update: { set: { owner: \"'sam'\" } }\n")).unwrap_err().join("\n");
+    assert!(e.contains("names a person (a `user` field)"), "{}", e);
+    let approving = BASE.replace("{ name: lose, from: [Lead], to: Lost }", "{ name: lose, from: [Lead], to: Lost, set: { owner: current_user } }").replace("      touched: { type: number }\n", "      touched: { type: number }\n      owner: { type: user }\n");
+    let e = changes::parse_and_check(&format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Deal, created: true }}\n    do:\n      - move: lose\n", approving)).unwrap_err().join("\n");
+    assert!(e.contains("`lose` fills owner with the person making the move"), "{}", e);
+}
+
+#[test]
+fn an_automation_cannot_copy_a_value_to_people_who_may_not_read_it() {
+    let secret = BASE.replace("      amount: { type: money }\n", "      amount: { type: money, read: [limited_bot] }\n");
+    let yaml = |data: &str| format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Deal, created: true }}\n    do:\n      - create: {{ entity: Task, data: {} }}\n", secret, data);
+    let e = changes::parse_and_check(&yaml("{ title: \"'Deal worth ' + amount\" }")).unwrap_err().join("\n");
+    assert!(e.contains("`amount` of Deal is not visible to everyone who can read Task.title"), "{}", e);
+    assert!(changes::parse_and_check(&yaml("{ title: \"'Follow up ' + name\", deal: \"id\" }")).is_ok());
+}
+
+#[test]
+fn a_change_review_says_who_an_automation_acts_as() {
+    let (db, _) = open(BASE);
+    let old = changes::parse_and_check(BASE).unwrap();
+    let new = changes::parse_and_check(&contract_with(KICKOFF)).unwrap();
+    let rep = changes::report(&db, &old, &new);
+    let text = rep["changes"].to_string();
+    assert!(text.contains("Add automation kickoff (when Deal created)"), "{}", text);
+    assert!(text.contains("Automation kickoff acts as role ops_bot"), "{}", text);
+    assert!(rep["impact"].to_string().contains("with the rights of role ops_bot"));
+    let wider = changes::parse_and_check(&contract_with(&KICKOFF.replace("ops_bot", "sales"))).unwrap();
+    let text = changes::report(&db, &new, &wider)["changes"].to_string();
+    assert!(text.contains("Change automation kickoff") && text.contains("acts as role sales"), "{}", text);
+    let gone = changes::report(&db, &new, &old)["changes"].to_string();
+    assert!(gone.contains("Remove automation kickoff"), "{}", gone);
+}

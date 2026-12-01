@@ -16,11 +16,15 @@
 //! record the person may not be able to see).
 //!
 //! The engine has no I/O, so before rules run the host loads each linked record
-//! (its own rollups and computed values included, down to `MAX_DEPTH`) and puts
+//! (its own rollups and computed values too, down to `MAX_DEPTH`) and puts
 //! it in the bindings under `keelson_expr::LINKS_KEY`, keyed by the path that
-//! leads to it. A `Loader` reads each linked record once and keeps it for as long
-//! as it lives: one write, one read, one list. A link that is empty, or points at
-//! no record, reads as a record with no values: text fields `''`, the rest `null`.
+//! leads to it. A linked record's rollups and computed values are worked out
+//! only when a path reads one of them: `quotation.tax_rate` reads the stored
+//! field and never totals the quotation's lines. A `Loader` reads each record
+//! and each list of children once and keeps them for as long as it lives (one
+//! write, one read, one list; it never spans a write). A link that is empty,
+//! or points at no record, reads as a record with no values: text fields `''`,
+//! the rest `null`.
 //!
 //! What a person may learn through a lookup is decided in `access.rs`: a computed
 //! field that reads a linked value the person cannot see is hidden from them.
@@ -129,8 +133,12 @@ fn expressions(edef: &Value) -> Vec<(&str, bool)> {
 /// that start with one of its `ref` fields. `user.name` in a guard is the
 /// person acting, not a lookup.
 pub fn paths(edef: &Value) -> Vec<Vec<String>> {
+    paths_of(edef, expressions(edef))
+}
+
+fn paths_of(edef: &Value, exprs: Vec<(&str, bool)>) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = vec![];
-    for (src, guard) in expressions(edef) {
+    for (src, guard) in exprs {
         let Ok(ast) = keelson_expr::parse(src) else { continue };
         for p in keelson_expr::paths(&ast) {
             if p.len() < 2 || (guard && p[0] == "user") || ref_target(edef, &p[0]).is_none() || out.contains(&p) {
@@ -143,22 +151,25 @@ pub fn paths(edef: &Value) -> Vec<Vec<String>> {
 }
 
 /// The linked records `paths` need, shortest first: each as the path that
-/// leads to it and the entity it is.
-fn prefixes(contract: &Value, edef: &Value, paths: &[Vec<String>]) -> Vec<(Vec<String>, String)> {
-    let mut out: Vec<(Vec<String>, String)> = vec![];
+/// leads to it, the entity it is, and whether a path reads one of its computed
+/// values (rollups included), so that they must be worked out.
+fn prefixes(contract: &Value, edef: &Value, paths: &[Vec<String>]) -> Needed {
+    let mut out: Needed = vec![];
     for p in paths {
         let mut def = edef;
         for k in 1..p.len().min(MAX_HOPS + 1) {
             let Some(target) = ref_target(def, &p[k - 1]) else { break };
             let Some(tdef) = entity(contract, target) else { break };
             let pre = p[..k].to_vec();
-            if !out.iter().any(|(x, _)| *x == pre) {
-                out.push((pre, target.to_string()));
+            let computed = k + 1 == p.len() && tdef.get("computed").and_then(|c| c.get(&p[k])).is_some();
+            match out.iter_mut().find(|(x, _, _)| *x == pre) {
+                Some(n) => n.2 |= computed,
+                None => out.push((pre, target.to_string(), computed)),
             }
             def = tdef;
         }
     }
-    out.sort_by_key(|(p, _)| p.len());
+    out.sort_by_key(|(p, _, _)| p.len());
     out
 }
 
@@ -169,14 +180,28 @@ pub fn detach(rec: &mut Value) {
     }
 }
 
-/// The linked records an entity's rules need: the path to each and its entity.
-type Needed = Vec<(Vec<String>, String)>;
+/// The linked records an entity's rules need: the path to each, its entity,
+/// and whether its computed values are read.
+type Needed = Vec<(Vec<String>, String, bool)>;
 
-/// Reads linked records for the rules of one operation, each once.
+/// Records of one entity linked from a parent, as `(id, data)`.
+type Children = Vec<(String, Value)>;
+
+/// A linked record worked out for rules: entity, id, and the depth its
+/// computed values were worked out at (`None`: stored values only).
+type Key = (String, String, Option<usize>);
+
+/// Reads linked records for the rules of one operation, each once. It must
+/// not outlive a write: what it read is kept, not read again.
 pub struct Loader<'a> {
     pub db: &'a Connection,
     pub contract: &'a Value,
-    cache: RefCell<HashMap<(String, String, usize), Value>>,
+    /// Linked records as rules see them.
+    cache: RefCell<HashMap<Key, Value>>,
+    /// Records as stored (`None`: no such record), before `pending`.
+    stored: RefCell<HashMap<(String, String), Option<Value>>>,
+    /// Lists of children as stored, by entity, `via` field and parent id.
+    kids: RefCell<HashMap<(String, String, String), Children>>,
     needed: RefCell<HashMap<String, Needed>>,
     /// A write not stored yet, seen as if it were: (entity, id, the record's
     /// data, or `None` for a delete). Used to check a parent's rules against
@@ -186,7 +211,15 @@ pub struct Loader<'a> {
 
 impl<'a> Loader<'a> {
     pub fn new(db: &'a Connection, contract: &'a Value) -> Loader<'a> {
-        Loader { db, contract, cache: RefCell::new(HashMap::new()), needed: RefCell::new(HashMap::new()), pending: None }
+        Loader {
+            db,
+            contract,
+            cache: RefCell::new(HashMap::new()),
+            stored: RefCell::new(HashMap::new()),
+            kids: RefCell::new(HashMap::new()),
+            needed: RefCell::new(HashMap::new()),
+            pending: None,
+        }
     }
 
     /// A loader that sees the database as it would be after one more write:
@@ -200,17 +233,26 @@ impl<'a> Loader<'a> {
     /// The children of `ent` whose `via` is `parent`, as `(id, data)`, with the
     /// pending write (if any) applied.
     pub fn children(&self, ent: &str, via: &str, parent: &str) -> Vec<(String, Value)> {
-        let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", ent, self.db.data_field(via));
-        let mut out: Vec<(String, Value)> = vec![];
-        if let Ok(mut st) = self.db.prepare(&sql) {
-            if let Ok(rows) = st.query_map(crate::params![parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                for (cid, data) in rows.flatten() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                        out.push((cid, v));
+        let key = (ent.to_string(), via.to_string(), parent.to_string());
+        let cached = self.kids.borrow().get(&key).cloned();
+        let mut out = match cached {
+            Some(v) => v,
+            None => {
+                let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", ent, self.db.data_field(via));
+                let mut out: Vec<(String, Value)> = vec![];
+                if let Ok(mut st) = self.db.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(crate::params![parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                        for (cid, data) in rows.flatten() {
+                            if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                                out.push((cid, v));
+                            }
+                        }
                     }
                 }
+                self.kids.borrow_mut().insert(key, out.clone());
+                out
             }
-        }
+        };
         if let Some((pent, pid, pdata)) = &self.pending {
             if pent == ent {
                 out.retain(|(cid, _)| cid != pid);
@@ -227,12 +269,24 @@ impl<'a> Loader<'a> {
     /// Puts into `rec` every linked record the rules of `ent` read. `depth` is
     /// how many links away from the record being worked on `rec` itself is.
     pub fn attach(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize) {
-        let cached = self.needed.borrow().get(ent).cloned();
+        self.attach_for(ent, edef, rec, depth, None);
+    }
+
+    /// `attach`, plus the linked records a rollup's `where` (`filter`) reads
+    /// on this record, which its own rules may not read at all.
+    pub fn attach_for(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize, filter: Option<&str>) {
+        let key = match filter {
+            Some(f) => format!("{}\n{}", ent, f),
+            None => ent.to_string(),
+        };
+        let cached = self.needed.borrow().get(&key).cloned();
         let needed = match cached {
             Some(n) => n,
             None => {
-                let n = prefixes(self.contract, edef, &paths(edef));
-                self.needed.borrow_mut().insert(ent.to_string(), n.clone());
+                let mut exprs = expressions(edef);
+                exprs.extend(filter.map(|f| (f, false)));
+                let n = prefixes(self.contract, edef, &paths_of(edef, exprs));
+                self.needed.borrow_mut().insert(key, n.clone());
                 n
             }
         };
@@ -245,13 +299,13 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn links(&self, rec: &Value, needed: &[(Vec<String>, String)], depth: usize) -> Map<String, Value> {
+    fn links(&self, rec: &Value, needed: &[(Vec<String>, String, bool)], depth: usize) -> Map<String, Value> {
         let mut links = Map::new();
-        for (pre, target) in needed {
+        for (pre, target, computed) in needed {
             let owner = if pre.len() == 1 { Some(rec) } else { links.get(&pre[..pre.len() - 1].join(".")) };
             let id = owner.and_then(|o| o.get(&pre[pre.len() - 1])).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
             let v = match id {
-                Some(id) => self.load(target, &id, depth),
+                Some(id) => self.load(target, &id, depth, *computed),
                 None => self.empty(target),
             };
             links.insert(pre.join("."), v);
@@ -274,38 +328,53 @@ impl<'a> Loader<'a> {
     }
 
     /// A linked record as rules see it: every declared field present (text
-    /// `''`, others `null`), with its rollups and computed values worked out.
-    fn load(&self, ent: &str, id: &str, depth: usize) -> Value {
-        // keyed by depth too: a copy loaded deep has its own links cut off, so
-        // it must not be handed to a shallower reader
-        let key = (ent.to_string(), id.to_string(), depth);
+    /// `''`, others `null`). With `computed`, its rollups and computed values
+    /// are worked out; without, they read `null` (no path reads them, and a
+    /// copy stored with the record is never handed out).
+    fn load(&self, ent: &str, id: &str, depth: usize, computed: bool) -> Value {
+        // keyed by depth too: a copy worked out deep has its own links cut
+        // off, so it must not be handed to a shallower reader
+        let key = (ent.to_string(), id.to_string(), computed.then_some(depth));
         if let Some(v) = self.cache.borrow().get(&key) {
             return v.clone();
         }
         let Some(tdef) = entity(self.contract, ent) else { return Value::Null };
         let stored = match &self.pending {
-            Some((pent, pid, pdata)) if pent == ent && pid == id => match pdata {
-                Some(d) => {
-                    let mut d = d.clone();
-                    if let Some(o) = d.as_object_mut() {
-                        o.insert("id".into(), Value::String(id.to_string()));
-                    }
-                    Ok(d)
+            Some((pent, pid, pdata)) if pent == ent && pid == id => pdata.as_ref().map(|d| {
+                let mut d = d.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("id".into(), Value::String(id.to_string()));
                 }
-                None => Err(()),
-            },
-            _ => crate::get_one(self.db, ent, id).map_err(|_| ()),
+                d
+            }),
+            _ => self.stored(ent, id),
         };
-        let Ok(mut rec) = stored else { return self.empty(ent) };
-        if tdef.get("computed").and_then(|c| c.as_object()).map(|c| !c.is_empty()).unwrap_or(false) {
+        let Some(mut rec) = stored else { return self.empty(ent) };
+        let names: Vec<String> = tdef.get("computed").and_then(|c| c.as_object()).into_iter().flat_map(|c| c.keys().cloned()).collect();
+        if computed && !names.is_empty() {
             crate::rollups_with(self, ent, tdef, Some(id), &mut rec, depth + 1);
             if depth + 1 < MAX_DEPTH {
                 self.attach(ent, tdef, &mut rec, depth + 1);
             }
             keelson_engine::apply_computed(tdef, &mut rec);
+        } else if let Some(o) = rec.as_object_mut() {
+            for n in names {
+                o.insert(n, Value::Null);
+            }
         }
         let v = bound(tdef, rec);
         self.cache.borrow_mut().insert(key, v.clone());
+        v
+    }
+
+    /// Record `id` of `ent` as stored, read once.
+    fn stored(&self, ent: &str, id: &str) -> Option<Value> {
+        let key = (ent.to_string(), id.to_string());
+        if let Some(v) = self.stored.borrow().get(&key) {
+            return v.clone();
+        }
+        let v = crate::get_one(self.db, ent, id).ok();
+        self.stored.borrow_mut().insert(key, v.clone());
         v
     }
 
@@ -360,8 +429,10 @@ mod tests {
         assert!(check_path(&c, order, &p("nope.x")).is_none(), "reported as an unknown field elsewhere");
         assert!(check_path(&c, order, &p("amount")).is_none());
         assert_eq!(paths(order), vec![p("customer.region.code"), p("customer.credit_limit"), p("customer.double")]);
-        let pre: Vec<String> = prefixes(&c, order, &paths(order)).into_iter().map(|(p, e)| format!("{}:{}", p.join("."), e)).collect();
-        assert_eq!(pre, ["customer:Customer", "customer.region:Region"]);
+        let pre: Vec<String> = prefixes(&c, order, &paths(order)).into_iter().map(|(p, e, x)| format!("{}:{}:{}", p.join("."), e, x)).collect();
+        assert_eq!(pre, ["customer:Customer:true", "customer.region:Region:false"], "Customer's computed `double` is read");
+        let only_stored: Vec<bool> = prefixes(&c, order, &[p("customer.credit_limit")]).into_iter().map(|n| n.2).collect();
+        assert_eq!(only_stored, [false], "a stored field needs no computed values");
     }
 
     #[test]

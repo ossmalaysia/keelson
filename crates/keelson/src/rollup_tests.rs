@@ -105,3 +105,59 @@ entities:
     let (_, r) = handle(&db, &c, &root(), "GET", &format!("/api/v1/records/Project/{}", p["id"].as_str().unwrap()), "").unwrap();
     assert_eq!(r["busy_tasks"], json!(1));
 }
+
+/// A `where` that reads through a link: a stored field, a computed one, and a
+/// link the lines' own rules never read (`Line3`).
+const LINKED: &str = r#"
+app: { name: sales, timezone: "+08:00" }
+entities:
+  Product:
+    fields:
+      name: { type: text, required: true }
+      price: { type: money, required: true }
+    computed:
+      premium: { type: bool, expr: "price > 100" }
+  Order:
+    fields:
+      amount: { type: money }
+    computed:
+      premium_lines: { type: number, rollup: { entity: OrderLine, via: order, op: count, where: "product.premium" } }
+      dear_lines: { type: number, rollup: { entity: OrderLine, via: order, op: count, where: "product.price > 100" } }
+      dear_bare: { type: number, rollup: { entity: Line3, via: order, op: count, where: "product.price > 100" } }
+  OrderLine:
+    fields:
+      order: { type: ref, entity: Order, required: true }
+      product: { type: ref, entity: Product, required: true }
+      quantity: { type: number, required: true }
+    computed:
+      line_total: { type: money, expr: "quantity * product.price" }
+  Line3:
+    fields:
+      order: { type: ref, entity: Order, required: true }
+      product: { type: ref, entity: Product, required: true }
+"#;
+
+#[test]
+fn a_where_reads_through_a_link_whatever_the_lines_own_rules_read() {
+    let db = backends::open(":memory:").unwrap();
+    let c = changes::parse_and_check(LINKED).unwrap_or_else(|e| panic!("{:?}", e));
+    keelson_core::ensure_tables(&db, &c).unwrap();
+    let call = |method: &str, path: &str, body: Value| -> Value {
+        handle(&db, &c, &root(), method, &format!("/api/v1/{}", path), &body.to_string()).map(|(_, r)| r).unwrap_or_else(|e| panic!("{:?}", e))
+    };
+    let dear = call("POST", "records/Product", json!({"name": "Laptop", "price": 250}));
+    let cheap = call("POST", "records/Product", json!({"name": "Mouse", "price": 20}));
+    let o = call("POST", "records/Order", json!({"amount": 1}));
+    for p in [&dear, &cheap] {
+        call("POST", "records/OrderLine", json!({"order": o["id"], "product": p["id"], "quantity": 1}));
+        call("POST", "records/Line3", json!({"order": o["id"], "product": p["id"]}));
+    }
+    let got = call("GET", &format!("records/Order/{}", o["id"].as_str().unwrap()), json!({}));
+    assert_eq!(got["dear_lines"], 1, "a stored field through the link: {got}");
+    assert_eq!(got["premium_lines"], 1, "a computed field through the link: {got}");
+    assert_eq!(got["dear_bare"], 1, "a link only the where reads: {got}");
+    // and they follow the product as it is now
+    call("PATCH", &format!("records/Product/{}", cheap["id"].as_str().unwrap()), json!({"price": 500}));
+    let got = call("GET", &format!("records/Order/{}", o["id"].as_str().unwrap()), json!({}));
+    assert_eq!((got["dear_lines"].as_i64(), got["premium_lines"].as_i64(), got["dear_bare"].as_i64()), (Some(2), Some(2), Some(2)), "{got}");
+}

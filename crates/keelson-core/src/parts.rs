@@ -145,6 +145,10 @@ pub fn check_rules(loader: &lookups::Loader, actor: &Actor, ent: &str, parents: 
     let (db, contract) = (loader.db, loader.contract);
     for p in parents {
         let Some(pdef) = entity(contract, &p.entity) else { continue };
+        // nothing to check, so nothing to work out (its totals read every part)
+        if pdef.get("invariants").and_then(|i| i.as_array()).map(|i| i.is_empty()).unwrap_or(true) {
+            continue;
+        }
         let Ok(mut prec) = get_one(db, &p.entity, &p.id) else { continue };
         let readable = access::can(contract, pdef, actor, "read", &prec);
         work_out(loader, &p.entity, pdef, Some(&p.id), &mut prec);
@@ -471,9 +475,11 @@ fn deferred_checks(db: &Connection, contract: &Value, actor: &Actor, checks: Vec
     // would tell a hidden value apart, with nothing saved (a free probe)
     let mut shown: Option<(usize, ApiErr)> = None;
     let mut withheld: Option<(usize, ApiErr)> = None;
+    // nothing is written while the checks run, so one loader serves them all:
+    // a record many parts link to is read and worked out once
+    let loader = lookups::Loader::new(db, contract);
     for d in todo {
         let Some(edef) = entity(contract, &d.entity) else { continue };
-        let loader = lookups::Loader::new(db, contract);
         match &d.part {
             None => {
                 let Ok(mut rec) = get_one(db, &d.entity, &d.id) else { continue };

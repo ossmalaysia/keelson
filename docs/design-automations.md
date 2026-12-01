@@ -1,6 +1,9 @@
 # Design: automations (internal, version 1)
 
-Status: revised after review. Roadmap item 4.
+Status: revised after review. Roadmap item 4. The first part is built:
+change triggers, the four actions, the queue, the runner on every host and
+the runs API (see "Built so far" at the end); date and schedule triggers and
+the Build screen are not yet.
 
 ## Goal
 
@@ -159,3 +162,21 @@ writing to a linked record other than a `part_of` parent; copying a
 quotation's lines into an invoice (roadmap item 3). Purchase approval's
 "notify the approver" is a Task assigned to the approver until notifications
 exist.
+
+## Built so far
+
+Change triggers (`created`, `changed`, `moves`), `if`, the four actions,
+the contract checks, the queue, the runner (native thread, `keelson dev`,
+stdio MCP, Worker alarm) and `GET /automations`, `GET /automations/runs`,
+"Run again" and pause over REST and MCP. Decisions made while building it:
+
+- `changed: true` watches any stored field (the "no list" case).
+- A pause also holds runs already queued, not only new queuing; resuming
+  wakes the runner.
+- A move counts in a batch even on a record the same batch created.
+- A run whose chain would pass depth 5 is recorded as `failed` with the
+  reason, so it shows among failures and can be run again by an admin.
+- Error text in the runs list is shown to admins only (it can quote a
+  stored value); others see that there was an error.
+- `date:`, `before`/`after`, `every:` and `for:` are refused by validation
+  as coming in a later version.

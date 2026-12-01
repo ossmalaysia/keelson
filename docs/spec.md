@@ -382,20 +382,28 @@ events:
 
 ### 4.11 Automations
 
+Implemented in version 1 (internal actions only); the design and its review are in `docs/design-automations.md`.
+
 ```yaml
+roles:
+  ops_bot: { title: Automations }        # run_as must name a declared role
 automations:
-  - id: stale_big_deal_followup
-    description: Follow up on big deals that have gone quiet.
-    trigger: { schedule: "0 9 * * 1-5", tz: Asia/Kuala_Lumpur }
-    for_each: { entity: Deal, where: "stage in ['qualified','proposal'] && amount > 50000 && days_since(last_activity_at) >= 14" }
-    do: { command: create_followup_task, input: { deal: "item.id" } }
-    run_as: system:automation
-  - id: notify_on_win
-    trigger: { event: DealWon }
-    do: { command: create_task, input: { title: "'Send thank-you'", deal: "event.deal_id" } }
+  won_followup:
+    title: Follow up a won deal
+    run_as: ops_bot
+    when: { entity: Deal, moves: { to: Won } }
+    if: "amount > 50000"
+    do:
+      - create: { entity: Task, data: { deal: "id", title: "'Kick-off for ' + name", due: "add_days(today(), 7)" } }
 ```
 
-Triggers: `event`, `schedule` (cron + tz), `field_change` (sugar over Updated events). Automations can only run commands, so policies, invariants and audit apply. Run as a named service principal with its own role. Loop protection: an event chain carries a `causation_depth`; automations stop at depth 5 and raise an alert.
+- **Triggers** (`when`): `entity` plus exactly one of `created: true`, `changed: [fields]` (stored fields of an update; `true` for any), `moves: <name>` or `moves: { to: <state> }`. Date triggers (`date:` with `before`/`after`) and schedules (`every:` with `for:`) are refused by validation as coming in a later version.
+- **`if`**: checked when the run starts, against the record as it is then; not true → `skipped`.
+- **Actions** (`do`, in order): `update: { set }` on the record, `update: { record: <part_of ref>, set }` on its parent, `move: <name>` (optional sibling `record: <part_of ref>`), `create: { entity, data }`. Every value is an expression (§5) worked out on the record that fired, lookups included.
+- **Who acts.** `run_as` (required) names a declared role. The actor is `automation:<name>` holding only that role: no account, not an admin. Validation refuses an automation that writes a `type: user` field, creates a record with `default: current_user`, or makes a move whose `set` uses `current_user`.
+- **Through the kernel.** Each action is an internal request through `route`/`handle`: defaults, blocked writes, read checks, field and entity access, guards, `roles:` on moves, invariants, `part_of`, numbering, document freezes and locks all apply. A refused action fails the run; it is never forced (C4).
+- **Checks when proposed**: unknown entity/field/move/state, expressions that do not parse, `run_as` not declared, `record:` not a `part_of` field, the `current_user` cases, and a value copied to a field some of whose readers could not read it at its source (`access::copy_leak`, the same rule as `lookup_leak`). Change review lists each automation added, changed or removed, and flags a new or changed `run_as` as an access change.
+- Runtime: §6.4 (queue), §6.5 (runner). Not in version 1: webhooks, email, calls to other systems, `deleted` triggers, writing to a record other than the one that fired, its `part_of` parent or a new one.
 
 ### 4.12 Views
 
@@ -551,12 +559,18 @@ The read planner builds SQL from: entity + requested fields + view/filters + row
 - Outbox table `keelson_outbox(id, type, type_version, payload, contract_hash, causation_id, causation_depth, created_at, lease_owner, lease_until, dispatched_at, attempts, next_attempt_at)`.
 - **Lease-based claiming:** a short transaction claims rows (`UPDATE … SET lease_owner, lease_until WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED LIMIT n)`) and commits; delivery happens outside any DB transaction; a second short transaction marks `dispatched_at` or schedules a retry. Expired leases are reclaimable. No transaction is held open across HTTP calls.
 - Delivery is **at-least-once**; consumers dedupe by event `id`. **Per-record ordering is not guaranteed**; consumers needing order use `row_version` in the payload.
-- **Automations are idempotent by construction:** each automation-triggered command runs with an idempotency key derived from `(automation_id, event_id)` for event triggers and `(automation_id, due_at, item_id)` for scheduled `for_each`, so duplicate deliveries don't create duplicate tasks.
+- **Automations are idempotent by construction:** a write that fires an automation inserts its run into `_automation_runs` as the last statement of the write's own transaction (on the Cloudflare Worker, where nothing rolls back, the write is synchronous and a refusal earlier in it never leaves a run behind). The run's unique key is `(automation, entity, id, record version after the write)`, inserted with `ON CONFLICT DO NOTHING`: a retried request queues nothing twice, while a deal won twice fires twice. A batch fires from its final state, once per automation and record.
 - Consumers: automations, webhooks, internal audit projections, MCP resource notifications (later).
 
-### 6.5 Scheduler
+### 6.5 Automation runner
 
-Cron automations are materialised as due-jobs in `keelson_jobs` with a unique key `(automation_id, due_at)` inserted with `ON CONFLICT DO NOTHING`, so job creation is race-free. Workers claim with the same lease pattern as the outbox. Cron evaluation uses `croner` + `chrono-tz` (time zones and DST handled; a DST-skipped local time runs at the next valid time). Missed runs during downtime: configurable `catch_up: once|all|skip` (default `once`).
+- **The queue** `_automation_runs`: automation, entity, record id, trigger, key, `due_at`, `step` (actions completed), attempts, status (`queued`, `done`, `failed`, `cancelled`, `skipped`), error and error count, contract version, `fired_by` (who made the change), chain depth and root event. A pause switch per automation lives outside the contract (`_automation_settings`): while paused nothing is queued for it and its queued runs wait.
+- **A run** looks its automation up in the live contract: removed, renamed or now watching another entity → `cancelled`; its record gone → `skipped`. Each action is made by the actor `automation:<name>`; the audit row carries that actor and `automation run <run id>` as the surface. The action and the run's `step` are written in one transaction, moved on only from the value this runner read, so a run that stops continues after its last completed action and two runners never both make one.
+- **Retries**: only server and database errors (5xx, `db_error`) retry, after 1 minute, 10 minutes and 1 hour. A rule refusal fails at once; failing again with the same error (after "Run again") increments the row's error count.
+- **Loops**: a run's writes fire further automations in the same chain (root event), up to depth 5 (a deeper one is recorded as `failed`) and at most 100 writes per root event; an automation never fires again on the same record within its chain.
+- **Hosts**: native, a runner thread with its own connection, woken every 30 s and by each request that queued a run, taking the same write lock as requests (Postgres leases with `FOR UPDATE SKIP LOCKED` later); `keelson dev` and stdio MCP run queued work right after the request; Cloudflare Worker, a Durable Object alarm set to the earliest `due_at`, running a slice (about 200 ms or 100 runs) and setting itself again. All hosts call `automations::run_due`.
+- **Admin**: `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` (build scope; error text to admins only), `POST /api/v1/automations/runs/{id}/retry` and `PUT /api/v1/automations/{name}/paused` (owner), and the same as MCP tools.
+- **Later**: date triggers as future queue rows (re-armed when the date changes, no firing for history), schedules with `last_slot` and catch-up once, all in `app.timezone` (a fixed offset today).
 
 ### 6.5.1 Housekeeping
 

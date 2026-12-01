@@ -435,6 +435,88 @@ entities:
   `roles`; a guard is only known when the move is tried). Show only the
   allowed moves. `/api/v1/access` lists `restricted_moves`.
 
+### Automations: when this happens, do that
+
+```yaml
+roles:
+  ops_bot: { title: Automations }      # run_as must name a role declared here
+automations:
+  won_followup:
+    title: Follow up a won deal
+    run_as: ops_bot
+    when: { entity: Deal, moves: { to: Won } }
+    if: "amount > 50000"
+    do:
+      - create:
+          entity: Task
+          data: { deal: "id", title: "'Kick-off for ' + name", due: "add_days(today(), 7)" }
+  line_added:
+    run_as: ops_bot
+    when: { entity: QuotationLine, created: true }
+    do:
+      - update: { record: quotation, set: { revision: "coalesce(quotation.revision, 0) + 1" } }
+```
+
+**When to use one, and when not.** An automation runs a little after the
+change, at least once, as a separate step that can fail; a computed field, a
+rollup, a move's `set` or an invariant is exact, immediate and part of the
+same save. Rule of thumb: **use an automation only when time must pass, a new
+record is created, or another record moves.** Everything else has a better
+tool:
+
+| You want | Use |
+|---|---|
+| a value worked out from this record or its lines (total, days taken, stock on hand, "overdue") | a computed field or rollup |
+| a value stamped when a move happens (approved by, approved on, the price at the time) | the move's `set` |
+| a change refused when something does not hold | an invariant or a guard |
+| a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
+| the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |
+| a quotation expired after its date; a job escalated after 24 hours | an automation, but date and schedule triggers come in a later version: say so |
+
+- **`when`**: `entity` and exactly one of `created: true`, `changed: [fields]`
+  (stored fields; `changed: true` for any; computed fields cannot be
+  watched, so trigger on the records they are worked out from), `moves:
+  <move name>` or `moves: { to: <state> }` (any move that reaches it).
+- **`if`** is checked when the run starts, on the record as it is then; not
+  true → the run is `skipped`.
+- **`do`**, in order: `update: { set: {...} }` (this record), `update: {
+  record: <part_of field>, set: {...} }` (the record it is part of),
+  `move: <name>` (add `record: <part_of field>` for the parent's move),
+  `create: { entity, data: {...} }`. Every value is an expression in quotes,
+  worked out on the record that fired (lookups allowed): `"'Open'"`,
+  `"amount * 0.1"`, `"id"` for a link back to it.
+- **It acts as `run_as` and nothing more**: the actor `automation:<name>`
+  with only that role, never an admin and never a person. Every rule,
+  access rule, `roles:` on a move, guard and invariant applies; a refusal
+  fails the run, it is never forced. So it cannot fill `current_user`: the
+  contract is refused if an automation writes a `type: user` field, creates
+  a record with `default: current_user`, or makes a move whose `set` uses
+  `current_user`. Give the role exactly the access the automation needs.
+- **The audit log** names the actor `automation:<name>` and the run; the
+  run records who made the change that fired it.
+- **Limits**: a run's writes may fire other automations up to 5 deep and 100
+  writes per original change; an automation never fires itself again on the
+  same record in one chain. A batch fires once per automation and record,
+  from the state the batch leaves.
+- **Contract checks** refuse unknown entities, fields, moves and states,
+  expressions that do not parse, an undeclared `run_as`, a `record:` that is
+  not a `part_of` field, and a `create`/`update` that copies a value to
+  people who could not read it where it came from. The change review names
+  the role every new automation acts as: read it as an access change.
+- **Runs**: `GET /api/v1/automations` (each automation, paused or not, run
+  counts), `GET /api/v1/automations/runs?status=failed` (build scope; the
+  error text is shown to admins only), `POST
+  /api/v1/automations/runs/{id}/retry` ("Run again" from the step it
+  stopped at, admins), `PUT /api/v1/automations/{name}/paused` with
+  `{"paused": true}` (admins; nothing new is queued and queued runs wait).
+  MCP: `list_automations`, `list_automation_runs`, `retry_automation_run`,
+  `pause_automation`. Server and database errors retry by themselves (1
+  minute, 10 minutes, 1 hour); a rule refusal fails at once.
+- **When it runs**: `keelson dev` runs it right after the request, so a test
+  sees the effect at once; a server within seconds (and every 30 s); the
+  Cloudflare Worker on its next alarm. Front-ends: re-read the records after
+  a change rather than expecting them in the reply.
+
 ### Expressions
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
@@ -516,6 +598,7 @@ A misspelt field, an unknown function or a wrong number of arguments to
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
 | `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
 | `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON; OpenAPI 3.1 |
+| `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` | automations and their runs (see Automations) |
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
 Codes worth handling: `transition_not_allowed`, `guard_failed`,
@@ -938,6 +1021,11 @@ that puts the app on the internet, so ask the person first.
   the customers of their own jobs"): `where` sees only the record's own
   fields and `user`. Say so; a role can read all customers or none. (Rules,
   computed fields and numbers can read through links; see Expressions.)
+- Automations on a date or a schedule ("expire a quotation after
+  `valid_until`", "escalate a job open 24 hours"), and automations that send
+  email, call a webhook or another system, or change a record other than the
+  one that fired, the record it is `part_of`, or a new one. Say so; until then
+  a person makes that move, or the automation creates a Task for them.
 - Serving your front-end from Keelson: build it as its own app.
 - File attachments on the Cloudflare Worker (the native program and container support them).
 - Emailing a document, or making many at once. A PDF from a free HTML

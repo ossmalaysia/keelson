@@ -5,6 +5,8 @@ mod approvals_tests;
 #[cfg(test)]
 mod assets_tests;
 #[cfg(test)]
+mod automation_tests;
+#[cfg(test)]
 mod documents_tests;
 #[cfg(test)]
 mod layout_tests;
@@ -156,9 +158,17 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     // timeout. On PostgreSQL the queue keeps the checks done inside a write
     // (such as `unique`, a count followed by the insert) from being overtaken
     // by another thread of this server.
-    let write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = if workers == 1 { None } else { Some(Default::default()) };
+    // The automation runner writes too, so outside dev mode there is always a queue.
+    let write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = if dev { None } else { Some(Default::default()) };
+    // Automations: dev mode runs queued work right after the request, so its
+    // effects are there when the answer arrives; otherwise a runner thread
+    // works every 30 seconds and whenever a request queued something.
+    let runner = match &write_lock {
+        Some(lock) => Runner::Kick(spawn_automation_runner(contract_path, db_path, lock.clone())),
+        None => Runner::Inline,
+    };
     for n in 1..workers {
-        let (server, contract_path, db_path, public_url, write_lock) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone());
+        let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
         // one setup code and one brute-force brake for the whole server
         let (setup_code, setup_code_file, throttle) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone());
         // threads open their connections one at a time (PostgreSQL can trip
@@ -179,7 +189,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             worker.setup_code_file = setup_code_file;
             worker.app.throttle = throttle;
             while let Ok(req) = server.recv() {
-                answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref());
+                answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
             }
         });
         let _ = opened_rx.recv();
@@ -187,7 +197,18 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     if workers > 1 {
         println!("keelson: answering on {} threads (set KEELSON_WORKERS to change)", workers);
     }
-    for req in server.incoming_requests() {
+    // dev mode has no runner thread: it works through due runs (retries, runs
+    // left from before a restart) when idle for a tick, or a tick has passed
+    let tick = std::time::Duration::from_secs(30);
+    let mut last_tick = std::time::Instant::now();
+    loop {
+        let next = if dev { server.recv_timeout(tick) } else { server.recv().map(Some) };
+        let Ok(next) = next else { break };
+        if dev && (next.is_none() || last_tick.elapsed() >= tick) {
+            run_automations(&mut core, None);
+            last_tick = std::time::Instant::now();
+        }
+        let Some(req) = next else { continue };
         if dev {
             let now_text = std::fs::read_to_string(contract_path).ok();
             if now_text != dev_text {
@@ -209,7 +230,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 }
             }
         }
-        answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref());
+        answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
     }
     0
 }
@@ -223,9 +244,56 @@ fn worker_count() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8))
 }
 
+/// How queued automation runs get started after a request that queued some.
+#[derive(Clone)]
+enum Runner {
+    /// Right away, on the request's own thread (dev mode).
+    Inline,
+    /// By waking the runner thread.
+    Kick(std::sync::mpsc::Sender<()>),
+}
+
+/// Slices of at most this many runs, or about this many milliseconds, so a
+/// long queue never holds the write lock for long.
+const RUN_SLICE: (usize, u64) = (100, 200);
+
+/// Runs what is due, a slice at a time, until nothing is (or a bound is hit).
+fn run_automations(core: &mut keelson_core::http::Server, lock: Option<&std::sync::Mutex<()>>) {
+    for _ in 0..50 {
+        let _writing = lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let slice = core.run_automations(RUN_SLICE.0, RUN_SLICE.1);
+        if slice.ran == 0 || !slice.more {
+            return;
+        }
+    }
+}
+
+/// The automation runner: its own connection, woken every 30 seconds and by
+/// every request that queued a run, holding the same write lock as requests.
+fn spawn_automation_runner(contract_path: &str, db_path: &str, lock: std::sync::Arc<std::sync::Mutex<()>>) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (contract_path, db_path) = (contract_path.to_string(), db_path.to_string());
+    std::thread::spawn(move || {
+        let app = match open_app(&contract_path, &db_path) {
+            Ok(a) => a,
+            Err(e) => return eprintln!("keelson: the automation runner could not start: {}", e),
+        };
+        let mut core = keelson_core::http::Server::new(app, "", false, true);
+        loop {
+            // runs left from before a restart are due at once
+            run_automations(&mut core, Some(&lock));
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                return;
+            }
+            while rx.try_recv().is_ok() {}
+        }
+    });
+    tx
+}
+
 /// Answer one HTTP request with the core, refusing bodies over the upload cap.
 /// With `write_lock`, a request that may write holds it while the core runs.
-fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>) {
+fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
     let mut body = Vec::new();
@@ -256,6 +324,14 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
     let _writing = write_lock.filter(|_| !reads_only).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
     let out = core.handle(&request);
     drop(_writing);
+    if keelson_core::automations::take_queued() {
+        match runner {
+            Runner::Inline => run_automations(core, None),
+            Runner::Kick(tx) => {
+                let _ = tx.send(());
+            }
+        }
+    }
     let mut resp = tiny_http::Response::from_data(out.body)
         .with_status_code(out.status)
         .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap());
@@ -265,6 +341,16 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         }
     }
     let _ = req.respond(resp);
+}
+
+/// Runs every automation run that is due now on `app` (no lock: one process, one thread).
+fn run_all_due(app: &keelson_core::App) {
+    for _ in 0..50 {
+        let slice = keelson_core::automations::run_due(app, RUN_SLICE.0, RUN_SLICE.1);
+        if slice.ran == 0 || !slice.more {
+            break;
+        }
+    }
 }
 
 /// stdio MCP server for local clients (Claude Desktop, Claude Code).
@@ -280,6 +366,8 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
     // a local tool on the server machine is trusted with the data, but still cannot approve
     let actor = Actor { key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
+    // runs left due from before (retries, or a server that was stopped)
+    run_all_due(&app);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -300,6 +388,9 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
             Ok(msg) => mcp::handle(&mut app, &actor, &msg),
             Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
         };
+        // a write here may have queued automation runs: run them now, as dev mode does
+        let _ = keelson_core::automations::take_queued();
+        run_all_due(&app);
         if let Some(r) = resp {
             let _ = writeln!(stdout, "{}", r);
             let _ = stdout.flush();

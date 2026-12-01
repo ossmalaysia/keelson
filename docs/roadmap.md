@@ -29,6 +29,13 @@ acting, other records, or time passing.
 4. **Automations, webhooks and reminders.** Run a step or call another system
    when a record is created or moves to a new stage, and on a schedule:
    notify the manager when a deal is won, escalate a job past its SLA.
+   Design: `docs/design-automations.md`, in three parts. Part 1 done:
+   `automations:` fired by a record created, changed or moved, whose actions
+   update the record or its `part_of` parent, make a move or create a record,
+   acting as a declared role through the normal rules; a queue with retries,
+   loop limits and a pause switch, run on every host; runs over the API and
+   MCP. Remaining: date and schedule triggers and the Build -> Automations
+   screen; webhooks and email after that.
 5. **Asset library.** Done in its first form: a logo, stamp or signature is
    uploaded once by name, every replacement is kept as a version that can be
    restored, each asset shows which documents use it, and stamps and

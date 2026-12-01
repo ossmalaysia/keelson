@@ -6,6 +6,7 @@ pub mod access;
 pub mod approvals;
 pub mod assets;
 pub mod auth;
+pub mod automations;
 pub mod blocks;
 pub mod changes;
 pub mod db;
@@ -47,6 +48,11 @@ pub fn set_ctx(actor: &str, surface: &str) {
     CTX.with(|c| *c.borrow_mut() = (actor.to_string(), surface.to_string()));
 }
 
+/// Who is acting and through which surface, as `set_ctx` last set them.
+pub fn ctx() -> (String, String) {
+    CTX.with(|c| c.borrow().clone())
+}
+
 /// Milliseconds since 1970. The one place that asks the platform for the time
 /// (WebAssembly has no system clock of its own).
 pub fn unix_millis() -> u64 {
@@ -62,7 +68,11 @@ pub fn unix_millis() -> u64 {
 
 /// Current time as ISO 8601 UTC with milliseconds, e.g. 2026-11-28T02:41:07.123Z.
 pub fn now() -> String {
-    let millis = unix_millis();
+    iso(unix_millis())
+}
+
+/// Milliseconds since 1970 as ISO 8601 UTC with milliseconds.
+pub fn iso(millis: u64) -> String {
     let (secs, ms) = ((millis / 1000) as i64, millis % 1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
@@ -166,6 +176,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(numbering::DDL);
     ddl.push_str(assets::DDL);
     ddl.push_str(documents::DDL);
+    ddl.push_str(automations::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -176,6 +187,8 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     }
     db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
     documents::migrate(db);
+    // databases created by an early build of automations, before def_hash
+    let _ = db.execute("ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT", params![]);
     ensure_indexes(db, contract);
     Ok(())
 }
@@ -1003,7 +1016,9 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             }
         }
         files::apply(db, ent, &id, &plan);
-        Ok(())
+        // last: the automations this write fires, committed with it or not at all
+        let version = target.and_then(|(_, cur)| cur.get("version").and_then(|v| v.as_i64())).map(|v| v + 1).unwrap_or(1);
+        automations::on_write(db, contract, ent, &id, old_rec.as_ref(), &data, mv.as_ref(), version)
     });
     if !matches!(done, Ok(Ok(()))) {
         documents::forget(&kept);
@@ -1353,6 +1368,23 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         // names only, so a person field can offer a list of colleagues
         ("GET", ["people"]) => Ok((200, json!({"items": users::list(&app.db).into_iter().map(|u| json!({"name": u.0})).collect::<Vec<_>>()}))),
+        // ---- automations: their runs, "Run again" and the pause switch (outside the contract)
+        ("GET", ["automations"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, automations::list(&app.db, &app.contract)))
+        }
+        ("GET", ["automations", "runs"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, automations::runs(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?))
+        }
+        ("POST", ["automations", "runs", id, "retry"]) => {
+            need(actor, Scope::Owner)?;
+            Ok((200, automations::retry(&app.db, &app.contract, actor, id)?))
+        }
+        ("PUT", ["automations", name, "paused"]) => {
+            need(actor, Scope::Owner)?;
+            Ok((200, automations::set_paused(&app.db, &app.contract, actor, name, &parse_body(body)?)?))
+        }
         ("GET", ["access"]) => {
             need(actor, Scope::Build)?;
             Ok((200, access::summary(&app.contract)))

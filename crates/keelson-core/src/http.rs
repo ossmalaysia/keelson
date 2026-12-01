@@ -51,6 +51,30 @@ impl Server {
         Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, loaded_version }
     }
 
+    /// Loads the contract the database says is live, if it is not the one loaded.
+    pub fn follow_contract(&mut self) {
+        let live = changes::current_version(&self.app.db);
+        if live != self.loaded_version {
+            if let Some(c) = changes::current_yaml(&self.app.db).and_then(|y| changes::parse_and_check(&y).ok().map(|c| (c, y))) {
+                let _ = ensure_tables(&self.app.db, &c.0);
+                if !self.app.contract_path.is_empty() {
+                    let _ = std::fs::write(&self.app.contract_path, &c.1);
+                }
+                self.app.contract = c.0;
+            }
+            self.loaded_version = live;
+        }
+    }
+
+    /// Runs the automation runs that are due, on the live contract: a slice of
+    /// at most `max_runs` runs or about `budget_ms` (see `automations::run_due`).
+    pub fn run_automations(&mut self, max_runs: usize, budget_ms: u64) -> crate::automations::Slice {
+        if self.follow_database && !self.dev {
+            self.follow_contract();
+        }
+        crate::automations::run_due(&self.app, max_runs, budget_ms)
+    }
+
     pub fn handle(&mut self, req: &Request) -> Response {
         crate::set_clock(&self.app.contract);
         let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
@@ -70,15 +94,7 @@ impl Server {
         // PostgreSQL may be shared by several instances, or changed by another
         // process: follow the contract the database says is live.
         if self.follow_database && !self.dev {
-            let live = changes::current_version(&self.app.db);
-            if live != self.loaded_version {
-                if let Some(c) = changes::current_yaml(&self.app.db).and_then(|y| changes::parse_and_check(&y).ok().map(|c| (c, y))) {
-                    let _ = ensure_tables(&self.app.db, &c.0);
-                    let _ = std::fs::write(&self.app.contract_path, &c.1);
-                    self.app.contract = c.0;
-                }
-                self.loaded_version = live;
-            }
+            self.follow_contract();
         }
         let secure = base.starts_with("https://");
         let session_actor = cookie.as_deref().and_then(|c| users::session(&self.app.db, c));

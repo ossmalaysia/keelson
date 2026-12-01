@@ -133,8 +133,12 @@ fn expressions(edef: &Value) -> Vec<(&str, bool)> {
 /// that start with one of its `ref` fields. `user.name` in a guard is the
 /// person acting, not a lookup.
 pub fn paths(edef: &Value) -> Vec<Vec<String>> {
+    paths_of(edef, expressions(edef))
+}
+
+fn paths_of(edef: &Value, exprs: Vec<(&str, bool)>) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = vec![];
-    for (src, guard) in expressions(edef) {
+    for (src, guard) in exprs {
         let Ok(ast) = keelson_expr::parse(src) else { continue };
         for p in keelson_expr::paths(&ast) {
             if p.len() < 2 || (guard && p[0] == "user") || ref_target(edef, &p[0]).is_none() || out.contains(&p) {
@@ -265,12 +269,24 @@ impl<'a> Loader<'a> {
     /// Puts into `rec` every linked record the rules of `ent` read. `depth` is
     /// how many links away from the record being worked on `rec` itself is.
     pub fn attach(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize) {
-        let cached = self.needed.borrow().get(ent).cloned();
+        self.attach_for(ent, edef, rec, depth, None);
+    }
+
+    /// `attach`, plus the linked records a rollup's `where` (`filter`) reads
+    /// on this record, which its own rules may not read at all.
+    pub fn attach_for(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize, filter: Option<&str>) {
+        let key = match filter {
+            Some(f) => format!("{}\n{}", ent, f),
+            None => ent.to_string(),
+        };
+        let cached = self.needed.borrow().get(&key).cloned();
         let needed = match cached {
             Some(n) => n,
             None => {
-                let n = prefixes(self.contract, edef, &paths(edef));
-                self.needed.borrow_mut().insert(ent.to_string(), n.clone());
+                let mut exprs = expressions(edef);
+                exprs.extend(filter.map(|f| (f, false)));
+                let n = prefixes(self.contract, edef, &paths_of(edef, exprs));
+                self.needed.borrow_mut().insert(key, n.clone());
                 n
             }
         };

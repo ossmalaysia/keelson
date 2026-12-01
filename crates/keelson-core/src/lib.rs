@@ -599,13 +599,15 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         if let (Some(id), false) = (id, cdef_child.is_null()) {
             let child_computed = keelson_engine::Computed::compile(&cdef_child);
             // `where` picks the children that count, e.g. only approved leave
-            let filter = r.get("where").and_then(|w| w.as_str()).map(keelson_expr::parse);
+            let filter_src = r.get("where").and_then(|w| w.as_str());
+            let filter = filter_src.map(keelson_expr::parse);
             for (cid, mut c) in loader.children(child, via, id) {
                 if depth < ROLLUP_DEPTH {
                     rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth);
                 }
                 if link_depth < lookups::MAX_DEPTH {
-                    loader.attach(child, &cdef_child, &mut c, link_depth);
+                    // the links its `where` reads too, worked out as far as it reads them
+                    loader.attach_for(child, &cdef_child, &mut c, link_depth, filter_src);
                 }
                 child_computed.apply(&cdef_child, &mut c);
                 let counts = match &filter {

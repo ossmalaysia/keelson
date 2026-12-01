@@ -197,7 +197,18 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     if workers > 1 {
         println!("keelson: answering on {} threads (set KEELSON_WORKERS to change)", workers);
     }
-    for req in server.incoming_requests() {
+    // dev mode has no runner thread: it works through due runs (retries, runs
+    // left from before a restart) when idle for a tick, or a tick has passed
+    let tick = std::time::Duration::from_secs(30);
+    let mut last_tick = std::time::Instant::now();
+    loop {
+        let next = if dev { server.recv_timeout(tick) } else { server.recv().map(Some) };
+        let Ok(next) = next else { break };
+        if dev && (next.is_none() || last_tick.elapsed() >= tick) {
+            run_automations(&mut core, None);
+            last_tick = std::time::Instant::now();
+        }
+        let Some(req) = next else { continue };
         if dev {
             let now_text = std::fs::read_to_string(contract_path).ok();
             if now_text != dev_text {
@@ -249,7 +260,7 @@ const RUN_SLICE: (usize, u64) = (100, 200);
 /// Runs what is due, a slice at a time, until nothing is (or a bound is hit).
 fn run_automations(core: &mut keelson_core::http::Server, lock: Option<&std::sync::Mutex<()>>) {
     for _ in 0..50 {
-        let _writing = lock.map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+        let _writing = lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let slice = core.run_automations(RUN_SLICE.0, RUN_SLICE.1);
         if slice.ran == 0 || !slice.more {
             return;
@@ -332,6 +343,16 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
     let _ = req.respond(resp);
 }
 
+/// Runs every automation run that is due now on `app` (no lock: one process, one thread).
+fn run_all_due(app: &keelson_core::App) {
+    for _ in 0..50 {
+        let slice = keelson_core::automations::run_due(app, RUN_SLICE.0, RUN_SLICE.1);
+        if slice.ran == 0 || !slice.more {
+            break;
+        }
+    }
+}
+
 /// stdio MCP server for local clients (Claude Desktop, Claude Code).
 fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
     use std::io::{BufRead, Write};
@@ -345,6 +366,8 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
     // a local tool on the server machine is trusted with the data, but still cannot approve
     let actor = Actor { key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
+    // runs left due from before (retries, or a server that was stopped)
+    run_all_due(&app);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -366,15 +389,8 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
             Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})),
         };
         // a write here may have queued automation runs: run them now, as dev mode does
-        if keelson_core::automations::take_queued() {
-            for _ in 0..50 {
-                let slice = keelson_core::automations::run_due(&app, RUN_SLICE.0, RUN_SLICE.1);
-                if slice.ran == 0 || !slice.more {
-                    break;
-                }
-            }
-            set_ctx("stdio", "mcp-stdio");
-        }
+        let _ = keelson_core::automations::take_queued();
+        run_all_due(&app);
         if let Some(r) = resp {
             let _ = writeln!(stdout, "{}", r);
             let _ = stdout.flush();

@@ -485,6 +485,8 @@ tool:
   `create: { entity, data: {...} }`. Every value is an expression in quotes,
   worked out on the record that fired (lookups allowed): `"'Open'"`,
   `"amount * 0.1"`, `"id"` for a link back to it.
+  `move:` makes exactly that move: the run fails if the record is not in
+  one of its `from` states (already where it leads included).
 - **It acts as `run_as` and nothing more**: the actor `automation:<name>`
   with only that role, never an admin and never a person. Every rule,
   access rule, `roles:` on a move, guard and invariant applies; a refusal
@@ -501,13 +503,15 @@ tool:
 - **Contract checks** refuse unknown entities, fields, moves and states,
   expressions that do not parse, an undeclared `run_as`, a `record:` that is
   not a `part_of` field, and a `create`/`update` that copies a value to
-  people who could not read it where it came from. The change review names
+  people who could not read it where it came from, or an `if` that reads
+  such a value (what the actions write would tell them). The change review names
   the role every new automation acts as: read it as an access change.
 - **Runs**: `GET /api/v1/automations` (each automation, paused or not, run
   counts), `GET /api/v1/automations/runs?status=failed` (build scope; the
   error text is shown to admins only), `POST
   /api/v1/automations/runs/{id}/retry` ("Run again" from the step it
-  stopped at, admins), `PUT /api/v1/automations/{name}/paused` with
+  stopped at, admins; refused once the automation's actions changed, since
+  its step counts the old list), `PUT /api/v1/automations/{name}/paused` with
   `{"paused": true}` (admins; nothing new is queued and queued runs wait).
   MCP: `list_automations`, `list_automation_runs`, `retry_automation_run`,
   `pause_automation`. Server and database errors retry by themselves (1

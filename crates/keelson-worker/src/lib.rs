@@ -325,16 +325,20 @@ impl DurableObject for Workspace {
         if let Err(e) = self.ensure_open() {
             return Response::error(format!("Keelson could not open its workspace: {}", e), 500);
         }
+        // The file changes a slice asks for are taken at once, before anything
+        // is awaited: while this waits, a request may run and clear the
+        // shared list.
+        let mut ops: Vec<FileOp> = vec![];
         for _ in 0..2 {
             let _ = keelson_core::files::take_fetch_refused();
             let slice = self.server.borrow_mut().as_mut().map(|s| s.run_automations(100, 200)).unwrap_or_default();
+            ops.append(&mut self.file_ops.borrow_mut());
             let wanted = std::mem::take(&mut self.fetched.borrow_mut().wanted);
             if !(slice.fetch && !wanted.is_empty()) {
                 break;
             }
             self.fetch_into_memory(wanted).await;
         }
-        let ops: Vec<FileOp> = std::mem::take(&mut *self.file_ops.borrow_mut());
         if let (false, Ok(bucket)) = (ops.is_empty(), self.env.bucket(FILES_BINDING)) {
             if let Some(e) = self.apply_file_ops(&bucket, ops).await {
                 console_error!("keelson: an automation's file was not stored: {}", e);

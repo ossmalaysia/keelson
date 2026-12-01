@@ -181,6 +181,20 @@ fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[Strin
 /// `field` of `edef` but not the value `path` reads through a link, described
 /// for a message. `None` when everyone who can read the field can read it.
 pub fn lookup_leak(contract: &Value, edef: &Value, field: &str, path: &[String]) -> Option<String> {
+    leak_for(contract, edef, field, |actor| lookup_hidden(contract, edef, actor, path))
+}
+
+/// `lookup_leak` for a value copied from another record: `path` is read from
+/// a record of `source` (its own field, or through its links) and stored in
+/// `field` of `edef`. Someone who can read that field but not every record of
+/// `source`, or not the value on the path, would learn it.
+pub fn copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, path: &[String]) -> Option<String> {
+    leak_for(contract, edef, field, |actor| !reads_all(contract, source, actor) || lookup_hidden(contract, source, actor, path))
+}
+
+/// Some combination of roles that can read `field` of `edef` and for which
+/// `blocked` is true, described for a message.
+fn leak_for(contract: &Value, edef: &Value, field: &str, blocked: impl Fn(&Actor) -> bool) -> Option<String> {
     let roles: Vec<String> = role_defs(contract).map(|r| r.keys().cloned().collect()).unwrap_or_default();
     let mut sets: Vec<Vec<String>> = vec![vec![]];
     for (i, a) in roles.iter().enumerate() {
@@ -194,7 +208,7 @@ pub fn lookup_leak(contract: &Value, edef: &Value, field: &str, path: &[String])
         if !may_ever(contract, edef, &actor, "read") || hidden(contract, edef, &actor).contains(field) {
             continue;
         }
-        if lookup_hidden(contract, edef, &actor, path) {
+        if blocked(&actor) {
             return Some(match set.as_slice() {
                 [] => "someone with no role".to_string(),
                 [r] => format!("role `{}`", r),

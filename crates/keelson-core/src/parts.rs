@@ -376,6 +376,7 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
         }
     }
     BATCH.with(|s| *s.borrow_mut() = Some(BatchState { op: 0, checks: vec![], freezes: vec![] }));
+    crate::automations::discard_batch();
     let _guard = BatchGuard;
     // files of the documents kept, deleted again if the batch does not commit
     let mut kept: Vec<String> = vec![];
@@ -411,8 +412,11 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
         deferred_checks(db, contract, actor, checks)?;
         let freezes = BATCH.with(|s| s.borrow_mut().as_mut().map(|s| std::mem::take(&mut s.freezes)).unwrap_or_default());
         deferred_freezes(db, contract, actor, freezes, &mut kept)?;
+        // last: the automations the batch fires, from each record as it leaves it
+        crate::automations::flush_batch(db, contract).map_err(|e| (ops.len() - 1, e))?;
         Ok(out)
     });
+    crate::automations::discard_batch();
     if !matches!(out, Ok(Ok(_))) {
         crate::documents::forget(&kept);
     }

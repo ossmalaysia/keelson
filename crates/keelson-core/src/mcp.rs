@@ -3,7 +3,7 @@
 //! Tools are only a thin skin over the same routes the REST API uses, so
 //! validation, rules, scopes and audit are identical on every surface.
 use crate::auth::{Actor, Scope};
-use crate::App;
+use crate::{automations, App};
 use serde_json::{json, Value};
 
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -53,6 +53,15 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"contract": contract, "summary": {"type": "string", "description": "One plain-language sentence on what changes and why."}}), &["contract", "summary"], false, false));
         t.push(tool("check_access", "Who can do what: for each role in the contract, which entities it can read, create, update and delete (and under what condition), and which fields are hidden or read-only. Use it to answer questions like 'can sales see cost?' and to check a contract before proposing it.", json!({}), &[], true, false));
         t.push(tool("list_changes", "List change requests and their status (proposed, applied, rejected, stale).", json!({}), &[], true, false));
+        t.push(tool("list_automations", "List the contract's automations (what fires each, the role it acts as), whether each is paused, and how many runs it has in each status.", json!({}), &[], true, false));
+        t.push(tool("list_automation_runs", "List automation runs, newest first: what fired them, the step reached, and for failures the error and how many times it happened. Filter by status (queued, done, failed, cancelled, skipped) and automation.",
+            json!({"status": {"type": "string", "enum": automations::STATUSES}, "automation": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}), &[], true, false));
+    }
+    if scope >= Scope::Owner {
+        t.push(tool("retry_automation_run", "Run a failed or cancelled automation run again, from the step it stopped at (an action it completed is not repeated). Fix the cause first.",
+            json!({"id": {"type": "string", "description": "Run id from list_automation_runs"}}), &["id"], false, false));
+        t.push(tool("pause_automation", "Pause or resume an automation. While paused nothing new is queued for it and its queued runs wait.",
+            json!({"name": {"type": "string"}, "paused": {"type": "boolean"}}), &["name", "paused"], false, false));
     }
     t
 }
@@ -106,6 +115,16 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         "propose_change" => ("POST", "/api/v1/changes".to_string(), json!({"contract": s("contract"), "summary": s("summary")}).to_string()),
         "list_changes" => ("GET", "/api/v1/changes".to_string(), String::new()),
         "check_access" => ("GET", "/api/v1/access".to_string(), String::new()),
+        "list_automations" => ("GET", "/api/v1/automations".to_string(), String::new()),
+        "list_automation_runs" => {
+            let q: Vec<String> = ["status", "automation", "limit", "offset"]
+                .iter()
+                .filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| format!("{}={}", k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))))
+                .collect();
+            ("GET", format!("/api/v1/automations/runs?{}", q.join("&")), String::new())
+        }
+        "retry_automation_run" => ("POST", format!("/api/v1/automations/runs/{}/retry", seg("id")?), String::new()),
+        "pause_automation" => ("PUT", format!("/api/v1/automations/{}/paused", seg("name")?), json!({"paused": a.get("paused").cloned().unwrap_or(Value::Null)}).to_string()),
         _ => return Err(format!("unknown tool `{}`", name)),
     };
     let mut out = match crate::route(app, actor, method, &path, &body) {

@@ -50,6 +50,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     errs.extend(crate::numbering::check(&c));
     errs.extend(crate::assets::check(&c));
     errs.extend(crate::documents::check(&c));
+    errs.extend(crate::automations::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
             let mut exprs: Vec<(String, String)> = vec![];
@@ -151,15 +152,23 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
 fn rollup_where_errors(c: &Value, at: &str, child: &str, cd: &Value, w: Option<&Value>) -> Vec<String> {
     let Some(w) = w else { return vec![] };
     let Some(src) = w.as_str() else { return vec![format!("{}.where: must be an expression, e.g. \"status == 'Approved'\"", at)] };
+    expr_errors(c, &format!("{}.where", at), child, cd, src, &[])
+}
+
+/// Everything wrong with expression `src`, which runs on a record of `ename`
+/// (`edef`): it must parse, name only its fields, computed values, `also`
+/// and `null`/`true`/`false`, call only known functions, and follow only
+/// real links. Each message starts with `at`.
+pub(crate) fn expr_errors(c: &Value, at: &str, ename: &str, edef: &Value, src: &str, also: &[&str]) -> Vec<String> {
     let ast = match keelson_expr::parse(src) {
         Ok(a) => a,
-        Err(e) => return vec![format!("{}.where: expression `{}` does not parse: {}", at, src, e.0)],
+        Err(e) => return vec![format!("{}: expression `{}` does not parse: {}", at, src, e.0)],
     };
-    let known = |f: &str| cd.get("fields").and_then(|x| x.get(f)).is_some() || cd.get("computed").and_then(|x| x.get(f)).is_some() || matches!(f, "null" | "true" | "false");
+    let known = |f: &str| edef.get("fields").and_then(|x| x.get(f)).is_some() || edef.get("computed").and_then(|x| x.get(f)).is_some() || matches!(f, "null" | "true" | "false") || also.contains(&f);
     let (fields, calls) = keelson_expr::references(&ast);
-    let mut errs: Vec<String> = fields.iter().filter(|f| !known(f)).map(|f| format!("{}.where: `{}` is not a field of {}", at, f, child)).collect();
-    errs.extend(calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())).map(|c| format!("{}.where: unknown function `{}`", at, c)));
-    errs.extend(keelson_expr::paths(&ast).iter().filter_map(|p| crate::lookups::check_path(c, cd, p)).map(|e| format!("{}.where: {}", at, e)));
+    let mut errs: Vec<String> = fields.iter().filter(|f| !known(f)).map(|f| format!("{}: `{}` is not a field of {}", at, f, ename)).collect();
+    errs.extend(calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())).map(|c| format!("{}: unknown function `{}`", at, c)));
+    errs.extend(keelson_expr::paths(&ast).iter().filter_map(|p| crate::lookups::check_path(c, edef, p)).map(|e| format!("{}: {}", at, e)));
     errs
 }
 
@@ -310,6 +319,9 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
             impact.push(format!("{} person(s) hold the role {} and will lose whatever it allowed", holders, r));
         }
     }
+    let (auto_lines, auto_impact) = crate::automations::review(old, new);
+    lines.extend(auto_lines);
+    impact.extend(auto_impact);
     if old.get("app") != new.get("app") && !old.is_null() {
         for key in ["title", "name", "description"] {
             let (o, n) = (old["app"][key].as_str().unwrap_or(""), new["app"][key].as_str().unwrap_or(""));

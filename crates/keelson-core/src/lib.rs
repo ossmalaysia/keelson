@@ -1377,7 +1377,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("POST", ["automations", "runs", id, "retry"]) => {
             need(actor, Scope::Owner)?;
-            Ok((200, automations::retry(&app.db, actor, id)?))
+            Ok((200, automations::retry(&app.db, &app.contract, actor, id)?))
         }
         ("PUT", ["automations", name, "paused"]) => {
             need(actor, Scope::Owner)?;

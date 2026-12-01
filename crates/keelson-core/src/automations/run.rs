@@ -11,7 +11,7 @@
 //! - Server and database errors are retried after 1 minute, 10 minutes and an
 //!   hour; a refusal by the rules fails the run at once. Failing again with
 //!   the same error adds to the run's error count instead of adding a row.
-use super::{actor, entity_of, get, next_due, set_chain, Chain, MAX_WRITES};
+use super::{actor, def_hash, entity_of, get, next_due, set_chain, Chain, MAX_WRITES};
 use crate::auth::Actor;
 use crate::lookups::Loader;
 use crate::{get_one, handle, params, unix_millis, work_out, ApiErr, App};
@@ -54,6 +54,8 @@ struct Run {
     error_count: i64,
     root: String,
     depth: i64,
+    fired_by: Option<String>,
+    def_hash: Option<String>,
 }
 
 /// One request an action makes.
@@ -102,7 +104,7 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
 }
 
 fn due_runs(app: &App, limit: usize) -> Vec<Run> {
-    let sql = "SELECT id, automation, entity, record_id, step, attempts, error, error_count, root, depth FROM _automation_runs \
+    let sql = "SELECT id, automation, entity, record_id, step, attempts, error, error_count, root, depth, fired_by, def_hash FROM _automation_runs \
                WHERE status = 'queued' AND due_at <= ?1 AND automation NOT IN (SELECT name FROM _automation_settings WHERE paused = 1) \
                ORDER BY due_at, id LIMIT ?2";
     let Ok(mut st) = app.db.prepare(sql) else { return vec![] };
@@ -118,21 +120,32 @@ fn due_runs(app: &App, limit: usize) -> Vec<Run> {
             error_count: r.get(7)?,
             root: r.get(8)?,
             depth: r.get(9)?,
+            fired_by: r.get(10)?,
+            def_hash: r.get(11)?,
         })
     })
     .map(|rows| rows.flatten().collect())
     .unwrap_or_default()
 }
 
-fn run_one(app: &App, run: Run) -> End {
+fn run_one(app: &App, mut run: Run) -> End {
     let contract = &app.contract;
     let def = get(contract, &run.automation).filter(|d| entity_of(d) == run.entity);
     let edef = contract.get("entities").and_then(|e| e.get(&run.entity));
     let (Some(def), Some(edef)) = (def, edef) else {
         return end(app, &run, "cancelled", Some("the automation is no longer in the contract (removed, renamed or watching another entity)".into()));
     };
+    // a run part way through continues only the definition it started with:
+    // its step counts actions of that list, not of a new one
+    if run.step > 0 && run.def_hash.as_deref() != Some(def_hash(def).as_str()) {
+        return end(app, &run, "cancelled", Some(format!("the automation was changed after this run had made {} of its actions", run.step)));
+    }
     let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
     if run.step == 0 {
+        // not started: it runs the definition as it is now, and is held to it
+        let h = def_hash(def);
+        let _ = app.db.execute("UPDATE _automation_runs SET def_hash = ?2 WHERE id = ?1 AND step = 0", params![run.id, h]);
+        run.def_hash = Some(h);
         match condition(app, &run.entity, edef, &rec, def) {
             Ok(true) => {}
             Ok(false) => return end(app, &run, "skipped", Some("its `if` was not true when the run started".into())),
@@ -160,6 +173,7 @@ fn run_one(app: &App, run: Run) -> End {
                 _ => fail(app, &run, e),
             };
         }
+        run.step = i as i64 + 1;
     }
     end(app, &run, "done", None)
 }
@@ -215,12 +229,8 @@ fn request(app: &App, ent: &str, edef: &Value, rec: &Value, action: &Value) -> R
         let (tent, tid) = target(edef, ent, rec, action.get("record"))?;
         let tdef = app.contract.pointer(&format!("/entities/{}", tent)).ok_or_else(|| format!("`{}` is not an entity", tent))?;
         let field = tdef.pointer("/lifecycle/field").and_then(|f| f.as_str()).ok_or_else(|| format!("{} has no lifecycle", tent))?;
-        let to = tdef
-            .pointer("/lifecycle/transitions")
-            .and_then(|t| t.as_array())
-            .and_then(|ts| ts.iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name)))
-            .and_then(|t| t.get("to"))
-            .ok_or_else(|| format!("`{}` is not a move of {}", name, tent))?;
+        let cur = if tent == ent && tid == rec["id"].as_str().unwrap_or("") { rec.clone() } else { get_one(&app.db, &tent, &tid).map_err(|e| e.2)? };
+        let to = named_move(tdef, &tent, field, &cur, name)?;
         return Ok(Req { method: "PATCH", path: format!("/api/v1/records/{}/{}", tent, tid), body: json!({ field: to }) });
     }
     if let Some(c) = action.get("create") {
@@ -231,11 +241,31 @@ fn request(app: &App, ent: &str, edef: &Value, rec: &Value, action: &Value) -> R
     Err("an action must be update, move or create".into())
 }
 
+/// The state move `name` leads to, if it is exactly the move a write to that
+/// state would make from where the record is now (the write path finds a move
+/// by its from and to states, so another move to the same state must not be
+/// the one it picks).
+fn named_move(tdef: &Value, tent: &str, field: &str, cur: &Value, name: &str) -> Result<Value, String> {
+    let ts = tdef.pointer("/lifecycle/transitions").and_then(|t| t.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+    let t = ts.iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name)).ok_or_else(|| format!("`{}` is not a move of {}", name, tent))?;
+    let to = t.get("to").cloned().unwrap_or(Value::Null);
+    let state = cur.get(field).cloned().unwrap_or(Value::Null);
+    let from = t.get("from").and_then(|f| f.as_array());
+    if !from.map(|f| f.contains(&state)).unwrap_or(false) {
+        return Err(format!("cannot {}: this {} is {}, and {} starts from {}", name, tent, state, name, t.get("from").cloned().unwrap_or(Value::Null)));
+    }
+    let picked = keelson_engine::find_move(tdef, Some(cur), &json!({ field: to.clone() }));
+    if picked.and_then(|p| p.get("name")) != t.get("name") {
+        return Err(format!("cannot {}: from {} the move to {} is another one", name, state, to));
+    }
+    Ok(to)
+}
+
 /// Makes one action and moves the run's step on, together. The writes the
 /// action makes fire further automations as part of this run's chain.
 fn execute(app: &App, run: &Run, who: &Actor, step: i64, req: &Req) -> Result<(), ApiErr> {
     let db = &app.db;
-    set_chain(Some(Chain { root: run.root.clone(), depth: run.depth }));
+    set_chain(Some(Chain { root: run.root.clone(), depth: run.depth, fired_by: run.fired_by.clone() }));
     crate::set_ctx(&who.name, &format!("automation run {}", run.id));
     let done = db.transaction(|| -> Result<(), ApiErr> {
         handle(db, &app.contract, who, req.method, &req.path, &req.body.to_string())?;
@@ -261,8 +291,8 @@ fn writes(app: &App, root: &str) -> i64 {
 
 fn end(app: &App, run: &Run, status: &str, note: Option<String>) -> End {
     let _ = app.db.execute(
-        "UPDATE _automation_runs SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
-        params![run.id, status, note.or_else(|| if status == "done" { None } else { run.error.clone() }), crate::now()],
+        "UPDATE _automation_runs SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1 AND status = 'queued' AND step = ?5",
+        params![run.id, status, note.or_else(|| if status == "done" { None } else { run.error.clone() }), crate::now(), run.step],
     );
     End::Finished
 }
@@ -279,8 +309,8 @@ fn fail(app: &App, run: &Run, e: ApiErr) -> End {
         None => ("failed", unix_millis()),
     };
     let _ = app.db.execute(
-        "UPDATE _automation_runs SET status = ?2, error = ?3, error_count = ?4, attempts = ?5, due_at = ?6, updated_at = ?7 WHERE id = ?1",
-        params![run.id, status, msg, count, attempts, due as i64, crate::now()],
+        "UPDATE _automation_runs SET status = ?2, error = ?3, error_count = ?4, attempts = ?5, due_at = ?6, updated_at = ?7 WHERE id = ?1 AND status = 'queued' AND step = ?8",
+        params![run.id, status, msg, count, attempts, due as i64, crate::now(), run.step],
     );
     End::Finished
 }

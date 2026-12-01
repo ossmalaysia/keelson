@@ -225,20 +225,76 @@ fn a_refused_step_fails_once_and_run_again_continues_without_repeating_a_create(
     assert!(r["error"].as_str().unwrap().contains("on hold"));
     let rid = r["id"].as_str().unwrap();
     // run again without a fix: the same error counts up on the same row
-    automations::retry(&app.db, &root(), rid).unwrap();
+    automations::retry(&app.db, &app.contract, &root(), rid).unwrap();
     run(&app);
     let again = runs(&app);
     assert_eq!(again.len(), 1);
     assert_eq!((again[0]["status"].as_str(), again[0]["error_count"].as_i64()), (Some("failed"), Some(2)));
     // fixed (a field it does not watch), run again: it carries on at the move
     patch(&app, "Deal", &d, json!({"note": ""}));
-    automations::retry(&app.db, &root(), rid).unwrap();
+    automations::retry(&app.db, &app.contract, &root(), rid).unwrap();
     run(&app);
     assert_eq!(runs(&app)[0]["status"], "done");
     assert_eq!(get(&app, "Deal", &d)["stage"], "Won");
     assert_eq!(all(&app, "Task").len(), 1, "the create was not made again");
-    let e = automations::retry(&app.db, &root(), rid).unwrap_err();
+    let e = automations::retry(&app.db, &app.contract, &root(), rid).unwrap_err();
     assert_eq!(e.1, "not_failed");
+}
+
+#[test]
+fn a_move_action_makes_exactly_the_named_move_or_fails() {
+    let moves = BASE.replace(
+        "{ name: reopen, from: [Won, Lost], to: Lead }",
+        "{ name: reopen, from: [Won, Lost], to: Lead }\n        - { name: force_win, from: [Lost], to: Won }\n        - { name: late_win, from: [Lost], to: Won }",
+    );
+    let one = |mv: &str| {
+        let (db, contract) = open(&format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Deal, changed: [note] }}\n    do:\n      - move: {}\n", moves, mv));
+        App { db, contract, contract_path: String::new(), throttle: Default::default(), files: None }
+    };
+    let try_move = |app: &App, stage: &str| -> (Value, Value) {
+        let d = id(&post(app, "Deal", json!({"name": "x"})));
+        if stage != "Lead" {
+            patch(app, "Deal", &d, json!({"stage": stage}));
+        }
+        patch(app, "Deal", &d, json!({"note": "go"}));
+        run(app);
+        (get(app, "Deal", &d)["stage"].clone(), runs(app)[0].clone())
+    };
+    let app = one("force_win");
+    let (stage, r) = try_move(&app, "Lead");
+    assert_eq!((stage.as_str(), r["status"].as_str()), (Some("Lead"), Some("failed")), "not `win` from Lead in its place");
+    assert!(r["error"].as_str().unwrap().contains("force_win starts from"), "{}", r["error"]);
+    let (stage, r) = try_move(&app, "Lost");
+    assert_eq!((stage.as_str(), r["status"].as_str()), (Some("Won"), Some("done")));
+    let (stage, r) = try_move(&one("late_win"), "Lost");
+    assert_eq!((stage.as_str(), r["status"].as_str()), (Some("Lost"), Some("failed")), "a write to Won from Lost would make force_win");
+    let (_, r) = try_move(&one("win"), "Won");
+    assert_eq!(r["status"], "failed", "already where the move leads: not quietly done");
+}
+
+#[test]
+fn a_run_part_way_through_continues_only_the_definition_it_started_with() {
+    let first = "  a:\n    run_as: ops_bot\n    when: { entity: Deal, created: true }\n    do:\n      - update: { set: { touched: \"1\" } }\n      - move: win\n";
+    let mut app = app(first);
+    let d = id(&post(&app, "Deal", json!({"name": "x", "note": "hold"})));
+    run(&app);
+    let r = runs(&app)[0].clone();
+    assert_eq!((r["status"].as_str(), r["step"].as_i64()), (Some("failed"), Some(1)));
+    let rid = r["id"].as_str().unwrap().to_string();
+    // a title is not what it does: run again still allowed
+    app.contract = changes::parse_and_check(&contract_with(&first.replace("    run_as", "    title: Win it\n    run_as"))).unwrap();
+    automations::retry(&app.db, &app.contract, &root(), &rid).unwrap();
+    run(&app);
+    assert_eq!(runs(&app)[0]["status"], "failed");
+    // the actions change: its step would count the new list, so no
+    let second = "  a:\n    run_as: ops_bot\n    when: { entity: Deal, created: true }\n    do:\n      - create: { entity: Task, data: { title: \"'new'\" } }\n      - update: { set: { touched: \"99\" } }\n";
+    app.contract = changes::parse_and_check(&contract_with(second)).unwrap();
+    assert_eq!(automations::retry(&app.db, &app.contract, &root(), &rid).unwrap_err().1, "automation_changed");
+    // nor does the runner continue one that was queued again some other way
+    app.db.execute("UPDATE _automation_runs SET status = 'queued' WHERE id = ?1", params![rid]).unwrap();
+    run(&app);
+    assert_eq!(runs(&app)[0]["status"], "cancelled");
+    assert_eq!((get(&app, "Deal", &d)["touched"].as_i64(), all(&app, "Task").len()), (Some(1), 0));
 }
 
 #[test]
@@ -266,6 +322,7 @@ fn a_chain_of_automations_stops_at_depth_five() {
     let failed: Vec<Value> = runs(&app).into_iter().filter(|r| r["status"] == "failed").collect();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["depth"], 6);
+    assert!(runs(&app).iter().all(|r| r["fired_by"] == "local"), "every run of the chain names the person who started it");
     assert!(failed[0]["error"].as_str().unwrap().contains("at most 5 deep"));
 }
 
@@ -460,6 +517,16 @@ fn an_automation_cannot_copy_a_value_to_people_who_may_not_read_it() {
     let e = changes::parse_and_check(&yaml("{ title: \"'Deal worth ' + amount\" }")).unwrap_err().join("\n");
     assert!(e.contains("`amount` of Deal is not visible to everyone who can read Task.title"), "{}", e);
     assert!(changes::parse_and_check(&yaml("{ title: \"'Follow up ' + name\", deal: \"id\" }")).is_ok());
+    // an `if` on the hidden value decides whether readers of Task see a new one
+    let gate = format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Deal, created: true }}\n    if: \"amount > 100000\"\n    do:\n      - create: {{ entity: Task, data: {{ title: \"'Big deal'\" }} }}\n", secret);
+    let e = changes::parse_and_check(&gate).unwrap_err().join("\n");
+    assert!(e.contains("automations.a.if: the `if` reads `amount` of Deal") && e.contains("a new Task"), "{}", e);
+    let on_self = format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Deal, changed: [note] }}\n    if: \"amount > 100000\"\n    do:\n      - update: {{ set: {{ touched: \"1\" }} }}\n", secret);
+    assert!(changes::parse_and_check(&on_self).unwrap_err().join("\n").contains("Deal.touched"));
+    // copies to the same record and to the parent are checked too
+    let parent = BASE.replace("      qty: { type: number }\n", "      qty: { type: number, read: [limited_bot] }\n");
+    let parent = format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: QuotationLine, created: true }}\n    do:\n      - update: {{ record: quotation, set: {{ line_changes: \"qty\" }} }}\n", parent);
+    assert!(changes::parse_and_check(&parent).unwrap_err().join("\n").contains("Quotation.line_changes"));
 }
 
 #[test]

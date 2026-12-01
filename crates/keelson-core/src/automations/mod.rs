@@ -42,7 +42,7 @@ pub use run::{run_due, Slice};
 
 /// The queue and the pause switches. The switches live outside the contract:
 /// pausing is an operational decision, not a change to the app.
-pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, created_at TEXT, updated_at TEXT);
+pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, def_hash TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, due_at);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
 CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT);";
@@ -140,6 +140,34 @@ pub struct Event {
 pub struct Chain {
     pub root: String,
     pub depth: i64,
+    /// The person whose change started the chain.
+    pub fired_by: Option<String>,
+}
+
+/// A fingerprint of what an automation does (its title aside). A run records
+/// the one it started with: once it has made an action, it continues only
+/// that definition, since its step counts that list's actions.
+pub fn def_hash(def: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut d = def.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.remove("title");
+    }
+    Sha256::digest(canonical(&d).as_bytes()).iter().take(12).map(|b| format!("{:02x}", b)).collect()
+}
+
+/// JSON text with every map's keys in order, so the same definition written
+/// in another order has the same fingerprint.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            format!("{{{}}}", keys.iter().map(|k| format!("{}:{}", Value::String(k.to_string()), canonical(&m[*k]))).collect::<Vec<_>>().join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
 }
 
 thread_local! {
@@ -238,9 +266,10 @@ fn queue(db: &Connection, contract: &Value, ev: &Event) -> Result<(), ApiErr> {
 }
 
 fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option<&Chain>) -> Result<(), ApiErr> {
-    let (root, depth) = match chain {
-        Some(c) => (c.root.clone(), c.depth + 1),
-        None => (format!("{}/{}/v{}", ev.entity, ev.id, ev.version), 1),
+    // a chained run names the person whose change started the chain
+    let (root, depth, fired_by) = match chain {
+        Some(c) => (c.root.clone(), c.depth + 1, c.fired_by.clone()),
+        None => (format!("{}/{}/v{}", ev.entity, ev.id, ev.version), 1, Some(crate::ctx().0)),
     };
     // within one chain, an automation never fires again on the same record
     if chain.is_some() {
@@ -256,12 +285,11 @@ fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option
     } else {
         ("queued", None)
     };
-    let (actor, _) = crate::ctx();
     let t = crate::now();
     let n = db
         .execute(
-            "INSERT INTO _automation_runs (id, automation, entity, record_id, \"trigger\", \"key\", due_at, status, error, error_count, contract_version, fired_by, depth, root, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15) ON CONFLICT (\"key\") DO NOTHING",
+            "INSERT INTO _automation_runs (id, automation, entity, record_id, \"trigger\", \"key\", due_at, status, error, error_count, contract_version, fired_by, depth, root, def_hash, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16) ON CONFLICT (\"key\") DO NOTHING",
             params![
                 format!("run_{}", crate::new_id()),
                 name,
@@ -274,9 +302,10 @@ fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option
                 error,
                 if error.is_some() { 1 } else { 0 },
                 crate::changes::current_version(db),
-                actor,
+                fired_by,
                 depth,
                 root,
+                def_hash(def),
                 t
             ],
         )
@@ -418,12 +447,17 @@ fn items_len(v: &Value) -> i64 {
 /// `POST /api/v1/automations/runs/{id}/retry`: "Run again". A failed or
 /// cancelled run is queued again from the step it stopped at; its error and
 /// error count stay until it runs.
-pub fn retry(db: &Connection, actor: &Actor, id: &str) -> Result<Value, ApiErr> {
-    let status: String = db
-        .query_row("SELECT status FROM _automation_runs WHERE id = ?1", params![id], |r| r.get(0))
+pub fn retry(db: &Connection, contract: &Value, actor: &Actor, id: &str) -> Result<Value, ApiErr> {
+    let (status, automation, step, hash): (String, String, i64, Option<String>) = db
+        .query_row("SELECT status, automation, step, def_hash FROM _automation_runs WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|_| (404, "not_found", format!("no automation run `{}`", id), None))?;
     if !matches!(status.as_str(), "failed" | "cancelled") {
         return Err((409, "not_failed", format!("this run is {}; only a failed or cancelled run can be run again", status), None));
+    }
+    // part way through, it can continue only the definition it started with
+    let live = get(contract, &automation).map(def_hash);
+    if step > 0 && live != hash {
+        return Err((409, "automation_changed", format!("this run had made {} of its actions when the automation was changed or removed, so it cannot continue; the next change to the record fires the new version", step), None));
     }
     db.execute("UPDATE _automation_runs SET status = 'queued', attempts = 0, due_at = ?2, updated_at = ?3 WHERE id = ?1", params![id, crate::unix_millis() as i64, crate::now()])
         .map_err(crate::dberr)?;

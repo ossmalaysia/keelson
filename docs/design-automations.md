@@ -195,3 +195,9 @@ Part 2, date triggers and schedules (`automations/clock.rs`):
   `if` (optional) when the run starts.
 - Date and schedule runs have `fired_by: clock` and start their own chain.
 - Hourly slots are on the hour; there is no "hourly at :15" yet.
+- After review: the arming fingerprint includes `app.timezone`; an
+  automation that leaves the contract forgets its arming (a rollback or
+  re-add arms again with a backfill); the date field is leak-checked like
+  `if`; clock-fired runs start at most 100 a minute per automation, so a
+  resumed backlog drains over minutes; the clock's tick counts inside the
+  slice budget, and arming uses an index on (entity, record_id, automation).

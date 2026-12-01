@@ -46,6 +46,8 @@ pub use run::{run_due, Slice};
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, def_hash TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, due_at);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
+CREATE INDEX IF NOT EXISTS kq_automation_runs_record ON _automation_runs (entity, record_id, automation);
+CREATE INDEX IF NOT EXISTS kq_automation_runs_automation ON _automation_runs (automation, status);
 CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT, armed_hash TEXT, armed_from BIGINT, last_slot BIGINT, scan_slot BIGINT, scan_cursor TEXT);";
 
 /// Columns added since the first build of these tables, for databases that have it.

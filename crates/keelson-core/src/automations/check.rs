@@ -55,6 +55,10 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     if let (Some(cond), true) = (d.get("if").and_then(|i| i.as_str()), errs.is_empty()) {
         errs.extend(if_leaks(&src, &format!("{}.if", at), "if", cond, actions));
     }
+    // so does a date trigger's date: when the actions happen tells its value
+    if let (Some(field), true) = (def.pointer("/when/date").and_then(|i| i.as_str()), errs.is_empty()) {
+        errs.extend(if_leaks(&src, &format!("{}.when.date", at), "date", field, actions));
+    }
     if let (Some(cond), true) = (def.pointer("/for/where").and_then(|i| i.as_str()), errs.is_empty()) {
         errs.extend(if_leaks(&src, &format!("{}.for.where", at), "where", cond, actions));
     }

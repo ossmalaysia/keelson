@@ -75,15 +75,17 @@ pub fn date_trigger(def: &Value) -> Option<DateTrigger<'_>> {
 /// minutes from UTC) or `datetime` value stands for, in ms since 1970.
 pub fn moment(v: &Value, tz_min: i32) -> Option<i64> {
     let s = v.as_str()?;
-    let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
-    let days = keelson_expr::time::days_from_civil(num(0..4)?, num(5..7)?, num(8..10)?);
+    let day = |t: &str| -> Option<i64> {
+        let n = |r: std::ops::Range<usize>| t.get(r).and_then(|x| x.parse::<i64>().ok());
+        Some(keelson_expr::time::days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?))
+    };
     if s.len() == 10 {
-        return Some(days * DAY - tz_min as i64 * MINUTE);
+        return Some(day(s)? * DAY - tz_min as i64 * MINUTE);
     }
-    // stored datetimes are normalised UTC: 2026-11-29T01:30:00Z
+    // a datetime, read in UTC (its day too: 07:30+08:00 is the day before in UTC)
     let utc = keelson_expr::normalize_datetime(s)?;
     let n = |r: std::ops::Range<usize>| utc.get(r).and_then(|x| x.parse::<i64>().ok());
-    Some(days * DAY + n(11..13)? * HOUR + n(14..16)? * MINUTE + n(17..19)? * 1000)
+    Some(day(&utc)? * DAY + n(11..13)? * HOUR + n(14..16)? * MINUTE + n(17..19)? * 1000)
 }
 
 /// A schedule: slots every `period` ms, at `anchor` ms past the local epoch.
@@ -172,11 +174,12 @@ pub fn ensure_state(db: &Connection, name: &str) {
 /// after the slot it is in.
 pub fn sync(db: &Connection, contract: &Value) {
     let now = unix_millis() as i64;
+    forget_gone(db, contract);
     for (name, def) in super::all(contract) {
         if !timed(def) {
             continue;
         }
-        let h = def_hash(def);
+        let h = fingerprint(contract, def);
         if state(db, name).armed_hash.as_deref() == Some(h.as_str()) {
             continue;
         }
@@ -190,6 +193,23 @@ pub fn sync(db: &Connection, contract: &Value) {
             params![name, h, now, last_slot, cursor],
         );
         super::mark_queued();
+    }
+}
+
+/// What arming depends on: the definition and the workspace's time zone, so a
+/// changed zone re-arms (due times are worked out again).
+fn fingerprint(contract: &Value, def: &Value) -> String {
+    format!("{}@{}", def_hash(def), tz(contract))
+}
+
+/// An automation that is no longer a date automation or schedule in the
+/// contract forgets how it was armed: if it comes back (a rollback, or removed
+/// and added again), it is armed again from then, with a backfill.
+fn forget_gone(db: &Connection, contract: &Value) {
+    let Ok(mut st) = db.prepare("SELECT name FROM _automation_settings WHERE armed_hash IS NOT NULL") else { return };
+    let names: Vec<String> = st.query_map(params![], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+    for name in names.iter().filter(|n| !super::get(contract, n).map(timed).unwrap_or(false)) {
+        let _ = db.execute("UPDATE _automation_settings SET armed_hash = NULL, armed_from = NULL, last_slot = NULL, scan_slot = NULL, scan_cursor = NULL WHERE name = ?1", params![name]);
     }
 }
 
@@ -254,9 +274,12 @@ fn advance(db: &Connection, name: &str, recs: &[Value]) {
 
 /// Before the runs: a page of each backfill, and each schedule whose slot has
 /// come (a page of its pass). Paused schedules wait, and catch up once.
-pub fn tick(app: &App) {
+pub fn tick(app: &App, deadline: u64) {
     let now = unix_millis() as i64;
     for (name, def) in super::all(&app.contract) {
+        if unix_millis() >= deadline {
+            return; // the rest next tick
+        }
         let st = state(&app.db, name);
         if date_trigger(def).is_some() {
             if let Some(cursor) = st.scan_cursor.as_deref() {
@@ -303,7 +326,7 @@ fn schedule(app: &App, name: &str, def: &Value, e: &Every, st: State, now: i64) 
         let id = r["id"].as_str().unwrap_or("");
         let wanted = match filter {
             None => true,
-            Some(src) => super::run::matches(app, ent, edef, id, src),
+            Some(src) => super::run::matches(app, ent, edef, r.clone(), src),
         };
         if wanted {
             let _ = insert_run(&app.db, &NewRun::timed(name, def, ent, id, format!("{}/slot:{}/{}", name, crate::iso(slot as u64), id), now));

@@ -720,17 +720,27 @@ fn a_schedule_goes_through_many_records_a_page_at_a_time() {
     let count = |app: &App| -> i64 { app.db.query_row("SELECT COUNT(*) FROM _automation_runs", params![], |r| r.get(0)).unwrap() };
     let mut seen = vec![];
     for _ in 0..5 {
-        run_due(&app, 0, 0); // the clock only: one page
+        run_due(&app, 0, 60_000); // the clock only: one page
         seen.push(count(&app));
     }
     assert_eq!(seen, [300, 600, 900, 1000, 1000], "a page per tick; the same slot never queues a record twice");
     // the pass is over: running the same slot again from the start adds nothing
     app.db.execute("UPDATE _automation_settings SET scan_cursor = '' WHERE name = 'escalate'", params![]).unwrap();
     for _ in 0..4 {
-        run_due(&app, 0, 0);
+        run_due(&app, 0, 60_000);
     }
     assert_eq!(count(&app), 1000);
+    // the runs drain at most 100 a minute for the automation
     run(&app);
+    let done = |app: &App| -> i64 { app.db.query_row("SELECT COUNT(*) FROM _automation_runs WHERE status = 'done'", params![], |r| r.get(0)).unwrap() };
+    assert_eq!(done(&app), 100, "100 started, the rest put off a minute");
+    let mut minute = at("2026-12-01T11:00:00+08:00");
+    while done(&app) < 1000 {
+        minute += 60_000;
+        set_time(Some(minute));
+        run(&app);
+    }
+    assert_eq!(minute, at("2026-12-01T11:09:00+08:00"), "ten minutes for 1000 runs");
     assert!(all(&app, "Job").iter().all(|j| j["escalations"] == 1));
     set_time(None);
 }
@@ -763,4 +773,93 @@ fn the_contract_checks_dates_and_schedules() {
     let (db, _) = open(BASE);
     let rep = changes::report(&db, &changes::parse_and_check(BASE).unwrap(), &changes::parse_and_check(&contract_with(ok)).unwrap());
     assert!(rep["changes"].to_string().contains("Add automation s (every daily at 09:00 for Job)"), "{}", rep["changes"]);
+}
+
+const EXPIRY: &str = r#"
+  expiry:
+    run_as: ops_bot
+    when: { entity: Quotation, date: valid_until, after: 1d }
+    do:
+      - move: expire
+"#;
+
+#[test]
+fn a_date_automation_removed_and_added_back_is_armed_again() {
+    let mut app = app_at("2026-11-20T10:00:00+08:00", EXPIRY);
+    let before = id(&post(&app, "Quotation", json!({"title": "made before", "valid_until": "2026-12-08"})));
+    run(&app);
+    approve(&mut app, ""); // a rollback to a version without it
+    run(&app);
+    let during = id(&post(&app, "Quotation", json!({"title": "made while removed", "valid_until": "2026-12-10"})));
+    approve(&mut app, EXPIRY); // and back, identical
+    run(&app);
+    assert_eq!(queued(&app).len(), 2, "both armed again: {:?}", runs(&app));
+    set_time(Some(at("2026-12-20T00:00:00Z")));
+    run(&app);
+    assert_eq!(get(&app, "Quotation", &before)["status"], "Expired");
+    assert_eq!(get(&app, "Quotation", &during)["status"], "Expired");
+    set_time(None);
+}
+
+#[test]
+fn a_changed_time_zone_moves_the_due_times() {
+    let mut app = app_at("2026-11-20T10:00:00+08:00", EXPIRY);
+    post(&app, "Quotation", json!({"title": "q", "valid_until": "2026-12-01"}));
+    assert_eq!(queued(&app)[0]["due_at"], "2026-12-01T16:00:00.000Z");
+    app.contract = changes::parse_and_check(&contract_with(EXPIRY).replace("timezone: \"+08:00\"", "timezone: \"+00:00\"")).unwrap();
+    keelson_core::ensure_tables(&app.db, &app.contract).unwrap();
+    run(&app);
+    assert_eq!(queued(&app)[0]["due_at"], "2026-12-02T00:00:00.000Z");
+    set_time(None);
+}
+
+#[test]
+fn a_resumed_backlog_drains_a_hundred_runs_a_minute() {
+    let app = app_at("2026-11-20T10:00:00+08:00", EXPIRY);
+    let pause = |on: bool| automations::set_paused(&app.db, &app.contract, &root(), "expiry", json!({"paused": on}).as_object().unwrap()).unwrap();
+    pause(true);
+    for i in 0..150 {
+        post(&app, "Quotation", json!({"title": format!("q{}", i), "valid_until": "2026-11-25"}));
+    }
+    set_time(Some(at("2026-12-20T00:00:00Z")));
+    run(&app);
+    assert_eq!(queued(&app).len(), 100, "paused: all wait (the list shows 100)");
+    pause(false);
+    run(&app);
+    let expired = |app: &App| all(app, "Quotation").iter().filter(|q| q["status"] == "Expired").count();
+    assert_eq!(expired(&app), 100, "each date row runs once on resume, at most 100 a minute");
+    set_time(Some(at("2026-12-20T00:01:00Z")));
+    run(&app);
+    assert_eq!(expired(&app), 150);
+    set_time(None);
+}
+
+#[test]
+fn a_datetime_with_an_offset_is_read_in_utc() {
+    let m = clock::moment(&json!("2026-11-30T07:30+08:00"), 0).unwrap();
+    assert_eq!(keelson_core::iso(m as u64), "2026-11-29T23:30:00.000Z");
+    assert_eq!(keelson_core::iso(clock::moment(&json!("2026-11-30"), 480).unwrap() as u64), "2026-11-29T16:00:00.000Z");
+}
+
+#[test]
+fn a_hidden_date_cannot_drive_what_others_see() {
+    let c = BASE.replace("      valid_until: { type: date }\n", "      valid_until: { type: date, read: [limited_bot] }\n");
+    let y = format!("{}\nautomations:\n  a:\n    run_as: ops_bot\n    when: {{ entity: Quotation, date: valid_until, before: 1d }}\n    do:\n      - create: {{ entity: Task, data: {{ title: \"'Renew'\" }} }}\n", c);
+    let e = changes::parse_and_check(&y).unwrap_err().join("\n");
+    assert!(e.contains("automations.a.when.date: the `date` reads `valid_until` of Quotation"), "{}", e);
+}
+
+#[test]
+fn arming_finds_a_record_s_rows_by_index() {
+    let app = app_at("2026-11-20T10:00:00+08:00", EXPIRY);
+    let plan: Vec<String> = app
+        .db
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM _automation_runs WHERE automation = ?1 AND entity = ?2 AND record_id = ?3 AND status = 'queued' AND step = 0 AND \"key\" != ?4")
+        .unwrap()
+        .query_map(params!["a", "b", "c", "d"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("kq_automation_runs_record")), "{:?}", plan);
+    set_time(None);
 }

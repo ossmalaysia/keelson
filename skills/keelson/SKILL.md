@@ -506,8 +506,15 @@ tool:
   `app.timezone`. Changing the date moves it; clearing it or deleting the
   record cancels it. Adding (or changing) a date automation never fires for
   history: existing records whose time is still to come are armed, those
-  already past are not. Put the "still applies?" test in `if`
-  (`status == 'Issued'`): it is checked when the time comes.
+  already past are not; removed and added back, it is armed again the same
+  way. Changing `app.timezone` moves the due times. Put the "still
+  applies?" test in `if` (`status == 'Issued'`): it is checked when the time
+  comes. The date field is checked like a copied value: if some readers of
+  what the automation writes may not read it, the contract is refused.
+- **Paused, then resumed**: each date row that fell due runs once, its `if`
+  checked then. Runs the clock fires start at most 100 a minute per
+  automation, so a backlog (or a schedule over thousands of records) drains
+  over the following minutes.
 - **Schedules**: `every: hourly | daily at HH:MM | weekly on monday at
   HH:MM` (app time) with `for: { entity, where }` instead of `when`. At each
   slot a run is queued for every record `where` holds for, and each runs on

@@ -80,7 +80,11 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
     crate::documents::set_store(app.files.clone());
     let saved = crate::ctx();
     let start = unix_millis();
+    // the clock first, inside the same budget: backfills of date automations,
+    // and schedule slots that have come
+    super::clock::tick(app, start + budget_ms);
     let mut slice = Slice::default();
+    let mut started: std::collections::HashMap<String, i64> = Default::default();
     'outer: while slice.ran < max_runs {
         let due = due_runs(app, max_runs - slice.ran);
         if due.is_empty() {
@@ -91,6 +95,9 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
                 break 'outer;
             }
             slice.ran += 1;
+            if run.fired_by.as_deref() == Some("clock") && !may_start(app, &run, &mut started) {
+                continue;
+            }
             if matches!(run_one(app, run), End::Fetch) {
                 slice.fetch = true;
                 break 'outer;
@@ -99,8 +106,39 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
     }
     crate::set_ctx(&saved.0, &saved.1);
     set_chain(None);
-    slice.more = next_due(&app.db).map(|d| d <= unix_millis()).unwrap_or(false);
+    slice.more = next_due(&app.db, &app.contract).map(|d| d <= unix_millis()).unwrap_or(false);
     slice
+}
+
+/// Runs the clock fires that one automation may start in a minute. A backlog
+/// (a paused date automation resumed, many records due at once) drains over
+/// the minutes that follow instead of all at once.
+pub const CLOCK_RUNS_PER_MINUTE: i64 = 100;
+
+/// The clock's runs of an automation finished or failed in the last minute:
+/// read through the index on (automation, updated_at), so only that minute's
+/// rows, however long the history.
+pub const RECENT_CLOCK_RUNS: &str = "SELECT COUNT(*) FROM _automation_runs WHERE automation = ?1 AND updated_at > ?2 AND fired_by = 'clock' AND status != 'queued'";
+
+/// May this run the clock fired start now? If its automation has started its
+/// share this minute, the run waits a minute.
+fn may_start(app: &App, run: &Run, started: &mut std::collections::HashMap<String, i64>) -> bool {
+    let now = unix_millis();
+    let n = started.entry(run.automation.clone()).or_insert_with(|| {
+        app.db
+            .query_row(
+                RECENT_CLOCK_RUNS,
+                params![run.automation, crate::iso(now.saturating_sub(60_000))],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    });
+    if *n >= CLOCK_RUNS_PER_MINUTE {
+        let _ = app.db.execute("UPDATE _automation_runs SET due_at = ?2 WHERE id = ?1 AND status = 'queued'", params![run.id, (now + 60_000) as i64]);
+        return false;
+    }
+    *n += 1;
+    true
 }
 
 fn due_runs(app: &App, limit: usize) -> Vec<Run> {
@@ -190,6 +228,13 @@ fn eval(app: &App, ent: &str, edef: &Value, rec: &Value, src: &str) -> Result<Va
     let mut r = rec.clone();
     Loader::new(&app.db, &app.contract).attach_for(ent, edef, &mut r, 0, Some(src));
     keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &keelson_engine::bindings(edef, &r))).map_err(|e| format!("`{}` could not be worked out: {}", src, e.0))
+}
+
+/// Is `src` (a schedule's `where`) true of `rec`, a record as stored?
+pub(super) fn matches(app: &App, ent: &str, edef: &Value, mut rec: Value, src: &str) -> bool {
+    let id = rec.get("id").and_then(|i| i.as_str()).map(String::from);
+    work_out(&Loader::new(&app.db, &app.contract), ent, edef, id.as_deref(), &mut rec);
+    eval(app, ent, edef, &rec, src) == Ok(Value::Bool(true))
 }
 
 fn condition(app: &App, ent: &str, edef: &Value, rec: &Value, def: &Value) -> Result<bool, String> {

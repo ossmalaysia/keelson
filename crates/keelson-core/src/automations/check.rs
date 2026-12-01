@@ -1,6 +1,6 @@
 //! Contract checks for `automations:`, made when a contract is proposed, so a
 //! mistake is refused then and not found when a run fails.
-use super::LATER;
+use super::clock;
 use crate::access;
 use crate::changes::expr_errors;
 use serde_json::{Map, Value};
@@ -27,16 +27,14 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     let Some(d) = def.as_object() else { return vec![format!("{}: must be a map with run_as, when and do", at)] };
     for k in d.keys() {
         match k.as_str() {
-            "title" | "run_as" | "when" | "if" | "do" => {}
-            "date" | "every" | "for" => errs.push(format!("{}.{}: {}", at, k, LATER)),
-            _ => errs.push(format!("{}: `{}` is not part of an automation (use title, run_as, when, if, do)", at, k)),
+            "title" | "run_as" | "when" | "if" | "do" | "every" | "for" => {}
+            _ => errs.push(format!("{}: `{}` is not part of an automation (use title, run_as, when or every and for, if, do)", at, k)),
         }
     }
     check_run_as(c, &at, d.get("run_as"), &mut errs);
-    if d.contains_key("every") || d.contains_key("for") {
-        return errs; // a schedule: nothing more to check until schedules exist
-    }
-    let Some((ename, edef)) = check_when(c, &at, d.get("when"), &mut errs) else { return errs };
+    let scheduled = d.contains_key("every") || d.contains_key("for");
+    let found = if scheduled { check_schedule(c, &at, d, &mut errs) } else { check_when(c, &at, d.get("when"), &mut errs) };
+    let Some((ename, edef)) = found else { return errs };
     match d.get("if") {
         None => {}
         Some(Value::String(src)) => errs.extend(expr_errors(c, &format!("{}.if", at), ename, edef, src, &META)),
@@ -53,10 +51,47 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     for (i, a) in actions.iter().enumerate() {
         errs.extend(check_action(&src, &format!("{}.do[{}]", at, i), a));
     }
+    // an `if` or a schedule's `where` decides whether the actions happen
     if let (Some(cond), true) = (d.get("if").and_then(|i| i.as_str()), errs.is_empty()) {
-        errs.extend(if_leaks(&src, &format!("{}.if", at), cond, actions));
+        errs.extend(if_leaks(&src, &format!("{}.if", at), "if", cond, actions));
+    }
+    // so does a date trigger's date: when the actions happen tells its value
+    if let (Some(field), true) = (def.pointer("/when/date").and_then(|i| i.as_str()), errs.is_empty()) {
+        errs.extend(if_leaks(&src, &format!("{}.when.date", at), "date", field, actions));
+    }
+    if let (Some(cond), true) = (def.pointer("/for/where").and_then(|i| i.as_str()), errs.is_empty()) {
+        errs.extend(if_leaks(&src, &format!("{}.for.where", at), "where", cond, actions));
     }
     errs
+}
+
+/// A schedule: `every` that parses, and `for: { entity, where }` (no `when`).
+fn check_schedule<'a>(c: &'a Value, at: &str, d: &'a Map<String, Value>, errs: &mut Vec<String>) -> Option<(&'a str, &'a Value)> {
+    if d.contains_key("when") {
+        errs.push(format!("{}: a schedule (`every`) has no `when`; it goes through the records `for` names", at));
+    }
+    match d.get("every").and_then(|e| e.as_str()) {
+        Some(e) if clock::parse_every(e).is_some() => {}
+        other => errs.push(format!("{}.every: `{}` is not a schedule; write hourly, daily at HH:MM or weekly on <day> at HH:MM (app time)", at, other.unwrap_or("?"))),
+    }
+    let Some(f) = d.get("for").and_then(|f| f.as_object()) else {
+        errs.push(format!("{}.for: give the records to go through, e.g. {{ entity: Job, where: \"status == 'Open'\" }}", at));
+        return None;
+    };
+    if let Some(k) = f.keys().find(|k| *k != "entity" && *k != "where") {
+        errs.push(format!("{}.for: `{}` is not part of `for` (use entity and where)", at, k));
+    }
+    let ename = f.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+    let Some(edef) = entity(c, ename) else {
+        errs.push(format!("{}.for.entity: `{}` is not an entity", at, ename));
+        return None;
+    };
+    match f.get("where") {
+        None => {}
+        Some(Value::String(src)) => errs.extend(expr_errors(c, &format!("{}.for.where", at), ename, edef, src, &META)),
+        Some(_) => errs.push(format!("{}.for.where: must be an expression in quotes", at)),
+    }
+    Some((ename, edef))
 }
 
 fn check_run_as(c: &Value, at: &str, run_as: Option<&Value>, errs: &mut Vec<String>) {
@@ -76,9 +111,8 @@ fn check_when<'a>(c: &'a Value, at: &str, when: Option<&'a Value>, errs: &mut Ve
     let at = format!("{}.when", at);
     for k in w.keys() {
         match k.as_str() {
-            "entity" | "created" | "changed" | "moves" => {}
-            "date" | "before" | "after" => errs.push(format!("{}.{}: {}", at, k, LATER)),
-            _ => errs.push(format!("{}: `{}` is not a trigger (use created, changed or moves)", at, k)),
+            "entity" | "created" | "changed" | "moves" | "date" | "before" | "after" => {}
+            _ => errs.push(format!("{}: `{}` is not a trigger (use created, changed, moves or date)", at, k)),
         }
     }
     let ename = w.get("entity").and_then(|e| e.as_str()).unwrap_or("");
@@ -86,12 +120,35 @@ fn check_when<'a>(c: &'a Value, at: &str, when: Option<&'a Value>, errs: &mut Ve
         errs.push(format!("{}.entity: `{}` is not an entity", at, ename));
         return None;
     };
-    let kinds = ["created", "changed", "moves"].iter().filter(|k| w.contains_key(**k)).count();
-    if kinds != 1 && !w.contains_key("date") {
-        errs.push(format!("{}: give exactly one of created, changed or moves", at));
+    let kinds = ["created", "changed", "moves", "date"].iter().filter(|k| w.contains_key(**k)).count();
+    if kinds != 1 {
+        errs.push(format!("{}: give exactly one of created, changed, moves or date", at));
     }
     check_trigger(edef, ename, &at, w, errs);
+    check_date(edef, ename, &at, w, errs);
     Some((ename, edef))
+}
+
+/// `date: <date or datetime field>` with at most one of `before`/`after: Nd|Nh|Nm`.
+fn check_date(edef: &Value, ename: &str, at: &str, w: &Map<String, Value>, errs: &mut Vec<String>) {
+    for k in ["before", "after"].into_iter().filter(|k| w.contains_key(*k)) {
+        if !w.contains_key("date") {
+            errs.push(format!("{}.{}: goes with `date`", at, k));
+        } else if w[k].as_str().and_then(clock::duration).is_none() {
+            errs.push(format!("{}.{}: `{}` is not a time; write a whole number of days, hours or minutes, e.g. 1d, 12h, 30m", at, k, w[k]));
+        }
+    }
+    if w.contains_key("before") && w.contains_key("after") {
+        errs.push(format!("{}: give `before` or `after`, not both", at));
+    }
+    let Some(d) = w.get("date") else { return };
+    let f = d.as_str().unwrap_or("?");
+    match edef.pointer(&format!("/fields/{}/type", f)).and_then(|t| t.as_str()) {
+        Some("date" | "datetime") => {}
+        Some(t) => errs.push(format!("{}.date: `{}` is a `{}` field; a date trigger needs a `date` or `datetime` field", at, f, t)),
+        None if edef.pointer(&format!("/computed/{}", f)).is_some() => errs.push(format!("{}.date: `{}` is computed; a date trigger needs a stored `date` or `datetime` field", at, f)),
+        None => errs.push(format!("{}.date: `{}` is not a field of {}", at, f, ename)),
+    }
 }
 
 fn check_trigger(edef: &Value, ename: &str, at: &str, w: &Map<String, Value>, errs: &mut Vec<String>) {
@@ -320,15 +377,15 @@ fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, Strin
 
 /// An `if` decides whether the actions happen at all, so what they write tells
 /// its readers what the `if` read: the same check as a copied value.
-fn if_leaks(src: &Source, at: &str, cond: &str, actions: &[Value]) -> Vec<String> {
+fn if_leaks(src: &Source, at: &str, what: &str, cond: &str, actions: &[Value]) -> Vec<String> {
     let mut errs: Vec<String> = vec![];
     for a in actions {
         for (tname, tdef, f, same) in written(src, a) {
             for (p, role) in leaked(src, tdef, &f, cond, same) {
                 let shown = if f == "id" { format!("a new {}", tname) } else { format!("{}.{}", tname, f) };
                 let e = format!(
-                    "{}: the `if` reads `{}` of {}, which {} cannot read, but they can read {} that this automation writes only when it holds, so it would tell them; leave it out of the `if` or limit who can read {}",
-                    at, p, src.ename, role, shown, shown
+                    "{}: the `{}` reads `{}` of {}, which {} cannot read, but they can read {} that this automation writes only when it holds, so it would tell them; leave it out of the `{}` or limit who can read {}",
+                    at, what, p, src.ename, role, shown, what, shown
                 );
                 if !errs.contains(&e) {
                     errs.push(e);

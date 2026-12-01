@@ -454,7 +454,29 @@ automations:
     run_as: ops_bot
     when: { entity: QuotationLine, created: true }
     do:
-      - update: { record: quotation, set: { revision: "coalesce(quotation.revision, 0) + 1" } }
+      - update: { record: quotation, set: { revision: "coalesce(quotation.revision, 0) + 1" } }  quote_expiry:                       # the day after valid_until, if still issued
+    run_as: ops_bot
+    when: { entity: Quotation, date: valid_until, after: 1d }
+    if: "status == 'Issued'"
+    do:
+      - move: expire
+  invoice_overdue:                    # flag it the day after it fell due
+    run_as: ops_bot
+    when: { entity: Invoice, date: due_date, after: 1d }
+    if: "status != 'Paid'"
+    do:
+      - update: { set: { overdue: "true" } }
+  renewal_task:                       # 30 days before the contract ends
+    run_as: ops_bot
+    when: { entity: Contract, date: ends_on, before: 30d }
+    do:
+      - create: { entity: Task, data: { contract: "id", title: "'Renew ' + name" } }
+  sla_escalate:                       # every hour, each open job past 24 hours
+    run_as: ops_bot
+    every: hourly
+    for: { entity: Job, where: "status == 'Open' && hours_between(opened_at, now()) > 24" }
+    do:
+      - move: escalate
 ```
 
 **When to use one, and when not.** An automation runs a little after the
@@ -471,12 +493,33 @@ tool:
 | a change refused when something does not hold | an invariant or a guard |
 | a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
 | the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |
-| a quotation expired after its date; a job escalated after 24 hours | an automation, but date and schedule triggers come in a later version: say so |
+| a quotation expired after its date; a renewal task 30 days before; an overdue invoice flagged | an automation with a date trigger |
+| open jobs escalated every hour; a weekly reminder | an automation on a schedule (`every` + `for`) |
 
 - **`when`**: `entity` and exactly one of `created: true`, `changed: [fields]`
   (stored fields; `changed: true` for any; computed fields cannot be
   watched, so trigger on the records they are worked out from), `moves:
   <move name>` or `moves: { to: <state> }` (any move that reaches it).
+- **Date triggers**: `when: { entity, date: <date or datetime field>,
+  before|after: 30d | 12h | 15m }` (neither: at the date). It fires once per
+  record per date value, at that time: a date with no time means 00:00 in
+  `app.timezone`. Changing the date moves it; clearing it or deleting the
+  record cancels it. Adding (or changing) a date automation never fires for
+  history: existing records whose time is still to come are armed, those
+  already past are not; removed and added back, it is armed again the same
+  way. Changing `app.timezone` moves the due times. Put the "still
+  applies?" test in `if` (`status == 'Issued'`): it is checked when the time
+  comes. The date field is checked like a copied value: if some readers of
+  what the automation writes may not read it, the contract is refused.
+- **Paused, then resumed**: each date row that fell due runs once, its `if`
+  checked then. Runs the clock fires start at most 100 a minute per
+  automation, so a backlog (or a schedule over thousands of records) drains
+  over the following minutes.
+- **Schedules**: `every: hourly | daily at HH:MM | weekly on monday at
+  HH:MM` (app time) with `for: { entity, where }` instead of `when`. At each
+  slot a run is queued for every record `where` holds for, and each runs on
+  its own. A new schedule starts at its next slot; after downtime or a pause
+  it runs once for the latest slot, not once per missed slot.
 - **`if`** is checked when the run starts, on the record as it is then; not
   true → the run is `skipped`.
 - **`do`**, in order: `update: { set: {...} }` (this record), `update: {
@@ -1025,11 +1068,11 @@ that puts the app on the internet, so ask the person first.
   the customers of their own jobs"): `where` sees only the record's own
   fields and `user`. Say so; a role can read all customers or none. (Rules,
   computed fields and numbers can read through links; see Expressions.)
-- Automations on a date or a schedule ("expire a quotation after
-  `valid_until`", "escalate a job open 24 hours"), and automations that send
-  email, call a webhook or another system, or change a record other than the
-  one that fired, the record it is `part_of`, or a new one. Say so; until then
-  a person makes that move, or the automation creates a Task for them.
+- Automations that send email, call a webhook or another system, or change
+  a record other than the one that fired, the record it is `part_of`, or a
+  new one. Say so; until then a person makes that move, or the automation
+  creates a Task for them. Schedules in a named time zone with daylight
+  saving (`app.timezone` is a fixed offset).
 - Serving your front-end from Keelson: build it as its own app.
 - File attachments on the Cloudflare Worker (the native program and container support them).
 - Emailing a document, or making many at once. A PDF from a free HTML

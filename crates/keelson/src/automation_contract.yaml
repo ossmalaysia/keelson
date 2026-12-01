@@ -31,13 +31,15 @@ entities:
     fields:
       title: { type: text }
       line_changes: { type: number }
-      status: { type: enum, values: [Draft, Sent], default: Draft }
+      valid_until: { type: date }
+      status: { type: enum, values: [Draft, Sent, Expired], default: Draft }
     lifecycle:
       field: status
       initial: Draft
-      states: [Draft, Sent]
+      states: [Draft, Sent, Expired]
       transitions:
         - { name: send, from: [Draft], to: Sent }
+        - { name: expire, from: [Draft, Sent], to: Expired }
   QuotationLine:
     fields:
       quotation: { type: ref, entity: Quotation, required: true, part_of: true }
@@ -45,3 +47,9 @@ entities:
   Counter:
     fields:
       n: { type: number }
+  Job:
+    fields:
+      title: { type: text }
+      status: { type: text }
+      opened_at: { type: datetime }
+      escalations: { type: number }

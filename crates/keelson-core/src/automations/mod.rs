@@ -35,6 +35,7 @@ use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 
 mod check;
+pub mod clock;
 pub mod run;
 
 pub use check::check;
@@ -45,7 +46,21 @@ pub use run::{run_due, Slice};
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, def_hash TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, due_at);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
-CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT);";
+CREATE INDEX IF NOT EXISTS kq_automation_runs_record ON _automation_runs (entity, record_id, automation);
+CREATE INDEX IF NOT EXISTS kq_automation_runs_recent ON _automation_runs (automation, updated_at);
+CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT, armed_hash TEXT, armed_from BIGINT, last_slot BIGINT, scan_slot BIGINT, scan_cursor TEXT);";
+
+/// Columns added since the first build of these tables, for databases that have it.
+pub const MIGRATIONS: [&str; 7] = [
+    "ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT",
+    // replaced by kq_automation_runs_recent: counting a minute's runs must not read an automation's whole history
+    "DROP INDEX IF EXISTS kq_automation_runs_automation",
+    "ALTER TABLE _automation_settings ADD COLUMN armed_hash TEXT",
+    "ALTER TABLE _automation_settings ADD COLUMN armed_from BIGINT",
+    "ALTER TABLE _automation_settings ADD COLUMN last_slot BIGINT",
+    "ALTER TABLE _automation_settings ADD COLUMN scan_slot BIGINT",
+    "ALTER TABLE _automation_settings ADD COLUMN scan_cursor TEXT",
+];
 
 /// How long a chain of automations may grow: a person's change fires runs
 /// at depth 1, a write made by one of those fires runs at depth 2, and so on.
@@ -53,9 +68,6 @@ pub const MAX_DEPTH: i64 = 5;
 
 /// The most writes all the runs started by one person's change may make.
 pub const MAX_WRITES: i64 = 100;
-
-/// The top-level keys and trigger keys that belong to a later version.
-const LATER: &str = "date and schedule triggers come in a later version";
 
 /// Every automation in the contract, by name.
 pub fn all(contract: &Value) -> Vec<(&String, &Value)> {
@@ -67,9 +79,9 @@ pub fn get<'a>(contract: &'a Value, name: &str) -> Option<&'a Value> {
     contract.get("automations").and_then(|a| a.get(name))
 }
 
-/// The entity an automation watches.
+/// The entity an automation watches (`when`) or goes through (`for`).
 pub fn entity_of(def: &Value) -> &str {
-    def.pointer("/when/entity").and_then(|e| e.as_str()).unwrap_or("")
+    def.pointer("/when/entity").or_else(|| def.pointer("/for/entity")).and_then(|e| e.as_str()).unwrap_or("")
 }
 
 /// What fires an automation.
@@ -102,6 +114,17 @@ pub fn trigger(def: &Value) -> Option<Trigger<'_>> {
 
 /// The trigger in words, as a run records it ("moves to Won").
 pub fn trigger_label(def: &Value) -> String {
+    if let Some(e) = def.get("every").and_then(|e| e.as_str()) {
+        return format!("every {}", e);
+    }
+    if let Some(dt) = clock::date_trigger(def) {
+        let w = &def["when"];
+        return match (w.get("before"), w.get("after")) {
+            (Some(b), _) => format!("{} before {}", b.as_str().unwrap_or("?"), dt.field),
+            (_, Some(a)) => format!("{} after {}", a.as_str().unwrap_or("?"), dt.field),
+            _ => format!("on {}", dt.field),
+        };
+    }
     match trigger(def) {
         Some(Trigger::Created) => "created".into(),
         Some(Trigger::Changed(None)) => "changed".into(),
@@ -257,6 +280,10 @@ fn queue(db: &Connection, contract: &Value, ev: &Event) -> Result<(), ApiErr> {
     let Some(edef) = contract.get("entities").and_then(|e| e.get(&ev.entity)) else { return Ok(()) };
     let chain = CHAIN.with(|c| c.borrow().clone());
     for (name, def) in all(contract) {
+        if entity_of(def) == ev.entity && clock::date_trigger(def).is_some() {
+            clock::on_write(db, contract, name, def, ev)?;
+            continue;
+        }
         if entity_of(def) != ev.entity || !trigger(def).map(|t| fires(edef, &t, ev)).unwrap_or(false) || paused(db, name) {
             continue;
         }
@@ -285,6 +312,46 @@ fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option
     } else {
         ("queued", None)
     };
+    let run = NewRun {
+        name,
+        def,
+        entity: &ev.entity,
+        id: &ev.id,
+        key: format!("{}/{}/{}/v{}", name, ev.entity, ev.id, ev.version),
+        due_at: crate::unix_millis() as i64,
+        status,
+        error,
+        fired_by,
+        depth,
+        root,
+    };
+    insert_run(db, &run).map(|_| ())
+}
+
+/// A run to queue.
+pub struct NewRun<'a> {
+    pub name: &'a str,
+    pub def: &'a Value,
+    pub entity: &'a str,
+    pub id: &'a str,
+    pub key: String,
+    pub due_at: i64,
+    pub status: &'a str,
+    pub error: Option<String>,
+    pub fired_by: Option<String>,
+    pub depth: i64,
+    pub root: String,
+}
+
+impl<'a> NewRun<'a> {
+    /// A run the clock fires (a date or a schedule slot): the start of its own chain.
+    pub fn timed(name: &'a str, def: &'a Value, entity: &'a str, id: &'a str, key: String, due_at: i64) -> NewRun<'a> {
+        NewRun { name, def, entity, id, root: key.clone(), key, due_at, status: "queued", error: None, fired_by: Some("clock".into()), depth: 1 }
+    }
+}
+
+/// Adds a run unless one with its key exists. Returns how many were added.
+pub fn insert_run(db: &Connection, r: &NewRun) -> Result<usize, ApiErr> {
     let t = crate::now();
     let n = db
         .execute(
@@ -292,28 +359,28 @@ fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16) ON CONFLICT (\"key\") DO NOTHING",
             params![
                 format!("run_{}", crate::new_id()),
-                name,
-                ev.entity,
-                ev.id,
-                trigger_label(def),
-                format!("{}/{}/{}/v{}", name, ev.entity, ev.id, ev.version),
-                crate::unix_millis() as i64,
-                status,
-                error,
-                if error.is_some() { 1 } else { 0 },
+                r.name,
+                r.entity,
+                r.id,
+                trigger_label(r.def),
+                r.key,
+                r.due_at,
+                r.status,
+                r.error,
+                if r.error.is_some() { 1 } else { 0 },
                 crate::changes::current_version(db),
-                fired_by,
-                depth,
-                root,
-                def_hash(def),
+                r.fired_by,
+                r.depth,
+                r.root,
+                def_hash(r.def),
                 t
             ],
         )
         .map_err(crate::dberr)?;
-    if n > 0 && status == "queued" {
+    if n > 0 && r.status == "queued" {
         mark_queued();
     }
-    Ok(())
+    Ok(n)
 }
 
 // ---- change review
@@ -328,6 +395,7 @@ pub fn review(old: &Value, new: &Value) -> (Vec<Value>, Vec<String>) {
     for (name, def) in all(new) {
         let before = get(old, name);
         match before {
+            None if def.get("every").is_some() => lines.push(line("automation_added", format!("Add automation {} ({} for {})", name, trigger_label(def), entity_of(def)))),
             None => lines.push(line("automation_added", format!("Add automation {} (when {} {})", name, entity_of(def), trigger_label(def)))),
             Some(o) if o != def => lines.push(line("automation_changed", format!("Change automation {}", name))),
             _ => {}
@@ -469,13 +537,17 @@ pub fn retry(db: &Connection, contract: &Value, actor: &Actor, id: &str) -> Resu
 
 /// When the earliest queued run of an automation that is not paused is due,
 /// in milliseconds since 1970, for a host that sets a timer (an alarm).
-pub fn next_due(db: &Connection) -> Option<u64> {
-    db.query_row(
+pub fn next_due(db: &Connection, contract: &Value) -> Option<u64> {
+    let row = db.query_row(
         "SELECT MIN(due_at) FROM _automation_runs WHERE status = 'queued' AND automation NOT IN (SELECT name FROM _automation_settings WHERE paused = 1)",
         params![],
         |r| r.get::<_, Option<i64>>(0),
     )
     .ok()
-    .flatten()
-    .map(|v| v.max(0) as u64)
+    .flatten();
+    let at = match (row, clock::next_tick(db, contract)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    at.map(|v| v.max(0) as u64)
 }

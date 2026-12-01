@@ -115,6 +115,11 @@ pub fn run_due(app: &App, max_runs: usize, budget_ms: u64) -> Slice {
 /// the minutes that follow instead of all at once.
 pub const CLOCK_RUNS_PER_MINUTE: i64 = 100;
 
+/// The clock's runs of an automation finished or failed in the last minute:
+/// read through the index on (automation, updated_at), so only that minute's
+/// rows, however long the history.
+pub const RECENT_CLOCK_RUNS: &str = "SELECT COUNT(*) FROM _automation_runs WHERE automation = ?1 AND updated_at > ?2 AND fired_by = 'clock' AND status != 'queued'";
+
 /// May this run the clock fired start now? If its automation has started its
 /// share this minute, the run waits a minute.
 fn may_start(app: &App, run: &Run, started: &mut std::collections::HashMap<String, i64>) -> bool {
@@ -122,7 +127,7 @@ fn may_start(app: &App, run: &Run, started: &mut std::collections::HashMap<Strin
     let n = started.entry(run.automation.clone()).or_insert_with(|| {
         app.db
             .query_row(
-                "SELECT COUNT(*) FROM _automation_runs WHERE automation = ?1 AND fired_by = 'clock' AND status != 'queued' AND updated_at > ?2",
+                RECENT_CLOCK_RUNS,
                 params![run.automation, crate::iso(now.saturating_sub(60_000))],
                 |r| r.get(0),
             )

@@ -863,3 +863,18 @@ fn arming_finds_a_record_s_rows_by_index() {
     assert!(plan.iter().any(|p| p.contains("kq_automation_runs_record")), "{:?}", plan);
     set_time(None);
 }
+
+#[test]
+fn counting_a_minute_s_clock_runs_reads_only_that_minute() {
+    let app = app_at("2026-11-20T10:00:00+08:00", EXPIRY);
+    let plan: Vec<String> = app
+        .db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", automations::run::RECENT_CLOCK_RUNS))
+        .unwrap()
+        .query_map(params!["a", "2026-11-20T00:00:00.000Z"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("kq_automation_runs_recent") && p.contains("updated_at>?")), "{:?}", plan);
+    set_time(None);
+}

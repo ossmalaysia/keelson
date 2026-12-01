@@ -47,12 +47,14 @@ pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIM
 CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, due_at);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_record ON _automation_runs (entity, record_id, automation);
-CREATE INDEX IF NOT EXISTS kq_automation_runs_automation ON _automation_runs (automation, status);
+CREATE INDEX IF NOT EXISTS kq_automation_runs_recent ON _automation_runs (automation, updated_at);
 CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT, armed_hash TEXT, armed_from BIGINT, last_slot BIGINT, scan_slot BIGINT, scan_cursor TEXT);";
 
 /// Columns added since the first build of these tables, for databases that have it.
-pub const MIGRATIONS: [&str; 6] = [
+pub const MIGRATIONS: [&str; 7] = [
     "ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT",
+    // replaced by kq_automation_runs_recent: counting a minute's runs must not read an automation's whole history
+    "DROP INDEX IF EXISTS kq_automation_runs_automation",
     "ALTER TABLE _automation_settings ADD COLUMN armed_hash TEXT",
     "ALTER TABLE _automation_settings ADD COLUMN armed_from BIGINT",
     "ALTER TABLE _automation_settings ADD COLUMN last_slot BIGINT",

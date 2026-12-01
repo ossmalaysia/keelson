@@ -1,9 +1,9 @@
 # Design: automations (internal, version 1)
 
-Status: revised after review. Roadmap item 4. The first part is built:
-change triggers, the four actions, the queue, the runner on every host and
-the runs API (see "Built so far" at the end); date and schedule triggers and
-the Build screen are not yet.
+Status: revised after review. Roadmap item 4. Parts 1 and 2 are built:
+change, date and schedule triggers, the four actions, the queue, the runner
+on every host and the runs API (see "Built so far" at the end); the Build
+screen is not yet.
 
 ## Goal
 
@@ -178,5 +178,20 @@ stdio MCP, Worker alarm) and `GET /automations`, `GET /automations/runs`,
   reason, so it shows among failures and can be run again by an admin.
 - Error text in the runs list is shown to admins only (it can quote a
   stored value); others see that there was an error.
-- `date:`, `before`/`after`, `every:` and `for:` are refused by validation
-  as coming in a later version.
+
+Part 2, date triggers and schedules (`automations/clock.rs`):
+
+- Offsets take days, hours or minutes (`30d`, `12h`, `15m`); with neither
+  `before` nor `after` the run is due at the date itself.
+- "Armed from" is per automation and its definition's fingerprint, kept in
+  `_automation_settings` and set on any contract load that brings a new or
+  changed date automation or schedule (not only on approval, so a contract
+  edited on disk or rolled back is covered too).
+- A date row already queued for the same date keeps its key when the
+  offset changes; its due time is moved instead.
+- While a date automation is paused its rows are still armed; they wait,
+  and run once each on resume.
+- A schedule's `where` is checked when the slot's pass reaches the record,
+  `if` (optional) when the run starts.
+- Date and schedule runs have `fired_by: clock` and start their own chain.
+- Hourly slots are on the hour; there is no "hourly at :15" yet.

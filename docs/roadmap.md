@@ -34,8 +34,10 @@ acting, other records, or time passing.
    update the record or its `part_of` parent, make a move or create a record,
    acting as a declared role through the normal rules; a queue with retries,
    loop limits and a pause switch, run on every host; runs over the API and
-   MCP. Remaining: date and schedule triggers and the Build -> Automations
-   screen; webhooks and email after that.
+   MCP. Part 2 done: date triggers (`date:` with `before`/`after`, armed as
+   future queue rows, never firing for history) and schedules (`every:` with
+   `for:`, catching up once). Remaining: the Build -> Automations screen;
+   webhooks and email after that.
 5. **Asset library.** Done in its first form: a logo, stamp or signature is
    uploaded once by name, every replacement is kept as a version that can be
    restored, each asset shows which documents use it, and stamps and

@@ -195,6 +195,17 @@ pub trait Backend {
 pub struct Db {
     backend: Box<dyn Backend>,
     in_tx: std::cell::Cell<bool>,
+    reads: std::cell::Cell<Reads>,
+}
+
+/// How much has been read through a `Db` since it was opened: the queries
+/// run and the rows they returned. Tests use it to pin how much an operation
+/// reads, so a change that makes it read more per record shows up as a
+/// failure rather than as a slow server.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reads {
+    pub queries: u64,
+    pub rows: u64,
 }
 
 pub struct Stmt<'a> {
@@ -202,14 +213,26 @@ pub struct Stmt<'a> {
     sql: String,
 }
 impl Stmt<'_> {
-    pub fn query_map<P: Into<Params>, T, F: FnMut(&Row) -> Result<T, DbErr>>(&mut self, params: P, mut f: F) -> Result<std::vec::IntoIter<Result<T, DbErr>>, DbErr> {
-        Ok(self.db.backend.query(&self.sql, &params.into().0)?.iter().map(|r| f(r)).collect::<Vec<_>>().into_iter())
+    pub fn query_map<P: Into<Params>, T, F: FnMut(&Row) -> Result<T, DbErr>>(&mut self, params: P, f: F) -> Result<std::vec::IntoIter<Result<T, DbErr>>, DbErr> {
+        Ok(self.db.query(&self.sql, &params.into().0)?.iter().map(f).collect::<Vec<_>>().into_iter())
     }
 }
 
 impl Db {
     pub fn new(backend: Box<dyn Backend>) -> Db {
-        Db { backend, in_tx: std::cell::Cell::new(false) }
+        Db { backend, in_tx: std::cell::Cell::new(false), reads: std::cell::Cell::new(Reads::default()) }
+    }
+
+    /// What has been read so far (see `Reads`).
+    pub fn reads(&self) -> Reads {
+        self.reads.get()
+    }
+
+    fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr> {
+        let rows = self.backend.query(sql, params)?;
+        let r = self.reads.get();
+        self.reads.set(Reads { queries: r.queries + 1, rows: r.rows + rows.len() as u64 });
+        Ok(rows)
     }
 
     pub fn is_postgres(&self) -> bool {
@@ -269,7 +292,7 @@ impl Db {
     }
 
     pub fn query_row<P: Into<Params>, T, F: FnOnce(&Row) -> Result<T, DbErr>>(&self, sql: &str, params: P, f: F) -> Result<T, DbErr> {
-        match self.backend.query(sql, &params.into().0)?.first() {
+        match self.query(sql, &params.into().0)?.first() {
             Some(r) => f(r),
             None => Err(DbErr { message: "no rows".into(), no_rows: true }),
         }

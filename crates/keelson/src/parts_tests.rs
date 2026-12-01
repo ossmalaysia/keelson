@@ -240,3 +240,100 @@ fn a_batch_cannot_probe_a_hidden_rule_by_the_order_of_failures() {
         assert_eq!(r["error"]["message"], "Quantity must be more than zero");
     }
 }
+
+// ---- how much a write reads (rows, not time: a quadratic regression fails here)
+
+/// The sample quotation, its lines parts of it: a line's `tax` reads the
+/// quotation's stored `tax_rate`, and the quotation totals its lines.
+fn sample() -> (Db, Value) {
+    let yaml = include_str!("quotation_sample.yaml").replace(
+        "quotation: { type: ref, entity: Quotation, required: true }",
+        "quotation: { type: ref, entity: Quotation, required: true, part_of: true }",
+    );
+    test_support::open(&yaml)
+}
+
+fn sample_quotation(db: &Db, c: &Value) -> String {
+    let co = id(&call(db, c, "POST", "records/Company", json!({"name": "Anchor"})).unwrap());
+    let cu = id(&call(db, c, "POST", "records/Customer", json!({"name": "Acme"})).unwrap());
+    id(&call(db, c, "POST", "records/Quotation", json!({"company": co, "customer": cu, "tax_rate": 10})).unwrap())
+}
+
+fn sample_line(q: &str) -> Value {
+    json!({"quotation": q, "title": "Item", "quantity": 2, "unit_price": 10})
+}
+
+/// Rows read to add one line to a quotation that already has `n`.
+fn rows_to_add_a_line(n: usize) -> u64 {
+    let (db, c) = sample();
+    let q = sample_quotation(&db, &c);
+    for _ in 0..n {
+        call(&db, &c, "POST", "records/QuotationLine", sample_line(&q)).unwrap();
+    }
+    let before = db.reads().rows;
+    call(&db, &c, "POST", "records/QuotationLine", sample_line(&q)).unwrap();
+    let rows = db.reads().rows - before;
+    // the values read through the link are still the quotation's own, and its totals current
+    let got = call(&db, &c, "GET", &format!("records/Quotation/{}", q), json!({})).unwrap();
+    assert_eq!((got["subtotal"].as_f64(), got["tax"].as_f64()), (Some(20.0 * (n + 1) as f64), Some(2.0 * (n + 1) as f64)));
+    rows
+}
+
+#[test]
+fn adding_a_line_reads_the_same_however_many_lines_there_are() {
+    let (small, big) = (rows_to_add_a_line(10), rows_to_add_a_line(400));
+    assert!(big <= small + 5, "a line added to 400 read {} rows, to 10 read {}", big, small);
+}
+
+#[test]
+fn a_parent_rule_over_its_lines_reads_them_once_per_write() {
+    // parts_contract's quotation checks its totals: each write reads its lines once
+    let rows = |n: usize| {
+        let (db, c) = setup();
+        let (q, _) = quotation(&db, &c);
+        call(&db, &c, "PATCH", &format!("records/Quotation/{}", q), json!({"approved_amount": 1_000_000})).unwrap();
+        for _ in 1..n {
+            call(&db, &c, "POST", "records/QuotationLine", json!({"quotation": q, "quantity": 1, "unit_price": 1})).unwrap();
+        }
+        let before = db.reads().rows;
+        call(&db, &c, "POST", "records/QuotationLine", json!({"quotation": q, "quantity": 1, "unit_price": 1})).unwrap();
+        db.reads().rows - before
+    };
+    let (small, big) = (rows(10), rows(400));
+    assert!(big <= small + 390 + 5, "a line added to 400 read {} rows, to 10 read {}", big, small);
+}
+
+#[test]
+fn a_batch_reads_in_proportion_to_its_operations() {
+    let (db, c) = sample();
+    let q = sample_quotation(&db, &c);
+    let co = call(&db, &c, "GET", &format!("records/Quotation/{}", q), json!({})).unwrap();
+    let n = 150;
+    let mut ops = vec![json!({"method": "POST", "path": "/api/v1/records/Quotation", "ref": "q", "body": {"company": co["company"], "customer": co["customer"], "tax_rate": 10}})];
+    ops.extend((0..n).map(|_| json!({"method": "POST", "path": "/api/v1/records/QuotationLine", "body": sample_line("$q.id")})));
+    let before = db.reads().rows;
+    let (s, r) = batch(&db, &c, json!(ops));
+    assert_eq!(s, 200, "{r}");
+    let rows = db.reads().rows - before;
+    assert!(rows < 20 * n as u64, "a quotation and {} lines read {} rows", n, rows);
+    let got = call(&db, &c, "GET", &format!("records/Quotation/{}", id(&r["results"][0]["body"])), json!({})).unwrap();
+    assert_eq!((got["subtotal"].as_f64(), got["tax"].as_f64()), (Some(20.0 * n as f64), Some(2.0 * n as f64)));
+}
+
+#[test]
+fn values_read_through_the_link_stay_current() {
+    // a stored field of the quotation, and (in a second contract) one of its totals
+    let (db, c) = sample();
+    let q = sample_quotation(&db, &c);
+    let l = id(&call(&db, &c, "POST", "records/QuotationLine", sample_line(&q)).unwrap());
+    call(&db, &c, "PATCH", &format!("records/Quotation/{}", q), json!({"tax_rate": 6})).unwrap();
+    let got = call(&db, &c, "GET", &format!("records/QuotationLine/{}", l), json!({})).unwrap();
+    assert_eq!(got["tax"].as_f64(), Some(1.2), "the rate as it is now");
+    let yaml = include_str!("quotation_sample.yaml").replace("      net: { type: money, expr: \"amount + tax\" }", "      net: { type: money, expr: \"amount + tax\" }\n      share: { type: number, expr: \"amount / quotation.subtotal\" }");
+    let (db, c) = test_support::open(&yaml);
+    let q = sample_quotation(&db, &c);
+    let l = id(&call(&db, &c, "POST", "records/QuotationLine", sample_line(&q)).unwrap());
+    call(&db, &c, "POST", "records/QuotationLine", sample_line(&q)).unwrap();
+    let got = call(&db, &c, "GET", &format!("records/QuotationLine/{}", l), json!({})).unwrap();
+    assert_eq!(got["share"].as_f64(), Some(0.5), "the total over both lines, not the one stored with the first");
+}

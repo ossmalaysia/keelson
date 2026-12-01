@@ -1,140 +1,161 @@
 # Design: automations (internal, version 1)
 
-Status: proposal, for review. Roadmap item 4.
+Status: revised after review. Roadmap item 4.
 
 ## Goal
 
 Let a contract say "when this happens, do that" without a person clicking:
 a deal won creates a follow-up task; a quotation past `valid_until` moves to
-Expired; a job open more than 24 hours escalates; approved leave deducts from
-the balance. Version 1 is internal only: the actions change Keelson records.
-Webhooks, email and calls to other systems come later.
+Expired; a job open more than 24 hours escalates; low stock raises a reorder
+task. Version 1 is internal only: the actions change Keelson records.
+Webhooks, email and calls to other systems come later as new action kinds on
+the same queue.
+
+Values derived from other records (leave taken, stock on hand, totals) stay
+computed fields and rollups, not automations: they are always exact, while
+an automation runs at least once.
 
 ## In the contract
 
 ```yaml
+roles:
+  ops_bot: { title: Automations }      # run_as must name a declared role
+
 automations:
   won_followup:
     title: Follow up a won deal
-    when: { entity: Deal, moves_to: Won }
+    run_as: ops_bot
+    when: { entity: Deal, moves: { to: Won } }
     if: "amount > 50000"
     do:
       - create:
           entity: Task
-          data: { deal: "{id}", title: "Kick-off for {name}", due: "{today + 7}" }
+          data: { deal: "id", title: "'Kick-off for ' + name", due: "add_days(today(), 7)" }
 
   quote_expiry:
-    when: { entity: Quotation, date: valid_until, after: 0d }
+    run_as: ops_bot
+    when: { entity: Quotation, date: valid_until, after: 1d }   # 00:00 the day after, app time
     if: "status == 'Issued'"
     do:
       - move: expire
 
   sla_escalate:
-    every: hourly                 # hourly | daily at HH:MM | weekly on <day> at HH:MM (app timezone)
-    for: { entity: Job, where: "status == 'Open' and hours_since(opened_at) > 24" }
+    run_as: ops_bot
+    every: hourly                 # hourly | daily at HH:MM | weekly on <day> at HH:MM
+    for: { entity: Job, where: "status == 'Open' and hours_between(opened_at, now()) > 24" }
     do:
       - move: escalate
 
-  leave_balance:
-    when: { entity: Leave, moves: approve }
+  reorder:
+    run_as: ops_bot
+    when: { entity: StockMove, created: true }
+    if: "product.on_hand < product.reorder_level"
     do:
-      - update:
-          record: employee        # a ref field on the record: acts on the linked record
-          set: { leave_taken: "employee.leave_taken + days" }
+      - create: { entity: Task, data: { product: "product", title: "'Reorder ' + product.name" } }
 ```
 
-### Triggers (`when`, or `every` + `for`)
+All values are expressions (the guard/invariant language, lookups allowed).
+
+### Triggers
 
 | Trigger | Fires |
 |---|---|
-| `created` | after a record is created |
-| `changed: [fields]` | after an update changes any of the named fields (no list: any field) |
-| `moves_to: State` | after the record reaches that state by any move |
-| `moves: name` | after that named move |
-| `deleted` | after a delete (actions see the record as it was) |
-| `date: field, before/after: Nd/Nh` | once per record when `field ± offset` is reached; re-armed if the field changes |
-| `every:` + `for:` | on a schedule, once per record matching `where` |
+| `created: true` | after a record is created |
+| `changed: [fields]` | after an update changes a named stored field (no list: any stored field). Computed fields cannot be watched: trigger on the child instead |
+| `moves: name` / `moves: { to: State }` | after that move / after reaching that state by any move |
+| `date: field, before/after: Nd/Nh` | once per record per date value; a date with no time means 00:00 app time |
+| `every:` + `for:` | on a schedule, once per matching record per slot |
 
-`if:` is an expression on the record (same language as guards and
-invariants, lookups allowed), checked when the run starts, not when queued.
+`if:` is checked when the run starts, against the record as it is then.
 
-### Actions (`do`, run in order)
+### Actions (`do`, in order)
 
 | Action | Effect |
 |---|---|
 | `update: {set}` | update this record |
-| `update: {record: ref_field, set}` | update the linked record |
-| `move: name` | make a lifecycle move on this record (or `record:` a linked one) |
-| `create: {entity, data}` | create a record; `{field}` / expressions read the trigger record |
-
-Values are expressions or `{…}` templates over the trigger record (the same
-templating as document numbers), plus `today`, `now`.
+| `update: {record: <ref>, set}` | update a linked record, only a `part_of` parent in v1 |
+| `move: name` | a lifecycle move on this record (or `record:` its `part_of` parent) |
+| `create: {entity, data}` | create a record |
 
 ## How it runs
 
-- **Same rules as a person.** Every action goes through the normal write path:
-  field access, entity access, lifecycle guards, `roles:` on moves, invariants,
-  `part_of` checks, numbering, document freezes, locks. A refused action is a
-  failed run, never a forced write.
-- **Who acts.** Each automation runs as `run_as: <role>` (default: a built-in
-  `automation` role that has no access until the contract grants it).
-  It never runs as admin. `user` in guards and `set: current_user` resolve to
-  a system actor named after the automation; the audit log records
-  `surface = automation:<name>`.
-- **Queue, not inline.** A trigger writes a row to `_automation_runs`
-  (automation, entity, record id, trigger, due_at, attempts, status, error) in
-  the same transaction as the change that fired it. A runner picks due rows
-  and runs each in its own transaction. So the user's save never waits on or
-  fails because of an automation, a crash cannot lose a run, and a run is
-  never half-applied.
-- **No transactions on the Cloudflare Worker (D1).** There the queue row is
-  written right after the change; runs are idempotent by (automation, record,
-  trigger key) so a retried request cannot queue twice.
+- **Through the request path.** Each action is an internal request run
+  through `route`/`handle` (defaults, blocked writes, the read check, scopes,
+  field and entity access, guards, `roles:` on moves, invariants, `part_of`,
+  numbering, document freezes, locks). A refused action fails the run; it is
+  never forced.
+- **Who acts.** `run_as` names a role declared in `roles:` (required; no
+  implicit role, no admin). The actor is `automation:<name>` (cannot collide
+  with an account: user names have no `:`). The audit row records that actor
+  and the run id; the run records the person whose change fired it.
+  `current_user` cannot be filled by an automation: validation refuses an
+  automation whose move `set`s it or whose `create` target defaults to it, or
+  that writes a `type: user` field.
+- **The queue.** `_automation_runs`: automation, entity, record id, trigger,
+  key, due_at, step (index of the last completed action), attempts, status
+  (`queued`, `done`, `failed`, `cancelled`, `skipped`), error, error count,
+  contract version, fired_by, chain depth, root event.
+  - Keys: change triggers `(automation, entity, id, record version after the
+    write)`; date `(automation, id, date value)`; schedule `(automation, slot,
+    id)`. A unique key makes a retried request or a re-run harmless while a
+    deal won twice fires twice.
+  - The queue row is the **last statement** of the write, after the record
+    and the audit row, inside the same `db.transaction`. Native (SQLite,
+    Postgres): one transaction. Cloudflare Worker (Durable Object SQLite, no
+    rollback): the write is synchronous, so the row is committed with the
+    record, and a refusal earlier in the write never leaves a run behind.
+- **Date triggers are future queue rows.** When a record is written, its
+  date trigger's `due_at` is computed and its queued row replaced if the date
+  changed (no scan of every record per tick). Adding a date automation only
+  arms due times after the contract version that adds it was approved: no
+  firing for history.
+- **Steps.** Each action and the run's `step` are written together, so a
+  retry continues after the last completed action, never repeats one.
+- **Retries.** Only server and database errors retry (1 min, 10 min, 1 h).
+  A rule refusal fails once; a repeat of the same failure increments the
+  count on the one row instead of adding rows.
+- **Contract changes.** At run time the automation is looked up in the live
+  contract: removed or renamed → `cancelled`; record gone → `skipped`.
+- **Loops and limits.** Writes made by a run can fire other automations up to
+  chain depth 5, and at most 100 writes per root event; an automation never
+  re-fires itself on the same record within one chain. The runner works in
+  slices (about 200 ms or 100 runs) so it never holds up requests.
 - **Runner.**
-  - Native server: a timer every 30 s, plus an immediate kick after a write
-    that queued something.
-  - Cloudflare Worker: a Cron Trigger every minute; plus `ctx.waitUntil` after
-    a write that queued something.
-  - `keelson dev`: runs queued work immediately after the request, so a
-    developer sees the effect at once.
-- **Date and schedule triggers.** The runner scans for records whose date
-  trigger is due and has not fired (`_automation_fired`: automation, record,
-  key = the date value it fired for). A change to the date field gives a new
-  key, so it fires again. Schedules keep `last_run` per automation and catch
-  up once (not once per missed slot) after downtime.
-- **Retries.** A failed run retries 3 times (1 min, 10 min, 1 h), then stays
-  `failed` with its error. A run refused by a rule (409/403/422) does not retry:
-  the rule will refuse again.
-- **Loops.** A write made by an automation can trigger other automations, up
-  to a chain depth of 5 (carried on the queue row). Beyond it the run fails
-  with `automation_loop`. An automation never re-triggers itself on the same
-  record within one chain.
-- **Batches.** Triggers inside `POST /api/v1/batch` queue at commit, one per
-  record and automation, from the final state.
+  - Native: a background thread every 30 s plus a kick after a write that
+    queued something; it takes the same `write_lock` as requests. Postgres
+    later: claim with leases (`FOR UPDATE SKIP LOCKED`).
+  - Cloudflare Worker: a Durable Object alarm set to the earliest `due_at`
+    (durable, retried by the platform), re-set after each slice.
+  - `keelson dev`: runs queued work right after the request.
+- **Schedules.** `last_slot` per automation; after downtime or a pause, catch
+  up once, not once per missed slot. `for:` pages by id cursor, a few hundred
+  records per slice, and only queues runs.
+- **Batches (native only; refused on the Worker today).** Triggers fire from
+  the final state at commit, once per (automation, record, move made).
+- **Pause.** A switch outside the contract stops queuing; on resume, dates
+  and schedules catch up once.
+- **App timezone.** `app.timezone` is a fixed offset today; v1 keeps that
+  (no daylight saving in Malaysia) and spec.md is corrected to match.
+
+## Checks when a contract is proposed
+
+Unknown entity/field/move/state; `if`/`where`/values that do not parse;
+`run_as` not a declared role; `record:` not a `part_of` parent; unknown
+`create.entity`; unsupported `every`; `current_user` cases above; a `create`
+copying a field that some readers of the new record may not read (the same
+`expr_reveals` / `lookup_leak` checks as computed fields); and change review
+flags a new or wider `run_as` grant as widening access.
 
 ## Admin
 
-- Build → Automations: each automation, its last runs, failures with the
-  error, "Run again" for a failed run, and a pause switch (stored outside the
-  contract, so pausing needs no contract change).
-- `GET /api/v1/automations/runs?status=failed`, and the same over MCP.
-- Contract validation: unknown entity/field/move/state, `if`/`where`
-  expressions that do not parse, `run_as` roles that do not exist,
-  `update.record` that is not a ref, `create.entity` unknown, unsupported
-  `every` text.
+Build → Automations: each automation, recent runs, failures with error and
+count, "Run again", and pause. `GET /api/v1/automations/runs?status=failed`,
+and the same over MCP.
 
 ## Not in version 1
 
-Webhooks, email, calls to other APIs, an events feed. Adding them later means
-new action kinds on the same queue; the trigger side does not change.
-
-## Open questions for review
-
-1. Is per-automation `run_as` role the right access model, or should actions
-   run with the access of the person whose change fired them?
-2. `changed: [fields]` — compare against the stored record before the write;
-   is "changed" for computed fields needed?
-3. `for:` over many records on a schedule (10k jobs): page through in chunks,
-   one transaction each?
-4. Is the D1 path (no transaction) acceptable as "at least once" with
-   idempotent queue keys?
+Webhooks, email, notifications, calls to other APIs; `deleted` triggers;
+writing to a linked record other than a `part_of` parent; copying a
+quotation's lines into an invoice (roadmap item 3). Purchase approval's
+"notify the approver" is a Task assigned to the approver until notifications
+exist.

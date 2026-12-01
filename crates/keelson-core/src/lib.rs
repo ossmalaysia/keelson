@@ -187,6 +187,8 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     }
     db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
     documents::migrate(db);
+    // databases created by an early build of automations, before def_hash
+    let _ = db.execute("ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT", params![]);
     ensure_indexes(db, contract);
     Ok(())
 }

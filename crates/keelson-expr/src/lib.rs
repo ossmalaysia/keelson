@@ -71,7 +71,9 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize, usize)>, ExprError> {
             i += 1;
             let mut v = String::new();
             while i < c.len() && c[i] != ch {
-                if c[i] == '\\' && i + 1 < c.len() {
+                // `\'`, `\"` and `\\` stand for the character; any other backslash
+                // is kept, so a pattern such as '\b' reaches matches() whole
+                if c[i] == '\\' && i + 1 < c.len() && matches!(c[i + 1], '\'' | '"' | '\\') {
                     i += 1;
                 }
                 v.push(c[i]);
@@ -225,6 +227,12 @@ impl<'a> P<'a> {
                             return err(format!("{id}() takes {n} argument{}, not {}", if n == 1 { "" } else { "s" }, args.len()));
                         }
                     }
+                    // a pattern written in the rule is checked now, so a bad one is refused when the contract loads
+                    if id == "matches" {
+                        if let Kind::Lit(Value::String(p)) = &args[1].kind {
+                            pattern::check(p)?;
+                        }
+                    }
                     Ok(self.mk(Kind::Call(id, args), s))
                 }
                 _ => {
@@ -248,8 +256,8 @@ impl<'a> P<'a> {
 }
 
 /// Every function the language provides.
-pub const FUNCTIONS: [&str; 19] = [
-    "abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains",
+pub const FUNCTIONS: [&str; 20] = [
+    "abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains", "matches",
     "if", "today", "now", "days_between", "hours_between", "add_days", "add_hours", "date",
 ];
 
@@ -258,7 +266,7 @@ pub const FUNCTIONS: [&str; 19] = [
 fn fixed_arity(name: &str) -> Option<usize> {
     match name {
         "today" | "now" => Some(0),
-        "days_between" | "hours_between" | "add_days" | "add_hours" | "date" => Some(2),
+        "days_between" | "hours_between" | "add_days" | "add_hours" | "date" | "matches" => Some(2),
         "if" => Some(3),
         _ => None,
     }
@@ -552,7 +560,78 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
                 v => err(format!("contains() on {}", kind_of(v))),
             }
         }
+        "matches" => {
+            need(2)?;
+            match (&a[0], &a[1]) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::String(text), Value::String(p)) => pattern::is_match(p, text).map(Value::Bool),
+                (Value::String(_), v) => err(format!("matches(): the pattern must be text, not {}", kind_of(v))),
+                (v, _) => err(format!("matches(): argument 1 must be text, not {}", kind_of(v))),
+            }
+        }
         _ => err(format!("unknown function '{name}'")),
+    }
+}
+
+/// `matches(text, pattern)`: regular expressions, each compiled once per
+/// thread. The engine (`regex-lite`) never backtracks, so any pattern runs in
+/// time linear in the text; patterns are also capped in length and size.
+pub mod pattern {
+    use super::{err, ExprError};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// The longest pattern accepted, in characters.
+    pub const MAX_LEN: usize = 500;
+    /// How many compiled patterns are kept per thread before the cache starts over.
+    const CACHE: usize = 256;
+
+    type Compiled = Result<regex_lite::Regex, String>;
+
+    thread_local! {
+        static COMPILED: RefCell<HashMap<String, Compiled>> = RefCell::new(HashMap::new());
+    }
+
+    fn compile(p: &str) -> Compiled {
+        if p.chars().count() > MAX_LEN {
+            return Err(format!("a pattern may be at most {MAX_LEN} characters"));
+        }
+        if p.chars().any(char::is_control) {
+            // usually a double-quoted YAML string turned `\b` into a backspace
+            return Err("it contains a control character; in a double-quoted YAML string write each backslash twice (\"\\\\b\" for \\b)".to_string());
+        }
+        regex_lite::RegexBuilder::new(p).size_limit(1 << 18).nest_limit(64).build().map_err(|e| e.to_string())
+    }
+
+    fn with<T>(p: &str, f: impl FnOnce(&Compiled) -> T) -> T {
+        COMPILED.with(|c| {
+            let mut c = c.borrow_mut();
+            if !c.contains_key(p) {
+                if c.len() >= CACHE {
+                    c.clear();
+                }
+                c.insert(p.to_string(), compile(p));
+            }
+            f(&c[p])
+        })
+    }
+
+    /// Is this a pattern `matches()` accepts? For a pattern written in a rule,
+    /// so the message may quote it: it is the contract's own text.
+    pub fn check(p: &str) -> Result<(), ExprError> {
+        with(p, |r| match r {
+            Ok(_) => Ok(()),
+            Err(e) => err(format!("matches(): the pattern is not valid: {}", e)),
+        })
+    }
+
+    /// Does the pattern match somewhere in `text`? A pattern read from a
+    /// record that is not valid is an error naming neither it nor the text.
+    pub fn is_match(p: &str, text: &str) -> Result<bool, ExprError> {
+        with(p, |r| match r {
+            Ok(re) => Ok(re.is_match(text)),
+            Err(_) => err("matches(): the pattern is not a valid pattern"),
+        })
     }
 }
 
@@ -631,6 +710,52 @@ mod tests {
         let e = r("customer.name * 2").unwrap_err().0;
         assert!(!e.contains("Acme") && e.contains("text"), "{e}");
         assert_eq!(paths(&parse("a.b > c && a.b < d.e.f").unwrap()), vec![vec!["a", "b"], vec!["c"], vec!["d", "e", "f"]]);
+    }
+
+    #[test]
+    fn matches_finds_a_pattern_on_word_boundaries() {
+        let b = json!({"a": "Acme Sdn. Bhd.", "b": "Berhad Holdings", "c": "Hasdn Bhd Trading", "d": "ACME SDN BHD", "e": "Shubhda", "n": null, "x": 5, "p": "["});
+        let r = |x: &str| eval(&parse(x).unwrap(), &b);
+        // the backslash stays in the string, so `\b` and `\s` reach the pattern
+        let rule = r"matches(lower(NAME), '\b(sdn\.?\s*bhd|berhad)\b')";
+        assert_eq!(r(&rule.replace("NAME", "a")).unwrap(), json!(true));
+        assert_eq!(r(&rule.replace("NAME", "b")).unwrap(), json!(true));
+        assert_eq!(r(&rule.replace("NAME", "c")).unwrap(), json!(false), "`hasdn` is not the word `sdn`");
+        assert_eq!(r(&rule.replace("NAME", "e")).unwrap(), json!(false), "`bhd` inside a word does not count");
+        assert_eq!(r(r"matches(d, '(?i)\bsdn\s+bhd\b')").unwrap(), json!(true), "(?i) ignores case");
+        assert_eq!(r(r"matches(d, '\bsdn\s+bhd\b')").unwrap(), json!(false));
+        assert_eq!(r("matches(n, 'x')").unwrap(), Value::Null, "no value, no answer");
+        assert!(r("matches(x, 'x')").is_err());
+        // a pattern from a record that is not valid: an error that does not echo it
+        let e = r("matches(a, p)").unwrap_err().0;
+        assert!(!e.contains('[') && !e.contains("Acme"), "{e}");
+        // quotes and backslashes still escape
+        assert_eq!(r(r"'it\'s' + '\\'").unwrap(), json!("it's\\"));
+    }
+
+    #[test]
+    fn a_bad_pattern_in_a_rule_is_refused_when_it_parses() {
+        assert!(parse("matches(a, '(unclosed')").unwrap_err().0.contains("not valid"));
+        assert!(parse(&format!("matches(a, '{}')", "x".repeat(501))).unwrap_err().0.contains("at most 500"));
+        assert!(parse("matches(a, '\u{8}sdn')").unwrap_err().0.contains("control character"));
+        assert!(parse("matches(a)").unwrap_err().0.contains("takes 2 arguments"));
+        assert!(parse("matches(a, b)").is_ok(), "a pattern from a field is checked when it is used");
+        // a pattern that would backtrack badly elsewhere runs in linear time here
+        let t = format!("{}!", "a".repeat(20_000));
+        let v = eval(&parse("matches(t, '^(a+)+$')").unwrap(), &json!({"t": t})).unwrap();
+        assert_eq!(v, json!(false));
+    }
+
+    #[test]
+    fn the_largest_patterns_on_long_text_stay_fast_or_are_refused() {
+        // measured: at most ~0.3 s on 120 KB of text (time grows with the text, never explodes)
+        let text = format!("{}!", "ab ".repeat(40_000));
+        for p in [r"(a|b|\s){1,100}x", r"((a|b)+\s*){1,50}!$", r"(?i)(\w{1,20}\s*){1,30}z", r"(.*.*.*.*.*.*.*.*){1,10}z", r"((((a{1,10}){1,10}){1,10}){1,10})"] {
+            let t = std::time::Instant::now();
+            let _ = eval(&parse("matches(t, p)").unwrap(), &json!({"t": text, "p": p}));
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{p} took {:?}", t.elapsed());
+        }
+        assert!(parse(r"matches(t, '((((a{1,10}){1,10}){1,10}){1,10})')").unwrap_err().0.contains("not valid"), "too large once compiled");
     }
 
     #[test]

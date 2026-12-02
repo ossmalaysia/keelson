@@ -15,6 +15,10 @@ mod rollup_tests;
 #[cfg(test)]
 mod numbering_tests;
 #[cfg(test)]
+mod matches_tests;
+#[cfg(test)]
+mod unique_tests;
+#[cfg(test)]
 mod oauth_tests;
 #[cfg(test)]
 mod lookup_tests;

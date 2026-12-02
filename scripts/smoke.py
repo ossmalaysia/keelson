@@ -494,6 +494,45 @@ dj("PATCH", f"/api/v1/records/Product/{pr['id']}", {"price": 300}); c, ln = dj("
 check("lookup: computed follows the product, a copied price stays", ln["line_total"] == 600 and ln["unit_price"] == 250, str(ln))
 bad = os.path.join(dev_dir, "bad-lookup.yaml"); open(bad, "w").write(LOOK.replace("customer.credit_limit", "customer.credt_limit"))
 r = cli("validate", bad); check("lookup to a field that does not exist is rejected", r.returncode == 1 and "`credt_limit` is not a field of Customer" in r.stderr, r.stderr)
+# --- patterns in rules
+PAT = """keelson: 1
+app: { name: patterns, title: Patterns }
+entities:
+  Company:
+    fields:
+      name: { type: text, required: true }
+    computed:
+      malaysian: { type: bool, expr: "matches(name, '(?i)\\\\b(sdn\\\\.?\\\\s*bhd|berhad)\\\\b')" }
+      tax_rate: { type: number, rollup: { entity: TaxRate, via: company, op: latest, field: rate, by: effective_from, where: "effective_from <= today()" } }
+  TaxRate:
+    unique: [company, effective_from]
+    fields:
+      company: { type: ref, entity: Company, required: true }
+      rate: { type: number, required: true }
+      effective_from: { type: date, required: true }
+  Bill:
+    fields:
+      number: { type: text, numbering: { pattern: "{kind|map:INVOICE=I,CREDIT_NOTE=C}{size}-{seq:3}" } }
+      kind: { type: enum, values: [INVOICE, CREDIT_NOTE], default: INVOICE }
+      amount: { type: money, required: true }
+    computed:
+      size: { type: text, expr: "if(amount >= 1000, 'L', 'S')" }
+"""
+open(DEVC, "w").write(PAT)
+c, a = dj("POST", "/api/v1/records/Company", {"name": "Acme Sdn. Bhd."}); c, b = dj("POST", "/api/v1/records/Company", {"name": "Hasdn Bhdx"})
+check("matches: a word-boundary pattern in a computed field", a["malaysian"] is True and b["malaysian"] is False, f"{a} {b}")
+for rate, since in [(6, "2020-01-01"), (8, "2024-03-01"), (10, "2999-01-01")]:
+    dj("POST", "/api/v1/records/TaxRate", {"company": a["id"], "rate": rate, "effective_from": since})
+c, r = dj("GET", f"/api/v1/records/Company/{a['id']}"); check("rollup latest: the rate in force today", r["tax_rate"] == 8, str(r))
+c, r = dj("POST", "/api/v1/records/TaxRate", {"company": a["id"], "rate": 9, "effective_from": "2024-03-01"})
+c2, r2 = dj("POST", "/api/v1/records/TaxRate", {"company": b["id"], "rate": 9, "effective_from": "2024-03-01"})
+check("unique together: a repeated pair is refused, another company is fine", c == 422 and r["error"]["code"] == "not_unique" and c2 == 201, f"{r} {r2}")
+nums = [dj("POST", "/api/v1/records/Bill", body)[1].get("number") for body in [{"amount": 5}, {"kind": "CREDIT_NOTE", "amount": 5}, {"amount": 5000}, {"amount": 7}]]
+check("numbering: mapped and computed parts, each its own series", nums == ["IS-001", "CS-001", "IL-001", "IS-002"], str(nums))
+bad = os.path.join(dev_dir, "bad-map.yaml"); open(bad, "w").write(PAT.replace("INVOICE=I,CREDIT_NOTE=C}", "INVOICE=I}"))
+r = cli("validate", bad); check("numbering: a map that misses an enum value is rejected", r.returncode == 1 and "gives no text for `CREDIT_NOTE`" in r.stderr, r.stderr)
+bad = os.path.join(dev_dir, "bad-pattern.yaml"); open(bad, "w").write(PAT.replace("berhad)", "berhad"))
+r = cli("validate", bad); check("matches: a pattern that is not valid is rejected", r.returncode == 1 and "pattern is not valid" in r.stderr, r.stderr)
 st, h, text = raw("GET", "/healthz"); check("health endpoint", st == 200 and json.loads(text)["ok"] is True)
 open(DEVC, "w").write(NEW)
 raw("GET", "/api/v1/meta")

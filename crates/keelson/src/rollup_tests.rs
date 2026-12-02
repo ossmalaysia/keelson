@@ -161,3 +161,71 @@ fn a_where_reads_through_a_link_whatever_the_lines_own_rules_read() {
     let got = call("GET", &format!("records/Order/{}", o["id"].as_str().unwrap()), json!({}));
     assert_eq!((got["dear_lines"].as_i64(), got["premium_lines"].as_i64(), got["dear_bare"].as_i64()), (Some(2), Some(2), Some(2)), "{got}");
 }
+
+/// `op: latest` / `earliest`: the value of one field from the child that
+/// comes last / first by another, e.g. the cost or tax rate in force today.
+const LATEST: &str = r#"
+app: { name: costs, timezone: "+08:00" }
+roles:
+  staff: { title: Staff }
+  buyer: { title: Buyer, inherits: [staff] }
+entities:
+  Product:
+    fields:
+      name: { type: text, required: true }
+    computed:
+      unit_cost: { type: money, rollup: { entity: Cost, via: product, op: latest, field: amount, by: valid_from, where: "valid_from <= today()" } }
+      next_cost: { type: money, rollup: { entity: Cost, via: product, op: earliest, field: amount, by: valid_from, where: "valid_from > today()" } }
+      supplier: { type: text, rollup: { entity: Cost, via: product, op: latest, field: supplier, by: valid_from, where: "valid_from <= today()" } }
+      first_cost: { type: money, rollup: { entity: Cost, via: product, op: earliest, field: amount, by: valid_from } }
+      first_by_supplier: { type: money, rollup: { entity: Cost, via: product, op: earliest, field: amount, by: supplier } }
+      margin: { type: money, expr: "100 - unit_cost" }
+  Cost:
+    fields:
+      product: { type: ref, entity: Product, required: true }
+      amount: { type: money, required: true }
+      supplier: { type: text }
+      valid_from: { type: date }
+      note: { type: text, read: [buyer] }
+"#;
+
+#[test]
+fn latest_picks_the_value_of_the_child_in_force() {
+    let (db, c) = crate::test_support::open(LATEST); // today is 2026-11-30
+    let p = post(&db, &c, "Product", json!({"name": "Laptop"}));
+    let pid = p["id"].as_str().unwrap();
+    assert_eq!((p["unit_cost"].clone(), p["first_cost"].clone(), p["margin"].clone()), (Value::Null, Value::Null, Value::Null), "no children, no value");
+    for (amount, from, who) in [(60, "2026-01-01", "A"), (70, "2026-11-01", "B"), (80, "2027-01-01", "C"), (50, "2025-06-01", "D")] {
+        post(&db, &c, "Cost", json!({"product": pid, "amount": amount, "valid_from": from, "supplier": who}));
+    }
+    post(&db, &c, "Cost", json!({"product": pid, "amount": 1, "supplier": "no date"}));
+    post(&db, &c, "Cost", json!({"product": pid, "amount": 999, "supplier": ""}));
+    let get = || handle(&db, &c, &root(), "GET", &format!("/api/v1/records/Product/{}", pid), "").unwrap().1;
+    let r = get();
+    assert_eq!(r["unit_cost"], json!(70), "the latest that has started: {r}");
+    assert_eq!(r["supplier"], json!("B"), "any field type, here text: {r}");
+    assert_eq!(r["next_cost"], json!(80), "the earliest still to come: {r}");
+    assert_eq!(r["first_cost"], json!(50), "a child with no `by` value is never picked: {r}");
+    assert_eq!(r["first_by_supplier"], json!(60), "empty text is no value either: {r}");
+    assert_eq!(r["margin"], json!(30), "other computed fields use it: {r}");
+    // a newer cost takes over at once
+    post(&db, &c, "Cost", json!({"product": pid, "amount": 75, "valid_from": "2026-11-30", "supplier": "E"}));
+    assert_eq!(get()["unit_cost"], json!(75));
+}
+
+#[test]
+fn latest_is_checked_when_the_contract_loads_and_hidden_when_its_order_is() {
+    let bad = |from: &str, to: &str| changes::parse_and_check(&LATEST.replacen(from, to, 1)).err().unwrap_or_default().join("\n");
+    assert!(bad("by: valid_from, where: \"valid_from <= today()\" } }\n      next", "where: \"valid_from <= today()\" } }\n      next").contains("needs `by`"));
+    assert!(bad("by: valid_from, where: \"valid_from <= today()\" } }\n      next", "by: starts, where: \"valid_from <= today()\" } }\n      next").contains("`by` must be a field of Cost; `starts` is not"));
+    assert!(bad("op: latest, field: amount", "op: newest, field: amount").contains("sum, count, min, max, avg, latest or earliest"));
+    let with_by = LATEST.replace("      margin:", "      total: { type: money, rollup: { entity: Cost, via: product, op: sum, field: amount, by: valid_from } }\n      margin:");
+    assert!(changes::parse_and_check(&with_by).unwrap_err().join("\n").contains("`by` is only for"));
+    // ordering by a field someone may not read would tell them how it compares
+    let c = changes::parse_and_check(&LATEST.replace("by: valid_from }", "by: note }")).unwrap_or_else(|e| panic!("{:?}", e));
+    let staff = Actor { name: "sam".into(), scope: Scope::Use, roles: vec!["staff".into()], all_data: false, key: false };
+    let buyer = Actor { name: "bo".into(), scope: Scope::Use, roles: vec!["buyer".into()], all_data: false, key: false };
+    let h = keelson_core::access::hidden(&c, &c["entities"]["Product"], &staff);
+    assert!(h.contains("first_cost") && !h.contains("unit_cost"), "{h:?}");
+    assert!(keelson_core::access::hidden(&c, &c["entities"]["Product"], &buyer).is_empty());
+}

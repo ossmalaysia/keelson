@@ -260,8 +260,44 @@ pub fn indexed_fields(edef: &Value) -> Vec<String> {
     out
 }
 
-/// The name Keelson gives the index on `entity.field`; only indexes named this
-/// way are ever created or dropped by Keelson.
+/// The sets of fields an entity's `unique` says must be unique together:
+/// `unique: [a, b]` is one set, `unique: [[a, b], [c, d]]` two.
+pub fn unique_keys(edef: &Value) -> Vec<Vec<String>> {
+    let Some(list) = edef.get("unique").and_then(|u| u.as_array()) else { return vec![] };
+    let names = |a: &[Value]| a.iter().filter_map(|f| f.as_str().map(String::from)).collect::<Vec<_>>();
+    let keys = if list.iter().all(Value::is_string) { vec![names(list)] } else { list.iter().filter_map(|k| k.as_array().map(|a| names(a))).collect() };
+    keys.into_iter().filter(|k| !k.is_empty()).collect()
+}
+
+/// Contract checks for an entity's `unique` (fields unique together).
+fn check_unique_keys(name: &str, def: &Value) -> Vec<String> {
+    let Some(u) = def.get("unique") else { return vec![] };
+    let at = format!("{}.unique", name);
+    let shape = u.as_array().filter(|l| !l.is_empty() && (l.iter().all(Value::is_string) || l.iter().all(|k| k.as_array().is_some_and(|a| a.iter().all(Value::is_string)))));
+    if shape.is_none() {
+        return vec![format!("{}: list the fields that must be unique together, e.g. `unique: [catalogue_item, currency]`, or several such lists", at)];
+    }
+    let mut errs = vec![];
+    for key in unique_keys(def) {
+        if key.len() < 2 {
+            errs.push(format!("{}: [{}] has one field; for that, mark the field itself `unique: true`", at, key.join(", ")));
+        }
+        for (i, f) in key.iter().enumerate() {
+            match def.get("fields").and_then(|x| x.get(f)) {
+                _ if key[..i].contains(f) => errs.push(format!("{}: `{}` is named twice", at, f)),
+                None if def.get("computed").and_then(|x| x.get(f)).is_some() => errs.push(format!("{}: `{}` is computed; only stored fields can be unique", at, f)),
+                None => errs.push(format!("{}: `{}` is not a field of {}", at, f, name)),
+                Some(d) if d.get("type").and_then(|t| t.as_str()) == Some("file") => errs.push(format!("{}: `{}` is a file field, which cannot be unique", at, f)),
+                Some(_) => {}
+            }
+        }
+    }
+    errs
+}
+
+/// The name Keelson gives the index on `entity.field` (`field` is `a+b` for
+/// fields unique together); only indexes named this way are ever created or
+/// dropped by Keelson.
 pub fn index_name(ent: &str, field: &str) -> String {
     format!("kx_{}_{}", ent, field)
 }
@@ -271,14 +307,21 @@ pub fn index_name(ent: &str, field: &str) -> String {
 /// so a database that refuses one still works; the failure is only logged.
 pub fn ensure_indexes(db: &Connection, contract: &Value) {
     let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) else { return };
+    // PostgreSQL cuts names at 63 bytes; compare with what it keeps, or a long
+    // name would be dropped and made again on every start
+    let fit = |n: String| if db.is_postgres() && n.len() > 63 { n[..63].to_string() } else { n };
     for (ent, edef) in ents {
-        let want = indexed_fields(edef);
-        for f in &want {
-            let sql = format!("CREATE INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({})", index_name(ent, f), ent, db.data_field(f));
+        // one field each, then the fields that are unique together (`unique: [a, b]`)
+        let mut want: Vec<(String, Vec<String>)> = indexed_fields(edef).into_iter().map(|f| (index_name(ent, &f), vec![f])).collect();
+        want.extend(unique_keys(edef).into_iter().map(|k| (index_name(ent, &k.join("+")), k)));
+        for (name, cols) in &want {
+            let exprs: Vec<String> = cols.iter().map(|f| db.data_field(f)).collect();
+            let sql = format!("CREATE INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({})", name, ent, exprs.join(", "));
             if let Err(e) = db.execute(&sql, params![]) {
-                eprintln!("keelson: could not create index on {}.{}: {}", ent, f, e);
+                eprintln!("keelson: could not create index on {}.{}: {}", ent, cols.join("+"), e);
             }
         }
+        let want: Vec<String> = want.into_iter().map(|(n, _)| fit(n)).collect();
         let existing_sql = if db.is_postgres() {
             "SELECT indexname FROM pg_indexes WHERE tablename = ?1"
         } else {
@@ -290,7 +333,7 @@ pub fn ensure_indexes(db: &Connection, contract: &Value) {
             Err(_) => vec![],
         };
         for name in existing.into_iter().filter(|n| n.starts_with(&prefix)) {
-            if !want.iter().any(|f| index_name(ent, f) == name) {
+            if !want.contains(&name) {
                 let _ = db.execute(&format!("DROP INDEX IF EXISTS \"{}\"", name), params![]);
             }
         }
@@ -371,6 +414,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                         }
                     }
                 }
+                errs.extend(check_unique_keys(name, def));
             }
         }
     }
@@ -460,6 +504,36 @@ pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String,
         .unwrap_or(0);
         if clash > 0 {
             return Err((422, "not_unique", format!("{} must be unique: another {} already has {}", label(name, def), ent, v), Some(name.clone())));
+        }
+    }
+    // fields unique together (`unique: [a, b]`): checked only when every one has a value
+    for key in unique_keys(edef) {
+        let vals: Vec<&Value> = key.iter().filter_map(|f| data.get(f).filter(|v| !v.is_null() && v.as_str() != Some(""))).collect();
+        if vals.len() < key.len() {
+            continue;
+        }
+        let (mut conds, mut ps): (Vec<String>, Vec<crate::db::Param>) = (vec![], vec![]);
+        for (f, v) in key.iter().zip(vals) {
+            match v.as_str() {
+                // text on the indexed expression, as for a single field
+                Some(s) => {
+                    ps.push(crate::db::Param::Text(s.to_string()));
+                    conds.push(format!("{} = ?{}", db.data_field(f), ps.len()));
+                }
+                None => {
+                    ps.push(crate::db::Param::Text(db.json_key(f)));
+                    ps.push(crate::db::Param::Text(v.to_string()));
+                    conds.push(db.json_equals("data", ps.len() - 1, ps.len()));
+                }
+            }
+        }
+        ps.push(crate::db::Param::Text(own_id.unwrap_or("").to_string()));
+        let sql = format!("SELECT COUNT(*) FROM \"{}\" WHERE {} AND id != ?{}", ent, conds.join(" AND "), ps.len());
+        let clash: i64 = db.query_row(&sql, ps, |r| r.get(0)).unwrap_or(0);
+        if clash > 0 {
+            let names: Vec<String> = key.iter().map(|f| label(f, &edef["fields"][f])).collect();
+            // the values are not repeated: the person may not see all of them
+            return Err((422, "not_unique", format!("{} must be unique together: another {} already has the same {}", names.join(" and "), ent, if key.len() == 2 { "pair" } else { "values" }), Some(key[0].clone())));
         }
     }
     Ok(())
@@ -657,6 +731,9 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         let cdef_child = contract.get("entities").and_then(|e| e.get(child)).cloned().unwrap_or(Value::Null);
         let mut values: Vec<f64> = vec![];
         let mut count = 0usize;
+        // `latest` / `earliest`: the child with the greatest / least `by` so far (its `by`, id and `field`)
+        let by = r.get("by").and_then(|e| e.as_str()).unwrap_or("");
+        let mut pick: Option<(Value, String, Value)> = None;
         if let (Some(id), false) = (id, cdef_child.is_null()) {
             let child_computed = keelson_engine::Computed::compile(&cdef_child);
             // `where` picks the children that count, e.g. only approved leave
@@ -680,13 +757,27 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
                     continue;
                 }
                 count += 1;
-                if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
+                if op == "latest" || op == "earliest" {
+                    let key = c.get(by).cloned().unwrap_or(Value::Null);
+                    let better = match &pick {
+                        _ if key.is_null() || key.as_str() == Some("") => false,
+                        None => true,
+                        Some((best, best_id, _)) => {
+                            let o = order(&key, best).then_with(|| cid.cmp(best_id));
+                            if op == "latest" { o.is_gt() } else { o.is_lt() }
+                        }
+                    };
+                    if better {
+                        pick = Some((key, cid.clone(), c.get(field).cloned().unwrap_or(Value::Null)));
+                    }
+                } else if let Some(n) = c.get(field).and_then(|v| v.as_f64()) {
                     values.push(n);
                 }
             }
         }
         let _ = ent;
         let out = match op {
+            "latest" | "earliest" => pick.map(|p| p.2).unwrap_or(Value::Null),
             "count" => json!(count),
             "sum" => json!(values.iter().sum::<f64>()),
             "min" => values.iter().cloned().reduce(f64::min).map(|v| json!(v)).unwrap_or(Value::Null),
@@ -697,6 +788,24 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         if let Some(o) = rec.as_object_mut() {
             o.insert(name.clone(), out);
         }
+    }
+}
+
+/// How a `latest` / `earliest` rollup orders its `by` values: numbers by
+/// size, text (dates and datetimes included) as text, false before true;
+/// numbers before text before anything else, so a mix still has one order.
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let rank = |v: &Value| match v {
+        Value::Number(_) => 0,
+        Value::String(_) => 1,
+        Value::Bool(_) => 2,
+        _ => 3,
+    };
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64().unwrap_or(0.0).total_cmp(&y.as_f64().unwrap_or(0.0)),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => rank(a).cmp(&rank(b)),
     }
 }
 

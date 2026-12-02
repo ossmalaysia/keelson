@@ -514,6 +514,8 @@ fn raise_series(db: &Connection, contract: &Value, items: &[Item], finals: &[Map
         let edef = &contract["entities"][&it.ent];
         let Some(fields) = edef.get("fields").and_then(|f| f.as_object()) else { continue };
         let rec = Value::Object(data.clone());
+        // a computed part (`{letter}`): the record worked out, once, only if a pattern needs it
+        let worked = std::cell::OnceCell::new();
         for (fname, fdef) in fields.iter().filter(|(_, d)| numbering::is_numbered(d)) {
             let Some(value) = data.get(fname).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
             let Some(pattern) = fdef.pointer("/numbering/pattern").and_then(|p| p.as_str()) else { continue };
@@ -521,6 +523,13 @@ fn raise_series(db: &Connection, contract: &Value, items: &[Item], finals: &[Map
                 if f.contains('.') {
                     let path: Vec<String> = f.split('.').map(String::from).collect();
                     text_of(&loader.value(edef, &rec, &path))
+                } else if edef.pointer(&format!("/computed/{}", f)).is_some() {
+                    let w = worked.get_or_init(|| {
+                        let mut w = rec.clone();
+                        crate::work_out(&loader, &it.ent, edef, Some(&it.id), &mut w);
+                        w
+                    });
+                    w.get(f).and_then(text_of)
                 } else {
                     data.get(f).and_then(text_of)
                 }

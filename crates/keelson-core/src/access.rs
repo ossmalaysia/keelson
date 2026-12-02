@@ -254,11 +254,9 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize,
                 || keelson_expr::parse(w).map(|e| keelson_expr::paths(&e).iter().any(|p| p.len() > 1 && lookup_hidden_at(contract, cdef, actor, p, depth + 1, memo))).unwrap_or(true)
         })
         .unwrap_or(false);
-    filter_reveals
-        || match rollup.get("field").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
-            Some(f) => hidden.contains(f),
-            None => false,
-        }
+    // the field it totals or picks, and for `latest`/`earliest` the field that
+    // orders the children (which one is picked tells how they compare)
+    filter_reveals || ["field", "by"].iter().any(|k| rollup.get(*k).and_then(|f| f.as_str()).filter(|f| !f.is_empty()).is_some_and(|f| hidden.contains(f)))
 }
 
 fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> BTreeSet<String> {
@@ -371,8 +369,19 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
                 }
             }
         }
+        // fields unique together, without any set that names a hidden field
+        if e.get("unique").is_some() {
+            let keys: Vec<Vec<String>> = crate::unique_keys(&edef).into_iter().filter(|k| !k.iter().any(|f| hide.contains(f))).collect();
+            if let Some(o) = e.as_object_mut() {
+                if keys.is_empty() {
+                    o.remove("unique");
+                } else {
+                    o.insert("unique".into(), json!(keys));
+                }
+            }
+        }
         // rules that mention a hidden field would reveal it
-        let reveals = |src: Option<&Value>| src.and_then(|s| s.as_str()).map(|s| expr_reveals(s, &blocked)).unwrap_or(false);
+        let reveals =|src: Option<&Value>| src.and_then(|s| s.as_str()).map(|s| expr_reveals(s, &blocked)).unwrap_or(false);
         if let Some(c) = e.get_mut("computed").and_then(|f| f.as_object_mut()) {
             c.retain(|_, d| !reveals(d.get("expr")));
         }

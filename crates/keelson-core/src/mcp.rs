@@ -23,9 +23,9 @@ fn tools(scope: Scope) -> Vec<Value> {
     let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record. date fields take YYYY-MM-DD; datetime fields take ISO 8601 with a time zone (2026-11-29T09:30:00+08:00) and come back in UTC."});
     let mut t = vec![
         tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
-        tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest.",
-            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}}), &["entity"], true, false),
-        tool("get_record", "Get one record by id.", json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+        tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest. With labels=true the result also has _labels: {Entity: {id: name}} for the records returned and the records their ref fields point at, so you can say \"Happy Client\" instead of an id.",
+            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}, "labels": {"type": "boolean", "description": "Also return the names (labels) of these records and of the records they link to"}}), &["entity"], true, false),
+        tool("get_record", "Get one record by id. With labels=true the result also has _labels: {Entity: {id: name}} for it and the records its ref fields point at.", json!({"entity": ent, "id": id, "labels": {"type": "boolean", "description": "Also return the names (labels) of this record and of the records it links to"}}), &["entity", "id"], true, false),
         tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
             json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
         tool("update_record", "Update fields of a record (partial). Lifecycle transitions, guards and who may make each move are enforced, e.g. a Deal cannot skip stages; describe_app marks each move `allowed` for you.",
@@ -80,7 +80,10 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
     let (method, path, body) = match name {
         "describe_app" => ("GET", "/api/v1/meta".to_string(), String::new()),
         "list_records" => ("GET", format!("/api/v1/records/{}", seg("entity")?), String::new()),
-        "get_record" => ("GET", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "get_record" => {
+            let q = if a.get("labels").and_then(|l| l.as_bool()) == Some(true) { "?labels=1" } else { "" };
+            ("GET", format!("/api/v1/records/{}/{}{}", seg("entity")?, seg("id")?, q), String::new())
+        }
         "create_record" => ("POST", format!("/api/v1/records/{}", seg("entity")?), body("data")),
         "update_record" => ("PATCH", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), body("data")),
         "delete_record" => {
@@ -146,6 +149,13 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         out = json!({"total": total, "returned": items.len(), "items": items});
         if next < total {
             out["next_offset"] = json!(next);
+        }
+        // names for this page only, as the REST list gives them with ?labels=1
+        if a.get("labels").and_then(|l| l.as_bool()) == Some(true) {
+            let ent = s("entity");
+            if let Some(edef) = app.contract.get("entities").and_then(|e| e.get(&ent)) {
+                out["_labels"] = crate::labels::for_items(&app.db, &app.contract, actor, &ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+            }
         }
     }
     Ok(out)

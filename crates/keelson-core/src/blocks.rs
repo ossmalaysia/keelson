@@ -49,7 +49,7 @@ pub const BLOCKS: [&str; 9] = ["header", "boxes", "box", "text", "table", "terms
 pub const SIZES: [&str; 4] = ["A4", "A5", "Letter", "80mm"];
 /// Points in a millimetre.
 pub const MM: f32 = 72.0 / 25.4;
-const FORMATS_HELP: &str = "money, upper, lower, or:TEXT, or a date format such as DD/MM/YYYY";
+pub const FORMATS_HELP: &str = "money, upper, lower, or:TEXT, or a date format such as DD/MM/YYYY";
 
 // ---- text: placeholders and **bold**
 
@@ -129,7 +129,16 @@ fn is_date_format(f: &str) -> bool {
     ["YYYY", "MM", "DD", "D", "M", "HH", "mm", "Do", "ddd"].iter().any(|t| f.contains(t))
 }
 
-fn format_ok(f: &str) -> bool {
+/// The `{name|format}` placeholders of a text string, as (name, format).
+pub fn placeholders(s: &str) -> Vec<(String, Option<String>)> {
+    pieces(s).into_iter().filter_map(|p| match p {
+        Piece::Ph(n, f) => Some((n, f)),
+        Piece::Lit(_) => None,
+    }).collect()
+}
+
+/// Is `f` a format a placeholder may name (`money`, `upper`, `or:TEXT`, a date format)?
+pub fn format_ok(f: &str) -> bool {
     matches!(f, "money" | "upper" | "lower") || f.starts_with("or:") || is_date_format(f)
 }
 
@@ -349,6 +358,7 @@ pub fn margins(v: &Value) -> Option<[f32; 4]> {
 
 /// What a check needs to know about the document it is in.
 pub struct Scope<'a> {
+    pub contract: &'a Value,
     pub at: String,
     pub ent: &'a str,
     pub edef: &'a Value,
@@ -388,14 +398,13 @@ impl Scope<'_> {
         };
         for p in pieces(s) {
             if let Piece::Ph(name, fmt) = p {
-                if extra.contains(&name.as_str()) {
-                    continue;
-                }
-                self.name(errs, at, &name, row);
-                if let Some(f) = fmt {
-                    if !format_ok(&f) {
+                if let Some(f) = &fmt {
+                    if !format_ok(f) {
                         errs.push(format!("{}: `{{{}|{}}}`: unknown format; use {}", at, name, f, FORMATS_HELP));
                     }
+                }
+                if !extra.contains(&name.as_str()) {
+                    self.name(errs, at, &name, row);
                 }
             }
         }
@@ -424,6 +433,11 @@ impl Scope<'_> {
     }
 
     fn when(&self, errs: &mut Vec<String>, at: &str, def: &Value, row: bool) {
+        self.when_with(errs, at, def, row, &[]);
+    }
+
+    /// `when`, where the names in `extra` are known too (a grouped total row's group field).
+    fn when_with(&self, errs: &mut Vec<String>, at: &str, def: &Value, row: bool, extra: &[&str]) {
         let Some(w) = def.get("when") else { return };
         let Some(src) = w.as_str() else {
             errs.push(format!("{}.when: must be an expression such as \"tax_rate > 0\" or \"doc.final\"", at));
@@ -437,6 +451,7 @@ impl Scope<'_> {
                         if p.len() != 2 || !DOC_KEYS.contains(&p[1].as_str()) {
                             errs.push(format!("{}.when: `{}`: doc has {}", at, p.join("."), DOC_KEYS.join(", ")));
                         }
+                    } else if p.len() == 1 && extra.contains(&p[0].as_str()) {
                     } else if p.len() > 1 {
                         errs.push(format!("{}.when: `{}` reads through a link; add a computed field (`{}: {{ expr: \"{}\" }}`) and name that", at, p.join("."), p.join("_"), p.join(".")));
                     } else {
@@ -453,6 +468,35 @@ impl Scope<'_> {
             None => errs.push(format!("{}: asset `{}` is not declared; add it under `assets` in the contract", at, name)),
             Some(d) if d.get("kind").and_then(|k| k.as_str()).unwrap_or("image") != kind => errs.push(format!("{}: asset `{}` is not a {} (it is declared as kind {})", at, name, kind, d.get("kind").and_then(|k| k.as_str()).unwrap_or("?"))),
             _ => {}
+        }
+    }
+
+    /// An image read from a file: a file field of the record, a computed
+    /// value holding one, or a path through links (`issuing_company.logo`)
+    /// ending on a stored file field.
+    fn file_field(&self, errs: &mut Vec<String>, at: &str, v: &Value) {
+        let Some(name) = v.as_str().filter(|n| !n.is_empty()) else {
+            errs.push(format!("{}: must name a file field, such as `logo` or `issuing_company.logo`", at));
+            return;
+        };
+        if !name.contains('.') {
+            self.name(errs, at, name, false);
+            if self.edef.pointer(&format!("/fields/{}/type", name)).and_then(|t| t.as_str()).is_some_and(|t| t != "file") {
+                errs.push(format!("{}: `{}` is not a file field", at, name));
+            }
+            return;
+        }
+        let path: Vec<String> = name.split('.').map(String::from).collect();
+        match crate::lookups::resolve(self.contract, self.edef, &path) {
+            Err(e) => errs.push(format!("{}: {}", at, e)),
+            Ok(t) if t.computed || t.def.get("type").and_then(|x| x.as_str()) != Some("file") => {
+                errs.push(format!("{}: `{}` is not a file field of {}", at, name, t.entity));
+            }
+            Ok(_) => {
+                if self.aud != "internal" && crate::documents::outside_path_hidden(self.contract, self.ent, &path) {
+                    errs.push(format!("{}: `{}` is not shown to a {} (a field on the way has a `read` list); a {} document cannot show it", at, name, self.aud, self.aud));
+                }
+            }
         }
     }
 
@@ -601,8 +645,20 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
                 errs.push(format!("{}: must be a map such as {{ logo: logo, title: QUOTATION, text: [...] }}", at));
                 return;
             }
-            if let Some(l) = body.get("logo") {
-                s.asset(errs, &format!("{}.logo", at), l, "image");
+            match body.get("logo") {
+                Some(l @ Value::Object(_)) => {
+                    let at = format!("{}.logo", at);
+                    keys(errs, &at, l, &["field", "asset"]);
+                    match l.get("field") {
+                        Some(f) => s.file_field(errs, &format!("{}.field", at), f),
+                        None => errs.push(format!("{}: needs `field` (a file field, e.g. issuing_company.logo), with an optional `asset` to fall back to", at)),
+                    }
+                    if let Some(a) = l.get("asset") {
+                        s.asset(errs, &format!("{}.asset", at), a, "image");
+                    }
+                }
+                Some(l) => s.asset(errs, &format!("{}.logo", at), l, "image"),
+                None => {}
             }
             if let Some(t) = body.get("title") {
                 s.text(errs, &format!("{}.title", at), t, false, &[]);
@@ -645,16 +701,14 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
         }
         "image" => {
             keys(errs, at, body, &["asset", "field", "width", "height", "align", "when"]);
-            match (body.get("asset"), body.get("field")) {
-                (Some(a), None) => s.asset(errs, &format!("{}.asset", at), a, "image"),
-                (None, Some(f)) => {
-                    let name = f.as_str().unwrap_or("");
-                    s.name(errs, &format!("{}.field", at), name, false);
-                    if s.edef.pointer(&format!("/fields/{}/type", name)).and_then(|t| t.as_str()).is_some_and(|t| t != "file") {
-                        errs.push(format!("{}.field: `{}` is not a file field", at, name));
-                    }
-                }
-                _ => errs.push(format!("{}: needs either `asset` (a declared image) or `field` (a file field of the record)", at)),
+            if body.get("asset").is_none() && body.get("field").is_none() {
+                errs.push(format!("{}: needs `asset` (a declared image), `field` (a file field of the record, or one through a link such as issuing_company.logo), or both (the field, falling back to the asset)", at));
+            }
+            if let Some(a) = body.get("asset") {
+                s.asset(errs, &format!("{}.asset", at), a, "image");
+            }
+            if let Some(f) = body.get("field") {
+                s.file_field(errs, &format!("{}.field", at), f);
             }
             s.len(errs, &format!("{}.width", at), body.get("width"));
             s.len(errs, &format!("{}.height", at), body.get("height"));
@@ -704,29 +758,62 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
                 s.align(errs, &format!("{}.align", at), c.get("align"));
                 s.when(errs, &at, c, false);
             }
-            if let Some(t) = body.get("total") {
-                keys(errs, &format!("{}.total", at), t, &["label", "sums"]);
-                if let Some(l) = t.get("label") {
-                    s.text(errs, &format!("{}.total.label", at), l, false, &[]);
-                }
-                match t.get("sums").and_then(|x| x.as_object()) {
-                    Some(sums) => {
-                        for (k, v) in sums {
-                            if !values.contains(k) {
-                                errs.push(format!("{}.total.sums: `{}` is not the `value` of a column", at, k));
-                            }
-                            match v.as_str() {
-                                Some("sum") => {}
-                                Some(f) => s.name(errs, &format!("{}.total.sums.{}", at, k), f, false),
-                                None => errs.push(format!("{}.total.sums.{}: must name a field of the record (such as subtotal) or be `sum`", at, k)),
-                            }
-                        }
+            match body.get("total") {
+                None => {}
+                Some(Value::Array(rows)) if !rows.is_empty() => {
+                    for (i, t) in rows.iter().enumerate() {
+                        check_total(s, errs, &format!("{}.total[{}]", at, i), t, &values);
                     }
-                    None => errs.push(format!("{}.total.sums: must be a map from a column's `value` to a field of the record, e.g. {{ amount: subtotal }}", at)),
                 }
+                Some(t @ Value::Object(_)) => check_total(s, errs, &format!("{}.total", at), t, &values),
+                Some(_) => errs.push(format!("{}.total: must be a row {{ label, sums }} or a list of rows, e.g. [{{ label: SUBTOTAL, sums: {{ amount: subtotal }} }}, {{ label: \"Tax {{rate}}%\", group: rate, sums: {{ tax: sum }} }}]", at)),
             }
         }
         _ => {}
+    }
+}
+
+/// One total row of a table: `{ label, sums, when }`, or with `group: <a
+/// line field>` one row for each value of that field among the lines.
+fn check_total(s: &Scope, errs: &mut Vec<String>, at: &str, t: &Value, values: &[String]) {
+    if !t.is_object() {
+        errs.push(format!("{}: must be a row such as {{ label: TOTAL, sums: {{ amount: subtotal }} }}", at));
+        return;
+    }
+    keys(errs, at, t, &["label", "sums", "group", "when"]);
+    let group = match t.get("group") {
+        None => None,
+        Some(g) => match g.as_str() {
+            Some(g) => {
+                s.name(errs, &format!("{}.group", at), g, true);
+                Some(g)
+            }
+            None => {
+                errs.push(format!("{}.group: must name a field of the lines, such as `rate`", at));
+                None
+            }
+        },
+    };
+    let extra: Vec<&str> = group.into_iter().collect();
+    if let Some(l) = t.get("label") {
+        s.text(errs, &format!("{}.label", at), l, false, &extra);
+    }
+    s.when_with(errs, at, t, false, &extra);
+    match t.get("sums").and_then(|x| x.as_object()) {
+        Some(sums) => {
+            for (k, v) in sums {
+                if !values.iter().any(|x| x == k) {
+                    errs.push(format!("{}.sums: `{}` is not the `value` of a column", at, k));
+                }
+                match (v.as_str(), group) {
+                    (Some("sum"), _) => {}
+                    (Some(_), Some(g)) => errs.push(format!("{}.sums.{}: a row per `{}` adds up its own lines; write `sum`", at, k, g)),
+                    (Some(f), None) => s.name(errs, &format!("{}.sums.{}", at, k), f, false),
+                    (None, _) => errs.push(format!("{}.sums.{}: must name a field of the record (such as subtotal) or be `sum`", at, k)),
+                }
+            }
+        }
+        None => errs.push(format!("{}.sums: must be a map from a column's `value` to a field of the record, e.g. {{ amount: subtotal }}", at)),
     }
 }
 
@@ -779,7 +866,7 @@ pub fn asset_names(ddef: &Value) -> Vec<String> {
     for item in ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten() {
         if let Some((kind, body, _)) = split_item(item) {
             match kind {
-                "header" => add(body.get("logo")),
+                "header" => add(body.get("logo").map(|l| l.get("asset").unwrap_or(l))),
                 "image" => add(body.get("asset")),
                 _ => {}
             }
@@ -788,9 +875,34 @@ pub fn asset_names(ddef: &Value) -> Vec<String> {
     out
 }
 
+/// The file fields the layout shows images from (header logos and image
+/// blocks), each once: names of the record and paths through links.
+pub fn image_fields(ddef: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for item in ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten() {
+        let Some((kind, body, _)) = split_item(item) else { continue };
+        let f = match kind {
+            "header" => body.pointer("/logo/field"),
+            "image" => body.get("field"),
+            _ => None,
+        };
+        if let Some(f) = f.and_then(|f| f.as_str()) {
+            if !out.iter().any(|o| o == f) {
+                out.push(f.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The paths through links (`issuing_company.logo`) the layout shows images from.
+pub fn image_paths(ddef: &Value) -> Vec<Vec<String>> {
+    image_fields(ddef).into_iter().filter(|f| f.contains('.')).map(|f| f.split('.').map(String::from).collect()).collect()
+}
+
 /// Does the layout show images from file fields?
 pub fn wants_images(ddef: &Value) -> bool {
-    ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten().any(|i| split_item(i).map(|(k, b, _)| k == "image" && b.get("field").is_some()).unwrap_or(false))
+    !image_fields(ddef).is_empty()
 }
 
 // ---- resolving: blocks + data → what is drawn
@@ -874,7 +986,8 @@ pub enum Block {
     Header { logo: Option<Img>, title: String, lines: Vec<Line> },
     Boxes(Vec<BoxDef>),
     Text { lines: Vec<Line>, size: Option<f32>, align: Align, color: Option<[u8; 3]> },
-    Table { columns: Vec<Column>, rows: Vec<Vec<Cell>>, total: Option<(String, Vec<Option<String>>)> },
+    /// `totals`: rows under the lines, each a label and a value per column.
+    Table { columns: Vec<Column>, rows: Vec<Vec<Cell>>, totals: Vec<(String, Vec<Option<String>>)> },
     Terms { title: Option<String>, rows: Vec<(String, Vec<Line>)> },
     Image { img: Img, width: Option<f32>, height: Option<f32>, align: Align },
     Spacer(f32),
@@ -922,6 +1035,21 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
         match embeds.assets.get(name) {
             Some((mime, bytes)) => Ok(Img { name: name.to_string(), mime: mime.clone(), bytes: bytes.clone() }),
             None => Err(embeds.missing.get(name).cloned().unwrap_or_else(|| format!("asset `{}` is not available", name))),
+        }
+    };
+    // `{ field, asset }`: the image in the file field (read through links for
+    // `a.b`), else the asset; nothing when neither gives one
+    let picture = |def: &Value| -> Result<Option<Img>, String> {
+        if let Some(f) = def.get("field").and_then(|f| f.as_str()) {
+            let mut ids = vec![];
+            crate::documents::image_files(record.get(f).unwrap_or(&null), &mut ids);
+            if let Some((mime, bytes)) = ids.iter().find_map(|id| embeds.images.get(id)) {
+                return Ok(Some(Img { name: f.to_string(), mime: mime.clone(), bytes: bytes.clone() }));
+            }
+        }
+        match def.get("asset").and_then(|a| a.as_str()) {
+            Some(a) => asset(a).map(Some),
+            None => Ok(None),
         }
     };
     let one = |v: Option<&Value>| -> String { v.and_then(|v| v.as_str()).and_then(|s| fill(s, &ctx)).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
@@ -975,9 +1103,10 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                 other => Block::Text { lines: text_lines(Some(other), &ctx), size: None, align: Align::Left, color: None },
             },
             "header" => Block::Header {
-                logo: match body.get("logo").and_then(|l| l.as_str()) {
-                    Some(l) => Some(asset(l)?),
-                    None => None,
+                logo: match body.get("logo") {
+                    Some(Value::String(l)) => Some(asset(l)?),
+                    Some(l @ Value::Object(_)) => picture(l)?,
+                    _ => None,
                 },
                 title: one(body.get("title")),
                 lines: text_lines(body.get("text"), &ctx),
@@ -1002,16 +1131,7 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                     .collect(),
             },
             "image" => {
-                let img = match (body.get("asset").and_then(|a| a.as_str()), body.get("field").and_then(|f| f.as_str())) {
-                    (Some(a), _) => Some(asset(a)?),
-                    (None, Some(f)) => {
-                        let mut ids = vec![];
-                        crate::documents::image_files(record.get(f).unwrap_or(&null), &mut ids);
-                        ids.first().and_then(|id| embeds.images.get(id)).map(|(mime, bytes)| Img { name: f.to_string(), mime: mime.clone(), bytes: bytes.clone() })
-                    }
-                    _ => None,
-                };
-                match img {
+                match picture(&body)? {
                     Some(img) => Block::Image { img, width: body.get("width").and_then(length), height: body.get("height").and_then(length), align: align_of(body.get("align"), Align::Left) },
                     None => continue,
                 }
@@ -1052,22 +1172,81 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                     }
                     rows.push(row);
                 }
-                let total = body.get("total").map(|t| {
+                let defs: Vec<Value> = match body.get("total") {
+                    Some(Value::Array(a)) => a.clone(),
+                    Some(t @ Value::Object(_)) => vec![t.clone()],
+                    _ => vec![],
+                };
+                let mut totals = vec![];
+                for t in &defs {
                     let sums_def = t.get("sums").and_then(|s| s.as_object()).cloned().unwrap_or_default();
-                    let cells = cols
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| {
-                            let key = c.get("value").and_then(|v| v.as_str())?;
-                            let src = sums_def.get(key)?.as_str()?;
-                            let money = c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
-                            let v = if src == "sum" { json!(sums[i]) } else { record.get(src).cloned().unwrap_or(Value::Null) };
-                            Some(show(&v, money.then_some("money")))
-                        })
-                        .collect();
-                    (one(t.get("label")), cells)
-                });
-                Block::Table { columns, rows, total }
+                    let money_of = |c: &Value| c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
+                    match t.get("group").and_then(|g| g.as_str()) {
+                        None => {
+                            if !shown(t, &ctx) {
+                                continue;
+                            }
+                            let cells = cols
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let key = c.get("value").and_then(|v| v.as_str())?;
+                                    let src = sums_def.get(key)?.as_str()?;
+                                    let v = if src == "sum" { json!(sums[i]) } else { record.get(src).cloned().unwrap_or(Value::Null) };
+                                    Some(show(&v, money_of(c).then_some("money")))
+                                })
+                                .collect();
+                            totals.push((one(t.get("label")), cells));
+                        }
+                        Some(g) => {
+                            // one row per value of `g`, in the order the lines first show it;
+                            // lines with no value in `g` are in no group
+                            let mut groups: Vec<(String, Value, Vec<f64>)> = vec![];
+                            for l in &lines {
+                                let raw = l.get(g).cloned().unwrap_or(Value::Null);
+                                let key = show(&raw, None);
+                                if key.trim().is_empty() {
+                                    continue;
+                                }
+                                let at = match groups.iter().position(|x| x.0 == key) {
+                                    Some(i) => i,
+                                    None => {
+                                        groups.push((key, raw, vec![0.0; cols.len()]));
+                                        groups.len() - 1
+                                    }
+                                };
+                                for (i, c) in cols.iter().enumerate() {
+                                    if let Some(v) = c.get("value").and_then(|v| v.as_str()) {
+                                        groups[at].2[i] += l.get(v).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    }
+                                }
+                            }
+                            for (_, raw, gsums) in groups {
+                                // the label and `when` see the record, with the group's value under `g`
+                                let mut seen = record.clone();
+                                if let Value::Object(o) = &mut seen {
+                                    o.insert(g.to_string(), raw);
+                                }
+                                let gctx = Ctx { record: &seen, doc, line: None };
+                                if !shown(t, &gctx) {
+                                    continue;
+                                }
+                                let label = t.get("label").and_then(|v| v.as_str()).and_then(|s| fill(s, &gctx)).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                                let cells = cols
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, c)| {
+                                        let key = c.get("value").and_then(|v| v.as_str())?;
+                                        sums_def.get(key)?;
+                                        Some(show(&json!(gsums[i]), money_of(c).then_some("money")))
+                                    })
+                                    .collect();
+                                totals.push((label, cells));
+                            }
+                        }
+                    }
+                }
+                Block::Table { columns, rows, totals }
             }
             _ => continue,
         };
@@ -1187,6 +1366,7 @@ thead {{ display: table-header-group; }}\n\
 tr {{ break-inside: avoid; page-break-inside: avoid; }}\n\
 .r, .lines th.r {{ text-align: right; }} .c, .lines th.c {{ text-align: center; }} .fit {{ white-space: nowrap; width: 1%; }}\n\
 .total td {{ font-weight: bold; border-top: 2px solid {c}; border-bottom: 0; }}\n\
+.total.more td {{ border-top: 0; }}\n\
 h3 {{ font-size: 9pt; letter-spacing: 1px; color: {c}; margin: 0 0 2mm; }}\n\
 .terms td {{ border: 1px solid #ccc; padding: 1.5mm 2mm; vertical-align: top; }}\n\
 .terms td:first-child {{ width: 32%; font-weight: bold; background: #f3f5f8; }}\n\
@@ -1272,7 +1452,7 @@ fn block_html(b: &Block, d: &Doc) -> String {
             }
             format!("<div class=\"blk {}\">{}</div>\n", align_class(*align), img_html(img, &st, &img.name))
         }
-        Block::Table { columns, rows, total } => {
+        Block::Table { columns, rows, totals } => {
             let cls = |c: &Column| {
                 let mut v = vec![align_class(c.align)];
                 if c.width == Width::Auto {
@@ -1305,9 +1485,9 @@ fn block_html(b: &Block, d: &Doc) -> String {
                 }
                 o.push_str("</tr>\n");
             }
-            if let Some((label, cells)) = total {
+            for (n, (label, cells)) in totals.iter().enumerate() {
                 let first = cells.iter().position(|c| c.is_some()).unwrap_or(cells.len());
-                o.push_str("<tr class=\"total\">");
+                o.push_str(if n == 0 { "<tr class=\"total\">" } else { "<tr class=\"total more\">" });
                 if first > 0 {
                     o.push_str(&format!("<td colspan=\"{}\">{}</td>", first, esc(label)));
                 }

@@ -758,7 +758,7 @@ impl<'a> Lay<'a> {
                     items.push(Item::Atom(Atom { h, ops: vec![Op::Image { idx, x, y: 0.0, w, h }], ..Default::default() }));
                 }
             }
-            Block::Table { columns, rows, total } => self.table(columns, rows, total.as_ref(), items, headers),
+            Block::Table { columns, rows, totals } => self.table(columns, rows, totals, items, headers),
         }
     }
 
@@ -797,7 +797,7 @@ impl<'a> Lay<'a> {
         a
     }
 
-    fn col_widths(&self, columns: &[Column], rows: &[Vec<Cell>], total: Option<&(String, Vec<Option<String>>)>) -> Vec<f32> {
+    fn col_widths(&self, columns: &[Column], rows: &[Vec<Cell>], totals: &[(String, Vec<Option<String>>)]) -> Vec<f32> {
         let px = 2.0 * MM;
         let head = Style { size: 8.0, color: WHITE, spacing: 0.0, bold: true };
         let mut ws: Vec<f32> = vec![0.0; columns.len()];
@@ -819,7 +819,7 @@ impl<'a> Lay<'a> {
                             m = m.max(l.iter().map(|run| self.f.width(&run.text, run.bold, self.d.size, 0.0)).sum());
                         }
                     }
-                    if let Some(v) = total.and_then(|t| t.1.get(i)).and_then(|v| v.as_ref()) {
+                    for v in totals.iter().filter_map(|t| t.1.get(i)).flatten() {
                         m = m.max(self.f.width(v, true, self.d.size, 0.0));
                     }
                     ws[i] = m + 2.0 * px + 0.5;
@@ -854,11 +854,11 @@ impl<'a> Lay<'a> {
         ws
     }
 
-    fn table(&mut self, columns: &[Column], rows: &[Vec<Cell>], total: Option<&(String, Vec<Option<String>>)>, items: &mut Vec<Item>, headers: &mut Vec<Atom>) {
+    fn table(&mut self, columns: &[Column], rows: &[Vec<Cell>], totals: &[(String, Vec<Option<String>>)], items: &mut Vec<Item>, headers: &mut Vec<Atom>) {
         if columns.is_empty() {
             return;
         }
-        let ws = self.col_widths(columns, rows, total);
+        let ws = self.col_widths(columns, rows, totals);
         let xs: Vec<f32> = ws.iter().scan(0.0, |acc, w| {
             let x = *acc;
             *acc += w;
@@ -904,11 +904,14 @@ impl<'a> Lay<'a> {
             a.ops.push(Op::Rule { x1: 0.0, y1: a.h - HAIR / 2.0, x2: self.w, y2: a.h - HAIR / 2.0, color: RULE, width: HAIR });
             items.push(Item::Atom(a));
         }
-        if let Some((label, cells)) = total {
+        for (n, (label, cells)) in totals.iter().enumerate() {
             let bold = Style { bold: true, ..base };
             let first = cells.iter().position(|c| c.is_some()).unwrap_or(cells.len());
             let mut a = Atom { header: Some(hi), h: self.line_h(base.size) + 2.0 * px, ..Default::default() };
-            a.ops.push(Op::Rule { x1: 0.0, y1: 0.75, x2: self.w, y2: 0.75, color: self.d.color, width: 1.5 });
+            // the rule above the first total row only; the rows after it follow on
+            if n == 0 {
+                a.ops.push(Op::Rule { x1: 0.0, y1: 0.75, x2: self.w, y2: 0.75, color: self.d.color, width: 1.5 });
+            }
             let lw: f32 = if first > 0 { ws[..first].iter().sum() } else { self.w };
             let mut y = px;
             if first > 0 || cells.iter().all(|c| c.is_none()) {
@@ -1058,10 +1061,10 @@ fn chars(d: &Doc) -> usize {
             Block::Header { title, lines: ls, .. } => title.len() + lines(ls),
             Block::Boxes(bs) => bs.iter().flat_map(|b| &b.sections).map(|s| s.title.as_ref().map(|t| t.len()).unwrap_or(0) + lines(&s.lines)).sum(),
             Block::Text { lines: ls, .. } => lines(ls),
-            Block::Table { columns, rows, total } => {
+            Block::Table { columns, rows, totals } => {
                 columns.iter().map(|c| c.title.len()).sum::<usize>()
                     + rows.iter().flatten().map(|c| lines(&c.lines) + c.bullets.iter().map(|b| b.len()).sum::<usize>()).sum::<usize>()
-                    + total.as_ref().map(|(l, cs)| l.len() + cs.iter().flatten().map(|c| c.len()).sum::<usize>()).unwrap_or(0)
+                    + totals.iter().map(|(l, cs)| l.len() + cs.iter().flatten().map(|c| c.len()).sum::<usize>()).sum::<usize>()
             }
             Block::Terms { title, rows } => title.as_ref().map(|t| t.len()).unwrap_or(0) + rows.iter().map(|(l, v)| l.len() + lines(v)).sum::<usize>(),
             Block::Image { .. } | Block::Spacer(_) | Block::PageBreak => 0,

@@ -50,6 +50,8 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     errs.extend(crate::numbering::check(&c));
     errs.extend(crate::assets::check(&c));
     errs.extend(crate::documents::check(&c));
+    errs.extend(crate::labels::check(&c));
+    errs.extend(crate::display::check(&c));
     errs.extend(crate::automations::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
@@ -252,6 +254,12 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                 }
                 if odef.get("documents").unwrap_or(&Value::Null) != def.get("documents").unwrap_or(&Value::Null) {
                     push("documents_changed", format!("Change the documents of {} (templates, audience or when they are issued)", name), &mut lines);
+                }
+                // how it is shown: its name for people, its records' names, the menu, list columns
+                for part in ["title", "label", "menu", "list"] {
+                    if odef.get(part) != def.get(part) {
+                        push("display_changed", format!("Change how {} is shown ({})", name, part), &mut lines);
+                    }
                 }
                 for part in ["computed", "invariants", "lifecycle"] {
                     if odef.get(part).unwrap_or(&Value::Null) != def.get(part).unwrap_or(&Value::Null) {

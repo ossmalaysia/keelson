@@ -43,7 +43,7 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     let actions = match d.get("do") {
         Some(Value::Array(a)) if !a.is_empty() => a,
         _ => {
-            errs.push(format!("{}.do: list at least one action (update, move or create)", at));
+            errs.push(format!("{}.do: list at least one action (update, move, create or notify)", at));
             return errs;
         }
     };
@@ -206,15 +206,16 @@ struct Source<'a> {
 }
 
 fn check_action(src: &Source, at: &str, a: &Value) -> Vec<String> {
-    let Some(o) = a.as_object() else { return vec![format!("{}: an action is a map: update, move or create", at)] };
-    let kinds: Vec<&str> = ["update", "move", "create"].into_iter().filter(|k| o.contains_key(*k)).collect();
-    let extra: Vec<&String> = o.keys().filter(|k| !["update", "move", "create", "record"].contains(&k.as_str())).collect();
+    let Some(o) = a.as_object() else { return vec![format!("{}: an action is a map: update, move, create or notify", at)] };
+    let kinds: Vec<&str> = ["update", "move", "create", "notify"].into_iter().filter(|k| o.contains_key(*k)).collect();
+    let extra: Vec<&String> = o.keys().filter(|k| !["update", "move", "create", "notify", "record"].contains(&k.as_str())).collect();
     if kinds.len() != 1 || !extra.is_empty() || (o.contains_key("record") && kinds != ["move"]) {
-        return vec![format!("{}: each action is exactly one of update, move or create", at)];
+        return vec![format!("{}: each action is exactly one of update, move, create or notify", at)];
     }
     match kinds[0] {
         "update" => check_update(src, &format!("{}.update", at), &o["update"]),
         "move" => check_move(src, &format!("{}.move", at), &o["move"], o.get("record")),
+        "notify" => crate::push::check_action(src.c, src.ename, src.edef, &format!("{}.notify", at), &o["notify"]),
         _ => check_create(src, &format!("{}.create", at), &o["create"]),
     }
 }

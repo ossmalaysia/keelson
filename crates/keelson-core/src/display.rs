@@ -13,11 +13,28 @@
 //!     list: [number, customer, status, total]   # the list's columns
 //! ```
 //!
-//! In `/meta`, every entity has `title`, `menu: { show, group, order }`,
+//! Menu groups can nest: `menu: { group: [Sales, Quotations] }` puts an
+//! entity under Quotations inside Sales (a plain `group: Sales` is one level;
+//! a `/` in a name is just a character). Siblings in the menu, entities and
+//! groups alike, come lowest `order` first; a group's order is its own (from
+//! `menu_groups`) or else the lowest order of anything inside it; without any
+//! order, contract order, after those with one.
+//!
+//! ```yaml
+//! menu_groups:                        # optional, by group name (at any level)
+//!   Sales: { order: 1 }
+//!   Settings: { title: Administration, order: 900 }
+//! ```
+//!
+//! In `/meta`, every entity has `title`, `menu: { show, group, path, order }`,
 //! `list` (the columns, or `null` for every field), and `parts` (the entities
 //! whose `part_of` field points at it: `[{ entity, via }]`); every field and
 //! computed value has `title` (its `label`, or its name in words). Names a
-//! person may not read are left out of `list` and `parts`.
+//! person may not read are left out of `list` and `parts`. `/meta` also has
+//! `menu`: the menu as a tree, already in order, of only the entities this
+//! person may know (`[{ entity, title } | { group, title, path, items }]`),
+//! so every front-end shows the same menu without sorting it itself.
+//! Each lifecycle move gets a `title` too (its own, or its name in words).
 use serde_json::{json, Map, Value};
 
 /// A name in words: `created_by` → `Created by`, `QuotationLine` → `Quotation line`.
@@ -80,8 +97,13 @@ pub fn check(contract: &Value) -> Vec<String> {
                     }
                 }
                 if let Some(g) = o.get("group") {
-                    if !g.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                        errs.push(format!("{}.menu.group: must be text, the heading it is listed under", ename));
+                    let ok = match g {
+                        Value::String(s) => !s.trim().is_empty(),
+                        Value::Array(a) => !a.is_empty() && a.len() <= MAX_DEPTH && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())),
+                        _ => false,
+                    };
+                    if !ok {
+                        errs.push(format!("{}.menu.group: must be the heading it is listed under (`group: Sales`), or a list of headings for groups inside groups, outermost first (`group: [Sales, Quotations]`, at most {} levels)", ename, MAX_DEPTH));
                     }
                 }
                 if let Some(n) = o.get("order") {
@@ -91,6 +113,11 @@ pub fn check(contract: &Value) -> Vec<String> {
                 }
             }
             Some(_) => errs.push(format!("{}.menu: must be `false` (not in the menu), `true`, or {{ group, order }}", ename)),
+        }
+        if let Some(v) = edef.get("search") {
+            if !v.is_boolean() {
+                errs.push(format!("{}.search: must be true (found by the search across the app) or false (left out of it)", ename));
+            }
         }
         for (key, what, eg) in [("list", "columns to show", "[number, customer, status]"), ("form", "fields a form shows, in order", "[number, customer, status, notes]")] {
             let Some(l) = edef.get(key) else { continue };
@@ -124,15 +151,134 @@ pub fn check(contract: &Value) -> Vec<String> {
             }
         }
     }
+    // the groups' own titles and order
+    match contract.get("menu_groups") {
+        None => {}
+        Some(Value::Object(gs)) => {
+            let used: Vec<String> = contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten().filter_map(|(_, d)| menu_path(d)).flatten().collect();
+            for (g, d) in gs {
+                let at = format!("menu_groups.{}", g);
+                if !used.contains(g) {
+                    errs.push(format!("{}: no entity is listed under `{}` (menu: {{ group: {} }})", at, g, g));
+                }
+                match d.as_object() {
+                    None => errs.push(format!("{}: must be {{ title, order }}", at)),
+                    Some(o) => {
+                        for k in o.keys() {
+                            if k != "title" && k != "order" {
+                                errs.push(format!("{}: unknown option `{}` (use title, order)", at, k));
+                            }
+                        }
+                        if o.get("title").is_some_and(|t| !t.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                            errs.push(format!("{}.title: must be text, the heading people see", at));
+                        }
+                        if o.get("order").is_some_and(|n| !n.is_number()) {
+                            errs.push(format!("{}.order: must be a number (lower comes first)", at));
+                        }
+                    }
+                }
+            }
+        }
+        Some(_) => errs.push("menu_groups: must be a map of group name to { title, order }".to_string()),
+    }
     errs
 }
 
-fn menu_of(edef: &Value) -> Value {
+/// Groups inside groups, at most this deep.
+pub const MAX_DEPTH: usize = 4;
+
+/// Where an entity sits in the menu: `None` when it is left out of it, `[]`
+/// at the top, `[Sales, Quotations]` inside Quotations inside Sales.
+pub fn menu_path(edef: &Value) -> Option<Vec<String>> {
     match edef.get("menu") {
-        Some(Value::Bool(false)) => json!({"show": false, "group": null, "order": null}),
-        Some(Value::Object(o)) => json!({"show": true, "group": o.get("group").cloned().unwrap_or(Value::Null), "order": o.get("order").cloned().unwrap_or(Value::Null)}),
-        _ => json!({"show": true, "group": null, "order": null}),
+        Some(Value::Bool(false)) => None,
+        Some(Value::Object(o)) => Some(match o.get("group") {
+            Some(Value::String(s)) => vec![s.trim().to_string()],
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).collect(),
+            _ => vec![],
+        }),
+        _ => Some(vec![]),
     }
+}
+
+fn menu_order(edef: &Value) -> Option<f64> {
+    edef.get("menu").and_then(|m| m.get("order")).and_then(|o| o.as_f64())
+}
+
+fn menu_of(edef: &Value) -> Value {
+    match menu_path(edef) {
+        None => json!({"show": false, "group": null, "path": [], "order": null}),
+        // `group` stays one text (the levels joined) for front-ends that know only one level
+        Some(p) => json!({"show": true, "group": if p.is_empty() { Value::Null } else { json!(p.join(" / ")) }, "path": p, "order": edef.get("menu").and_then(|m| m.get("order")).cloned().unwrap_or(Value::Null)}),
+    }
+}
+
+/// (entity, menu path, order, contract position)
+type Member = (String, Vec<String>, Option<f64>, usize);
+
+/// The menu as a tree in the order it is shown, of the entities in `known`
+/// (those this person may know) that are in the menu. Empty groups are left
+/// out, so a menu does not name a group it has nothing in.
+pub fn menu_tree(contract: &Value, known: &[String]) -> Value {
+    let members: Vec<Member> = contract
+        .get("entities")
+        .and_then(|e| e.as_object())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, (n, _))| known.contains(n))
+        .filter_map(|(i, (n, d))| menu_path(d).map(|p| (n.clone(), p, menu_order(d), i)))
+        .collect();
+    let refs: Vec<&Member> = members.iter().collect();
+    Value::Array(level(contract, &[], &refs).into_iter().map(|x| x.2).collect())
+}
+
+/// The entities in menu order (for anything else listed the way the menu is).
+pub fn menu_sequence(contract: &Value, known: &[String]) -> Vec<String> {
+    fn walk(items: &Value, out: &mut Vec<String>) {
+        for it in items.as_array().into_iter().flatten() {
+            if let Some(e) = it.get("entity").and_then(|e| e.as_str()) {
+                out.push(e.to_string());
+            }
+            if let Some(i) = it.get("items") {
+                walk(i, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(&menu_tree(contract, known), &mut out);
+    out
+}
+
+fn level(contract: &Value, at: &[String], members: &[&Member]) -> Vec<(Option<f64>, usize, Value)> {
+    let groups = contract.get("menu_groups");
+    let mut out: Vec<(Option<f64>, usize, Value)> = vec![];
+    let mut names: Vec<&String> = vec![];
+    for m in members {
+        if m.1.len() == at.len() {
+            let title = contract.get("entities").and_then(|e| e.get(&m.0)).and_then(|d| d.get("title")).and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| humanise(&m.0));
+            out.push((m.2, m.3, json!({"entity": m.0, "title": title})));
+        } else if !names.contains(&&m.1[at.len()]) {
+            names.push(&m.1[at.len()]);
+        }
+    }
+    for g in names {
+        let inside: Vec<&Member> = members.iter().copied().filter(|m| m.1.len() > at.len() && &m.1[at.len()] == g).collect();
+        let mut path = at.to_vec();
+        path.push(g.clone());
+        let items = level(contract, &path, &inside);
+        let own = groups.and_then(|gs| gs.get(g.as_str()));
+        let order = own.and_then(|o| o.get("order")).and_then(|o| o.as_f64()).or_else(|| inside.iter().filter_map(|m| m.2).reduce(f64::min));
+        let first = inside.iter().map(|m| m.3).min().unwrap_or(usize::MAX);
+        let title = own.and_then(|o| o.get("title")).and_then(|t| t.as_str()).map(String::from).unwrap_or_else(|| g.clone());
+        out.push((order, first, json!({"group": g, "title": title, "path": path, "items": items.into_iter().map(|x| x.2).collect::<Vec<_>>()})));
+    }
+    // lowest order first; without one, contract order, after those with one
+    out.sort_by(|a, b| {
+        let k = |o: Option<f64>| o.unwrap_or(f64::INFINITY);
+        k(a.0).partial_cmp(&k(b.0)).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1))
+    });
+    out
 }
 
 /// Fills in the presentation of every entity in `meta` (the contract as one
@@ -175,7 +321,17 @@ pub fn annotate(contract: &Value, meta: &mut Value) {
         });
         e["form"] = json!(form);
         e["parts"] = parts.remove(&name).unwrap_or_else(|| json!([]));
+        // each move's name for people: its own `title`, or its name (or where it goes) in words
+        for t in e.pointer_mut("/lifecycle/transitions").and_then(|t| t.as_array_mut()).into_iter().flatten() {
+            if !t.is_object() || t.get("title").and_then(|x| x.as_str()).is_some_and(|x| !x.trim().is_empty()) {
+                continue;
+            }
+            let n = t.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(humanise).or_else(|| t.get("to").and_then(|x| x.as_str()).map(|to| format!("Move to {}", to)));
+            t["title"] = json!(n);
+        }
     }
+    let known: Vec<String> = ents.keys().cloned().collect();
+    meta["menu"] = menu_tree(contract, &known);
 }
 
 #[cfg(test)]

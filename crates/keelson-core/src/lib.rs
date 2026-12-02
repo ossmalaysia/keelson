@@ -24,6 +24,9 @@ pub mod oauth;
 pub mod openapi;
 pub mod parts;
 pub mod pdf;
+pub mod push;
+pub mod pwa;
+pub mod search;
 pub mod users;
 
 use auth::{Actor, Scope};
@@ -222,6 +225,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(assets::DDL);
     ddl.push_str(documents::DDL);
     ddl.push_str(automations::DDL);
+    ddl.push_str(push::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -1664,6 +1668,15 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- notifications: the person's own list, and their browsers for Web Push (push.rs)
+        ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
+        ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),
+        ("POST", ["notifications", id, "read"]) => Ok((200, push::mark_read(&app.db, actor, Some(id))?)),
+        ("GET", ["push", "key"]) => Ok((200, push::key_info(&app.db, actor))),
+        ("POST", ["push", "subscriptions"]) => Ok((201, push::subscribe(&app.db, actor, &parse_body(body)?)?)),
+        ("DELETE", ["push", "subscriptions"]) => Ok((200, push::unsubscribe(&app.db, actor, &parse_body(body)?)?)),
+        // ---- search across the app by record names and searchable fields (search.rs)
+        ("GET", ["search"]) if !setup => Ok((200, search::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         // ---- several record writes, all or nothing
         ("POST", ["batch"]) => parts::batch(&app.db, &app.contract, actor, body),
         // ---- admin: where each automatic number series stands
@@ -1879,7 +1892,11 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
 pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match path {
         "/assets/icon.png" | "/favicon.ico" => Some(("image/png", include_bytes!("../../../ui/assets/icon.png"))),
-        "/assets/template-crm.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
+        // the installed app's icons (pwa.rs)
+        "/assets/icon-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-512.png"))),
+        "/assets/icon-maskable-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-maskable-512.png"))),
+        "/assets/apple-touch-icon.png" | "/apple-touch-icon.png" => Some(("image/png", include_bytes!("../../../ui/assets/apple-touch-icon.png"))),
+        "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
         _ => None,
     }

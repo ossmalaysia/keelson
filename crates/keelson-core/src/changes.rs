@@ -52,6 +52,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     errs.extend(crate::documents::check(&c));
     errs.extend(crate::labels::check(&c));
     errs.extend(crate::display::check(&c));
+    errs.extend(crate::pwa::check(&c));
     errs.extend(crate::automations::check(&c));
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
@@ -256,7 +257,7 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                     push("documents_changed", format!("Change the documents of {} (templates, audience or when they are issued)", name), &mut lines);
                 }
                 // how it is shown: its name for people, its records' names, the menu, list columns
-                for part in ["title", "label", "menu", "list"] {
+                for part in ["title", "label", "menu", "list", "form", "search"] {
                     if odef.get(part) != def.get(part) {
                         push("display_changed", format!("Change how {} is shown ({})", name, part), &mut lines);
                     }
@@ -336,6 +337,9 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
         if holders > 0 {
             impact.push(format!("{} person(s) hold the role {} and will lose whatever it allowed", holders, r));
         }
+    }
+    if old.get("menu_groups") != new.get("menu_groups") && !old.is_null() {
+        push("display_changed", "Change the menu's groups (menu_groups)".to_string(), &mut lines);
     }
     let (auto_lines, auto_impact) = crate::automations::review(old, new);
     lines.extend(auto_lines);

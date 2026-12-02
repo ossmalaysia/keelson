@@ -100,6 +100,89 @@ fn an_admin_sets_where_a_series_carries_on() {
     assert_eq!(items[0]["last"], 158);
 }
 
+/// Parts from a computed field and from a map of a field's values.
+const PARTS: &str = r#"
+app: { name: billing, timezone: "+08:00" }
+entities:
+  Bill:
+    fields:
+      number: { type: text, numbering: { pattern: "{kind|map:INVOICE=I,CREDIT_NOTE=C,PROFORMA=P}-{yyyy}-{seq:4}", on: issue } }
+      kind: { type: enum, values: [INVOICE, CREDIT_NOTE, PROFORMA], default: INVOICE }
+      issued_on: { type: date }
+      status: { type: enum, values: [Draft, Issued], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued]
+      transitions:
+        - { name: issue, from: [Draft], to: Issued, set: { issued_on: today } }
+  Memo:
+    fields:
+      ref: { type: text, numbering: { pattern: "{month}{prefix}{seq:3}", on: file } }
+      urgent: { type: bool, default: false }
+      code: { type: text }
+      filed_on: { type: date }
+      status: { type: enum, values: [Open, Filed], default: Open }
+    computed:
+      prefix: { type: text, expr: "if(urgent, 'U', if(code == '', null, code))" }
+      month: { type: text, expr: "upper(date(filed_on, 'MMM'))" }
+    lifecycle:
+      field: status
+      initial: Open
+      states: [Open, Filed]
+      transitions:
+        - { name: file, from: [Open], to: Filed, set: { filed_on: today } }
+"#;
+
+#[test]
+fn a_part_can_be_mapped_or_computed() {
+    let (db, c) = crate::test_support::open(PARTS); // today is 2026-11-30
+    let post = |ent: &str, body: Value| call(&db, &c, "POST", ent, body).unwrap();
+    let mv = |ent: &str, r: &Value, to: &str| call(&db, &c, "PATCH", &format!("{}/{}", ent, r["id"].as_str().unwrap()), json!({"status": to}));
+    let inv = post("Bill", json!({}));
+    let cn = post("Bill", json!({"kind": "CREDIT_NOTE"}));
+    let inv2 = post("Bill", json!({"kind": "INVOICE"}));
+    assert_eq!(mv("Bill", &cn, "Issued").unwrap()["number"], "C-2026-0001", "each letter is its own series");
+    assert_eq!(mv("Bill", &inv, "Issued").unwrap()["number"], "I-2026-0001");
+    assert_eq!(mv("Bill", &inv2, "Issued").unwrap()["number"], "I-2026-0002");
+    // a computed part sees what the move filled in (`filed_on`), and the rules' other values
+    let urgent = post("Memo", json!({"urgent": true}));
+    assert_eq!(mv("Memo", &urgent, "Filed").unwrap()["ref"], "NOVU001");
+    let coded = post("Memo", json!({"code": "HR"}));
+    assert_eq!(mv("Memo", &coded, "Filed").unwrap()["ref"], "NOVHR001");
+    // with no value the number would have a gap: refused, and no number is used
+    let blank = post("Memo", json!({}));
+    let e = mv("Memo", &blank, "Filed").unwrap_err();
+    assert_eq!((e.0, e.1.as_str()), (422, "rule_error"), "{}", e.2);
+    assert!(e.2.contains("`prefix` has no value"), "{}", e.2);
+    let urgent2 = post("Memo", json!({"urgent": true}));
+    assert_eq!(mv("Memo", &urgent2, "Filed").unwrap()["ref"], "NOVU002", "the refused write took no number");
+}
+
+#[test]
+fn an_import_raises_series_with_mapped_and_computed_parts() {
+    let (db, c) = crate::test_support::open(PARTS);
+    let lines = [
+        json!({"entity": "Bill", "id": "b1", "data": {"number": "C-2026-0040", "kind": "CREDIT_NOTE", "status": "Issued"}}),
+        json!({"entity": "Bill", "id": "b2", "data": {"number": "I-2026-0007", "kind": "INVOICE", "status": "Issued"}}),
+        // does not fit its own kind: no series is touched
+        json!({"entity": "Bill", "id": "b3", "data": {"number": "P-2026-0900", "kind": "INVOICE", "status": "Issued"}}),
+        json!({"entity": "Memo", "id": "m1", "data": {"ref": "NOVHR015", "code": "HR", "filed_on": "2026-11-02", "status": "Filed"}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let read = |_: &str| -> Result<Vec<u8>, String> { Err("no files".into()) };
+    let r = keelson_core::import::run(&db, &c, None, &read, &lines, &Default::default()).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut got: Vec<(String, i64)> = r.sequences.iter().map(|s| (s.2.clone(), s.3)).collect();
+    got.sort();
+    assert_eq!(got, vec![("C-2026-{seq}".to_string(), 40), ("I-2026-{seq}".to_string(), 7), ("NOVHR{seq}".to_string(), 15)]);
+    let cn = call(&db, &c, "POST", "Bill", json!({"kind": "CREDIT_NOTE"})).unwrap();
+    let issued = call(&db, &c, "PATCH", &format!("Bill/{}", cn["id"].as_str().unwrap()), json!({"status": "Issued"})).unwrap();
+    assert_eq!(issued["number"], "C-2026-0041");
+}
+
 #[test]
 fn a_number_already_held_is_skipped_and_huge_starts_are_refused() {
     let (db, c) = setup();

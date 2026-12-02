@@ -179,7 +179,16 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
-- Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`. Keelson adds and drops them as the contract changes; never create them by hand.
+- **Fields unique together**: `unique: [item, currency]` on the entity (next
+  to `fields`) means no two records may share that pair (one price per item
+  and currency). Give a list of lists for several sets:
+  `unique: [[room, day, hour], [booked_by, day, hour]]`. Each set has two or
+  more stored fields (not computed, not files). It is checked on create,
+  update and `keelson import` (`422 not_unique`, naming the fields, not the
+  values); a set is not checked while any of its fields is empty, so make
+  them `required` if empty must count too. Records already in the database
+  are not checked when the rule is added.
+- Indexes are created from the contract: every `ref`, `unique`, `searchable` and lifecycle field gets one, plus any field with `index: true`, plus one per set of fields unique together. Keelson adds and drops them as the contract changes; never create them by hand.
 - Reserved field names: `id`, `version`, `created_at`, `updated_at`.
 - **Rules with `today()` or `now()` in invariants** are checked on every save,
   so a record can become impossible to edit as time passes (e.g. `due >=
@@ -214,6 +223,20 @@ entities:
   role that can read the number could not read `code` (its `read` list, or
   `Customer` access rules that do not let them read every customer), the
   contract is refused: give the number a `read` list for those who can.
+- **A part from a computed field**: `{letter}` where `letter` is a computed
+  expression (not a rollup), e.g. `letter: { type: text, expr: "if(urgent,
+  'U', 'N')" }`. It is worked out when the number is given, after the move's
+  `set`, so it may use what the move fills in. If it has no value then, the
+  write is refused (`422 rule_error`) and no number is used. It must not be
+  worked out from the number itself, and everyone who can read the number
+  must be able to read it (as for `{field}`).
+- **A part mapped from a value**: `{kind|map:INVOICE=I,CREDIT_NOTE=C,PROFORMA=P}`
+  gives the text for the field's value: `"{kind|map:INVOICE=I,CREDIT_NOTE=C,PROFORMA=P}-{yyyy}-{seq:4}"`
+  gives `C-2026-0001` for a credit note. The field may be stored, computed or
+  through a link (`{customer.tier|map:GOLD=G,SILVER=S}`). For an `enum` the
+  map must give text for every value (checked when the contract loads); for
+  other fields a value with no text refuses the write, as above. A value may
+  map to no text (`PROFORMA=`). Map text cannot contain `=`, `|`, `,`, `{` or `}`.
 - Each different text around `{seq}` is its own series: `INV-2026-` restarts
   at 0001 in 2027, and `{branch}` gives each branch its own count.
 - A numbered field is unique and read-only: setting or changing it is refused
@@ -256,8 +279,26 @@ a `ref` to its parent, then:
       line_total: { type: money, expr: "quantity * unit_price" }
 ```
 
-- `op` is `sum`, `count`, `min`, `max` or `avg`; `via` is the child's `ref`
-  field; `field` may be a computed field of the child.
+- `op` is `sum`, `count`, `min`, `max`, `avg`, `latest` or `earliest`; `via`
+  is the child's `ref` field; `field` may be a computed field of the child.
+- **`latest` / `earliest`** give the value of `field` (any type: money, text,
+  date, a link) from the one child with the greatest / least `by` (a date,
+  datetime, number or text field of the child, stored or computed). With a
+  `where`, this is "the value in force": the cost or tax rate that applies
+  today, the last status note, the next delivery.
+
+  ```yaml
+  Product:
+    computed:
+      unit_cost: { type: money, rollup: { entity: SupplierCost, via: product, op: latest, field: unit_cost, by: valid_from, where: "valid_from <= today()" } }
+      next_cost: { type: money, rollup: { entity: SupplierCost, via: product, op: earliest, field: unit_cost, by: valid_from, where: "valid_from > today()" } }
+  ```
+
+  Children whose `by` is empty are skipped; with no child left the value is
+  `null`. Give `by` distinct values: on a tie one of them is picked, always
+  the same one. `by` is refused on the other ops and required on these two.
+  Read rules are as for any rollup, and someone who may not read `by` does
+  not see the result either (which child is picked tells how they compare).
 - **`where`** counts only some children: `days_taken: { type: number, rollup:
   { entity: Leave, via: employee, op: sum, field: days, where: "status ==
   'Approved'" } }`. It sees the child's fields and computed values and the
@@ -568,10 +609,27 @@ tool:
 
 Field names, numbers, strings in single quotes, `null`, `+ - * / %`,
 `== != < <= > >=`, `&& || !`, `in [..]`, and these functions only:
-`abs round min max len coalesce trim lower upper starts_with contains`
+`abs round min max len coalesce trim lower upper starts_with contains matches`
 `if today now days_between hours_between add_days add_hours date`.
 A misspelt field, an unknown function or a wrong number of arguments to
-`if` or a date function is rejected when the contract loads.
+`if`, `matches` or a date function is rejected when the contract loads.
+
+- **`matches(text, pattern)`**: `true` when the regular expression `pattern`
+  is found anywhere in `text` (anchor with `^` and `$` for the whole text).
+  `(?i)` at the start ignores case; `\b` is a word boundary, `\s` a space,
+  `\d` a digit (ASCII only). Malaysian company name:
+  `matches(name, '(?i)\b(sdn\.?\s*bhd|berhad)\b')`; a code of three capitals:
+  `matches(code, '^[A-Z]{3}$')`. `null` text gives `null`.
+  - **Backslashes**: inside an expression string a backslash is kept as
+    written (only `\'`, `\"` and `\\` are escapes). In a double-quoted YAML
+    string write every backslash twice: `expr: "matches(name, '\\bbhd\\b')"`;
+    in a single-quoted YAML string (quotes doubled) or a `>-` block write it
+    once. A single `\b` in double quotes becomes a backspace and is refused.
+  - A pattern written in the contract is checked when it loads (a bad one is
+    refused with the reason). Patterns may be up to 500 characters, and one
+    that compiles too large (deeply nested counted repeats) is refused; there
+    is no look-around or back-references. Matching never backtracks: time
+    grows in proportion to the text, so no pattern can stall the server.
 
 - **Lookups: `ref.field` reads a field of the linked record.** For
   `customer: { type: ref, entity: Customer }`, `customer.credit_limit` and

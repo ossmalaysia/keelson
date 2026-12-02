@@ -72,15 +72,25 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
                                     if v.and_then(|v| v.get("type")).and_then(|t| t.as_str()) != Some("ref") || v.and_then(|v| v.get("entity")).and_then(|t| t.as_str()) != Some(name.as_str()) {
                                         errs.push(format!("{}: `via` must be a ref field on {} that points to {}", at, child, name));
                                     }
-                                    let has = cd.get("fields").and_then(|f| f.get(field)).is_some() || cd.get("computed").and_then(|f| f.get(field)).is_some();
-                                    if op != "count" && !has {
+                                    let of_child = |f: &str| cd.get("fields").and_then(|x| x.get(f)).is_some() || cd.get("computed").and_then(|x| x.get(f)).is_some();
+                                    if op != "count" && !of_child(field) {
                                         errs.push(format!("{}: `field` must be a field of {}; `{}` is not", at, child, field));
+                                    }
+                                    // `latest` / `earliest`: the child that comes last / first by `by`
+                                    match (op, r.get("by")) {
+                                        ("latest" | "earliest", None) => errs.push(format!("{}: `op: {}` needs `by`, the field of {} that orders the records (e.g. a date)", at, op, child)),
+                                        ("latest" | "earliest", Some(b)) => match b.as_str() {
+                                            Some(b) if of_child(b) => {}
+                                            _ => errs.push(format!("{}: `by` must be a field of {}; `{}` is not", at, child, b.as_str().unwrap_or("?"))),
+                                        },
+                                        (_, Some(_)) => errs.push(format!("{}: `by` is only for `op: latest` or `op: earliest`", at)),
+                                        _ => {}
                                     }
                                     errs.extend(rollup_where_errors(&c, &at, child, cd, r.get("where")));
                                 }
                             }
-                            if !["sum", "count", "min", "max", "avg"].contains(&op) {
-                                errs.push(format!("{}: `op` must be sum, count, min, max or avg", at));
+                            if !["sum", "count", "min", "max", "avg", "latest", "earliest"].contains(&op) {
+                                errs.push(format!("{}: `op` must be sum, count, min, max, avg, latest or earliest", at));
                             }
                         }
                         _ => errs.push(format!("{}.computed.{}: needs exactly one of `expr` or `rollup`", name, k)),

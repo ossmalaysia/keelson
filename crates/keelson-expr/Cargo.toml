@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+# `matches()`: a small regex engine with no backtracking (linear time), built for size
+regex-lite = "0.1"

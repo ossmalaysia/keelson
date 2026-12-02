@@ -32,7 +32,43 @@ enum Part {
     Text(String),
     Seq(usize),
     Date(String),
+    /// `{field}`, `{link.field}` or a computed field's name
     Field(String),
+    /// `{field|map:A=x,B=y}`: the text the field's value maps to
+    Map(String, Vec<(String, String)>),
+}
+
+impl Part {
+    /// The field a `{field}` or `{field|map:..}` part reads.
+    fn field(&self) -> Option<&str> {
+        match self {
+            Part::Field(f) | Part::Map(f, _) => Some(f),
+            _ => None,
+        }
+    }
+}
+
+fn is_path(tok: &str) -> bool {
+    !tok.is_empty() && tok.split('.').all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// `A=x,B=y` (after `map:`): each value on the left gives the text on the right.
+fn parse_map(tok: &str, spec: &str) -> Result<Vec<(String, String)>, String> {
+    let usage = || format!("`{{{}}}`: write a map as {{field|map:VALUE=TEXT,VALUE=TEXT}}, e.g. {{kind|map:INVOICE=I,CREDIT_NOTE=C}}", tok);
+    let Some(pairs) = spec.strip_prefix("map:") else { return Err(usage()) };
+    let mut out: Vec<(String, String)> = vec![];
+    for pair in pairs.split(',') {
+        let (k, v) = pair.split_once('=').ok_or_else(usage)?;
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() || v.contains(['=', '|', '{']) {
+            return Err(usage());
+        }
+        if out.iter().any(|(x, _)| x == k) {
+            return Err(format!("`{{{}}}`: `{}` is mapped twice", tok, k));
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
 }
 
 fn parse(pattern: &str) -> Result<Vec<Part>, String> {
@@ -50,12 +86,18 @@ fn parse(pattern: &str) -> Result<Vec<Part>, String> {
                 }
                 let close = rest[open..].find('}').ok_or("a `{` has no closing `}`")? + open;
                 let tok = &rest[open + 1..close];
+                // `|` first: a map has `:` in it too
+                if let Some((f, spec)) = tok.split_once('|').filter(|(f, _)| is_path(f)) {
+                    parts.push(Part::Map(f.to_string(), parse_map(tok, spec)?));
+                    rest = &rest[close + 1..];
+                    continue;
+                }
                 parts.push(match tok.split_once(':') {
                     Some(("seq", w)) => Part::Seq(w.parse().ok().filter(|w| (1..=12).contains(w)).ok_or("`{seq:N}` needs N from 1 to 12")?),
                     _ if tok == "seq" => Part::Seq(0),
                     _ if DATE_TOKENS.contains(&tok) => Part::Date(tok.to_string()),
-                    _ if !tok.is_empty() && tok.split('.').all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) => Part::Field(tok.to_string()),
-                    _ => return Err(format!("`{{{}}}` is not a known part; use {{seq}}, {{seq:4}}, {{yyyy}}, {{yy}}, {{mm}}, {{dd}}, {{field}} or {{link.field}}", tok)),
+                    _ if is_path(tok) => Part::Field(tok.to_string()),
+                    _ => return Err(format!("`{{{}}}` is not a known part; use {{seq}}, {{seq:4}}, {{yyyy}}, {{yy}}, {{mm}}, {{dd}}, {{field}}, {{link.field}} or {{field|map:A=x,B=y}}", tok)),
                 });
                 rest = &rest[close + 1..];
             }
@@ -102,10 +144,33 @@ pub fn check(contract: &Value) -> Vec<String> {
             match parse(pattern) {
                 Err(e) => errs.push(format!("{}.pattern: {}", at, e)),
                 Ok(parts) => {
-                    for p in parts {
-                        let Part::Field(f) = p else { continue };
+                    for p in &parts {
+                        let Some(f) = p.field() else { continue };
+                        let f = f.to_string();
+                        // a map gives text for each value an enum can hold
+                        if let Part::Map(_, pairs) = p {
+                            let source = if f.contains('.') {
+                                lookups::resolve(contract, edef, &f.split('.').map(String::from).collect::<Vec<_>>()).ok().filter(|t| !t.computed).map(|t| t.def)
+                            } else {
+                                edef.pointer(&format!("/fields/{}", f))
+                            };
+                            if let Some(values) = source.filter(|d| d.get("type").and_then(|t| t.as_str()) == Some("enum")).and_then(|d| d.get("values")).and_then(|v| v.as_array()) {
+                                let names: Vec<String> = values.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect();
+                                let missing: Vec<&String> = names.iter().filter(|v| !pairs.iter().any(|(k, _)| k == *v)).collect();
+                                if !missing.is_empty() {
+                                    errs.push(format!("{}.pattern: `{{{}|map:..}}` gives no text for {}; map every value of `{}`", at, f, missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", "), f));
+                                }
+                                for (k, _) in pairs.iter().filter(|(k, _)| !names.contains(k)) {
+                                    errs.push(format!("{}.pattern: `{{{}|map:..}}` maps `{}`, which is not a value of `{}`", at, f, k, f));
+                                }
+                            }
+                        }
                         if f.contains('.') {
                             errs.extend(check_linked(contract, edef, fname, fdef, &f).into_iter().map(|e| format!("{}.pattern: {}", at, e)));
+                            continue;
+                        }
+                        if edef.pointer(&format!("/fields/{}", f)).is_none() && edef.pointer(&format!("/computed/{}", f)).is_some() {
+                            errs.extend(check_computed(contract, edef, fname, &f).into_iter().map(|e| format!("{}.pattern: {}", at, e)));
                             continue;
                         }
                         match edef.pointer(&format!("/fields/{}", f)) {
@@ -132,6 +197,38 @@ pub fn check(contract: &Value) -> Vec<String> {
                 errs.push(format!("{}.on: `{}` is not a move of {}; use `create` or one of: {}", at, on, ename, moves.join(", ")));
             }
         }
+    }
+    errs
+}
+
+/// `{letter}` where `letter` is a computed field: an expression (a rollup has
+/// nothing to total when a record is created), not worked out from the number
+/// itself, and readable by everyone who can read the number. It is read when
+/// the number is given; if it is empty then, the write is refused.
+fn check_computed(contract: &Value, edef: &Value, fname: &str, f: &str) -> Vec<String> {
+    let mut errs = vec![];
+    let Some(src) = edef.pointer(&format!("/computed/{}/expr", f)).and_then(|e| e.as_str()) else {
+        return vec![format!("`{{{}}}`: a number can use a computed expression, not a rollup", f)];
+    };
+    // what it is worked out from, through other computed fields, must not include the number
+    let (mut seen, mut todo) = (vec![f.to_string()], vec![src.to_string()]);
+    while let Some(src) = todo.pop() {
+        let Ok(ast) = keelson_expr::parse(&src) else { continue };
+        for name in keelson_expr::references(&ast).0 {
+            if name == fname {
+                errs.push(format!("`{{{}}}` is worked out from `{}` itself", f, fname));
+                return errs;
+            }
+            if !seen.contains(&name) {
+                if let Some(e) = edef.pointer(&format!("/computed/{}/expr", name)).and_then(|e| e.as_str()) {
+                    todo.push(e.to_string());
+                }
+                seen.push(name);
+            }
+        }
+    }
+    if let Some(role) = crate::access::lookup_leak(contract, edef, fname, &[f.to_string()]) {
+        errs.push(format!("`{{{}}}` is not visible to everyone who can read `{}` ({} cannot read it), so the number would show it to them; give `{}` a `read` list that only allows people who can read `{}`", f, fname, role, fname, f));
     }
     errs
 }
@@ -211,7 +308,8 @@ fn text_of(v: Option<&Value>) -> String {
 }
 
 /// The pattern with everything but the counter filled in, and the counter's width.
-fn series(parts: &[Part], rec: &Map<String, Value>, date: &str) -> (String, String, usize) {
+/// `Err` names the field of a `{field|map:..}` part whose value the map does not give text for.
+fn series(parts: &[Part], rec: &Map<String, Value>, date: &str) -> Result<(String, String, usize), String> {
     let (mut before, mut after, mut width, mut seen) = (String::new(), String::new(), 0, false);
     for p in parts {
         let s = match p {
@@ -228,10 +326,14 @@ fn series(parts: &[Part], rec: &Map<String, Value>, date: &str) -> (String, Stri
                 _ => date[8..10].to_string(),
             },
             Part::Field(f) => text_of(rec.get(f)),
+            Part::Map(f, pairs) => {
+                let v = text_of(rec.get(f));
+                pairs.iter().find(|(k, _)| *k == v).map(|(_, t)| t.clone()).ok_or_else(|| f.clone())?
+            }
         };
         if seen { after.push_str(&s) } else { before.push_str(&s) }
     }
-    (before, after, width)
+    Ok((before, after, width))
 }
 
 fn is_empty(v: Option<&Value>) -> bool {
@@ -289,21 +391,29 @@ pub fn preview(db: &Connection, contract: &Value, ent: &str, edef: &Value, creat
 
 #[allow(clippy::too_many_arguments)]
 fn fill(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>, take: bool) -> Result<(), ApiErr> {
+    // every series first, so a part that refuses does so before any number is taken
+    let mut due = vec![];
     for (fname, fdef) in due_fields(edef, creating, mv, data) {
         let (pattern, _) = numbering(fdef).unwrap_or(("", "create"));
         let parts = parse(pattern).map_err(|e| (500, "rule_error", e, Some(fname.clone())))?;
         // `{customer.code}`: the linked value as it is now, read once per number
         let mut values = data.clone();
         let loader = lookups::Loader::new(db, contract);
-        for p in &parts {
-            if let Part::Field(f) = p {
-                if f.contains('.') {
-                    let path: Vec<String> = f.split('.').map(String::from).collect();
-                    values.insert(f.clone(), loader.value(edef, &Value::Object(data.clone()), &path));
-                }
+        for f in parts.iter().filter_map(Part::field) {
+            if f.contains('.') {
+                let path: Vec<String> = f.split('.').map(String::from).collect();
+                values.insert(f.to_string(), loader.value(edef, &Value::Object(data.clone()), &path));
+            } else if edef.pointer(&format!("/computed/{}", f)).is_some() && is_empty(values.get(f)) {
+                // a computed part (`data` holds the values the rules worked out) with
+                // no value would leave a gap: refused here, before any number is taken
+                return Err((422, "rule_error", format!("{} cannot be given yet: `{}` has no value", label(fname, fdef), f), Some(fname.clone())));
             }
         }
-        let (before, after, width) = series(&parts, &values, &today());
+        let (before, after, width) = series(&parts, &values, &today())
+            .map_err(|f| (422, "rule_error", format!("{} cannot be given: the number has no text for this value of `{}`", label(fname, fdef), f), Some(fname.clone())))?;
+        due.push((fname, before, after, width));
+    }
+    for (fname, before, after, width) in due {
         let key = format!("{}{{seq}}{}", before, after);
         // a number some record already holds (another series' text can look the
         // same, or values carried over from before) is skipped, not reused
@@ -340,7 +450,8 @@ fn fill(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bo
 /// Where an existing number sits in its field's pattern, for an import: the
 /// series it belongs to, written as `list` shows it (`INV-2026-{seq}`), and its
 /// counter. `field` gives the value of a `{field}` or `{link.field}` part for
-/// this record; one it cannot give matches any text. Date parts match their
+/// this record; one it cannot give matches any text (for a `{field|map:..}`
+/// part, any text of the map; one it gives, the text it maps to). Date parts match their
 /// digits, whatever the date. `None` when the value does not follow the
 /// pattern (a number from an older scheme), and then no series is touched.
 pub fn locate(pattern: &str, value: &str, field: &dyn Fn(&str) -> Option<String>) -> Option<(String, i64)> {
@@ -368,6 +479,15 @@ fn match_from(parts: &[Part], s: &str, pos: usize, field: &dyn Fn(&str) -> Optio
             Some(v) => rest.starts_with(v.as_str()) && next(pos + v.len(), seq),
             None => (1..=rest.len()).filter(|end| rest.is_char_boundary(*end)).any(|end| next(pos + end, seq)),
         },
+        // the text the record's value maps to; with no value known, any text the map gives
+        Part::Map(f, pairs) => {
+            let known = field(f).filter(|v| !v.is_empty());
+            let texts: Vec<&str> = match &known {
+                Some(v) => pairs.iter().filter(|(k, _)| k == v).map(|(_, t)| t.as_str()).collect(),
+                None => pairs.iter().map(|(_, t)| t.as_str()).collect(),
+            };
+            texts.into_iter().any(|t| rest.starts_with(t) && next(pos + t.len(), seq))
+        }
         Part::Seq(w) => {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             for len in ((*w).max(1)..=digits).rev() {
@@ -427,7 +547,7 @@ mod tests {
     fn patterns_parse_and_fill() {
         let parts = parse("INV-{yyyy}-{branch}-{seq:4}/{mm}").unwrap();
         let rec: Map<String, Value> = serde_json::from_value(json!({"branch": "KL"})).unwrap();
-        assert_eq!(series(&parts, &rec, "2026-11-30"), ("INV-2026-KL-".to_string(), "/11".to_string(), 4));
+        assert_eq!(series(&parts, &rec, "2026-11-30"), Ok(("INV-2026-KL-".to_string(), "/11".to_string(), 4)));
         assert_eq!(parse("Q{seq}").unwrap(), vec![Part::Text("Q".into()), Part::Seq(0)]);
         assert!(parse("INV-{yyyy}").unwrap_err().contains("exactly once"));
         assert!(parse("{seq}{seq}").unwrap_err().contains("exactly once"));
@@ -436,6 +556,50 @@ mod tests {
         assert!(parse("{a-b}{seq}").unwrap_err().contains("not a known part"));
         assert!(parse("{a.}{seq}").unwrap_err().contains("not a known part"));
         assert_eq!(parse("{customer.code}-{seq}").unwrap()[0], Part::Field("customer.code".into()));
+    }
+
+    #[test]
+    fn a_map_part_gives_text_for_a_value() {
+        let parts = parse("{kind|map:INVOICE=I, CREDIT_NOTE=C,PROFORMA=}-{yyyy}-{seq:4}").unwrap();
+        assert_eq!(parts[0], Part::Map("kind".into(), vec![("INVOICE".into(), "I".into()), ("CREDIT_NOTE".into(), "C".into()), ("PROFORMA".into(), "".into())]));
+        let rec = |k: &str| serde_json::from_value::<Map<String, Value>>(json!({"kind": k})).unwrap();
+        assert_eq!(series(&parts, &rec("CREDIT_NOTE"), "2026-11-30"), Ok(("C-2026-".to_string(), "".to_string(), 4)));
+        assert_eq!(series(&parts, &rec("PROFORMA"), "2026-11-30"), Ok(("-2026-".to_string(), "".to_string(), 4)), "a value may map to no text");
+        assert_eq!(series(&parts, &rec("DEBIT_NOTE"), "2026-11-30"), Err("kind".to_string()), "a value with no text refuses");
+        assert!(parse("{kind|map:}{seq}").unwrap_err().contains("write a map as"));
+        assert!(parse("{kind|map:A=1,A=2}{seq}").unwrap_err().contains("mapped twice"));
+        assert!(parse("{kind|upper}{seq}").unwrap_err().contains("write a map as"));
+        assert_eq!(parse("{customer.kind|map:A=x}{seq}").unwrap()[0], Part::Map("customer.kind".into(), vec![("A".into(), "x".into())]));
+        // locate: the record's own value, or any text of the map when it is not known
+        let none = |_: &str| None;
+        let credit = |f: &str| (f == "kind").then(|| "CREDIT_NOTE".to_string());
+        assert_eq!(locate("{kind|map:INVOICE=I,CREDIT_NOTE=C}-{yyyy}-{seq:4}", "C-2025-0042", &none), Some(("C-2025-{seq}".to_string(), 42)));
+        assert_eq!(locate("{kind|map:INVOICE=I,CREDIT_NOTE=C}-{yyyy}-{seq:4}", "C-2025-0042", &credit), Some(("C-2025-{seq}".to_string(), 42)));
+        assert_eq!(locate("{kind|map:INVOICE=I,CREDIT_NOTE=C}-{yyyy}-{seq:4}", "I-2025-0042", &credit), None, "the record's own value must match");
+        assert_eq!(locate("{kind|map:INVOICE=I,CREDIT_NOTE=C}-{yyyy}-{seq:4}", "X-2025-0042", &none), None);
+    }
+
+    #[test]
+    fn computed_and_mapped_parts_are_checked() {
+        let c = |pattern: &str, extra: Value| {
+            let mut e = json!({"fields": {"number": {"type": "text", "numbering": {"pattern": pattern}}, "kind": {"type": "enum", "values": ["INVOICE", "CREDIT_NOTE"], "required": true}, "secret": {"type": "text", "read": ["boss"]}},
+                "computed": {"letter": {"type": "text", "expr": "if(kind == 'INVOICE', 'I', 'C')"}, "lines": {"type": "number", "rollup": {"entity": "Invoice", "via": "x", "op": "count"}},
+                    "loop": {"type": "text", "expr": "letter + number"}, "via_loop": {"type": "text", "expr": "loop"}, "peek": {"type": "text", "expr": "secret"}}});
+            if let (Some(o), Some(x)) = (e.as_object_mut(), extra.as_object()) {
+                for (k, v) in x {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            check(&json!({"roles": {"boss": {"title": "Boss"}}, "entities": {"Invoice": e}})).join("\n")
+        };
+        assert_eq!(c("{letter}-{seq}", json!({})), "");
+        assert_eq!(c("{kind|map:INVOICE=I,CREDIT_NOTE=C}-{seq}", json!({})), "");
+        assert!(c("{kind|map:INVOICE=I}-{seq}", json!({})).contains("gives no text for `CREDIT_NOTE`"));
+        assert!(c("{kind|map:INVOICE=I,CREDIT_NOTE=C,DEBIT=D}-{seq}", json!({})).contains("maps `DEBIT`, which is not a value"));
+        assert!(c("{lines}-{seq}", json!({})).contains("not a rollup"));
+        assert!(c("{via_loop}-{seq}", json!({})).contains("worked out from `number` itself"));
+        assert!(c("{peek}-{seq}", json!({})).contains("not visible to everyone"));
+        assert!(c("{letter|map:I=INV,C=CN}-{seq}", json!({})).is_empty(), "a computed value can be mapped too");
     }
 
     #[test]

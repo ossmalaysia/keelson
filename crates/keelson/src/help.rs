@@ -28,6 +28,7 @@ Run and maintain
   keelson service install|start|stop|status|uninstall
   keelson backup --out <new folder>
   keelson import <records.jsonl>        load records from another system (ids, states, numbers kept)
+  keelson asset put <name> <file>       upload a logo, stamp or font for documents (no server needed)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
 
@@ -133,6 +134,16 @@ keelson update [--check] [--version v0.0.5]
 Replaces this program with the latest release (or the one given), after
 checking its checksum. --check only says whether a new version exists.
 Data and the contract are unchanged. Restart Keelson afterwards.",
+        "asset" => "\
+keelson asset put <name> <file> [--contract contract.yaml] [--db keelson.db | --database-url URL]
+keelson asset list [--contract contract.yaml] [--db keelson.db | --database-url URL]
+
+Uploads a new version of an asset the contract declares under `assets`
+(logo, stamp, font), the same as Build → Assets, from the machine that holds
+the database: no server or browser needed, so a fresh install or an import
+can produce documents straight away. The image or font is checked from its
+bytes; every upload is a new version and is audited. `list` shows which
+declared assets are still missing.",
         "import" => "\
 keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
                [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]

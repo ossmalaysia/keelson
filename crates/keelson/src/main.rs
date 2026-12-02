@@ -30,6 +30,7 @@ mod backends;
 mod filestore;
 mod help;
 mod import_cli;
+mod asset_cli;
 mod service;
 mod tunnel;
 mod update;
@@ -911,6 +912,7 @@ fn main() {
             }
         }
         Some("import") => import_cli::main(rest),
+        Some("asset") => asset_cli::main(rest),
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {

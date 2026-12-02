@@ -4,15 +4,15 @@
 //! (`--all`: every row), files by size and checksum; then the map's own
 //! `verify:` totals. PASS or FAIL, as markdown or JSON; exit code 1 on FAIL.
 use crate::dec::Dec;
-use crate::import_cli::{read_under, Args};
-use crate::map::Check;
-use crate::migrate_cli::{fail, prepare, Stop};
+use crate::import_cli::Args;
+use crate::map::{self, Check, Kind, Made, Plan};
+use crate::migrate_cli::{fail, prepare, Prepared, Stop};
 use crate::source::{Source, Val};
 use keelson_core::import::{self, Item, Options};
 use keelson_core::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Rows compared per entity when neither --all nor --sample is given.
 const DEFAULT_SAMPLE: usize = 200;
@@ -44,7 +44,7 @@ struct Stored {
     updated: String,
 }
 
-fn same(a: &Value, b: &Value) -> bool {
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(_), Value::Number(_)) => Dec::of_json(a) == Dec::of_json(b),
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
@@ -52,7 +52,7 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn shown(v: &Value) -> String {
+pub(crate) fn shown(v: &Value) -> String {
     match v {
         Value::Null => "(none)".to_string(),
         Value::String(s) => format!("`{}`", s),
@@ -78,7 +78,7 @@ pub fn run(args: &Args, rest: &[String]) -> Result<Value, Stop> {
     result
 }
 
-fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> Result<Value, Stop> {
+fn compare(args: &Args, p: &Prepared, src: &mut Source) -> Result<Value, Stop> {
     let contract = &p.app.contract;
     let db = &p.app.db;
     // what the source says each record should be, normalised as an import stores it
@@ -142,41 +142,18 @@ fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> R
                     diffs.push(format!("{}.{}: source {}, Keelson {}", at, f, shown(want), shown(have)));
                 }
             }
-            let no_files = vec![];
+            let read = |rel: &str| p.made.read_file(p.files_dir.as_deref(), rel);
             for (f, fdef) in &fields {
-                if fdef.get("type").and_then(|t| t.as_str()) != Some("file") {
-                    continue;
-                }
-                let specs = it.files.iter().find(|(name, _, _)| name == f).map(|(_, s, _)| s).unwrap_or(&no_files);
-                let have: Vec<&Value> = match st.data.get(f) {
-                    Some(Value::Array(a)) => a.iter().collect(),
-                    Some(Value::Null) | None => vec![],
-                    Some(v) => vec![v],
-                };
-                if have.len() != specs.len() {
-                    diffs.push(format!("{}.{}: source has {} file(s), Keelson {}", at, f, specs.len(), have.len()));
-                    continue;
-                }
-                for (spec, meta) in specs.iter().zip(have) {
-                    let bytes = match read_under(p.files_dir.as_deref(), &spec.path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            diffs.push(format!("{}.{}: cannot read source file `{}`: {}", at, f, spec.path, e));
-                            continue;
-                        }
-                    };
-                    let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
-                    let fid = meta["id"].as_str().unwrap_or("");
-                    let kept: Option<String> = db.query_row("SELECT sha256 FROM _files WHERE id = ?1", params![fid], |r| r.get(0)).ok();
-                    if meta["name"].as_str() != Some(spec.name.as_str()) {
-                        diffs.push(format!("{}.{}: file name: source `{}`, Keelson {}", at, f, spec.name, shown(&meta["name"])));
-                    }
-                    if kept.as_deref() != Some(sha.as_str()) || meta["size"].as_u64() != Some(bytes.len() as u64) {
-                        diffs.push(format!("{}.{}: the file `{}` in Keelson is not the source's (size or checksum differ)", at, f, spec.path));
-                    }
+                if fdef.get("type").and_then(|t| t.as_str()) == Some("file") {
+                    compare_files(db, &read, &at, f, &it.files, st.data.get(f), &mut diffs);
                 }
             }
         }
+        // records a custom step gave (--also), and fields merge lines gave: checked against the source where the map says how
+        let custom = match custom_step(p, src, ent, &stored, &mut diffs) {
+            Ok(c) => c,
+            Err(e) => return Err(Stop { errors: vec![e], warnings }),
+        };
         let ok = missing.is_empty() && extra.is_empty() && diffs.is_empty();
         pass &= ok;
         let n_diffs = diffs.len();
@@ -191,6 +168,7 @@ fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> R
                 "compared": compared,
                 "differences": n_diffs,
                 "listed": listed(&diffs),
+                "custom_step": custom,
             }),
         );
         stored_all.insert(ent.clone(), stored);
@@ -211,14 +189,7 @@ fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> R
                 totals(c, datas.iter())
             }
         };
-        let mut diffs = vec![];
-        let keys: std::collections::BTreeSet<&String> = source.keys().chain(keelson.keys()).collect();
-        for key in keys {
-            let (s, k) = (source.get(key).copied().unwrap_or(Dec::ZERO), keelson.get(key).copied().unwrap_or(Dec::ZERO));
-            if s != k {
-                diffs.push(format!("{}: source {}, Keelson {}", if c.by.is_some() { key.as_str() } else { "total" }, s.text(), k.text()));
-            }
-        }
+        let (diffs, only_source, only_keelson) = compare_totals(c, &source, &keelson);
         let ok = diffs.is_empty();
         pass &= ok;
         let one = |m: &BTreeMap<String, Dec>| if c.by.is_none() { json!(m.get("").copied().unwrap_or(Dec::ZERO).text()) } else { json!(m.len()) };
@@ -228,6 +199,8 @@ fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> R
             "source": one(&source),
             "keelson": one(&keelson),
             "groups": if c.by.is_some() { json!(source.len().max(keelson.len())) } else { Value::Null },
+            "groups_missing_in_keelson": if c.by.is_some() { listed(&only_source) } else { Value::Null },
+            "groups_not_in_source": if c.by.is_some() { listed(&only_keelson) } else { Value::Null },
             "differences": diffs.len(),
             "listed": listed(&diffs),
         }));
@@ -240,6 +213,184 @@ fn compare(args: &Args, p: &crate::migrate_cli::Prepared, src: &mut Source) -> R
         "entities": ents,
         "checks": checks,
         "warnings": warnings,
+    }))
+}
+
+/// A file field: the source's files (`specs`) against what Keelson holds
+/// (`have`), by count, name, size and SHA-256.
+fn compare_files(db: &keelson_core::db::Db, read: &dyn Fn(&str) -> Result<Vec<u8>, String>, at: &str, f: &str, files: &[(String, Vec<import::FileSpec>, bool)], have: Option<&Value>, diffs: &mut Vec<String>) {
+    let no_files = vec![];
+    let specs = files.iter().find(|(name, _, _)| name == f).map(|(_, s, _)| s).unwrap_or(&no_files);
+    let have: Vec<&Value> = match have {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(Value::Null) | None => vec![],
+        Some(v) => vec![v],
+    };
+    if have.len() != specs.len() {
+        diffs.push(format!("{}.{}: source has {} file(s), Keelson {}", at, f, specs.len(), have.len()));
+        return;
+    }
+    for (spec, meta) in specs.iter().zip(have) {
+        let bytes = match read(&spec.path) {
+            Ok(b) => b,
+            Err(e) => {
+                diffs.push(format!("{}.{}: cannot read source file `{}`: {}", at, f, spec.path, e));
+                continue;
+            }
+        };
+        let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
+        let fid = meta["id"].as_str().unwrap_or("");
+        let kept: Option<String> = db.query_row("SELECT sha256 FROM _files WHERE id = ?1", params![fid], |r| r.get(0)).ok();
+        if meta["name"].as_str() != Some(spec.name.as_str()) {
+            diffs.push(format!("{}.{}: file name: source `{}`, Keelson {}", at, f, spec.name, shown(&meta["name"])));
+        }
+        if kept.as_deref() != Some(sha.as_str()) || meta["size"].as_u64() != Some(bytes.len() as u64) {
+            diffs.push(format!("{}.{}: the file `{}` in Keelson is not the source's (size or checksum differ)", at, f, spec.path));
+        }
+    }
+}
+
+/// What a custom step gave one entity, and how much of it the source vouches
+/// for. A record of its own (`--also`) for an entity the map reads is looked
+/// up among the source rows the map's `where:` leaves out; when it has one,
+/// every field the map defines is compared with that row through the map
+/// (differences fail the entity, like any other). Fields the map does not
+/// define, fields merge lines gave, and records with no source row are counted
+/// as "from the custom step, not checked against the source". `null` when the
+/// entity has nothing from a custom step.
+fn custom_step(p: &Prepared, src: &mut Source, ent: &str, stored: &HashMap<String, Stored>, diffs: &mut Vec<String>) -> Result<Value, String> {
+    let contract = &p.app.contract;
+    let db = &p.app.db;
+    let plain: Vec<&import::Input> = p.also.iter().filter(|i| i.record["entity"].as_str() == Some(ent)).collect();
+    let merged: Vec<&BTreeSet<String>> = p.patched.iter().filter(|((e, _), _)| e == ent).map(|(_, f)| f).collect();
+    if plain.is_empty() && merged.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut fields: BTreeMap<String, usize> = BTreeMap::new();
+    for f in merged.iter().copied().flatten() {
+        *fields.entry(f.clone()).or_default() += 1;
+    }
+    let em = p.map.entities.iter().find(|e| e.entity == ent && !e.skip);
+    // what the map defines for this entity
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    if let Some(em) = em {
+        defined.extend(em.fields.iter().map(|(f, _)| f.clone()));
+        for (k, c) in [("created_at", &em.created), ("updated_at", &em.updated), ("version", &em.version)] {
+            if c.is_some() {
+                defined.insert(k.to_string());
+            }
+        }
+    }
+    // the source rows of these records, among those the map's where: leaves out
+    let ids: HashSet<String> = plain.iter().filter_map(|i| i.record["id"].as_str().map(String::from)).collect();
+    let mut shadow = Made::default();
+    if let (Some(em), Some(unfiltered), Some((_, idcols))) = (em, p.plan.unfiltered.get(ent), p.plan.queries.get(ent)) {
+        if !ids.is_empty() {
+            let mut plan = Plan::default();
+            plan.queries.insert(ent.to_string(), (unfiltered.clone(), idcols.clone()));
+            // the rows `by:` looks records up in
+            for (_, fm) in &em.fields {
+                if let Kind::Ref { entity, by: Some(_), .. } = &fm.kind {
+                    if let Some(q) = p.plan.queries.get(entity) {
+                        plan.queries.entry(entity.clone()).or_insert_with(|| q.clone());
+                    }
+                }
+            }
+            let mut also_ids: HashMap<String, HashSet<String>> = HashMap::new();
+            for i in &p.also {
+                if let (Some(e), Some(id)) = (i.record["entity"].as_str(), i.record["id"].as_str()) {
+                    also_ids.entry(e.to_string()).or_default().insert(id.to_string());
+                }
+            }
+            let existing = |e: &str| -> HashSet<String> { read_stored(db, e).map(|s| s.into_keys().collect()).unwrap_or_default() };
+            let only = HashMap::from([(ent.to_string(), ids.clone())]);
+            shadow = map::make(&p.map, contract, src, &plan, &also_ids, &existing, p.files_dir.as_deref(), Some(&only));
+            for e in &shadow.errors {
+                diffs.push(format!("the source row of an --also record: {}", e));
+            }
+        }
+    }
+    let rows: HashMap<&str, &map::Record> = shadow.records.iter().filter_map(|r| Some((r.line["id"].as_str()?, r))).collect();
+    let read = |rel: &str| shadow.read_file(p.files_dir.as_deref(), rel);
+    let mut checked = 0;
+    let mut without: Vec<String> = vec![];
+    for i in &plain {
+        let id = i.record["id"].as_str().unwrap_or("").to_string();
+        let given: Vec<String> = i.record.get("data").and_then(|d| d.as_object()).into_iter().flatten().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.clone()).chain(["created_at", "updated_at", "version"].iter().filter(|k| i.record.get(**k).map(|v| !v.is_null()).unwrap_or(false)).map(|k| k.to_string())).collect();
+        let (Some(em), Some(row)) = (em, rows.get(id.as_str())) else {
+            without.push(id);
+            for k in given {
+                *fields.entry(k).or_default() += 1;
+            }
+            continue;
+        };
+        checked += 1;
+        for k in given.into_iter().filter(|k| !defined.contains(k)) {
+            *fields.entry(k).or_default() += 1;
+        }
+        let Some(st) = stored.get(&id) else { continue }; // reported as missing in Keelson
+        let item = match import::check_record(contract, &row.at, &row.line, &Options::default(), &mut vec![]) {
+            Ok(Some(item)) => item,
+            Ok(None) => continue,
+            Err(e) => {
+                diffs.extend(e);
+                continue;
+            }
+        };
+        // a field the source row leaves empty and the custom step fills is the custom step's,
+        // as with a merge line; a value the source has must be the one Keelson holds
+        let at = format!("{} `{}` (from --also, against its source row)", ent, id);
+        let gave = |k: &str| i.record.get(k).map(|v| !v.is_null()).unwrap_or(false);
+        let own = |k: &str, fields: &mut BTreeMap<String, usize>| *fields.entry(k.to_string()).or_default() += 1;
+        for (k, want, have) in [("created_at", &item.created, &st.created), ("updated_at", &item.updated, &st.updated)] {
+            if !defined.contains(k) {
+                continue;
+            }
+            if row.line.get(k).map(|v| !v.is_null()).unwrap_or(false) {
+                if want != have {
+                    diffs.push(format!("{}.{}: source `{}`, Keelson `{}`", at, k, want, have));
+                }
+            } else if gave(k) {
+                own(k, &mut fields);
+            }
+        }
+        if defined.contains("version") {
+            if row.line.get("version").map(|v| !v.is_null()).unwrap_or(false) {
+                if item.version != st.version {
+                    diffs.push(format!("{}.version: source {}, Keelson {}", at, item.version, st.version));
+                }
+            } else if gave("version") {
+                own("version", &mut fields);
+            }
+        }
+        for (f, _) in &em.fields {
+            let have = st.data.get(f).unwrap_or(&Value::Null);
+            let empty = |v: &Value| v.is_null() || v.as_array().map(|a| a.is_empty()).unwrap_or(false);
+            if contract.pointer(&format!("/entities/{}/fields/{}/type", ent, f)).and_then(|t| t.as_str()) == Some("file") {
+                if item.files.iter().all(|(name, specs, _)| name != f || specs.is_empty()) && !empty(have) {
+                    own(f, &mut fields);
+                } else {
+                    compare_files(db, &read, &at, f, &item.files, st.data.get(f), diffs);
+                }
+                continue;
+            }
+            let want = item.data.get(f).unwrap_or(&Value::Null);
+            if want.is_null() && !have.is_null() {
+                own(f, &mut fields);
+            } else if !same(want, have) {
+                diffs.push(format!("{}.{}: source {}, Keelson {}", at, f, shown(want), shown(have)));
+            }
+        }
+    }
+    without.sort();
+    Ok(json!({
+        "mapped": em.is_some(),
+        "records": plain.len(),
+        "checked_against_source": checked,
+        "without_source_row": listed(&without),
+        "merged_records": merged.len(),
+        "fields_not_checked": fields.values().sum::<usize>(),
+        "fields": fields,
     }))
 }
 
@@ -285,6 +436,41 @@ fn totals<'a>(c: &Check, records: impl Iterator<Item = &'a Value>) -> BTreeMap<S
         *e = e.add(add).unwrap_or(*e);
     }
     out
+}
+
+/// The differences between a check's totals on both sides, and the groups
+/// found on only one side (source only, Keelson only). A group must be on
+/// both sides with the same total: one that is missing on a side is a
+/// difference even when its total is 0, so a group with no rows (or a value
+/// held differently) cannot pass by summing to nothing.
+fn compare_totals(c: &Check, source: &BTreeMap<String, Dec>, keelson: &BTreeMap<String, Dec>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut diffs = vec![];
+    let (mut only_source, mut only_keelson) = (vec![], vec![]);
+    let keys: std::collections::BTreeSet<&String> = source.keys().chain(keelson.keys()).collect();
+    for key in keys {
+        let shown = if c.by.is_some() { format!("`{}`", key) } else { "total".to_string() };
+        // (the key of a one-total check is "", on whichever side has rows)
+        match (source.get(key), keelson.get(key)) {
+            (Some(s), Some(k)) if s != k => diffs.push(format!("{}: source {}, Keelson {}", shown, s.text(), k.text())),
+            (Some(_), Some(_)) => {}
+            (Some(s), None) if c.by.is_some() => {
+                diffs.push(format!("{}: only in the source (total {}); Keelson has no such group", shown, s.text()));
+                only_source.push(key.clone());
+            }
+            (None, Some(k)) if c.by.is_some() => {
+                diffs.push(format!("{}: only in Keelson (total {}); the source has no such group", shown, k.text()));
+                only_keelson.push(key.clone());
+            }
+            // without `by` there is one total; an empty side is 0
+            (s, k) => {
+                let (s, k) = (s.copied().unwrap_or(Dec::ZERO), k.copied().unwrap_or(Dec::ZERO));
+                if s != k {
+                    diffs.push(format!("{}: source {}, Keelson {}", shown, s.text(), k.text()));
+                }
+            }
+        }
+    }
+    (diffs, only_source, only_keelson)
 }
 
 /// `source_sql`: one row with the total, or (with `by`) rows of the group's
@@ -346,6 +532,35 @@ pub fn markdown(r: &Value) -> String {
         out.push_str("\n## Differences\n\n");
         out.push_str(&details);
     }
+    // what a custom step gave: counted, so nothing passes unseen
+    let mut custom = String::new();
+    for (e, v) in r["entities"].as_object().into_iter().flatten() {
+        let c = &v["custom_step"];
+        if c.is_null() {
+            continue;
+        }
+        let fields: Vec<String> = c["fields"].as_object().into_iter().flatten().map(|(f, n)| format!("{} ({})", f, n)).collect();
+        custom.push_str(&format!("- {}: {} field value(s) from the custom step, not checked against the source", e, c["fields_not_checked"]));
+        if !fields.is_empty() {
+            custom.push_str(&format!(": {}", fields.join(", ")));
+        }
+        custom.push('\n');
+        if c["merged_records"].as_u64().unwrap_or(0) > 0 {
+            custom.push_str(&format!("  - {} record(s) of the map with fields from merge lines\n", c["merged_records"]));
+        }
+        if c["records"].as_u64().unwrap_or(0) > 0 {
+            custom.push_str(&format!("  - {} record(s) of their own; {} compared with their source row (fields the map defines)\n", c["records"], c["checked_against_source"]));
+            let without: Vec<&str> = c["without_source_row"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+            if !without.is_empty() {
+                let what = if c["mapped"] == true { "with no source row the map can read" } else { "of an entity the map does not read" };
+                custom.push_str(&format!("  - {}: {}\n", what, without.join(", ")));
+            }
+        }
+    }
+    if !custom.is_empty() {
+        out.push_str("\n## From a custom step (--also)\n\n");
+        out.push_str(&custom);
+    }
     for w in r["warnings"].as_array().into_iter().flatten() {
         out.push_str(&format!("\nwarning: {}", w.as_str().unwrap_or("")));
     }
@@ -363,5 +578,22 @@ mod tests {
         assert_eq!(sample(4, None), vec![0, 1, 2, 3]);
         assert!(same(&json!(1020), &json!(1020.0)) && same(&json!(0.1), &json!(0.10)));
         assert!(!same(&json!("1"), &json!(1)));
+    }
+
+    #[test]
+    fn a_group_on_one_side_only_fails_even_with_a_zero_total() {
+        let d = |s: &str| Dec::parse(s).unwrap();
+        let by = Check { entity: "Deal".into(), sum: Some("amount".into()), by: Some("stage".into()), source_sql: None, name: "x".into() };
+        let source: BTreeMap<String, Dec> = [("OPEN".to_string(), d("10")), ("LOST".to_string(), d("0"))].into();
+        let keelson: BTreeMap<String, Dec> = [("OPEN".to_string(), d("10.00")), ("lost".to_string(), d("0"))].into();
+        let (diffs, only_s, only_k) = compare_totals(&by, &source, &keelson);
+        assert_eq!((only_s, only_k), (vec!["LOST".to_string()], vec!["lost".to_string()]));
+        assert_eq!(diffs, vec!["`LOST`: only in the source (total 0); Keelson has no such group", "`lost`: only in Keelson (total 0); the source has no such group"]);
+        // both sides, same totals: nothing
+        assert!(compare_totals(&by, &source, &source).0.is_empty());
+        // one total (no `by`): an empty side is 0
+        let one = Check { by: None, ..by };
+        assert!(compare_totals(&one, &[(String::new(), d("0"))].into(), &BTreeMap::new()).0.is_empty());
+        assert_eq!(compare_totals(&one, &[(String::new(), d("5"))].into(), &BTreeMap::new()).0, vec!["total: source 5, Keelson 0"]);
     }
 }

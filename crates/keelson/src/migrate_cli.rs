@@ -3,13 +3,13 @@
 //! code as a JSON Lines import (one transaction, all or nothing, numbering
 //! series raised, one audit entry per record). `--verify` compares the
 //! source with what Keelson holds.
-use crate::import_cli::{read_under, Args};
+use crate::import_cli::Args;
 use crate::map::{self, MapFile, Plan};
 use crate::source::Source;
 use keelson_core::import::{self, Input, Options, Report};
 use keelson_core::App;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Everything needed for an import or a verify: the workspace, the map, the
@@ -19,9 +19,149 @@ pub struct Prepared {
     pub map: MapFile,
     pub plan: Plan,
     pub made: map::Made,
+    /// `--also` records of their own (not merge lines).
     pub also: Vec<Input>,
+    /// Records of the map that `--also` merge lines changed: (entity, id) ->
+    /// the fields (and `created_at` / `updated_at` / `version`) whose value
+    /// now comes from a merge line rather than the source.
+    pub patched: BTreeMap<(String, String), BTreeSet<String>>,
+    /// How many merge lines were applied.
+    pub merged: usize,
     pub files_dir: Option<PathBuf>,
     pub source_kind: &'static str,
+}
+
+/// A `--also` line with `"merge": true`: fields for the record the map makes
+/// with the same entity and id.
+struct Patch {
+    at: String,
+    entity: String,
+    id: String,
+    /// The line without `merge` / `override`.
+    record: Value,
+    /// Fields (and record keys) whose mapped value the line may replace.
+    overrides: BTreeSet<String>,
+}
+
+const RECORD_KEYS: [&str; 3] = ["created_at", "updated_at", "version"];
+
+/// Reads one `--also` line: a record of its own, or a merge line.
+fn read_also_line(mut i: Input, errors: &mut Vec<String>) -> Option<Result<Patch, Input>> {
+    let (merge, over) = match i.record.as_object_mut() {
+        Some(o) => (o.remove("merge"), o.remove("override")),
+        None => return Some(Err(i)), // not an object: the import says so
+    };
+    match merge {
+        None | Some(Value::Bool(false)) => {
+            if over.is_some() {
+                errors.push(format!("{}: `override` goes with \"merge\": true", i.at));
+                return None;
+            }
+            Some(Err(i))
+        }
+        Some(Value::Bool(true)) => {
+            let (Some(entity), Some(id)) = (i.record["entity"].as_str().map(String::from), i.record["id"].as_str().map(String::from)) else {
+                errors.push(format!("{}: a merge line names the record it adds to: give `entity` and `id`", i.at));
+                return None;
+            };
+            let overrides: BTreeSet<String> = match over {
+                None | Some(Value::Null) => BTreeSet::new(),
+                Some(Value::Array(a)) if a.iter().all(|x| x.is_string()) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                Some(other) => {
+                    errors.push(format!("{}: `override` lists the fields whose mapped value the line replaces, such as [\"status\"], not {}", i.at, other));
+                    return None;
+                }
+            };
+            for f in &overrides {
+                let sets = i.record.get("data").and_then(|d| d.get(f)).is_some() || (RECORD_KEYS.contains(&f.as_str()) && i.record.get(f).is_some());
+                if !sets {
+                    errors.push(format!("{}: `override` names `{}`, which the line does not set", i.at, f));
+                }
+            }
+            Some(Ok(Patch { at: i.at, entity, id, record: i.record, overrides }))
+        }
+        Some(other) => {
+            errors.push(format!("{}: `merge` must be true or false, not {}", i.at, other));
+            None
+        }
+    }
+}
+
+/// Applies merge lines to the records the map made. A merge line may add a
+/// field the map leaves empty, or repeat the mapped value (compared as Keelson
+/// stores it: `1020` and `1020.0`, `+08:00` and `Z` are the same); a different
+/// value is an error unless the line lists the field under `override`.
+/// Returns, per changed record, the fields whose value came from a merge line.
+fn apply_patches(contract: &Value, made: &mut map::Made, patches: Vec<Patch>, errors: &mut Vec<String>) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut patched: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let index: HashMap<(String, String), usize> = made
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(n, r)| Some(((r.line["entity"].as_str()?.to_string(), r.line["id"].as_str()?.to_string()), n)))
+        .collect();
+    let mut quiet = vec![];
+    for p in patches {
+        let key = (p.entity.clone(), p.id.clone());
+        let Some(&n) = index.get(&key) else {
+            errors.push(format!("{}: merge: the map makes no {} `{}` to add to (a merge line adds fields to a record the map makes; without \"merge\" the line is a record of its own)", p.at, p.entity, p.id));
+            continue;
+        };
+        let rec = &mut made.records[n];
+        // both sides as Keelson would store them, to tell a real conflict from a different spelling
+        let Ok(Some(mine)) = import::check_record(contract, &rec.at, &rec.line, &Options::default(), &mut quiet) else { continue };
+        let theirs = match import::check_record(contract, &p.at, &p.record, &Options::default(), &mut quiet) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(e) => {
+                errors.extend(e);
+                continue;
+            }
+        };
+        let before = errors.len();
+        let conflict = |what: &str, mapped: &Value, given: &Value| format!("{}: merge: {} `{}`.{}: the map gives {}, this line {}; to replace the mapped value, list it: \"override\": [\"{}\"]", p.at, p.entity, p.id, what, crate::verify::shown(mapped), crate::verify::shown(given), what);
+        let mut sets: Vec<(bool, String, Value)> = vec![]; // (record key?, name, value)
+        for k in RECORD_KEYS {
+            let Some(given) = p.record.get(k).filter(|v| !v.is_null()) else { continue };
+            let mapped = rec.line.get(k).filter(|v| !v.is_null()).cloned();
+            let equal = match k {
+                "created_at" => mine.created == theirs.created,
+                "updated_at" => mine.updated == theirs.updated,
+                _ => mine.version == theirs.version,
+            };
+            match mapped {
+                Some(_) if equal => {}
+                Some(m) if !p.overrides.contains(k) => errors.push(conflict(k, &m, given)),
+                _ => sets.push((true, k.to_string(), given.clone())),
+            }
+        }
+        let is_file = |f: &str| contract.pointer(&format!("/entities/{}/fields/{}/type", p.entity, f)).and_then(|t| t.as_str()) == Some("file");
+        for (k, given) in p.record.get("data").and_then(|d| d.as_object()).into_iter().flatten() {
+            let mapped = rec.line["data"].get(k).filter(|v| !v.is_null()).cloned();
+            let equal = if is_file(k) { mapped.as_ref() == Some(given) } else { crate::verify::same(mine.data.get(k).unwrap_or(&Value::Null), theirs.data.get(k).unwrap_or(&Value::Null)) };
+            match mapped {
+                Some(_) if equal => {}
+                Some(m) if !p.overrides.contains(k) => errors.push(conflict(k, &m, given)),
+                None if given.is_null() => {}
+                _ => sets.push((false, k.clone(), given.clone())),
+            }
+        }
+        if errors.len() > before {
+            continue;
+        }
+        let fields = patched.entry(key).or_default();
+        for (top, k, v) in sets {
+            if top {
+                rec.line[&k] = v;
+            } else {
+                rec.line["data"][&k] = v;
+            }
+            fields.insert(k);
+        }
+        rec.at = format!("{} + {}", rec.at, p.at);
+    }
+    patched.retain(|_, f| !f.is_empty());
+    patched
 }
 
 /// Problems that stop the command before anything is written.
@@ -54,6 +194,7 @@ pub fn prepare(args: &Args, rest: &[String]) -> Result<(Prepared, Source), Stop>
     let files_dir = args.files_dir.clone().map(PathBuf::from);
     // records a custom step produced, loaded in the same transaction
     let mut also = vec![];
+    let mut patches = vec![];
     let mut errors = vec![];
     let mut also_ids: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &args.also {
@@ -62,11 +203,17 @@ pub fn prepare(args: &Args, rest: &[String]) -> Result<(Prepared, Source), Stop>
                 let (inputs, errs) = import::parse_lines(&t);
                 errors.extend(errs.into_iter().map(|e| format!("{} {}", f, e)));
                 for mut i in inputs {
-                    if let (Some(e), Some(id)) = (i.record["entity"].as_str(), i.record["id"].as_str()) {
-                        also_ids.entry(e.to_string()).or_default().insert(id.to_string());
-                    }
                     i.at = format!("{} {}", f, i.at);
-                    also.push(i);
+                    match read_also_line(i, &mut errors) {
+                        Some(Ok(patch)) => patches.push(patch),
+                        Some(Err(i)) => {
+                            if let (Some(e), Some(id)) = (i.record["entity"].as_str(), i.record["id"].as_str()) {
+                                also_ids.entry(e.to_string()).or_default().insert(id.to_string());
+                            }
+                            also.push(i);
+                        }
+                        None => {}
+                    }
                 }
             }
             Err(e) => errors.push(format!("cannot read {}: {}", f, e)),
@@ -94,8 +241,24 @@ pub fn prepare(args: &Args, rest: &[String]) -> Result<(Prepared, Source), Stop>
         }
         out
     };
-    let made = map::make(&m, &app.contract, &mut src, &plan, &also_ids, &existing, files_dir.as_deref());
+    let mut made = map::make(&m, &app.contract, &mut src, &plan, &also_ids, &existing, files_dir.as_deref(), None);
     let source_kind = src.kind();
+    let merged = patches.len();
+    let mut patched = BTreeMap::new();
+    if made.errors.is_empty() {
+        let mut errors = vec![];
+        // a record of its own with the id of a mapped one: two records, which the import refuses
+        let made_ids: HashSet<(&str, &str)> = made.records.iter().filter_map(|r| Some((r.line["entity"].as_str()?, r.line["id"].as_str()?))).collect();
+        for i in &also {
+            if let (Some(e), Some(id)) = (i.record["entity"].as_str(), i.record["id"].as_str()) {
+                if made_ids.contains(&(e, id)) {
+                    errors.push(format!("{}: {} `{}` is a record the map makes too; to add fields to it (or change them), write the line with \"merge\": true", i.at, e, id));
+                }
+            }
+        }
+        patched = apply_patches(&app.contract, &mut made, patches, &mut errors);
+        made.errors = errors;
+    }
     if !made.errors.is_empty() {
         let mut warnings = plan.warnings.clone();
         warnings.extend(made.warnings.clone());
@@ -108,7 +271,7 @@ pub fn prepare(args: &Args, rest: &[String]) -> Result<(Prepared, Source), Stop>
         }
         return Err(Stop { errors, warnings });
     }
-    Ok((Prepared { app, map: m, plan, made, also, files_dir, source_kind }, src))
+    Ok((Prepared { app, map: m, plan, made, also, patched, merged, files_dir, source_kind }, src))
 }
 
 pub fn main(args: &Args, rest: &[String]) -> i32 {
@@ -139,7 +302,7 @@ pub fn run_import(args: &Args, rest: &[String]) -> Result<Value, Stop> {
     }
     let (p, src) = prepare(args, rest)?;
     src.close();
-    let read_file = |rel: &str| -> Result<Vec<u8>, String> { read_under(p.files_dir.as_deref(), rel) };
+    let read_file = |rel: &str| -> Result<Vec<u8>, String> { p.made.read_file(p.files_dir.as_deref(), rel) };
     let opts = Options { lenient: false, replace: args.opts_replace, dry_run: args.opts_dry_run, check_refs: args.opts_check_refs };
     let mut inputs: Vec<Input> = p.made.records.iter().map(|r| Input { at: r.at.clone(), record: r.line.clone() }).collect();
     let n_also = p.also.len();
@@ -149,7 +312,10 @@ pub fn run_import(args: &Args, rest: &[String]) -> Result<Value, Stop> {
     match import::run_inputs(&p.app.db, &p.app.contract, p.app.files.as_deref(), &read_file, inputs, vec![], &opts) {
         Ok(report) => {
             warnings.extend(report.warnings.clone());
-            Ok(summary(&report, &p.made, n_also, &p.plan, &warnings, args.opts_dry_run, p.source_kind))
+            let mut out = summary(&report, &p.made, n_also, &p.plan, &warnings, args.opts_dry_run, p.source_kind);
+            out["merged"] = json!(p.merged);
+            out["merged_records"] = json!(p.patched.len());
+            Ok(out)
         }
         Err(errs) => Err(Stop { errors: errs, warnings }),
     }
@@ -214,6 +380,9 @@ fn print_summary(v: &Value) {
     }
     if v["from_also"].as_u64().unwrap_or(0) > 0 {
         println!("  ({} of the records came from --also)", v["from_also"]);
+    }
+    if v["merged"].as_u64().unwrap_or(0) > 0 {
+        println!("  ({} --also merge lines added fields to {} records of the map)", v["merged"], v["merged_records"]);
     }
     for s in v["sequences"].as_array().into_iter().flatten() {
         println!("  numbering {}.{} {}: next is {}", s["entity"].as_str().unwrap_or(""), s["field"].as_str().unwrap_or(""), s["series"].as_str().unwrap_or(""), s["next"]);

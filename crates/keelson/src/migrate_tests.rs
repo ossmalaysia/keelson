@@ -215,7 +215,7 @@ fn inspect_and_read_a_postgres_database_read_only() {
     let r = src.query("SELECT created_at, sent_at, meta FROM quotations ORDER BY number").unwrap();
     assert_eq!(r.rows[0][0], Val::At("2025-01-11T00:00:00+00:00".into()));
     assert_eq!(r.rows[0][1], Val::Naive("2025-01-12T15:30:00".into()));
-    assert_eq!(r.rows[0][2], Val::Json(serde_json::json!({"terms": {"days": 30}, "currency": "MYR"})));
+    assert_eq!(r.rows[0][2], Val::Json(crate::source::J::of_value(&serde_json::json!({"terms": {"days": 30}, "currency": "MYR"}))));
 
     src.close();
     // nothing that writes gets through, and the transaction cannot be left
@@ -910,4 +910,387 @@ fn a_failed_query_on_postgres_does_not_hide_the_other_problems() {
     assert!(e.contains("entities.Deal: the source refused the query: syntax error"), "{}", e);
     assert!(e.contains("entities.Note.fields.text: the source has no column `titel`"), "a later entity is still checked: {}", e);
     assert!(!e.contains("current transaction is aborted"), "{}", e);
+}
+
+/// A json column holding `1020.00` and a 20-digit number: copied as text it
+/// stays exactly as the source wrote it; read with `path` it is exact too.
+const EXACT_JSON_MAP: &str = r#"
+entities:
+  Note:
+    from: docs
+    fields:
+      text: body
+  Ticket:
+    from: docs
+    id_prefix: "t_"
+    fields:
+      subject: { column: body, path: big }
+      channel: { column: body, path: total }
+"#;
+
+fn check_exact_json(ws: &Ws, from: &str) {
+    ws.import(from, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    // (json held as text is copied as it is, spaces included)
+    let text = ws.get("Note/1")["text"].as_str().unwrap().replace(' ', "");
+    assert!(text.contains("\"total\":1020.00") && text.contains("\"big\":12345678901234567890"), "{}", text);
+    let t = ws.get("Ticket/t_1");
+    assert_eq!((t["subject"].as_str(), t["channel"].as_str()), (Some("12345678901234567890"), Some("1020.00")));
+    let v = ws.verify(from, &["--all"]).unwrap();
+    assert_eq!(v["result"], "PASS", "{}", crate::verify::markdown(&v));
+}
+
+#[test]
+fn numbers_inside_a_postgres_jsonb_column_are_copied_exactly() {
+    let Some(pg) = PgDb::new("exactjson") else { return skip_note("numbers_inside_a_postgres_jsonb_column_are_copied_exactly") };
+    pg.exec("CREATE TABLE docs (id int PRIMARY KEY, body jsonb); INSERT INTO docs VALUES (1, '{\"total\": 1020.00, \"big\": 12345678901234567890}');");
+    let ws = Ws::new("pg-exactjson", EXACT_JSON_MAP);
+    check_exact_json(&ws, &pg.url);
+    assert_eq!(ws.get("Note/1")["text"], "{\"big\":12345678901234567890,\"total\":1020.00}", "jsonb's own key order, numbers as stored");
+}
+
+#[test]
+fn numbers_inside_json_held_as_text_are_copied_exactly() {
+    let d = Dir::new("exactjson");
+    let src = sqlite_file(&d, "legacy.db", "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO docs VALUES (1, '{\"total\": 1020.00, \"big\": 12345678901234567890}');");
+    let ws = Ws::new("lite-exactjson", EXACT_JSON_MAP);
+    check_exact_json(&ws, &src);
+}
+
+#[test]
+fn tables_and_columns_a_sql_query_reads_are_not_reported_as_unused() {
+    let d = Dir::new("sqluse");
+    let src = sqlite_file(&d, "legacy.db", &format!("{}{}CREATE TABLE audit_log (id INTEGER PRIMARY KEY, what TEXT); CREATE TABLE settings (k TEXT, v TEXT);", LEGACY_SQLITE, HELPDESK));
+    let map = r#"
+entities:
+  Customer:
+    from: customers
+    fields: { name: name, code: code }
+    drop: [email, tier, created_at, updated_at]
+  Deal:
+    sql: |
+      SELECT d.*, c.code AS customer_code,
+             CASE WHEN d.opened_on IS NULL THEN 'no date' END AS "Flag" -- a comment naming audit_log
+      FROM deals d JOIN "customers" c ON c.id = d.customer_id
+      WHERE d.stage <> 'tickets'
+    id: id
+    fields:
+      customer: { ref: Customer, column: customer_id }
+      title: title
+      stage: { column: stage, map: { open: OPEN, won: WON, lost: LOST } }
+      amount: amount
+  Note:
+    sql: "SELECT 1 AS id, 'x' AS text"
+    uses: [settings]
+    fields: { text: text }
+"#;
+    let ws = Ws::new("sqluse", map);
+    let r = ws.import(&src, &["--dry-run"]).unwrap_or_else(|e| panic!("{:#?}", e));
+    // customers is read by Deal's sql, settings declared with uses:; a comment or a string naming a table reads nothing
+    assert_eq!(r["unused_tables"], serde_json::json!(["audit_log", "tickets"]));
+    let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    // d.* brings every column of deals: one the query names (opened_on, in an expression) counts as carried,
+    // one it does not name (created_at) and a new column it makes (AS ...) are still reported
+    assert!(w.contains(&"entities.Deal: source columns not carried: created_at, customer_code, Flag (map them, or list them under `drop:`)"), "{:#?}", w);
+    // uses: names a table the source has, and goes with sql:
+    std::fs::write(ws.dir.path("map.yaml"), "entities:\n  Note:\n    sql: \"SELECT 1 AS id, 'x' AS text\"\n    uses: [nope]\n    fields: { text: text }\n  Customer:\n    from: customers\n    uses: [deals]\n    fields: { name: name, code: code }\n").unwrap();
+    let e = ws.import(&src, &["--dry-run"]).unwrap_err().join("\n");
+    assert!(e.contains("entities.Note.uses: the source has no table `nope`") && e.contains("entities.Customer.uses: goes with `sql:`"), "{}", e);
+}
+
+const FILES_CONTRACT: &str = r#"
+app: { name: files }
+entities:
+  Company:
+    fields:
+      name: { type: text }
+      logo: { type: file }
+      stamp: { type: file }
+      scans: { type: file, multiple: true }
+"#;
+
+/// File fields from bytes the source holds (base64 text, a BLOB), and a
+/// content type from a column, on a SQLite source; then verify by checksum.
+#[test]
+fn file_fields_from_source_bytes_and_a_content_type_column() {
+    let d = Dir::new("bytes");
+    let png = b"\x89PNG\r\n\x1a\nnot really an image".to_vec();
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3].to_vec();
+    let pdf = b"%PDF-1.4 stamp".to_vec();
+    let b64 = keelson_core::assets::base64;
+    let src = d.s("legacy.db");
+    {
+        let c = rusqlite::Connection::open(&src).unwrap();
+        c.execute_batch("CREATE TABLE companies (id INTEGER PRIMARY KEY, name TEXT, logo_b64 TEXT, logo_mime TEXT, logo_name TEXT, stamp BLOB, doc_path TEXT, doc_mime TEXT);").unwrap();
+        let mut st = c.prepare("INSERT INTO companies VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)").unwrap();
+        // 1: base64 with its type and name in columns, a PDF as a BLOB, a path with a type column
+        st.execute(rusqlite::params![1, "Acme", b64(&png), "image/png", "acme logo.png", pdf, "q/q41.pdf", "application/x-quote"]).unwrap();
+        // 2: a data: URL with no name (named after the field), no BLOB, a path whose type column is empty (guessed from .pdf)
+        st.execute(rusqlite::params![2, "Beta", format!("data:image/jpeg;base64,{}", b64(&jpeg)), None::<String>, None::<String>, None::<Vec<u8>>, "q/q41.pdf", ""]).unwrap();
+        // 3: text the bytes do not say the type of: the column's type is kept; a declared type the bytes are not: the bytes win
+        st.execute(rusqlite::params![3, "Gamma", b64(b"plain words"), "text/plain", None::<String>, None::<Vec<u8>>, None::<String>, None::<String>]).unwrap();
+        st.execute(rusqlite::params![4, "Delta", b64(&png), "image/jpeg", "d.png", None::<Vec<u8>>, None::<String>, None::<String>]).unwrap();
+        // 5: no logo at all (empty text)
+        st.execute(rusqlite::params![5, "Echo", "", None::<String>, None::<String>, None::<Vec<u8>>, None::<String>, None::<String>]).unwrap();
+    }
+    let map = r#"
+entities:
+  Company:
+    from: companies
+    fields:
+      name: name
+      logo: { file: { base64: logo_b64 }, name: logo_name, content_type: { column: logo_mime } }
+      stamp: { file: { bytes: stamp } }
+      scans: { file: doc_path, content_type: { column: doc_mime } }
+"#;
+    let ws = Ws::new("bytes", map);
+    std::fs::write(ws.dir.path("contract.yaml"), FILES_CONTRACT).unwrap();
+    let r = ws.import(&src, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    assert_eq!(r["files"], 7, "{}", r);
+    let w = r["warnings"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect::<Vec<_>>().join("\n");
+    assert!(w.contains("Company from companies `4`: logo: the content type given is image/jpeg, but the bytes are image/png; stored as image/png"), "{}", w);
+    assert!(!w.contains("not carried"), "the type and name columns count as carried: {}", w);
+    let c1 = ws.get("Company/1");
+    assert_eq!((c1["logo"]["name"].as_str(), c1["logo"]["mime"].as_str(), c1["logo"]["size"].as_u64()), (Some("acme logo.png"), Some("image/png"), Some(png.len() as u64)));
+    assert_eq!((c1["stamp"]["name"].as_str(), c1["stamp"]["mime"].as_str()), (Some("stamp.pdf"), Some("application/pdf")), "named after the field, typed by its bytes");
+    assert_eq!(c1["scans"][0]["mime"], "application/x-quote", "a type from a column");
+    let c2 = ws.get("Company/2");
+    assert_eq!((c2["logo"]["name"].as_str(), c2["logo"]["mime"].as_str()), (Some("logo.jpg"), Some("image/jpeg")));
+    assert!(c2["stamp"].is_null());
+    assert_eq!(c2["scans"][0]["mime"], "application/pdf", "an empty type column: guessed from the name");
+    assert_eq!(ws.get("Company/3")["logo"]["mime"], "text/plain");
+    assert_eq!(ws.get("Company/4")["logo"]["mime"], "image/png");
+    assert!(ws.get("Company/5")["logo"].is_null());
+    // the bytes Keelson keeps are the source's
+    let app = ws.app();
+    let fid = c1["logo"]["id"].as_str().unwrap();
+    assert_eq!(app.files.as_deref().unwrap().read(fid).unwrap(), png);
+    let v = ws.verify(&src, &["--all"]).unwrap();
+    assert_eq!(v["result"], "PASS", "{}", crate::verify::markdown(&v));
+    // a stamp that changes in the source is seen by verify
+    rusqlite::Connection::open(&src).unwrap().execute("UPDATE companies SET stamp = X'255044462D312E3520' WHERE id = 1", []).unwrap();
+    let v = ws.verify(&src, &["--all"]).unwrap();
+    assert_eq!(v["result"], "FAIL");
+    assert!(v["entities"]["Company"]["listed"][0].as_str().unwrap().contains("Company `1`.stamp: the file"), "{}", v);
+
+    // bad bytes stop the import with the row named; missing: null leaves the file out instead
+    rusqlite::Connection::open(&src).unwrap().execute("UPDATE companies SET logo_b64 = 'not base64!' WHERE id = 3", []).unwrap();
+    let ws2 = Ws::new("bytes-bad", map);
+    std::fs::write(ws2.dir.path("contract.yaml"), FILES_CONTRACT).unwrap();
+    let e = ws2.import(&src, &[]).unwrap_err().join("\n");
+    assert!(e.contains("Company from companies `3`: logo: is not base64 (missing: null leaves it out)"), "{}", e);
+    std::fs::write(ws2.dir.path("map.yaml"), map.replace("content_type: { column: logo_mime } }", "content_type: { column: logo_mime }, missing: null }")).unwrap();
+    let r = ws2.import(&src, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    assert!(r["warnings"].to_string().contains("`3`: logo: is not base64; left out"), "{}", r);
+}
+
+/// Customers and deals from SQLite; what the map leaves out comes from a custom step.
+const MERGE_MAP: &str = r#"
+entities:
+  Customer:
+    from: customers
+    id_prefix: "cus_"
+    fields: { name: name, code: code }
+    drop: [email, tier, created_at, updated_at]
+  Deal:
+    from: deals
+    id_prefix: "deal_"
+    created_at: created_at
+    fields:
+      customer: { ref: Customer, column: customer_id }
+      title: title
+      stage: { column: stage, map: { open: OPEN, won: WON, lost: LOST } }
+      amount: amount
+    drop: [opened_on]
+"#;
+
+#[test]
+fn an_also_merge_line_adds_fields_to_a_record_the_map_makes() {
+    let d = Dir::new("merge");
+    let src = sqlite_file(&d, "legacy.db", LEGACY_SQLITE);
+    let ws = Ws::new("merge", MERGE_MAP);
+    let extra = ws.dir.s("extra.jsonl");
+    let lines = [
+        // a field the map does not fill
+        r#"{"entity":"Deal","id":"deal_10","merge":true,"data":{"opened_on":"2025-01-11"}}"#,
+        // the mapped values again, written differently: not a conflict
+        r#"{"entity":"Deal","id":"deal_11","merge":true,"created_at":"2025-02-01T00:00:00Z","data":{"amount":99000.0,"title":"Servers","opened_on":"2025-02-02"}}"#,
+        // a different value, replaced on purpose
+        r#"{"entity":"Deal","id":"deal_12","merge":true,"override":["title","created_at"],"created_at":"2025-03-02T00:00:00Z","data":{"title":"Printers (lost)"}}"#,
+        // a record of its own
+        r#"{"entity":"Customer","id":"walk-in","data":{"name":"Walk-in","code":"WALK"}}"#,
+    ];
+    std::fs::write(&extra, lines.join("\n")).unwrap();
+    let r = ws.import(&src, &["--also", &extra]).unwrap_or_else(|e| panic!("{:#?}", e));
+    assert_eq!((r["records"].as_i64(), r["from_also"].as_i64(), r["merged"].as_i64(), r["merged_records"].as_i64()), (Some(7), Some(1), Some(3), Some(3)), "{}", r);
+    assert_eq!(r["entities"]["Deal"], serde_json::json!({"source_rows": 3, "created": 3, "replaced": 0}));
+    let d10 = ws.get("Deal/deal_10");
+    assert_eq!((d10["opened_on"].as_str(), d10["title"].as_str(), d10["amount"].as_f64()), (Some("2025-01-11"), Some("Laptops"), Some(12500.5)), "mapped fields kept, one added");
+    assert_eq!(ws.get("Deal/deal_11")["created_at"], "2025-02-01T00:00:00.000Z");
+    let d12 = ws.get("Deal/deal_12");
+    assert_eq!((d12["title"].as_str(), d12["created_at"].as_str()), (Some("Printers (lost)"), Some("2025-03-02T00:00:00.000Z")));
+    let app = ws.app();
+    let audits: i64 = app.db.query_row("SELECT COUNT(*) FROM _audit WHERE record_id = 'deal_12'", keelson_core::params![], |r| r.get(0)).unwrap();
+    assert_eq!(audits, 1, "one record, not two");
+
+    // what is refused, all of it listed, nothing written: first the lines' own shape, before the source is read
+    let ws2 = Ws::new("merge-bad", MERGE_MAP);
+    let shape = [
+        r#"{"entity":"Deal","id":"deal_11","merge":true,"override":["stage"],"data":{"title":"Servers"}}"#,
+        r#"{"entity":"Deal","id":"deal_11","override":["title"],"data":{"title":"Servers"}}"#,
+        r#"{"entity":"Deal","id":"deal_11","merge":"yes","data":{}}"#,
+        r#"{"entity":"Deal","merge":true,"data":{}}"#,
+    ];
+    std::fs::write(&extra, shape.join("\n")).unwrap();
+    let e = ws2.import(&src, &["--also", &extra]).unwrap_err().join("\n");
+    for want in [
+        "extra.jsonl line 1: `override` names `stage`, which the line does not set",
+        "extra.jsonl line 2: `override` goes with \"merge\": true",
+        "extra.jsonl line 3: `merge` must be true or false",
+        "extra.jsonl line 4: a merge line names the record it adds to",
+    ] {
+        assert!(e.contains(want), "missing {:?} in:\n{}", want, e);
+    }
+    // then against the records the map makes
+    let bad = [
+        r#"{"entity":"Deal","id":"deal_12","merge":true,"data":{"title":"Printers v2"}}"#,
+        r#"{"entity":"Deal","id":"deal_99","merge":true,"data":{"title":"x"}}"#,
+        r#"{"entity":"Deal","id":"deal_10","data":{"title":"again"}}"#,
+        r#"{"entity":"Deal","id":"deal_11","merge":true,"data":{"colour":"red"}}"#,
+        r#"{"entity":"Deal","id":"deal_11","merge":true,"created_at":"2025-02-01T00:00:01Z"}"#,
+    ];
+    std::fs::write(&extra, bad.join("\n")).unwrap();
+    let e = ws2.import(&src, &["--also", &extra]).unwrap_err().join("\n");
+    for want in [
+        "extra.jsonl line 1: merge: Deal `deal_12`.title: the map gives `Printers`, this line `Printers v2`; to replace the mapped value, list it: \"override\": [\"title\"]",
+        "extra.jsonl line 2: merge: the map makes no Deal `deal_99` to add to",
+        "extra.jsonl line 3: Deal `deal_10` is a record the map makes too; to add fields to it (or change them), write the line with \"merge\": true",
+        "extra.jsonl line 4: unknown field Deal.colour",
+        "extra.jsonl line 5: merge: Deal `deal_11`.created_at: the map gives `2025-02-01T08:00:00+08:00`",
+    ] {
+        assert!(e.contains(want), "missing {:?} in:\n{}", want, e);
+    }
+    assert_eq!(ws2.count("Deal"), 0);
+}
+
+#[test]
+fn file_fields_from_postgres_bytea_and_base64() {
+    let Some(pg) = PgDb::new("bytea") else { return skip_note("file_fields_from_postgres_bytea_and_base64") };
+    let png = b"\x89PNG\r\n\x1a\npg image".to_vec();
+    pg.exec(&format!(
+        "CREATE TABLE companies (id int PRIMARY KEY, name text, logo_b64 text, logo_mime text, stamp bytea);
+         INSERT INTO companies VALUES (1, 'Acme', '{}', 'image/png', '\\x255044462d312e34'::bytea), (2, 'Beta', NULL, NULL, NULL);",
+        keelson_core::assets::base64(&png)
+    ));
+    let map = "entities:\n  Company:\n    from: companies\n    fields:\n      name: name\n      logo: { file: { base64: logo_b64 }, content_type: { column: logo_mime } }\n      stamp: { file: { bytes: stamp } }\n";
+    let ws = Ws::new("pg-bytea", map);
+    std::fs::write(ws.dir.path("contract.yaml"), FILES_CONTRACT).unwrap();
+    let r = ws.import(&pg.url, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    assert_eq!(r["files"], 2, "{}", r);
+    let c1 = ws.get("Company/1");
+    assert_eq!((c1["logo"]["name"].as_str(), c1["logo"]["mime"].as_str()), (Some("logo.png"), Some("image/png")));
+    assert_eq!((c1["stamp"]["name"].as_str(), c1["stamp"]["mime"].as_str(), c1["stamp"]["size"].as_u64()), (Some("stamp.pdf"), Some("application/pdf"), Some(8)));
+    let app = ws.app();
+    assert_eq!(app.files.as_deref().unwrap().read(c1["stamp"]["id"].as_str().unwrap()).unwrap(), b"%PDF-1.4");
+    assert!(ws.get("Company/2")["logo"].is_null() && ws.get("Company/2")["stamp"].is_null());
+    let v = ws.verify(&pg.url, &["--all"]).unwrap();
+    assert_eq!(v["result"], "PASS", "{}", crate::verify::markdown(&v));
+}
+
+/// `--verify` holds what a custom step gave against the source wherever the
+/// map says how, and counts the rest.
+#[test]
+fn verify_checks_also_records_against_the_source_and_counts_the_rest() {
+    let d = Dir::new("also-verify");
+    let src = sqlite_file(&d, "legacy.db", LEGACY_SQLITE);
+    // lost deals are left to the custom step
+    let map = MERGE_MAP.replace("    from: deals\n", "    from: deals\n    where: \"stage <> 'lost'\"\n");
+    let extra_lines = |title: &str| {
+        [
+            // the lost deal, as a record of its own: the map still says what its mapped fields are
+            format!(r#"{{"entity":"Deal","id":"deal_12","created_at":"2025-03-01T08:00:00+08:00","data":{{"customer":"cus_2","title":"{}","stage":"LOST","amount":5,"opened_on":"2025-03-01"}}}}"#, title),
+            // a field for a mapped deal
+            r#"{"entity":"Deal","id":"deal_10","merge":true,"data":{"opened_on":"2025-01-11"}}"#.to_string(),
+            // a customer and a note the source has no row for
+            r#"{"entity":"Customer","id":"walk-in","data":{"name":"Walk-in","code":"WALK"}}"#.to_string(),
+            r#"{"entity":"Note","id":"n1","data":{"text":"hello"}}"#.to_string(),
+        ]
+        .join("\n")
+    };
+    let ws = Ws::new("also-verify", &map);
+    let extra = ws.dir.s("extra.jsonl");
+    std::fs::write(&extra, extra_lines("Printers")).unwrap();
+    ws.import(&src, &["--also", &extra]).unwrap_or_else(|e| panic!("{:#?}", e));
+    let v = ws.verify(&src, &["--also", &extra, "--all"]).unwrap();
+    assert_eq!(v["result"], "PASS", "{}", crate::verify::markdown(&v));
+    let deal = &v["entities"]["Deal"]["custom_step"];
+    assert_eq!(deal, &serde_json::json!({"mapped": true, "records": 1, "checked_against_source": 1, "without_source_row": [], "merged_records": 1, "fields_not_checked": 3, "fields": {"amount": 1, "opened_on": 2}}), "{}", deal);
+    assert_eq!(v["entities"]["Customer"]["custom_step"]["without_source_row"], serde_json::json!(["walk-in"]));
+    assert_eq!(v["entities"]["Customer"]["custom_step"]["fields_not_checked"], 2);
+    assert_eq!(v["entities"]["Note"]["custom_step"]["mapped"], false);
+    assert!(v["entities"]["Quotation"].is_null() && v["entities"]["Deal"]["custom_step"].is_object());
+    let md = crate::verify::markdown(&v);
+    assert!(md.contains("## From a custom step (--also)") && md.contains("- Deal: 3 field value(s) from the custom step, not checked against the source: amount (1), opened_on (2)"), "{}", md);
+    assert!(md.contains("with no source row the map can read: walk-in"), "{}", md);
+
+    // a custom step that gets a mapped field wrong no longer passes
+    let ws2 = Ws::new("also-verify-bad", &map);
+    std::fs::write(&extra, extra_lines("Printers (typo)")).unwrap();
+    ws2.import(&src, &["--also", &extra]).unwrap_or_else(|e| panic!("{:#?}", e));
+    let v = ws2.verify(&src, &["--also", &extra, "--all"]).unwrap();
+    assert_eq!(v["result"], "FAIL");
+    assert_eq!(v["entities"]["Deal"]["listed"], serde_json::json!(["Deal `deal_12` (from --also, against its source row).title: source `Printers`, Keelson `Printers (typo)`"]));
+}
+
+#[test]
+fn a_grouped_check_fails_when_a_group_is_on_one_side_only() {
+    let d = Dir::new("groups");
+    let src = sqlite_file(&d, "legacy.db", LEGACY_SQLITE);
+    // lost deals are left out of the import; the source's own figure still has the group (with a total of 0)
+    let map = r#"
+entities:
+  Customer:
+    from: customers
+    fields: { name: name, code: code }
+    drop: [email, tier, created_at, updated_at]
+  Deal:
+    from: deals
+    where: "stage <> 'lost'"
+    fields:
+      customer: { ref: Customer, column: customer_id }
+      title: title
+      stage: { column: stage, map: { open: OPEN, won: WON } }
+      amount: amount
+    drop: [opened_on, created_at]
+verify:
+  - name: amount per stage
+    entity: Deal
+    sum: amount
+    by: stage
+    source_sql: "SELECT upper(stage), SUM(COALESCE(amount, 0)) FROM deals GROUP BY 1"
+"#;
+    let ws = Ws::new("groups", map);
+    ws.import(&src, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    let v = ws.verify(&src, &["--all"]).unwrap();
+    let c = &v["checks"][0];
+    assert_eq!((v["result"].as_str(), c["result"].as_str()), (Some("FAIL"), Some("FAIL")), "{}", crate::verify::markdown(&v));
+    assert_eq!(c["groups_missing_in_keelson"], serde_json::json!(["LOST"]));
+    assert_eq!(c["groups_not_in_source"], serde_json::json!([]));
+    assert_eq!(c["listed"], serde_json::json!(["`LOST`: only in the source (total 0); Keelson has no such group"]));
+    assert!(crate::verify::markdown(&v).contains("amount per stage: `LOST`: only in the source"));
+}
+
+#[test]
+fn a_file_type_from_a_column_with_the_extension_as_fallback() {
+    let d = Dir::new("ctcol");
+    let src = sqlite_file(&d, "legacy.db", "CREATE TABLE tickets (id INTEGER PRIMARY KEY, doc TEXT, mime TEXT); INSERT INTO tickets VALUES (1, 'q/q41.pdf', 'application/x-quote'), (2, 'q/q41.pdf', ''), (3, 'q/q41.pdf', NULL);");
+    let ws = Ws::new("ctcol", "entities:\n  Ticket:\n    from: tickets\n    fields:\n      attachments: { file: doc, content_type: { column: mime } }\n");
+    let r = ws.import(&src, &[]).unwrap_or_else(|e| panic!("{:#?}", e));
+    assert!(!r["warnings"].to_string().contains("not carried"), "the type column counts as carried: {}", r);
+    assert_eq!(ws.get("Ticket/1")["attachments"][0]["mime"], "application/x-quote");
+    assert_eq!(ws.get("Ticket/2")["attachments"][0]["mime"], "application/pdf", "empty: guessed from .pdf");
+    assert_eq!(ws.get("Ticket/3")["attachments"][0]["mime"], "application/pdf");
+    let v = ws.verify(&src, &["--all"]).unwrap();
+    assert_eq!(v["result"], "PASS", "{}", crate::verify::markdown(&v));
+    let e = crate::map::parse("entities:\n  T:\n    from: t\n    fields:\n      a: { file: x, content_type: { col: m } }\n").unwrap_err().join("\n");
+    assert!(e.contains("fields.a.content_type: give a type"), "{}", e);
 }

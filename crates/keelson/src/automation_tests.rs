@@ -258,7 +258,10 @@ fn a_move_action_makes_exactly_the_named_move_or_fails() {
         }
         patch(app, "Deal", &d, json!({"note": "go"}));
         run(app);
-        (get(app, "Deal", &d)["stage"].clone(), runs(app)[0].clone())
+        // this deal's run, not `runs(app)[0]`: two runs made in the same
+        // millisecond (created_at and the id's time part) list in random order
+        let mine = runs(app).into_iter().find(|r| r["record_id"] == d.as_str()).expect("a run for this deal");
+        (get(app, "Deal", &d)["stage"].clone(), mine)
     };
     let app = one("force_win");
     let (stage, r) = try_move(&app, "Lead");

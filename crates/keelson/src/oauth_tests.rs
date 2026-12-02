@@ -24,7 +24,7 @@ fn server() -> Server {
 fn send(s: &mut Server, method: &str, path: &str, query: &str, body: &str, headers: &[(&str, &str)]) -> Response {
     let mut h: Vec<(String, String)> = vec![("Host".into(), HOST.into())];
     h.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    s.handle(&Request { method: method.into(), path: path.into(), query: query.into(), body: body.as_bytes().to_vec(), headers: h, peer_loopback: false })
+    s.handle(&Request { method: method.into(), path: path.into(), query: query.into(), body: body.as_bytes().to_vec(), headers: h, peer_loopback: false, peer_ip: None })
 }
 
 fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {

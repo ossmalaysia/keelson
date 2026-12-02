@@ -59,6 +59,22 @@ fn spec(args: &[String]) -> Result<Spec, String> {
         serve_args.push("--public-url".into());
         serve_args.push(public);
     }
+    // remote access (see `keelson help serve`); a service has a short PATH, so
+    // cloudflared is found now and its full path kept
+    if args.iter().any(|a| a == "--trust-proxy") {
+        serve_args.push("--trust-proxy".into());
+    }
+    let tunnel = opt(args, "--tunnel", "");
+    if let Some(mode) = crate::tunnel::Mode::parse(&tunnel)? {
+        // the service definition is readable by every user, and so is a service's command line
+        if let crate::tunnel::Mode::Named(_) = mode {
+            return Err("a tunnel token would be readable by every user in the service definition. Install cloudflared as its own service \
+                        (`sudo cloudflared service install <token>`, route to http://127.0.0.1:<port>) and this one with --trust-proxy instead"
+                .into());
+        }
+        let exe = crate::tunnel::find_cloudflared(Some(&opt(args, "--cloudflared", "")))?;
+        serve_args.extend(["--tunnel".into(), tunnel, "--cloudflared".into(), exe.to_string_lossy().to_string()]);
+    }
     if serve_args.iter().any(|a| a.contains('"') || a.contains('\n')) {
         return Err("paths and URLs must not contain quotes or line breaks".into());
     }

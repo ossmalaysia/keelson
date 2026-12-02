@@ -13,11 +13,75 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// True only for a connection made directly from the same machine.
     pub peer_loopback: bool,
+    /// The address at the other end of the connection, when the host knows it.
+    pub peer_ip: Option<String>,
 }
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<String> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+
+    /// The request carries a header a proxy or tunnel adds to name the client.
+    pub fn is_forwarded(&self) -> bool {
+        ["X-Forwarded-For", "Cf-Connecting-Ip", "Forwarded"].iter().any(|h| self.header(h).is_some())
+    }
+}
+
+/// An address as written in a forwarding header (`1.2.3.4`, `::1`,
+/// `[::1]:443`, `1.2.3.4:80`), normalised; `None` if it is not one.
+fn parse_ip(s: &str) -> Option<std::net::IpAddr> {
+    let s = s.trim().trim_matches('"');
+    s.parse::<std::net::IpAddr>().ok().or_else(|| s.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// Who the client is: its address, and whether that address can be relied on
+/// to tell one client from another (for the per-address login brake).
+///
+/// Only with `trust_proxy`, and only when the connection itself comes from
+/// this machine (a tunnel connector or reverse proxy running here), is the
+/// address taken from `Cf-Connecting-Ip`, else the first `X-Forwarded-For`
+/// entry. Anyone else could write those headers, so otherwise it is the
+/// connection's own address. That address is reliable only for a direct
+/// connection from another machine: forwarding headers from a proxy that is
+/// not trusted mean every client may share the proxy's address, and this
+/// machine is not a stranger.
+pub fn client_ip(req: &Request, trust_proxy: bool) -> (Option<String>, bool) {
+    let forwarded = req.is_forwarded();
+    if trust_proxy && req.peer_loopback && forwarded {
+        let named = req
+            .header("Cf-Connecting-Ip")
+            .and_then(|v| parse_ip(&v))
+            .or_else(|| req.header("X-Forwarded-For").and_then(|v| v.split(',').next().and_then(parse_ip)));
+        return match named {
+            Some(ip) => (Some(ip.to_string()), !ip.is_loopback()),
+            None => (req.peer_ip.clone(), false),
+        };
+    }
+    (req.peer_ip.clone(), !forwarded && !req.peer_loopback && req.peer_ip.is_some())
+}
+
+/// Headers every response carries unless the route set its own.
+/// `Strict-Transport-Security` only when the server is reached over https.
+pub fn security_headers(secure: bool) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> = vec![
+        ("X-Content-Type-Options".into(), "nosniff".into()),
+        ("Referrer-Policy".into(), "strict-origin-when-cross-origin".into()),
+        // documents set SAMEORIGIN: the UI shows them in a frame
+        ("X-Frame-Options".into(), "DENY".into()),
+    ];
+    if secure {
+        h.push(("Strict-Transport-Security".into(), "max-age=31536000".into()));
+    }
+    h
+}
+
+/// Adds `security_headers` that `headers` does not already have.
+pub fn add_security_headers(headers: &mut Vec<(String, String)>, secure: bool) {
+    for (k, v) in security_headers(secure) {
+        if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(&k)) {
+            headers.push((k, v));
+        }
     }
 }
 
@@ -42,13 +106,36 @@ pub struct Server {
     pub setup_code_file: Option<String>,
     /// The database, not a file, says which contract is live (PostgreSQL, Workers).
     pub follow_database: bool,
+    /// A tunnel connector or reverse proxy on this machine names the client
+    /// in its headers (see `client_ip`). Off unless asked for.
+    pub trust_proxy: bool,
     loaded_version: i64,
 }
 
 impl Server {
     pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
         let loaded_version = changes::current_version(&app.db);
-        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, loaded_version }
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, loaded_version }
+    }
+
+    /// The server's public base URL: explicit --public-url, else what the proxy/tunnel reports.
+    fn base_url(&self, req: &Request) -> String {
+        if !self.public_url.is_empty() {
+            self.public_url.trim_end_matches('/').to_string()
+        } else {
+            let proto = req.header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
+            format!("{}://{}", proto, req.header("Host").unwrap_or_default())
+        }
+    }
+
+    pub fn handle(&mut self, req: &Request) -> Response {
+        let (ip, reliable) = client_ip(req, self.trust_proxy);
+        crate::set_client_ip(ip, reliable);
+        let mut out = self.answer(req);
+        // threads are reused: nothing after this request is done for its client
+        crate::set_client_ip(None, false);
+        add_security_headers(&mut out.headers, self.base_url(req).starts_with("https://"));
+        out
     }
 
     /// Loads the contract the database says is live, if it is not the one loaded.
@@ -75,22 +162,17 @@ impl Server {
         crate::automations::run_due(&self.app, max_runs, budget_ms)
     }
 
-    pub fn handle(&mut self, req: &Request) -> Response {
+    fn answer(&mut self, req: &Request) -> Response {
         crate::set_clock(&self.app.contract);
         let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
         let host_hdr = req.header("Host").unwrap_or_default();
         let origin = req.header("Origin");
         let cookie = users::cookie_from(req.header("Cookie").as_deref());
         // "This machine" = a direct loopback connection, not one relayed by a tunnel or proxy.
-        let forwarded = req.header("X-Forwarded-For").is_some() || req.header("Cf-Connecting-Ip").is_some() || req.header("Forwarded").is_some();
-        let local = req.peer_loopback && !forwarded && oauth::is_loopback_host(&host_hdr);
-        // Public base URL: explicit --public-url, else what the proxy/tunnel reports.
-        let base = if !self.public_url.is_empty() {
-            self.public_url.trim_end_matches('/').to_string()
-        } else {
-            let proto = req.header("X-Forwarded-Proto").filter(|p| p == "https" || p == "http").unwrap_or_else(|| "http".to_string());
-            format!("{}://{}", proto, host_hdr)
-        };
+        // Never from the resolved client address: with --trust-proxy a header
+        // could otherwise claim 127.0.0.1 and skip sign-in or the setup code.
+        let local = req.peer_loopback && !req.is_forwarded() && oauth::is_loopback_host(&host_hdr);
+        let base = self.base_url(req);
         // PostgreSQL may be shared by several instances, or changed by another
         // process: follow the contract the database says is live.
         if self.follow_database && !self.dev {
@@ -160,7 +242,7 @@ impl Server {
         } else if req.method == "POST" && req.path == "/api/v1/auth/login" {
             let b = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
             let name = b["name"].as_str().unwrap_or("").trim().to_string();
-            match users::verify(&self.app.db, &mut self.app.throttle, &name, b["password"].as_str().unwrap_or("")) {
+            match users::verify(&self.app.db, &mut self.app.throttle, &name, b["password"].as_str().unwrap_or(""), crate::throttle_ip().as_deref()) {
                 users::Login::Ok(a) => match users::start_session(&self.app.db, &a.name) {
                     Ok(tok) => {
                         headers.push(("Set-Cookie".into(), users::set_cookie(&tok, secure)));

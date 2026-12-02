@@ -1263,6 +1263,8 @@ pub fn headers(filename: &str) -> Vec<(String, String)> {
         ("X-Content-Type-Options".into(), "nosniff".into()),
         ("Cache-Control".into(), "private, no-store".into()),
         ("Content-Security-Policy".into(), "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'".into()),
+        // the UI shows documents in a frame of its own (not DENY, the default)
+        ("X-Frame-Options".into(), "SAMEORIGIN".into()),
         ("Referrer-Policy".into(), "no-referrer".into()),
     ]
 }

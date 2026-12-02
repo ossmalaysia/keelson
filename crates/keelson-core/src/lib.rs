@@ -1053,6 +1053,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     }
     match (method, parts[2], parts.len()) {
         ("GET", "audit", 3) => {
+            // The whole log names every record id, actor and account change across all entities,
+            // regardless of record read rules, so only an admin reads it.
+            need(actor, Scope::Owner)?;
             // newest first; `?limit=` (default 100, at most 1000), `?offset=`, `?q=` (search)
             let mut limit: i64 = 100;
             let mut offset: i64 = 0;

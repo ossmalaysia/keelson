@@ -205,7 +205,7 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  const grp=(k,label,fill)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('div',{className:'sec',tabIndex:0,title:'Fold or unfold'},label),b=$('div',{className:'gi'});
   l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;ls.set('keelson.fold',JSON.stringify(fold))};l.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();l.onclick()}};
   fill(b);g.append(l,b);side.append(g)};
- for(const n of Object.keys(meta.entities))item(n,side);item('Audit',side);
+ for(const n of Object.keys(meta.entities))item(n,side);if(can('owner'))item('Audit',side);
  grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b)});
  grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);
   item('Sign out',b,async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()})});

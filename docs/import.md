@@ -1,0 +1,104 @@
+# Importing records
+
+`keelson import` loads records that already exist in another system: a move to
+Keelson where every record keeps its id, its dates, its state and its number.
+It is a command-line tool only; there is no API for it.
+
+```
+keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
+               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+```
+
+It works on the database directly. Stop the server first if you can: while
+the import runs it holds the database's write lock, and a server's writes wait
+only a few seconds (SQLite) before failing.
+
+The database is chosen as for `keelson serve`: `--database-url`, else the
+`--db` file, else `KEELSON_DATABASE_URL` or `DATABASE_URL` from the
+environment, else `keelson.db`. A flag always wins over the environment.
+
+## The file
+
+One JSON object per line (JSON Lines). Empty lines are skipped.
+
+```json
+{"entity":"Customer","id":"6f1c...","created_at":"2025-01-05T10:00:00+08:00","updated_at":"2025-06-01T00:00:00Z","version":4,"data":{"name":"Acme","code":"ACME"}}
+{"entity":"Quotation","id":"9a2e...","data":{"number":"ACME-2025-Q0041","customer":"6f1c...","status":"ISSUED","pdf":{"file":"quotations/9a2e/v1/q.pdf","name":"Q0041.pdf","content_type":"application/pdf"}}}
+```
+
+| key | |
+|---|---|
+| `entity` | an entity of the contract (required) |
+| `id` | kept as the record's id; a new one is made when it is left out |
+| `created_at`, `updated_at` | ISO 8601 with a time zone; stored in UTC with milliseconds. Default: now |
+| `version` | whole number, 1 or more. Default: 1 |
+| `data` | the record's fields |
+
+## What is kept, what is checked
+
+Kept exactly as given: the id, timestamps and version, the lifecycle field (any
+state of the lifecycle), numbered fields, and `ref` values (they may point at
+records later in the file, or at none; see `--check-refs`).
+
+Checked: the entity exists; every field in `data` exists in the contract; each
+value has its field's type (text, number, `true`/`false`, a `YYYY-MM-DD` date,
+a datetime with a time zone, one of an enum's values, a valid email, phone or
+web address); fields marked `unique` (numbered fields included) do not repeat.
+`null` is accepted for any field.
+
+Not run: lifecycle guards, a move's `set:`, automations, invariants, `required`
+and `default` (except that a record with no lifecycle state gets the
+lifecycle's `initial` one). Values for computed fields are ignored with a
+warning: they are worked out from the data, as for any record.
+
+After the import, a record is an ordinary record: its next write (an edit or a
+move) checks the whole record, `required` fields, refs, users, invariants and
+guards included. A record imported with a missing required value or a ref to
+nothing is refused on its next write until that is fixed in the same write.
+This is also why `unique` and the email, phone and web address formats are
+checked on import rather than left for later.
+
+The whole file is written in one transaction: if any line has a problem,
+every problem is listed (with its line number) and nothing is written.
+
+Each imported record gets one audit entry, with action `import`.
+
+## Numbers
+
+After loading, each numbering series is raised to the highest number imported
+into it, so the next record carries on from there. Each value is read against
+its field's pattern: with `pattern: "{customer.code}-{yyyy}-Q{seq:4}"`, the
+value `ACME-2025-Q0041` belongs to series `ACME-2025-Q{seq}` at 41, and
+`ACME-2026-Q0007` to `ACME-2026-Q{seq}` at 7. A value that does not follow the
+pattern (a number from an older scheme) is kept as it is and moves no series.
+A series is never lowered. `GET /api/v1/sequences` shows the result.
+
+## Files
+
+A `file` field takes `{"file": "<path>", "name": "...", "content_type": "..."}`
+(a list of them when the field has `multiple: true`). The path is relative to
+`--files-dir` and may not leave it. Each file is copied into Keelson's file
+store and attached to the record, exactly as an upload would be; it then
+downloads like any other. `name` defaults to the file's own name, and
+`content_type` to one guessed from its extension. A file outside the field's
+`accept` list is imported with a warning.
+
+## Options
+
+- `--dry-run`: do everything, then undo it: prints the counts, the numbering
+  series it would raise and any warnings, and writes nothing (no files are
+  copied). Opening the workspace still creates the database and its tables if
+  they did not exist, and records the contract version, as `keelson serve` does.
+- `--replace`: a record whose id already exists is replaced: its data,
+  version and timestamps become the imported ones, and its old files are let
+  go. Without it an existing id is an error, so running the same file twice
+  fails instead of doubling up; with it a re-run is safe.
+- `--lenient`: unknown fields are dropped and records of unknown entities
+  skipped, each with a warning, instead of failing.
+- `--check-refs`: list `ref` values that point at no record. They are reported,
+  not refused; the records listed cannot be edited until the ref is fixed.
+
+## Databases
+
+SQLite. The code uses only SQL that works on PostgreSQL too, but has not yet
+been run against PostgreSQL. The Cloudflare Worker build has no import.

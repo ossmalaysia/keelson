@@ -13,6 +13,7 @@ pub mod db;
 pub mod documents;
 pub mod files;
 pub mod http;
+pub mod import;
 pub mod lookups;
 pub mod mcp;
 pub mod numbering;

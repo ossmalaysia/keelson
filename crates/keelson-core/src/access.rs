@@ -22,7 +22,7 @@
 //! - Every check fails closed: a rule that cannot be evaluated denies.
 use crate::auth::Actor;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const ACTIONS: [&str; 4] = ["read", "create", "update", "delete"];
 
@@ -129,14 +129,24 @@ fn field_blocked(contract: &Value, fdef: &Value, actor: &Actor, key: &str) -> bo
 /// worked out from a hidden value is hidden too, or it would give the value away,
 /// and so is one that reads a value through a link they could not read there.
 pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
-    hidden_at(contract, edef, actor, 0)
+    hidden_at(contract, edef, actor, 0, &mut Memo::new())
 }
+
+/// What `hidden_with_paths` found for an entity at a depth, for one person
+/// within one top-level question. Lines that look up their header while the
+/// header rolls the lines up make the walk revisit the same entity at the same
+/// depth along many routes; without this the work grows exponentially with
+/// the depth limit (minutes for a contract of a few dozen entities). The answer
+/// depends only on the entity, the depth and the person, so keeping it changes
+/// no result. Keyed by the entity definition's address: every definition is
+/// borrowed for the whole question, so an address names one definition.
+type Memo = HashMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)>;
 
 /// `hidden`, plus every lookup path the entity's rules read (`customer.credit_limit`)
 /// whose value this person may not see. For `expr_reveals`: an invariant,
 /// guard or explanation that reads one is not shown to them.
 pub fn hidden_paths(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
-    hidden_with_paths(contract, edef, actor, 0).1
+    hidden_with_paths(contract, edef, actor, 0, &mut Memo::new()).1
 }
 
 /// Would reading `path` from a record of `edef` show this person something they
@@ -144,10 +154,10 @@ pub fn hidden_paths(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<S
 /// record of each entity it passes through (as with a rollup, a `where` that
 /// limits which records they read is not enough), and the field it ends on.
 pub fn lookup_hidden(contract: &Value, edef: &Value, actor: &Actor, path: &[String]) -> bool {
-    lookup_hidden_at(contract, edef, actor, path, 0)
+    lookup_hidden_at(contract, edef, actor, path, 0, &mut Memo::new())
 }
 
-fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[String], depth: usize) -> bool {
+fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[String], depth: usize, memo: &mut Memo) -> bool {
     if actor.all_data {
         return false;
     }
@@ -159,7 +169,7 @@ fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[Strin
             }
             if def.get("computed").and_then(|f| f.get(seg)).is_some() {
                 // past a sane depth (links that loop), assume the worst
-                return depth > 8 || hidden_at(contract, def, actor, depth + 1).contains(seg);
+                return depth > 8 || hidden_at(contract, def, actor, depth + 1, memo).contains(seg);
             }
             return true;
         }
@@ -226,14 +236,14 @@ fn reads_all(contract: &Value, edef: &Value, actor: &Actor) -> bool {
 
 /// A rollup totals child records the server reads in full. It gives values
 /// away unless this person may read every child and the field it totals.
-fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize) -> bool {
+fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> bool {
     let child = rollup.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let Some(cdef) = contract.get("entities").and_then(|e| e.get(child)) else { return false };
     // rollups of rollups: past a sane depth, assume the worst
     if depth > 8 || !reads_all(contract, cdef, actor) {
         return true;
     }
-    let (hidden, blocked) = hidden_with_paths(contract, cdef, actor, depth + 1);
+    let (hidden, blocked) = hidden_with_paths(contract, cdef, actor, depth + 1, memo);
     // a `where` on a hidden field (or a hidden value read through a link) tells,
     // through the total, what that field holds
     let filter_reveals = rollup
@@ -241,7 +251,7 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
         .and_then(|w| w.as_str())
         .map(|w| {
             expr_reveals(w, &blocked)
-                || keelson_expr::parse(w).map(|e| keelson_expr::paths(&e).iter().any(|p| p.len() > 1 && lookup_hidden_at(contract, cdef, actor, p, depth + 1))).unwrap_or(true)
+                || keelson_expr::parse(w).map(|e| keelson_expr::paths(&e).iter().any(|p| p.len() > 1 && lookup_hidden_at(contract, cdef, actor, p, depth + 1, memo))).unwrap_or(true)
         })
         .unwrap_or(false);
     filter_reveals
@@ -251,12 +261,22 @@ fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize)
         }
 }
 
-fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> BTreeSet<String> {
-    hidden_with_paths(contract, edef, actor, depth).0
+fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> BTreeSet<String> {
+    hidden_with_paths(contract, edef, actor, depth, memo).0
 }
 
 /// The hidden fields, and those plus the hidden lookup paths.
-fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize) -> (BTreeSet<String>, BTreeSet<String>) {
+fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> (BTreeSet<String>, BTreeSet<String>) {
+    let key = (edef as *const Value as usize, depth);
+    if let Some(found) = memo.get(&key) {
+        return found.clone();
+    }
+    let found = hidden_with_paths_uncached(contract, edef, actor, depth, memo);
+    memo.insert(key, found.clone());
+    found
+}
+
+fn hidden_with_paths_uncached(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut out = BTreeSet::new();
     if actor.all_data {
         return (out.clone(), out);
@@ -270,7 +290,7 @@ fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize
     }
     for (name, cdef) in edef.get("computed").and_then(|f| f.as_object()).into_iter().flatten() {
         if let Some(r) = cdef.get("rollup") {
-            if rollup_reveals(contract, r, actor, depth) {
+            if rollup_reveals(contract, r, actor, depth, memo) {
                 out.insert(name.clone());
             }
         }
@@ -278,7 +298,7 @@ fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize
     // values read through a link that this person could not read where they are
     let mut blocked = out.clone();
     for p in crate::lookups::paths(edef) {
-        if lookup_hidden_at(contract, edef, actor, &p, depth) {
+        if lookup_hidden_at(contract, edef, actor, &p, depth, memo) {
             blocked.insert(p.join("."));
         }
     }
@@ -675,5 +695,122 @@ mod tests {
         assert_eq!(s["roles"]["manager"]["entities"]["Deal"]["delete"], "yes");
         assert_eq!(s["roles"]["sales"]["entities"]["Note"]["read"], "yes (no access rules on this entity)");
         assert_eq!(sales["hidden_fields"], json!(["cost", "margin", "margin_pct"]));
+    }
+
+    /// Three levels (quote, line, split), each looking up computed values of
+    /// the levels above while those roll it up: the shape of a quotation whose
+    /// lines read the header's tax rate while the header totals the lines.
+    /// The access walk reaches the same entity at the same depth along many
+    /// routes; before it kept what it found, checking this took minutes.
+    const HEADER_AND_LINES: &str = r#"
+keelson: 1
+app: { name: walk, title: Walk, version: "1.0.0" }
+roles:
+  clerk: { title: Clerk }
+  manager: { title: Manager }
+  admin: { title: Admin, inherits: [manager] }
+  system: { title: System }
+entities:
+  Company:
+    fields:
+      name: { type: text, required: true }
+      country: { type: enum, values: [MY, SG], default: MY }
+      rate: { type: number, default: 0 }
+      secret_rate: { type: number, read: [admin] }
+  Quote:
+    fields:
+      number: { type: text, numbering: { pattern: "{company.name}-Q{seq:4}", on: create } }
+      company: { type: ref, entity: Company, required: true }
+      currency: { type: enum, values: [MYR, SGD], default: MYR }
+      status: { type: enum, values: [DRAFT, ISSUED], default: DRAFT }
+      company_name: { type: text }
+      discount: { type: money, read: [manager] }
+    computed:
+      company_rate: { type: number, expr: "if(company.country == 'MY' && currency == 'MYR', company.rate, 0)" }
+      local: { type: bool, expr: "company.country == 'MY' && currency == 'MYR'" }
+      hidden_rate: { type: number, expr: "company.secret_rate" }
+      line_amount: { type: money, rollup: { entity: Line, via: quote, op: sum, field: amount } }
+      line_tax: { type: money, rollup: { entity: Line, via: quote, op: sum, field: tax } }
+      line_cost: { type: money, rollup: { entity: Line, via: quote, op: sum, field: cost } }
+      costed: { type: money, rollup: { entity: Line, via: quote, op: sum, field: amount, where: "cost != null" } }
+      split_total: { type: money, rollup: { entity: Line, via: quote, op: sum, field: split_amount } }
+      total: { type: money, expr: "line_amount + line_tax - coalesce(discount, 0)" }
+      margin: { type: number, expr: "if(costed > 0, (costed - line_cost) / costed * 100, null)" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      transitions:
+        - { name: issue, from: [DRAFT], to: ISSUED, guard: "line_amount > 0", set: { company_name: company.name } }
+    access:
+      - { roles: [clerk, manager, system], allow: [read, create, update] }
+      - { roles: [admin], allow: [all] }
+  Line:
+    fields:
+      quote: { type: ref, entity: Quote, required: true, part_of: true }
+      qty: { type: number, required: true }
+      price: { type: money, required: true }
+      unit_cost: { type: money, read: [manager] }
+      own_rate: { type: number }
+    computed:
+      amount: { type: money, expr: "qty * price" }
+      rate: { type: number, expr: "if(quote.local, coalesce(own_rate, quote.company_rate), 0)" }
+      tax: { type: money, expr: "amount * rate / 100 + coalesce(quote.hidden_rate, 0) * 0" }
+      cost: { type: money, expr: "qty * unit_cost" }
+      share_of_header: { type: number, expr: "if(quote.total > 0, amount / quote.total, 0)" }
+      header_margin: { type: number, expr: "quote.margin" }
+      split_amount: { type: money, rollup: { entity: Split, via: line, op: sum, field: amount } }
+      split_cost: { type: money, rollup: { entity: Split, via: line, op: sum, field: cost } }
+    invariants:
+      - { id: draft_only, expr: "quote.status == 'DRAFT'" }
+    access:
+      - { roles: [clerk, manager, system], allow: [read, create, update, delete] }
+      - { roles: [admin], allow: [all] }
+  Split:
+    fields:
+      line: { type: ref, entity: Line, required: true, part_of: true }
+      share: { type: number, required: true }
+    computed:
+      amount: { type: money, expr: "share * line.amount" }
+      tax: { type: money, expr: "amount * line.rate / 100" }
+      cost: { type: money, expr: "share * line.cost" }
+      header_rate: { type: number, expr: "line.quote.company_rate" }
+      header_total: { type: money, expr: "line.quote.total" }
+      header_margin: { type: number, expr: "line.quote.margin" }
+      line_share: { type: number, expr: "line.share_of_header" }
+    invariants:
+      - { id: draft_only, expr: "line.quote.status == 'DRAFT'" }
+"#;
+
+    #[test]
+    fn header_and_lines_that_read_each_other_check_quickly() {
+        let started = std::time::Instant::now();
+        let c = crate::changes::parse_and_check(HEADER_AND_LINES).unwrap();
+        for roles in [vec![], vec!["clerk"], vec!["manager"], vec!["admin"], vec!["system"], vec!["clerk", "manager"]] {
+            let _ = contract_for(&c, &who("x", &roles));
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "checking a contract whose lines and header read each other took {:?}", took);
+    }
+
+    #[test]
+    fn header_and_lines_hide_what_each_role_may_not_see() {
+        let c = crate::changes::parse_and_check(HEADER_AND_LINES).unwrap();
+        let e = &c["entities"];
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<String>>();
+        let (clerk, manager) = (who("c", &["clerk"]), who("m", &["manager"]));
+        // the admin-only company rate reaches the line tax through a lookup, then
+        // the header totals, then what the lines and splits read of those totals
+        assert_eq!(hidden(&c, &e["Quote"], &clerk), set(&["costed", "discount", "hidden_rate", "line_cost", "line_tax", "margin", "total"]));
+        assert_eq!(hidden(&c, &e["Line"], &clerk), set(&["cost", "header_margin", "share_of_header", "split_cost", "tax", "unit_cost"]));
+        assert_eq!(hidden(&c, &e["Split"], &clerk), set(&["cost", "header_margin", "header_total", "line_share"]));
+        assert_eq!(hidden(&c, &e["Quote"], &manager), set(&["hidden_rate", "line_tax", "total"]));
+        assert_eq!(hidden(&c, &e["Line"], &manager), set(&["share_of_header", "tax"]));
+        assert_eq!(hidden(&c, &e["Split"], &manager), set(&["header_total", "line_share"]));
+        for ent in ["Quote", "Line", "Split"] {
+            assert!(hidden(&c, &e[ent], &who("a", &["admin"])).is_empty());
+        }
+        let path = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(lookup_hidden(&c, &e["Split"], &clerk, &path(&["line", "quote", "total"])));
+        assert!(!lookup_hidden(&c, &e["Split"], &clerk, &path(&["line", "quote", "company_rate"])));
     }
 }

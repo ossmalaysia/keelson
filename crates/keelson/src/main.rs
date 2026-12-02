@@ -38,12 +38,16 @@ use serde_json::{json, Value};
 /// (PostgreSQL), otherwise the SQLite file given by `--db`.
 fn database_target(rest: &[String], default_file: &str) -> String {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let url = opt(rest, "--database-url", &env("KEELSON_DATABASE_URL").or_else(|| env("DATABASE_URL")).unwrap_or_default());
-    if url.is_empty() {
-        opt(rest, "--db", default_file)
-    } else {
-        url
+    // An explicit flag always wins over the environment: `--database-url`, then
+    // `--db`, then KEELSON_DATABASE_URL / DATABASE_URL, then the default file.
+    // (A DATABASE_URL left in the shell must never redirect `--db local.db`.)
+    if rest.iter().any(|a| a == "--database-url") {
+        return opt(rest, "--database-url", "");
     }
+    if rest.iter().any(|a| a == "--db") {
+        return opt(rest, "--db", default_file);
+    }
+    env("KEELSON_DATABASE_URL").or_else(|| env("DATABASE_URL")).unwrap_or_else(|| default_file.to_string())
 }
 
 fn open_db(target: &str) -> Result<Connection, String> {
@@ -868,4 +872,23 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod database_target_tests {
+    use super::database_target;
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+    // one test, so the environment is not raced by a parallel test
+    #[test]
+    fn flags_win_over_the_environment() {
+        std::env::set_var("KEELSON_DATABASE_URL", "postgres://env/db");
+        assert_eq!(database_target(&a(&["--db", "local.db"]), "keelson.db"), "local.db", "an explicit --db is never redirected");
+        assert_eq!(database_target(&a(&["--database-url", "postgres://flag/db", "--db", "x.db"]), "keelson.db"), "postgres://flag/db");
+        assert_eq!(database_target(&a(&[]), "keelson.db"), "postgres://env/db", "no flag: the environment applies");
+        std::env::remove_var("KEELSON_DATABASE_URL");
+        std::env::remove_var("DATABASE_URL");
+        assert_eq!(database_target(&a(&[]), "keelson.db"), "keelson.db");
+    }
 }

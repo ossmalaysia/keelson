@@ -163,7 +163,7 @@ Flags win; these environment variables are the fallback.
 | `KEELSON_HOST` | `--host` | `127.0.0.1` (`0.0.0.0` in the image) | Address to listen on |
 | `KEELSON_PORT` or `PORT` | `--port` | `8080` | Port |
 | `KEELSON_PUBLIC_URL` | `--public-url` | none | Public https address; required for AI client sign-in |
-| `KEELSON_DATABASE_URL` or `DATABASE_URL` | `--database-url` | none (SQLite) | PostgreSQL connection string |
+| `KEELSON_DATABASE_URL` or `DATABASE_URL` | `--database-url` | none (SQLite) | PostgreSQL connection string (an explicit `--db` or `--database-url` flag wins over it) |
 | `KEELSON_DB_CA_FILE` | | none | Extra root certificate for `sslmode=verify-full` |
 
 `GET /healthz` returns `200` when the server and its database are up. It needs

@@ -13,6 +13,7 @@ pub mod db;
 pub mod display;
 pub mod documents;
 pub mod files;
+pub mod guides;
 pub mod http;
 pub mod import;
 pub mod labels;

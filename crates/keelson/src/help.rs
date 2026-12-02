@@ -5,9 +5,10 @@
 pub const OVERVIEW: &str = "\
 Keelson: the backend for business apps, driven by one file (contract.yaml).
 
-Building with Claude Code or another AI coding tool? Run this first, in the
-project folder, so the AI knows the whole workflow:
-  keelson claude-skill
+Building with an AI coding tool (Codex, Gemini CLI, Claude Code, Cursor,
+Copilot or another)? Run this first, in the project folder, so the AI knows the
+whole workflow:
+  keelson skills install
 
 Start
   keelson dev [--template crm|empty]    local build-and-test server, reloads contract.yaml on save
@@ -37,6 +38,7 @@ Move an existing app onto Keelson (read-only on the old system)
   keelson asset put <name> <file>       upload a logo, stamp or font for documents (no server needed)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
+  keelson skills install | print        the guides for AI coding tools (AGENTS.md, GEMINI.md, skills, rules)
 
 Details for any command:  keelson help <command>   or   keelson <command> --help
 Docs: https://github.com/ossmalaysia/keelson";
@@ -108,7 +110,7 @@ keelson key revoke <name>
 
 An API key acts as a key, not a person: rules such as owner == user.name
 cannot apply to it. For an app where each person sees their own records,
-sign the people in instead (see keelson claude-skill).",
+sign the people in instead (see keelson skills print).",
         "init" => "\
 keelson init [--template crm] [dir]
 
@@ -119,12 +121,25 @@ keelson validate [contract.yaml]
 
 Checks the contract (syntax, field types, expressions, roles) and prints
 every problem. Starts nothing and writes nothing.",
-        "claude-skill" => "\
-keelson claude-skill [project dir]
+        "skills" => "\
+keelson skills install [--for all|agents|gemini|claude|cursor] [project dir]
+keelson skills print [keelson|port]
 
-Writes .claude/skills/keelson/SKILL.md into the project, so Claude Code knows
-how to build on Keelson: the contract format, roles, sign-in for front-ends,
-testing, and proposing changes to a live server. Run it first.",
+install writes the Keelson guides (how to build or change an app, and how to
+port an existing app and its data) where AI coding tools read them:
+  agents   AGENTS.md (Codex, Cursor, Copilot and others) + .keelson/guides/
+  gemini   GEMINI.md + .keelson/guides/
+  claude   .claude/skills/keelson/ and .claude/skills/keelson-port/ (Claude Code)
+  cursor   .cursor/rules/keelson.mdc and keelson-port.mdc
+The default is all: one folder may be opened by any of them. AGENTS.md and
+GEMINI.md get a short Keelson section between keelson:begin/end markers that
+points at the guides; the rest of those files is never changed, and running
+install again replaces only that section. --for takes a comma-separated list.
+
+print writes a guide to stdout, for any other tool or a chat. A connected
+Keelson server serves the same guides over MCP: keelson://skills/keelson,
+keelson://skills/port, and keelson://app/guide for the app itself.",
+        "claude-skill" => "keelson claude-skill [project dir]\n\nThe older name for  keelson skills install --for claude : writes the Keelson guides as Claude Code skills. See  keelson help skills.",
         "pull" => "keelson pull --url <server> --key <build key> [--contract contract.yaml] [--force]\n\nWrites the live server's contract to contract.yaml, to start a change from what is really running.",
         "diff" => "keelson diff --url <server> --key <build key> [--contract contract.yaml]\n\nShows what the local contract would change on the server, and the effect on its data. Stores nothing.",
         "propose" => "keelson propose --url <server> --key <build key> --summary \"what and why\" [--contract contract.yaml]\n\nSubmits the local contract to the server; an admin approves it there.",

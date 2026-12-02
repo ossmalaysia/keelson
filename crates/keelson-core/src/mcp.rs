@@ -3,7 +3,7 @@
 //! Tools are only a thin skin over the same routes the REST API uses, so
 //! validation, rules, scopes and audit are identical on every surface.
 use crate::auth::{Actor, Scope};
-use crate::{automations, App};
+use crate::{automations, guides, App};
 use serde_json::{json, Value};
 
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -179,9 +179,9 @@ pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
             let title = app.contract["app"]["title"].as_str().unwrap_or("Keelson");
             ok(json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false }, "prompts": { "listChanged": false } },
                 "serverInfo": { "name": "keelson", "title": format!("Keelson - {}", title), "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Keelson is a governed business app backend. Call describe_app first to learn the entities and rules. All writes are validated by the engine (required fields, enums, lifecycle transitions, invariants); when a write is refused, read the error and fix the input rather than retrying. Use explain_record to answer 'why' from engine facts. To change the app itself (fields, rules), use get_contract, validate_change and propose_change: a human owner must approve in the Keelson UI before anything goes live.",
+                "instructions": guides::instructions(actor),
             }))
         }
         "ping" => ok(json!({})),
@@ -197,8 +197,12 @@ pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
                 Err(e) => ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true })),
             }
         }
-        "resources/list" => ok(json!({ "resources": [] })),
-        "prompts/list" => ok(json!({ "prompts": [] })),
+        // the guides, for any MCP client (guides.rs)
+        "resources/list" => ok(guides::resources(actor)),
+        "resources/templates/list" => ok(json!({ "resourceTemplates": [] })),
+        "resources/read" => guides::read(app, actor, &params).map_or_else(|(c, m)| err(c, &m), ok),
+        "prompts/list" => ok(guides::prompts(actor)),
+        "prompts/get" => guides::get_prompt(app, actor, &params).map_or_else(|(c, m)| err(c, &m), ok),
         _ => err(-32601, &format!("method `{}` not found", method)),
     }
 }

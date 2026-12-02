@@ -27,18 +27,19 @@ approves it, and no stored data is deleted by a change.
   project: contract in git, a stable REST/MCP surface, and a safe path for
   AI-assisted changes from local testing to production.
 
-## Build your app with Claude Code
+## Build your app with an AI coding tool
 
 Install Keelson (below), then in an empty project folder:
 
 ```bash
-keelson claude-skill
+keelson skills install
 ```
 
-Open Claude Code in that folder and describe the app you want ("track
-customers, jobs and technicians; technicians see only their own jobs").
-Claude writes the contract, tests the rules and roles, builds your front-end
-on Keelson's API, and starts it.
+Open that folder in your AI coding tool (Codex, Gemini CLI, Claude Code,
+Cursor, Copilot or another that reads `AGENTS.md`) and describe the app you
+want ("track customers, jobs and technicians; technicians see only their own
+jobs"). The AI writes the contract, tests the rules and roles, builds your
+front-end on Keelson's API, and starts it.
 
 ## Start in five minutes (no coding)
 
@@ -149,7 +150,7 @@ approved it and when.
 Removing a field or entity hides it; stored values are kept and return if it
 is restored.
 
-## Connect Claude or another AI client
+## Connect an AI client (Claude, ChatGPT, Gemini, Cursor or any MCP client)
 
 ![Sign-in page shown when an AI client connects](docs/images/08-ai-sign-in.png)
 
@@ -159,20 +160,30 @@ its sign-in page; the person signs in with their own account and chooses what
 the client may do. Every action is recorded under that person's name. The
 **Connect** page inside Keelson shows the exact steps for your server.
 
+Any MCP client also gets Keelson's guides: the resource `keelson://app/guide`
+(this app's records, moves, what needs approval and how errors work, as the
+person may see them) and, for a build connection, `keelson://skills/keelson`
+and `keelson://skills/port`, with the prompts `work-with-this-app`,
+`build-an-app` and `port-an-app`.
+
 ## For developers
 
-### Build an app with Claude Code
+### Build an app with an AI coding tool
 
-Claude Code can build a front-end (for example Next.js) and its Keelson
+An AI coding tool can build a front-end (for example Next.js) and its Keelson
 backend together, test them locally, then propose the backend change to your
 real server.
 
 ```bash
-npx @ossmalaysia/keelson claude-skill
+npx @ossmalaysia/keelson skills install
 ```
 
-That installs [the Keelson skill](skills/keelson/SKILL.md) into the current
-project. Then ask Claude Code for the app. It will:
+That puts [the Keelson guide](skills/keelson/SKILL.md) and [the port
+guide](skills/keelson-port/SKILL.md) where each tool reads them: a marked
+section of `AGENTS.md` and `GEMINI.md` (the rest of those files is left
+alone), Claude Code skills and Cursor rules. `--for agents|gemini|claude|cursor`
+narrows it; `keelson skills print` writes a guide to stdout for anything else.
+Then ask your AI tool for the app. It will:
 
 1. run `keelson dev`, a local backend that reloads `contract.yaml` on every
    edit and needs no sign-in on that machine;
@@ -293,7 +304,7 @@ the template language and a full quotation.
 | `keelson mcp` | MCP over stdio for a local AI client |
 | `keelson backup --out <folder>` | Consistent copy of the database and contract while running |
 | `keelson user …` / `keelson key …` | Manage accounts and API keys from the server machine |
-| `keelson claude-skill` | Install the Claude skill into a project |
+| `keelson skills install` / `print` | Put the Keelson guides where AI coding tools read them (`claude-skill` still works) |
 | `keelson templates` / `keelson init` | List templates; write one to a folder |
 
 Every command also runs without installing, as `npx @ossmalaysia/keelson <command>`.
@@ -319,7 +330,7 @@ change approval and the dev/propose flow end to end.
 | `crates/keelson-engine` | Rule engine: computed fields, invariants, lifecycles, explain trace |
 | `crates/keelson-expr` | Expression language: parser, evaluator, trace |
 | `templates/`, `ui/` | Built-in templates; the single-file UI and its images |
-| `skills/keelson`, `examples/nextjs` | Claude skill; example front-end |
+| `skills/`, `examples/nextjs` | Guides for AI tools (build, port); example front-end |
 | `npm/`, `install.sh`, `install.ps1` | npm launcher and install scripts |
 | `Dockerfile`, `docker-compose.yml` | Container image; Keelson with an optional Cloudflare Tunnel |
 | `docs/` | [Technical design](docs/architecture.md), [cloud deployment](docs/deploy-cloud.md), [operations](docs/operations.md), [performance baseline](docs/performance.md), [Cloudflare and Claude setup](docs/deploy-cloudflare.md), [product intents](docs/intents.md), [specification](docs/spec.md) |

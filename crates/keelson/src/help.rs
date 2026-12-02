@@ -28,6 +28,12 @@ Run and maintain
   keelson service install|start|stop|status|uninstall
   keelson backup --out <new folder>
   keelson import <records.jsonl>        load records from another system (ids, states, numbers kept)
+
+Move an existing app onto Keelson (read-only on the old system)
+  keelson source inspect <source>       tables, columns, keys, values of the old database or CSV folder
+  keelson import --from <source> --map map.yaml [--dry-run]   load it through a map
+  keelson import --verify --from <source> --map map.yaml      compare source and Keelson: PASS/FAIL
+  keelson export --out <folder>         every record as an import file (+ files): round-trips through import
   keelson asset put <name> <file>       upload a logo, stamp or font for documents (no server needed)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
@@ -160,7 +166,43 @@ numbering series carries on after the highest imported number.
   --lenient     drop unknown fields (and skip unknown entities) with a warning
   --check-refs  list ref values that point at no record
 
-Details: docs/import.md",
+From another app's database or CSV files, through a map (docs/migrate.md):
+keelson import --from <postgres://... | env:NAME | file.sqlite | csv-folder> --map map.yaml
+               [--also extra.jsonl] [--files-dir <dir>] [--dry-run] [--replace] [--check-refs] [--json]
+The map is checked against the contract and the source before any row is
+read; the source is only read. --also adds records a custom step wrote (JSON
+Lines) to the same transaction. --json prints the outcome as JSON.
+
+keelson import --verify --from <source> --map map.yaml [--also ...] [--all | --sample N] [--json]
+compares the source with Keelson: counts and ids per entity, every mapped
+field of a sample of rows (--all: every row), files by checksum, and the
+map's verify: totals. PASS or FAIL (exit code 1), as markdown or JSON.
+
+Details: docs/import.md, docs/migrate.md",
+        "source" => "\
+keelson source inspect <postgres://... | env:NAME | file.sqlite | csv-folder> [--json] [--no-samples]
+
+Shows what is in the system being moved off: tables, columns with their types
+and nullability, primary and foreign keys, enum types and their values, row
+counts, and for text columns whose values repeat (statuses, types) the
+distinct values with their counts. --json prints it all as one JSON document,
+the starting point for writing the contract and the map. --no-samples leaves
+the values out.
+
+The source is opened read-only and never written: PostgreSQL in a READ ONLY
+transaction the server confirms, SQLite read-only, CSV files only read.
+env:NAME reads the location from that environment variable, so a password
+stays off the command line. Details: docs/migrate.md",
+        "export" => "\
+keelson export --out <new folder> [--entities A,B] [--contract contract.yaml] [--db keelson.db | --database-url URL] [--json]
+
+Writes every record (or those of the entities listed) to <out>/records.jsonl
+in exactly the format `keelson import` reads, and their files to
+<out>/files. Import it again with:
+  keelson import <out>/records.jsonl --files-dir <out>/files
+Ids, timestamps, versions, states and numbers are kept; computed values are
+left out. People, keys, the audit log and contract history are not exported.
+Details: docs/migrate.md",
         "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
         _ => return None,
     })

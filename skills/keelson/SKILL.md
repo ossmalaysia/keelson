@@ -56,6 +56,15 @@ When someone describes an app they want, do this in order:
    Keep the project out of temporary folders before real data goes in.
 7. **Say what is not possible yet** (list at the end) instead of working around it.
 
+### Moving an existing app onto Keelson
+
+If the app already exists and holds data (its own PostgreSQL or SQLite
+database, or a CSV export), follow `skills/keelson-port/SKILL.md` (in the
+Keelson repository): inspect the old database read-only with
+`keelson source inspect`, write the contract, map the old tables to it in a
+`map.yaml`, then `keelson import --from ... --map map.yaml` and prove it with
+`keelson import --verify`. Never load old records through the API or MCP.
+
 ### Accounts
 
 ```bash

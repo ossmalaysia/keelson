@@ -10,6 +10,7 @@ serde_yaml.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
 keelson-core = { path = "../keelson-core" }
+keelson-expr = { path = "../keelson-expr" }
 ureq = { version = "2", features = ["json"] }
 sha2 = "0.10"
 postgres = "0.19"

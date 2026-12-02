@@ -181,6 +181,13 @@ pub fn apply(loader: &Loader, ent: &str, edef: &Value, id: Option<&str>, old: Op
         b
     });
     for (name, keyword) in set {
+        // `null` clears the field (an approval reset when a document is sent back)
+        if t.pointer(&format!("/set/{}", name)).map(|v| v.is_null()).unwrap_or(false) {
+            if let Some(o) = rec.as_object_mut() {
+                o.insert(name.clone(), Value::Null);
+            }
+            continue;
+        }
         // a value read through a link, as it is at the moment of the move;
         // `''` (an empty text) is stored as no value
         if let Some(path) = copied_path(keyword) {
@@ -336,6 +343,15 @@ fn check_set(contract: &Value, t: &Value, ename: &str, edef: &Value, at: &str, e
         let ftype = fdef.and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
         if fname == lc_field {
             errs.push(format!("{}.set: cannot set `{}`, the lifecycle field itself", at, fname));
+        }
+        if v.is_null() {
+            match fdef {
+                None => errs.push(format!("{}.set: `{}` is not a field of {}", at, fname, ename)),
+                Some(f) if f.get("required").and_then(|r| r.as_bool()) == Some(true) => errs.push(format!("{}.set.{}: `null` would clear a required field", at, fname)),
+                Some(f) if crate::numbering::is_numbered(f) => errs.push(format!("{}.set.{}: a numbered field is never cleared", at, fname)),
+                _ => {}
+            }
+            continue;
         }
         if let (Some(_), Some(path)) = (fdef, v.as_str().and_then(copied_path)) {
             check_copy(contract, ename, edef, fname, ftype, &path, &format!("{}.set.{}", at, fname), errs);
@@ -532,6 +548,8 @@ mod tests {
         assert!(bad(&|t| t["roles"] = json!([])).contains("at least one role"));
         assert!(bad(&|t| t["roles"] = json!("manager")).contains("must be a list"));
         assert!(bad(&|t| t["set"] = json!({"approver": "current_user"})).contains("`approver` is not a field"));
+        assert!(bad(&|t| t["set"] = json!({"approved_by": null})).is_empty(), "null clears an optional field");
+        assert!(bad(&|t| t["set"] = json!({"nope": null})).contains("`nope` is not a field"));
         assert!(bad(&|t| t["set"] = json!({"approved_on": "current_user"})).contains("needs a `user` field"));
         assert!(bad(&|t| t["set"] = json!({"approved_by": "today"})).contains("needs a `date` field"));
         assert!(bad(&|t| t["set"] = json!({"approved_by": "me"})).contains("`me` is not a value a move can set"));

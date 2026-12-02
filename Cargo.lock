@@ -752,6 +752,7 @@ dependencies = [
  "libc",
  "lopdf",
  "postgres",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pemfile",
@@ -782,6 +783,7 @@ dependencies = [
  "sha2 0.10.9",
  "subsetter",
  "ttf-parser",
+ "url",
 ]
 
 [[package]]

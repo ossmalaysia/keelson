@@ -199,6 +199,17 @@ fn run_one(app: &App, mut run: Run) -> End {
         }
         // each action sees the record as the actions before it left it
         let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
+        // a notification writes no record: it is queued for the people it names (push.rs)
+        if action.get("notify").is_some() {
+            if let Err(e) = execute_notify(app, &run, i as i64, def, edef, &rec, action) {
+                return match e.1 {
+                    "run_moved_on" => End::Finished,
+                    _ => fail(app, &run, e),
+                };
+            }
+            run.step = i as i64 + 1;
+            continue;
+        }
         let req = match request(app, &run.entity, edef, &rec, action) {
             Ok(r) => r,
             Err(msg) => return fail(app, &run, (422, "rule_error", msg, None)),
@@ -323,6 +334,25 @@ fn execute(app: &App, run: &Run, who: &Actor, step: i64, req: &Req) -> Result<()
         Ok(())
     });
     set_chain(None);
+    match done {
+        Ok(r) => r,
+        Err(e) => Err((503, "db_error", e.message, None)),
+    }
+}
+
+/// Queues one `notify` action's notifications and moves the run's step on, together.
+fn execute_notify(app: &App, run: &Run, step: i64, def: &Value, edef: &Value, rec: &Value, action: &Value) -> Result<(), ApiErr> {
+    let db = &app.db;
+    let done = db.transaction(|| -> Result<(), ApiErr> {
+        crate::push::notify(app, &run.automation, def, &run.entity, edef, rec, action)?;
+        let n = db
+            .execute("UPDATE _automation_runs SET step = ?2, updated_at = ?3 WHERE id = ?1 AND step = ?4 AND status = 'queued'", params![run.id, step + 1, crate::now(), step])
+            .map_err(crate::dberr)?;
+        if n != 1 {
+            return Err((409, "run_moved_on", "another runner already made this step".into(), None));
+        }
+        Ok(())
+    });
     match done {
         Ok(r) => r,
         Err(e) => Err((503, "db_error", e.message, None)),

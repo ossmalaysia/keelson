@@ -127,6 +127,34 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             "get": {"operationId": format!("explain{}", name), "tags": [name], "description": "Computed values and invariants with their evaluation trace.", "responses": {"200": {"description": "OK"}}},
         }));
     }
+    paths.insert("/api/v1/search".into(), json!({
+        "get": {"operationId": "search", "tags": ["search"],
+            "description": "Find records across the app by their name (label) and searchable fields, ignoring case: only entities in the search (`search`, default: those in the menu), only fields and records the caller may read. Entities in menu order; names starting with the text first. Bounded: at most per_entity from each entity and limit in all; truncated is true when more may exist.",
+            "parameters": [
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "required": false, "description": "default 20, at most 50", "schema": {"type": "integer"}},
+                {"name": "per_entity", "in": "query", "required": false, "description": "default 5, at most 20", "schema": {"type": "integer"}},
+                {"name": "entity", "in": "query", "required": false, "description": "only this entity (repeatable)", "schema": {"type": "string"}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "entity": {"type": "string"}, "id": {"type": "string"}, "label": {"type": ["string", "null"]},
+                    "match": {"type": "object", "properties": {"field": {"type": "string"}, "value": {"type": "string"}}}}}},
+                "truncated": {"type": "boolean"}}})), "400": err.clone()}},
+    }));
+    let obj = json!({"type": "object"});
+    paths.insert("/api/v1/notifications".into(), json!({
+        "get": {"operationId": "listNotifications", "tags": ["notifications"], "description": "The caller's own notifications (from automations' notify actions), newest first, with the unread count.",
+            "parameters": [{"name": "unread", "in": "query", "required": false, "schema": {"type": "string", "enum": ["1"]}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}}, {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer"}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"unread": {"type": "integer"}, "items": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"}, "title": {"type": "string"}, "body": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}, "entity": {"type": ["string", "null"]}, "record_id": {"type": ["string", "null"]}, "created_at": {"type": "string"}, "read_at": {"type": ["string", "null"]}}}}}}))}},
+    }));
+    paths.insert("/api/v1/notifications/{id}/read".into(), json!({"post": {"operationId": "readNotification", "tags": ["notifications"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": ok_json(obj.clone()), "404": err.clone()}}}));
+    paths.insert("/api/v1/notifications/read-all".into(), json!({"post": {"operationId": "readAllNotifications", "tags": ["notifications"], "responses": {"200": ok_json(obj.clone())}}}));
+    paths.insert("/api/v1/push/key".into(), json!({"get": {"operationId": "pushKey", "tags": ["notifications"], "description": "The server's VAPID public key (base64url) for PushManager.subscribe, or null when this server sends no pushes; and how many devices the caller has subscribed.", "responses": {"200": ok_json(obj.clone())}}}));
+    paths.insert("/api/v1/push/subscriptions".into(), json!({
+        "post": {"operationId": "subscribePush", "tags": ["notifications"], "description": "Store this browser's PushSubscription ({ endpoint, keys: { p256dh, auth } }) for the signed-in person. The endpoint must be a browser push service.", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"201": ok_json(obj.clone()), "403": err.clone(), "422": err.clone(), "501": err.clone()}},
+        "delete": {"operationId": "unsubscribePush", "tags": ["notifications"], "description": "Forget this browser ({ endpoint }).", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"200": ok_json(obj)}},
+    }));
     paths.insert("/api/v1/files".into(), json!({
         "post": {"operationId": "uploadFile", "tags": ["files"],
             "description": "Upload a file as the raw request body. It stays pending, visible only to the uploader, until a record write sets a file field to its id. Server cap: KEELSON_MAX_UPLOAD_MB (default 10). Not available on the Cloudflare Worker yet (501 files_not_configured).",

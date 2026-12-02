@@ -77,6 +77,22 @@ pub fn security_headers(secure: bool) -> Vec<(String, String)> {
 }
 
 /// Adds `security_headers` that `headers` does not already have.
+/// The built-in UI: `ui/index.html` beside the server when there is one (so
+/// a change shows without a rebuild), else the copy built into the program.
+pub fn ui_page() -> String {
+    std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string())
+}
+
+/// The current `logo` asset's bytes when it is a PNG.
+fn logo_png(app: &App) -> Option<Vec<u8>> {
+    let (v, bytes) = assets::download(app, "logo", None).ok()?;
+    let b = match bytes {
+        Some(b) => b,
+        None => app.files.as_ref()?.read(&v.file_id).ok()?,
+    };
+    crate::pwa::png_size(&b).map(|_| b)
+}
+
 pub fn add_security_headers(headers: &mut Vec<(String, String)>, secure: bool) {
     for (k, v) in security_headers(secure) {
         if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(&k)) {
@@ -202,8 +218,27 @@ impl Server {
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
             json_out(400, json!({"error": {"code": "bad_request", "message": "the request body must be UTF-8 text (JSON or a form)", "field": null}}))
         } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
-            let html = std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string());
-            (200, "text/html; charset=utf-8", html.into_bytes())
+            // never kept by a browser cache: the service worker decides what is kept offline
+            headers.push(("Cache-Control".into(), "no-cache".into()));
+            (200, "text/html; charset=utf-8", ui_page().into_bytes())
+        } else if req.method == "GET" && req.path == "/manifest.webmanifest" {
+            // the installed app: its name, colour and icons, and nothing else (pwa.rs)
+            let logo = logo_png(&self.app).as_deref().and_then(crate::pwa::logo_icon_size);
+            headers.push(("Cache-Control".into(), "no-cache".into()));
+            (200, "application/manifest+json", crate::pwa::manifest(&self.app.contract, logo).to_string().into_bytes())
+        } else if req.method == "GET" && req.path == "/sw.js" {
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            headers.push(("Service-Worker-Allowed".into(), "/".into()));
+            (200, "text/javascript; charset=utf-8", crate::pwa::service_worker(&ui_page()).into_bytes())
+        } else if req.method == "GET" && req.path == "/app-icon.png" {
+            // the `logo` asset as the installed app's icon, only when it suits one (a square PNG)
+            match logo_png(&self.app).filter(|b| crate::pwa::logo_icon_size(b).is_some()) {
+                Some(b) => {
+                    headers.push(("Cache-Control".into(), "public, max-age=3600".into()));
+                    (200, "image/png", b)
+                }
+                None => (404, "application/json", err_json("not_found", "this app has no square PNG logo; the manifest uses Keelson's icon").into_bytes()),
+            }
         } else if let (true, Some((ct, bytes))) = (req.method == "GET", asset(&req.path)) {
             headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
             (200, ct, bytes.to_vec())

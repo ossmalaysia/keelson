@@ -21,6 +21,7 @@ subsetter = { version = "0.2", default-features = false }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 miniz_oxide = "0.8"
 getrandom = "0.2"
+url = "2.5"
 
 # WebAssembly has no system clock or random source of its own: both come from the host.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

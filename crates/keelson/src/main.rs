@@ -31,6 +31,12 @@ mod lookup_tests;
 #[cfg(test)]
 mod parts_tests;
 #[cfg(test)]
+mod search_tests;
+#[cfg(test)]
+mod pwa_tests;
+#[cfg(test)]
+mod push_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod import_tests;
@@ -43,6 +49,7 @@ mod guides_tests;
 #[cfg(test)]
 mod skills_tests;
 mod backends;
+mod push_send;
 mod filestore;
 mod help;
 mod import_cli;
@@ -88,6 +95,8 @@ fn open_db(target: &str) -> Result<Connection, String> {
     oauth::ensure(&db)?;
     users::ensure(&db)?;
     changes::ensure(&db)?;
+    // the Web Push key pair, made once (push_send.rs); only its public half is ever served
+    push_send::ensure_keys(&db)?;
     Ok(db)
 }
 
@@ -317,9 +326,13 @@ fn run_automations(core: &mut keelson_core::http::Server, lock: Option<&std::syn
         let _writing = lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let slice = core.run_automations(RUN_SLICE.0, RUN_SLICE.1);
         if !slice.more {
-            return;
+            break;
         }
     }
+    // then the pushes the runs queued (and any due again), sent without holding the lock
+    // one slice, bounded in time; the runner thread comes back every 30 seconds for the rest.
+    // Without a lock this is `keelson dev` running on the request's own thread: keep it short there.
+    push_send::deliver_for(&core.app.db, &push_send::Http, lock, if lock.is_some() { push_send::BUDGET_MS } else { 1_000 });
 }
 
 /// The automation runner: its own connection, woken every 30 seconds and by

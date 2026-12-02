@@ -84,8 +84,8 @@ fn meta_describes_the_menu() {
     let admin = t.admin.clone();
     let m = meta(&mut t, &admin);
     let e = &m["entities"];
-    assert_eq!(e["Quotation"]["menu"], json!({"show": true, "group": "Sales", "order": 1}));
-    assert_eq!(e["QuotationLine"]["menu"], json!({"show": false, "group": null, "order": null}));
+    assert_eq!(e["Quotation"]["menu"], json!({"show": true, "group": "Sales", "path": ["Sales"], "order": 1}));
+    assert_eq!(e["QuotationLine"]["menu"], json!({"show": false, "group": null, "path": [], "order": null}));
     // left out of the menu, not out of the API
     assert_eq!(t.json(&admin, "GET", "/api/v1/records/QuotationLine", Value::Null).0, 200);
     let add = |extra: &str| APP.replace("  Customer:\n    title: Business partner\n    menu: { group: Sales, order: 2 }\n", &format!("  Customer:\n    title: Business partner\n{}", extra));
@@ -132,4 +132,78 @@ fn a_header_names_its_lines_and_they_are_read_and_written_through_the_record_end
     assert_eq!(r["_labels"]["Quotation"][&qid], json!("Q-1"));
     let (_, h) = t.json(&sales, "GET", &format!("/api/v1/records/Quotation/{}", qid), Value::Null);
     assert_eq!(h["display_total"].as_f64(), Some(300.0), "the header's total after its lines");
+}
+
+const MENU: &str = r#"
+keelson: 1
+app: { name: m, title: Menu }
+roles:
+  sales: { title: Sales }
+  boss: { title: Boss }
+menu_groups:
+  Settings: { title: Administration, order: 900 }
+entities:
+  Rate:
+    menu: { group: Settings, order: 5 }
+    fields: { code: { type: text } }
+  Customer:
+    menu: { group: Sales, order: 20 }
+    fields: { name: { type: text } }
+  Quotation:
+    menu: { group: [Sales, Quotes], order: 10 }
+    fields: { number: { type: text }, status: { type: enum, values: [Draft, Issued], default: Draft } }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued]
+      transitions:
+        - { name: issue_now, from: [Draft], to: Issued }
+        - { from: [Issued], to: Draft, title: Back to draft }
+  Version:
+    menu: { group: [Sales, Quotes], order: 11 }
+    fields: { n: { type: number } }
+  Task:
+    menu: { order: 15 }
+    fields: { title: { type: text } }
+  Secret:
+    menu: { group: Vault }
+    access:
+      - { roles: [boss], allow: [read] }
+    fields: { x: { type: text } }
+  Loose:
+    fields: { y: { type: text } }
+"#;
+
+#[test]
+fn the_menu_nests_groups_and_orders_them_by_what_is_inside() {
+    let mut t = workspace(MENU);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    let m = meta(&mut t, &admin);
+    assert_eq!(m["entities"]["Quotation"]["menu"], json!({"show": true, "group": "Sales / Quotes", "path": ["Sales", "Quotes"], "order": 10}));
+    // Sales takes the lowest order inside it (10, its Quotes group), so it comes before
+    // Task (15); Settings has its own order (900) despite Rate's 5; Vault and Loose have
+    // no order and keep contract order after the rest
+    let tree = &m["menu"];
+    let tops: Vec<&str> = tree.as_array().unwrap().iter().map(|x| x["group"].as_str().or(x["entity"].as_str()).unwrap()).collect();
+    assert_eq!(tops, vec!["Sales", "Task", "Settings", "Vault", "Loose"]);
+    assert_eq!(tree[0]["items"], json!([
+        {"group": "Quotes", "title": "Quotes", "path": ["Sales", "Quotes"], "items": [{"entity": "Quotation", "title": "Quotation"}, {"entity": "Version", "title": "Version"}]},
+        {"entity": "Customer", "title": "Customer"},
+    ]));
+    assert_eq!(tree[2]["title"], json!("Administration"), "a group's own title");
+    // a group with nothing this person may know is not named at all
+    let tops: Vec<String> = meta(&mut t, &sales)["menu"].as_array().unwrap().iter().filter_map(|x| x["group"].as_str().map(String::from)).collect();
+    assert!(!tops.contains(&"Vault".to_string()), "{:?}", tops);
+    // moves get a name for people
+    let ts = &m["entities"]["Quotation"]["lifecycle"]["transitions"];
+    assert_eq!(ts[0]["title"], json!("Issue now"));
+    assert_eq!(ts[1]["title"], json!("Back to draft"));
+    // the checks
+    let bad = |from: &str, to: &str| check(&MENU.replace(from, to));
+    assert!(bad("group: [Sales, Quotes], order: 10", "group: [], order: 10").contains("Quotation.menu.group: must be"));
+    assert!(bad("group: [Sales, Quotes], order: 10", "group: [Sales, 3], order: 10").contains("Quotation.menu.group: must be"));
+    assert!(bad("Settings: { title: Administration, order: 900 }", "Setings: { order: 900 }").contains("menu_groups.Setings: no entity is listed under"));
+    assert!(bad("title: Administration, order: 900", "title: Administration, order: last").contains("menu_groups.Settings.order"));
+    assert!(bad("title: Administration, order: 900", "colour: red").contains("unknown option `colour`"));
+    assert_eq!(check(MENU), "");
 }

@@ -72,7 +72,9 @@ Do these in order. Steps 4 and 11 are a person's decision: stop and ask.
    row, then checks every row. Fix the map (or the contract) and repeat until
    it reports no errors. Read every warning: columns nothing carries (map them
    or list them under `drop:` on purpose), required fields nothing fills,
-   tables no entity reads.
+   tables no entity reads. Tables and columns a `sql:` names (joins,
+   subqueries, expressions) count as read; for a table it reads only through
+   a view or function, add `uses: [table]` to that entity.
 
 7. **Import into a scratch database** (a throwaway SQLite file, never the real
    server):
@@ -91,7 +93,11 @@ Do these in order. Steps 4 and 11 are a person's decision: stop and ask.
    row matches, files match by checksum, and the totals in the map's
    `verify:` section agree. Add totals that matter to the business (sum of
    invoice amounts, count per status), with `source_sql:` for figures the old
-   system works out itself. Anything but PASS: fix and go back to step 6.
+   system works out itself. A total `by` a field passes only when every
+   group is on both sides with the same total: a group on one side only
+   fails, even at 0, so write `source_sql` groups as Keelson holds them
+   (`upper(status)` if the map turns `sent` into `SENT`). Anything but PASS:
+   fix and go back to step 6.
 
 9. **Check it like a user would.** Create an account
    (`keelson user add --name checker --role owner --db scratch.db`), start
@@ -140,6 +146,8 @@ entities:
       total: { column: total_cents, as: cents }         # 115005 -> 1150.05
       title: { template: "{customer_name} - {subject}" }
       pdf: { file: pdf_path, content_type: application/pdf }   # path under --files-dir
+      scan: { file: scan_path, content_type: { column: scan_mime } }   # the type from a column
+      signed_copy: { file: { base64: signed_b64 }, name: signed_name, content_type: { column: signed_mime } }  # bytes in the row
 verify:
   - { entity: QuotationLine, sum: unit_price }
   - { entity: Quotation, count: true, by: status }
@@ -158,6 +166,8 @@ Rules of thumb:
   and is listed; never "default" an unknown status away without asking.
 - A field that holds the old app's figure for something Keelson computes:
   do not import it; add a `verify:` total so the two are compared.
+- A json column copied to a text field keeps its numbers exactly as stored
+  (`1020.00`, long ids): no need to cast them to text in `sql:` first.
 - Text columns holding numbers with separators (`1,200.00`), dates in a local
   format (`05/01/2025`): convert them in `sql:` (`REPLACE(...)`, `to_date`),
   or in a custom step.
@@ -182,6 +192,28 @@ and pass it alongside the map: `--also extra.jsonl` (on the import and on the
 verify). Its records load in the same transaction as the mapped ones, with
 the same checks, and the map's refs may point at them. Keep the script with
 the map so the cutover can run it again.
+
+When the script only works out *some fields* of records the map already
+makes (a total the old app computed its own way), do not leave those rows
+out of the map to rebuild them whole: let the map make them and write merge
+lines that add the fields:
+
+```json
+{"entity":"Quotation","id":"q-41","merge":true,"data":{"issued_total":1150.05}}
+```
+
+A merge line may fill fields the map leaves empty or repeat a mapped value;
+changing a mapped value needs `"override": ["field"]`. A merge line for a
+record the map does not make, or a plain line with the id of one it does, is
+an error. This keeps every mapped field checked against the source by
+`--verify`.
+
+`--verify` also compares a record of its own from `--also` with its source
+row (one the map's `where:` leaves out) on every field the map defines, and
+lists under "From a custom step" what it cannot check: fields the map does
+not define, fields from merge lines, records with no source row. Read that
+list with the person: it is the part of the move only the script vouches
+for.
 
 ## Safety rules
 

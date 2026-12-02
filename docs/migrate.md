@@ -117,7 +117,12 @@ by field. The command:
    field accepts (enum values, lifecycle states); a file field has a
    `--files-dir`. It also warns about source columns nothing carries (map them
    or list them under `drop:`), required fields nothing fills, and tables no
-   entity reads;
+   entity reads. A table or column that an entity's own SQL (`sql:` or
+   `where:`) names counts as read: a table in a join or a subquery, a column
+   used in an expression (`CASE WHEN logo_base64 IS NOT NULL ...`). Names in
+   strings and comments do not count, nor does a name given with `AS` (it
+   makes a new column), so `SELECT t.*` still reports the columns of `t` the
+   query never names;
 3. reads the rows and makes the records, listing every row that does not fit
    (a value that is not a number, a timestamp with no zone, a ref to a row that
    is not there, source values the value map does not cover);
@@ -132,7 +137,7 @@ by field. The command:
 one JSON document on stdout (errors included, then the exit code is 1):
 
 ```json
-{"ok": true, "dry_run": false, "written": true, "source": "postgres", "records": 13, "from_also": 0, "files": 1,
+{"ok": true, "dry_run": false, "written": true, "source": "postgres", "records": 13, "from_also": 0, "merged": 0, "merged_records": 0, "files": 1,
  "entities": {"Customer": {"source_rows": 3, "created": 3, "replaced": 0}},
  "sequences": [{"entity": "Quotation", "field": "number", "series": "ACME-2025-Q{seq}", "next": 43}],
  "dangling_refs": [], "unused_tables": ["audit_log"], "warnings": []}
@@ -187,6 +192,7 @@ Per entity:
 | `created_at`, `updated_at`, `version` | columns for the record's own timestamps and version (default: now, 1) |
 | `fields` | field by field, below |
 | `drop` | source columns deliberately not carried, so they are not reported as forgotten |
+| `uses` | with `sql:`: tables the query reads that its text does not name (through a view or a function), so they are not reported as unread: `uses: [tax_registrations]` |
 | `skip` | `true` (or a reason): leave the entity out of this run |
 
 Per field, the plain form `field: column` copies the column. The long form
@@ -198,7 +204,7 @@ takes exactly one source:
 | `value` | a constant |
 | `template` | text from several columns: `"{first_name} {last_name}"` (`{{` for a brace). Empty columns are skipped; spaces are tidied. A numeric column is written without trailing zeros (`3.000` is `3`), text as it is |
 | `ref` + `column` | a link: the column holds the other record's source key, and the other entity's `id_prefix` is applied. `by: code` looks it up by another column of that entity's rows instead of its key |
-| `file` | the column holds a path relative to `--files-dir` (a json list of paths for a field with `multiple: true`). `name:` a column with the file's name, `content_type:` a fixed type |
+| `file` | the column holds a path relative to `--files-dir` (a json list of paths for a field with `multiple: true`); or the file itself is in the row: `file: { base64: <column> }` (base64 text, or a `data:` URL) or `file: { bytes: <column> }` (bytea, BLOB). `name:` a column with the file's name, `content_type:` a fixed type or `{ column: <column with the type> }` (below) |
 
 and these, applied in this order:
 
@@ -215,6 +221,32 @@ and these, applied in this order:
 A ref is resolved against the rows this map reads, records given with
 `--also`, and records already in Keelson. A field filled with plain `column`
 is never looked up.
+
+#### Files
+
+```yaml
+      pdf: { file: pdf_key, name: pdf_name, content_type: application/pdf }       # a path under --files-dir
+      scan: { file: scan_path, content_type: { column: scan_mime } }              # its type from a column
+      logo: { file: { base64: logo_base64 }, name: logo_filename, content_type: { column: logo_mime_type } }
+      stamp: { file: { bytes: stamp_png } }                                       # bytea / BLOB
+```
+
+- A file's **type** is, for a path: `content_type:` (fixed, or the column's
+  value), else a guess from the name's extension (`.pdf`, `.png`, ...) when
+  the column is empty. For bytes from the row: what the bytes are when Keelson
+  recognises them (PNG, JPEG, WebP, GIF, PDF), else the type given (fixed, the
+  column's, or a `data:` URL's), else the extension guess. A type given that
+  the bytes contradict is replaced by what they are, with a warning.
+- A file's **name** is the `name:` column's value; without one, a path's own
+  name, or for bytes the field's name with the type's extension (`logo.png`).
+- Bytes from the row: at most `KEELSON_MAX_UPLOAD_MB` (10 MB by default) per
+  file, the server's upload limit. Base64 may be split over lines; empty
+  text is no file. A value that is not base64, is too big, or (for `bytes:`)
+  is not binary stops the import with the row named, or with `missing: null`
+  leaves the file out with a warning. They need no `--files-dir`; they are
+  held in memory during the import.
+- Verify compares every file by name, size and SHA-256, wherever its bytes
+  came from.
 
 ### How values are converted
 
@@ -237,6 +269,13 @@ By the field's type in the contract:
   `created_at` and `updated_at` keep milliseconds.
 - text, enum, email, phone, url, user: the value as text; a json value as
   compact JSON text; a decimal without trailing zeros (`7.50` is `7.5`).
+- Numbers inside json are never rounded. A json or jsonb column (and JSON
+  held as text, read with `path`) is read with every number exactly as the
+  source wrote it: copied to a text field, `{"total": 1020.00, "id":
+  12345678901234567890}` stays `{"total":1020.00,"id":12345678901234567890}`
+  (compact, keys in the source's order); a number taken out with `path` goes
+  to a text field as written (`1020.00`) and to a number or money field
+  exactly, or is refused if it is too long for one.
 - The lifecycle field is an ordinary field here: map the source's status to
   the lifecycle's states. With no value, a record starts in the lifecycle's
   `initial` state.
@@ -255,6 +294,31 @@ Give that file with `--also extra.jsonl` (repeat it for several files): its
 records load in the same transaction as the mapped ones, with the same checks,
 and refs from the map may point at them. If any line of any file is wrong,
 nothing is written.
+
+A line is a record of its own: one with the entity and id of a record the
+map makes is an error (two records with one id). When the custom step only
+works out **some fields of a mapped record** (figures the old system computed
+a special way), write a merge line instead:
+
+```json
+{"entity":"Quotation","id":"6f1c…01","merge":true,"data":{"issued_total":1150.05,"issued_tax":69.00}}
+{"entity":"Quotation","id":"6f1c…02","merge":true,"override":["status"],"data":{"status":"ACCEPTED"}}
+```
+
+- `"merge": true`: the line's `data` (and `created_at`, `updated_at`,
+  `version`, if given) go into the record the map makes with that entity and
+  id. There must be one: a merge line for a record the map does not make
+  (filtered out by `where:`, or `skip`ped) is an error.
+- A field the map leaves empty is filled. A field the map fills may be given
+  again with the same value (compared as Keelson stores it: `1020` and
+  `1020.0`, `+08:00` and `Z` are the same). A different value is an error
+  unless the line lists the field under `"override": ["field", ...]`; each
+  name there must be set by the line.
+- Several merge lines may add to one record, in order; each is checked
+  against the record as the lines before it left it.
+- The import reports `merged` (merge lines applied) and `merged_records`
+  (records that got a value from one); `from_also` counts records of their own.
+  `--verify` reports the fields that came from merge lines (below).
 
 ## Verify
 
@@ -276,7 +340,19 @@ Per entity of the map:
   field, with numbers compared exactly as decimals, plus `created_at`,
   `updated_at` and `version` where the map sets them. A file field is
   compared by name, size and SHA-256 checksum against the file in
-  `--files-dir`.
+  `--files-dir`;
+- what a custom step gave (`--also`), so nothing escapes unseen. A record of
+  its own for an entity the map reads is looked up among the source rows the
+  map's `where:` leaves out; when it has one, every field the map defines is
+  compared with that row read through the map, and a difference fails the
+  entity like any other (to change a mapped value on purpose, use a merge
+  line with `override`). A field the row leaves empty that the custom step
+  fills is the custom step's, as with a merge line. Every record of its own
+  is compared, sample or not. What the source cannot vouch for is counted
+  under `custom_step`: fields the map does not define, fields the source
+  leaves empty that the custom step fills, fields that came from merge lines,
+  and records with no source row (listed). It does not fail the check; it is there to be
+  read.
 
 Then each check under `verify:` in the map:
 
@@ -304,6 +380,20 @@ side is the total of the values the map gives (after `where`); `source_sql`
 gives a figure worked out independently of the map, by the old system's own
 SQL.
 
+With `by`, every group must be on both sides with the same total. A group
+found on one side only fails the check even when its total is 0 (a status
+with no rows left in Keelson, or a group value written differently, such as
+`lost` against `LOST`), and the report names it: `groups_missing_in_keelson`
+and `groups_not_in_source`. So a `source_sql` with `by` should give the
+group as Keelson holds it (after the map's value map) and cover the same rows
+as Keelson: a query that filters out rows Keelson has lists their groups as
+not in the source.
+
+`custom_step` is `null` for an entity with nothing from `--also`; `mapped`
+is false for an entity the map does not read (none of its records can be
+checked against the source). The markdown report lists the same under "From
+a custom step (--also)".
+
 The result is PASS when every count, id, sampled field and check matches,
 otherwise FAIL; the exit code is 1 on FAIL. The report is markdown (a table per
 entity and per check, then each difference, at most 20 of each listed), or
@@ -312,9 +402,14 @@ with `--json` one JSON document:
 ```json
 {"ok": false, "result": "FAIL", "source": "postgres", "compared": "all",
  "entities": {"Deal": {"result": "FAIL", "source": 3, "keelson": 2, "missing_in_keelson": ["deal_12"],
-                       "not_in_source": [], "compared": 2, "differences": 0, "listed": []}},
+                       "not_in_source": [], "compared": 2, "differences": 0, "listed": [],
+                       "custom_step": {"mapped": true, "records": 1, "checked_against_source": 1, "without_source_row": [],
+                                       "merged_records": 1, "fields_not_checked": 2, "fields": {"opened_on": 2}}}},
  "checks": [{"name": "QuotationLine sum of unit_price", "result": "PASS", "source": "40850.15", "keelson": "40850.15",
-             "groups": null, "differences": 0, "listed": []}],
+             "groups": null, "groups_missing_in_keelson": null, "groups_not_in_source": null, "differences": 0, "listed": []},
+            {"name": "Quotation count by status", "result": "FAIL", "source": 3, "keelson": 2, "groups": 3,
+             "groups_missing_in_keelson": ["LOST"], "groups_not_in_source": [], "differences": 1,
+             "listed": ["`LOST`: only in the source (total 1); Keelson has no such group"]}],
  "warnings": []}
 ```
 

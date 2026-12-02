@@ -4,7 +4,7 @@
 //! source rows into records in the import format, so `keelson import --from`
 //! loads them through exactly the path a JSON Lines import takes.
 use crate::dec::Dec;
-use crate::source::{Rows, Source, Val};
+use crate::source::{Rows, Source, Val, J};
 use serde_json::{json, Map as JMap, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -31,6 +31,8 @@ pub struct EntityMap {
     pub version: Option<String>,
     pub fields: Vec<(String, FieldMap)>,
     pub drop: Vec<String>,
+    /// Tables a `sql:` reads, as the map says (on top of the ones its text names).
+    pub uses: Vec<String>,
     pub skip: bool,
 }
 
@@ -59,7 +61,34 @@ pub enum Kind {
     Value(Value),
     Template(Vec<Part>),
     Ref { entity: String, column: String, by: Option<String> },
-    File { column: String, name: Option<String>, content_type: Option<String> },
+    File { from: FileFrom, name: Option<String>, content_type: Option<Given> },
+}
+
+/// Where a file field's bytes are.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileFrom {
+    /// `file: <column>`: a path under --files-dir (a json list of paths for `multiple`).
+    Path(String),
+    /// `file: { base64: <column> }`: the bytes, base64 encoded (a `data:` URL too).
+    Base64(String),
+    /// `file: { bytes: <column> }`: the bytes themselves (bytea, BLOB).
+    Bytes(String),
+}
+
+impl FileFrom {
+    pub fn column(&self) -> &str {
+        match self {
+            FileFrom::Path(c) | FileFrom::Base64(c) | FileFrom::Bytes(c) => c,
+        }
+    }
+}
+
+/// A value given in the map (`content_type: application/pdf`) or read from a
+/// column of the row (`content_type: { column: mime }`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Given {
+    Fixed(String),
+    Column(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +240,140 @@ pub fn template_parts(s: &str) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
+/// The names a piece of SQL mentions: identifiers in lower case (a quoted
+/// `"Name"` as written), a dotted name both whole (`sales.orders`) and by its
+/// parts. String literals, dollar-quoted text and comments are skipped, and so
+/// is the name after `AS` (an alias names a new column, it reads nothing).
+/// Conservative by design: a word that is no table or column only means one
+/// warning less.
+pub fn sql_names(sql: &str) -> HashSet<String> {
+    let c: Vec<char> = sql.chars().collect();
+    let mut out = HashSet::new();
+    let mut i = 0;
+    // the dotted name being read (`a`, `"b"`, ...), and whether the word before it was AS
+    let mut parts: Vec<String> = vec![];
+    let mut after_as = false;
+    let mut prev_as = false;
+    fn flush(parts: &mut Vec<String>, alias: bool, out: &mut HashSet<String>) {
+        if !parts.is_empty() && !alias {
+            out.insert(parts.join("."));
+            out.extend(parts.iter().cloned());
+        }
+        parts.clear();
+    }
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\'' {
+            // 'text', with '' for a quote
+            i += 1;
+            while i < c.len() {
+                if c[i] == '\'' && c.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                } else if c[i] == '\'' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            i += 1;
+            flush(&mut parts, after_as, &mut out);
+            continue;
+        }
+        if ch == '-' && c.get(i + 1) == Some(&'-') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && c.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '$' {
+            // $tag$ ... $tag$ (PostgreSQL); `$1` and the like are not quotes
+            let mut j = i + 1;
+            while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') && !c[j].is_ascii_digit() {
+                j += 1;
+            }
+            if c.get(j) == Some(&'$') {
+                let tag: String = c[i..=j].iter().collect();
+                let rest: String = c[j + 1..].iter().collect();
+                let skip = rest.find(&tag).map(|p| rest[..p].chars().count() + tag.chars().count()).unwrap_or(rest.chars().count());
+                i = j + 1 + skip;
+                flush(&mut parts, after_as, &mut out);
+                continue;
+            }
+        }
+        // "Name" (and `name` in SQLite); `[` is left alone: in PostgreSQL it is array syntax, whose contents are names too
+        if ch == '"' || ch == '`' {
+            let close = ch;
+            if parts.is_empty() {
+                after_as = prev_as;
+                prev_as = false;
+            }
+            let mut name = String::new();
+            i += 1;
+            while i < c.len() {
+                if c[i] == close && c.get(i + 1) == Some(&close) {
+                    name.push(close);
+                    i += 2;
+                } else if c[i] == close {
+                    break;
+                } else {
+                    name.push(c[i]);
+                    i += 1;
+                }
+            }
+            i += 1;
+            parts.push(name);
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
+                i += 1;
+            }
+            let word: String = c[start..i].iter().collect::<String>().to_lowercase();
+            if parts.is_empty() && word == "as" {
+                prev_as = true;
+                continue;
+            }
+            if parts.is_empty() {
+                after_as = prev_as;
+                prev_as = false;
+            }
+            parts.push(word);
+            continue;
+        }
+        if ch == '.' && !parts.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !ch.is_whitespace() || !parts.is_empty() {
+            // anything else ends a name (whitespace too, unless a `.` follows)
+            let mut j = i;
+            while j < c.len() && c[j].is_whitespace() {
+                j += 1;
+            }
+            if !parts.is_empty() && c.get(j) == Some(&'.') {
+                i = j;
+                continue;
+            }
+            flush(&mut parts, after_as, &mut out);
+            if !ch.is_whitespace() {
+                prev_as = false;
+            }
+        }
+        i += 1;
+    }
+    flush(&mut parts, after_as, &mut out);
+    out
+}
+
 fn field_map(v: &Value, at: &str, errs: &mut Vec<String>) -> Option<FieldMap> {
     let base = |kind| FieldMap { kind, path: vec![], map: None, unmapped: Unmapped::Error, default: None, trim: false, conv: None, join: None, missing: Missing::Error };
     let o = match v {
@@ -253,7 +416,40 @@ fn field_map(v: &Value, at: &str, errs: &mut Vec<String>) -> Option<FieldMap> {
                 }
                 None => return None,
             },
-            _ => Kind::File { column: opt_text(o, "file", at, errs)?, name: opt_text(o, "name", at, errs), content_type: opt_text(o, "content_type", at, errs) },
+            _ => {
+                let from = match &o["file"] {
+                    Value::String(c) => FileFrom::Path(c.clone()),
+                    Value::Object(f) => {
+                        keys_only(f, &["path", "base64", "bytes"], &format!("{}.file", at), errs);
+                        let given: Vec<(&str, &Value)> = ["path", "base64", "bytes"].iter().filter_map(|k| f.get(*k).map(|v| (*k, v))).collect();
+                        match given.as_slice() {
+                            [(k, Value::String(c))] => match *k {
+                                "path" => FileFrom::Path(c.clone()),
+                                "base64" => FileFrom::Base64(c.clone()),
+                                _ => FileFrom::Bytes(c.clone()),
+                            },
+                            _ => {
+                                errs.push(format!("{}.file: give one column: `file: <column with the path>`, `file: {{ base64: <column> }}` or `file: {{ bytes: <column> }}`", at));
+                                return None;
+                            }
+                        }
+                    }
+                    other => {
+                        errs.push(format!("{}.file: must name a column, not {}", at, other));
+                        return None;
+                    }
+                };
+                let content_type = match o.get("content_type") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(t)) => Some(Given::Fixed(t.clone())),
+                    Some(Value::Object(c)) if c.len() == 1 && c.get("column").map(|x| x.is_string()).unwrap_or(false) => Some(Given::Column(c["column"].as_str().unwrap_or_default().to_string())),
+                    Some(other) => {
+                        errs.push(format!("{}.content_type: give a type (`application/pdf`) or `{{ column: <column with the type> }}`, not {}", at, other));
+                        None
+                    }
+                };
+                Kind::File { from, name: opt_text(o, "name", at, errs), content_type }
+            }
         }
     };
     if o.contains_key("by") && !matches!(kind, Kind::Ref { .. }) {
@@ -355,7 +551,7 @@ pub fn parse(text: &str) -> Result<MapFile, Vec<String>> {
                     errs.push(format!("{}: must be a mapping with `from:` or `sql:`", at));
                     continue;
                 };
-                keys_only(o, &["from", "sql", "where", "id", "id_prefix", "created_at", "updated_at", "version", "fields", "drop", "skip"], &at, &mut errs);
+                keys_only(o, &["from", "sql", "where", "id", "id_prefix", "created_at", "updated_at", "version", "fields", "drop", "uses", "skip"], &at, &mut errs);
                 let from = match (opt_text(o, "from", &at, &mut errs), opt_text(o, "sql", &at, &mut errs)) {
                     (Some(t), None) => Some(From::Table(t)),
                     (None, Some(q)) => Some(From::Sql(q)),
@@ -396,6 +592,7 @@ pub fn parse(text: &str) -> Result<MapFile, Vec<String>> {
                     version: opt_text(o, "version", &at, &mut errs),
                     fields,
                     drop: text_list(o.get("drop"), &format!("{}.drop", at), &mut errs),
+                    uses: text_list(o.get("uses"), &format!("{}.uses", at), &mut errs),
                     skip,
                 });
             }
@@ -452,6 +649,9 @@ pub struct Plan {
     pub warnings: Vec<String>,
     /// Source tables no entity reads.
     pub unused_tables: Vec<String>,
+    /// Per entity with a `where:`: the query without it (verify looks there
+    /// for the source rows of `--also` records).
+    pub unfiltered: BTreeMap<String, String>,
 }
 
 fn field_type(edef: &Value, f: &str) -> String {
@@ -462,7 +662,13 @@ fn columns_of(fm: &FieldMap) -> Vec<String> {
     match &fm.kind {
         Kind::Column(c) => vec![c.clone()],
         Kind::Ref { column, .. } => vec![column.clone()],
-        Kind::File { column, name, .. } => std::iter::once(column.clone()).chain(name.clone()).collect(),
+        Kind::File { from, name, content_type } => {
+            let ct = match content_type {
+                Some(Given::Column(c)) => Some(c.clone()),
+                _ => None,
+            };
+            std::iter::once(from.column().to_string()).chain(name.clone()).chain(ct).collect()
+        }
         Kind::Template(parts) => parts.iter().filter_map(|p| if let Part::Col(c) = p { Some(c.clone()) } else { None }).collect(),
         Kind::Value(_) => vec![],
     }
@@ -499,6 +705,32 @@ pub fn check(m: &MapFile, contract: &Value, src: &mut Source, also_entities: &Ha
             }
             From::Sql(q) => (q.clone(), vec![]),
         };
+        // what the entity's own SQL (`sql:`, `where:`) names: the tables it reads count as read,
+        // and the columns it reads count as carried
+        let mut named: HashSet<String> = HashSet::new();
+        if let From::Sql(q) = &em.from {
+            named.extend(sql_names(q));
+        }
+        if let Some(w) = &em.filter {
+            named.extend(sql_names(w));
+        }
+        let names = |n: &str| named.contains(n) || named.contains(&n.to_lowercase());
+        for t in tables.keys() {
+            // a PostgreSQL table in `public` is named `orders` in the schema, and may be written `public.orders`
+            if names(t) || names(&format!("public.{}", t)) {
+                used_tables.insert(t.clone());
+            }
+        }
+        if !em.uses.is_empty() && !matches!(em.from, From::Sql(_)) {
+            errs.push(format!("{}.uses: goes with `sql:` (a `from:` table is read already)", at));
+        }
+        for t in &em.uses {
+            if tables.contains_key(t) {
+                used_tables.insert(t.clone());
+            } else {
+                errs.push(format!("{}.uses: the source has no table `{}`", at, t));
+            }
+        }
         let sql = match &em.filter {
             Some(w) => format!("SELECT * FROM ({}) AS _rows WHERE {}", base.trim().trim_end_matches(';'), w),
             None => base.clone(),
@@ -569,11 +801,11 @@ pub fn check(m: &MapFile, contract: &Value, src: &mut Source, also_entities: &Ha
                         plan.warnings.push(format!("{}.{}: the map does not read {}, so its ids are checked against the records already in Keelson", at, fat, entity));
                     }
                 }
-                Kind::File { .. } => {
+                Kind::File { from, .. } => {
                     if ty != "file" {
                         errs.push(format!("{}.{}: `file` fills a file field, and {}.{} is {}", at, fat, em.entity, fname, ty));
                     }
-                    if files_dir.is_none() {
+                    if files_dir.is_none() && matches!(from, FileFrom::Path(_)) {
                         errs.push(format!("{}.{}: files are read from --files-dir; give it", at, fat));
                     }
                 }
@@ -619,7 +851,7 @@ pub fn check(m: &MapFile, contract: &Value, src: &mut Source, also_entities: &Ha
             used.insert(d.clone());
         }
         // what the source has that nothing carries, and what the contract needs that nothing fills
-        let unmapped: Vec<&String> = cols.iter().filter(|c| !used.contains(*c)).collect();
+        let unmapped: Vec<&String> = cols.iter().filter(|c| !used.contains(*c) && !names(c)).collect();
         if !unmapped.is_empty() {
             let list: Vec<&str> = unmapped.iter().map(|s| s.as_str()).collect();
             plan.warnings.push(format!("{}: source columns not carried: {} (map them, or list them under `drop:`)", at, list.join(", ")));
@@ -630,6 +862,9 @@ pub fn check(m: &MapFile, contract: &Value, src: &mut Source, also_entities: &Ha
             }
         }
         if !em.skip {
+            if em.filter.is_some() {
+                plan.unfiltered.insert(em.entity.clone(), base.clone());
+            }
             plan.queries.insert(em.entity.clone(), (sql, id));
         }
     }
@@ -676,6 +911,112 @@ pub struct Made {
     pub warnings: Vec<String>,
     /// Per entity: rows read from the source.
     pub rows: BTreeMap<String, usize>,
+    /// Files whose bytes came from the source itself (`file: { base64: .. }`,
+    /// `file: { bytes: .. }`), by the path their record's file spec names.
+    pub blobs: HashMap<String, Vec<u8>>,
+}
+
+impl Made {
+    /// The bytes of a file a record names: from the source itself, else from
+    /// `files_dir`.
+    pub fn read_file(&self, files_dir: Option<&Path>, rel: &str) -> Result<Vec<u8>, String> {
+        match self.blobs.get(rel) {
+            Some(b) => Ok(b.clone()),
+            None => crate::import_cli::read_under(files_dir, rel),
+        }
+    }
+}
+
+/// Where the bytes of the n-th file read from the source are kept: a path no
+/// real file under --files-dir is expected to have.
+fn blob_path(n: usize) -> String {
+    format!(".keelson-source-bytes/{}", n)
+}
+
+/// The largest file read from the source's own bytes: the server's upload cap
+/// (KEELSON_MAX_UPLOAD_MB, 10 MB by default).
+fn max_file_bytes() -> usize {
+    let mb: f64 = std::env::var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &f64| *n > 0.0).unwrap_or(10.0);
+    (mb * 1024.0 * 1024.0) as usize
+}
+
+/// What bytes really are, for the kinds of file a migration is likely to
+/// carry (the image types an asset may be, PDF, GIF).
+fn sniff(b: &[u8]) -> Option<&'static str> {
+    if let Some(m) = keelson_core::assets::sniff(b) {
+        return Some(m);
+    }
+    if b.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn ext_of(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        _ => return None,
+    })
+}
+
+/// A file field's bytes from a column of the row: the bytes, their type and a
+/// warning (a declared type the bytes are not). The type is what the bytes are
+/// when they are a kind Keelson recognises (PNG, JPEG, WebP, GIF, PDF), else
+/// the declared one (`content_type:`, or a `data:` URL's), else none (the
+/// import goes by the name's extension).
+fn source_bytes(v: &Val, from: &FileFrom, declared: Option<String>, max: usize) -> Result<(Vec<u8>, Option<String>, Option<String>), String> {
+    let too_big = |n: usize| format!("the file is {:.1} MB, larger than the {:.1} MB limit (KEELSON_MAX_UPLOAD_MB)", n as f64 / 1048576.0, max as f64 / 1048576.0);
+    let mut declared = declared;
+    let bytes = match from {
+        FileFrom::Bytes(_) => match v {
+            Val::Bytes(b) => b.clone(),
+            other => return Err(format!("`bytes:` reads binary data (bytea, BLOB), and the column holds {}; for base64 text use `base64:`", if matches!(other, Val::Text(_)) { "text" } else { "another type" })),
+        },
+        _ => {
+            let raw = v.text().unwrap_or_default();
+            let mut s = raw.trim();
+            // a data: URL carries its type
+            if let Some(rest) = s.strip_prefix("data:") {
+                let Some((head, body)) = rest.split_once(',') else { return Err("a `data:` URL with no `,`".to_string()) };
+                let Some(mime) = head.strip_suffix(";base64") else { return Err("a `data:` URL that is not base64".to_string()) };
+                if declared.is_none() && !mime.is_empty() {
+                    declared = Some(mime.to_string());
+                }
+                s = body;
+            }
+            let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            if clean.len() / 4 * 3 > max + 3 {
+                return Err(too_big(clean.len() / 4 * 3));
+            }
+            let clean = clean.replace('-', "+").replace('_', "/");
+            if clean.len() % 4 == 1 {
+                return Err("is not base64".to_string());
+            }
+            keelson_core::assets::unbase64(&clean).ok_or("is not base64")?
+        }
+    };
+    if bytes.is_empty() {
+        return Err("the file is empty".to_string());
+    }
+    if bytes.len() > max {
+        return Err(too_big(bytes.len()));
+    }
+    let declared = declared.map(|d| keelson_core::files::clean_mime(&d)).filter(|d| d != "application/octet-stream");
+    let (mime, warning) = match (sniff(&bytes), declared) {
+        (Some(s), Some(d)) if s != d => (Some(s.to_string()), Some(format!("the content type given is {}, but the bytes are {}; stored as {}", d, s, s))),
+        (Some(s), _) => (Some(s.to_string()), None),
+        (None, d) => (d, None),
+    };
+    Ok((bytes, mime, warning))
 }
 
 #[derive(Debug, Clone)]
@@ -689,7 +1030,9 @@ pub struct Record {
 /// Reads the rows of every entity (as `plan` says) and makes records of them.
 /// Refs are resolved against the rows read, `extra_ids` (records from
 /// `--also`) and `existing` (records already in Keelson, per entity).
-pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_ids: &HashMap<String, HashSet<String>>, existing: &dyn Fn(&str) -> HashSet<String>, files_dir: Option<&Path>) -> Made {
+/// `only`: make just these records (entity -> ids), from the rows read.
+#[allow(clippy::too_many_arguments)]
+pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_ids: &HashMap<String, HashSet<String>>, existing: &dyn Fn(&str) -> HashSet<String>, files_dir: Option<&Path>, only: Option<&HashMap<String, HashSet<String>>>) -> Made {
     let mut made = Made::default();
     let mut rows_of: BTreeMap<String, Rows> = BTreeMap::new();
     for em in m.entities.iter().filter(|e| !e.skip) {
@@ -749,11 +1092,18 @@ pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_
         };
         for (n, row) in rows.rows.iter().enumerate() {
             let Some(key) = key_of(rows, row, idcols) else {
-                made.errors.push(format!("{} from {} row {}: the key ({}) is empty", em.entity, table, n + 1, idcols.join(", ")));
+                if only.is_none() {
+                    made.errors.push(format!("{} from {} row {}: the key ({}) is empty", em.entity, table, n + 1, idcols.join(", ")));
+                }
                 continue;
             };
             let at = format!("{} from {} `{}`", em.entity, table, key);
             let id = format!("{}{}", em.id_prefix, key);
+            if let Some(only) = only {
+                if !only.get(&em.entity).map(|s| s.contains(&id)).unwrap_or(false) {
+                    continue;
+                }
+            }
             let get = |c: &str| rows.index(c).map(|i| row[i].clone()).unwrap_or(Val::Null);
             let mut line = JMap::new();
             line.insert("entity".into(), json!(em.entity));
@@ -822,11 +1172,46 @@ pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_
                             Err(e) => Err(e),
                         }
                     }
-                    Kind::File { column, name, content_type } => match extract(&get(column), fm) {
+                    Kind::File { from, name, content_type } => match extract(&get(from.column()), fm) {
                         Ok(Val::Null) => Ok(None),
+                        // empty base64 text: no file
+                        Ok(v) if matches!(from, FileFrom::Base64(_)) && v.text().map(|t| t.trim().is_empty()).unwrap_or(true) => Ok(None),
+                        // the bytes are in the row: kept in memory, named by a path of their own
+                        Ok(v) if !matches!(from, FileFrom::Path(_)) => {
+                            let declared = match content_type {
+                                Some(Given::Fixed(t)) => Some(t.clone()),
+                                Some(Given::Column(c)) => get(c).text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+                                None => None,
+                            };
+                            match source_bytes(&v, from, declared, max_file_bytes()) {
+                                Ok((bytes, mime, warning)) => {
+                                    if let Some(w) = warning {
+                                        made.warnings.push(format!("{}: {}: {}", at, fname, w));
+                                    }
+                                    let path = blob_path(made.blobs.len());
+                                    let given_name = name.as_ref().and_then(|nc| get(nc).text()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                                    let file_name = given_name.unwrap_or_else(|| match mime.as_deref().and_then(ext_of) {
+                                        Some(ext) => format!("{}.{}", fname, ext),
+                                        None => fname.clone(),
+                                    });
+                                    let mut spec = json!({"file": path, "name": file_name});
+                                    if let Some(m) = mime {
+                                        spec["content_type"] = json!(m);
+                                    }
+                                    made.blobs.insert(path, bytes);
+                                    let multiple = fdef.get("multiple") == Some(&Value::Bool(true));
+                                    Ok(Some(if multiple { json!([spec]) } else { spec }))
+                                }
+                                Err(e) if fm.missing == Missing::Null => {
+                                    made.warnings.push(format!("{}: {}: {}; left out", at, fname, e));
+                                    Ok(None)
+                                }
+                                Err(e) => Err(format!("{} (missing: null leaves it out)", e)),
+                            }
+                        }
                         Ok(v) => {
                             let paths: Vec<String> = match &v {
-                                Val::Json(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                                Val::Json(J::Arr(a)) => a.iter().filter_map(|x| if let J::Str(s) = x { Some(s.clone()) } else { None }).collect(),
                                 Val::Text(t) if t.trim_start().starts_with('[') => match serde_json::from_str::<Vec<String>>(t) {
                                     Ok(list) => list,
                                     Err(_) => vec![t.clone()],
@@ -854,7 +1239,13 @@ pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_
                                         spec["name"] = json!(n);
                                     }
                                 }
-                                if let Some(ct) = content_type {
+                                // a type from a column; an empty one leaves the import to go by the name's extension
+                                let ct = match content_type {
+                                    Some(Given::Fixed(t)) => Some(t.clone()),
+                                    Some(Given::Column(c)) => get(c).text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+                                    None => None,
+                                };
+                                if let Some(ct) = ct {
                                     spec["content_type"] = json!(ct);
                                 }
                                 specs.push(spec);
@@ -922,17 +1313,30 @@ fn key_of(rows: &Rows, row: &[Val], idcols: &[String]) -> Option<String> {
     }
 }
 
+/// A constant of the map (YAML) as a source value.
 fn json_val(v: &Value) -> Val {
+    j_val(&J::of_value(v))
+}
+
+/// A value inside a json column as a source value. A whole number that fits
+/// is an integer; any other number stays as written (`1020.00`), so it is
+/// converted exactly and copied to text as it was.
+fn j_val(v: &J) -> Val {
     match v {
-        Value::Null => Val::Null,
-        Value::Bool(b) => Val::Bool(*b),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => Val::Int(i),
-            None => Val::Dec(n.to_string()),
+        J::Null => Val::Null,
+        J::Bool(b) => Val::Bool(*b),
+        J::Num(n) => match n.parse::<i64>() {
+            Ok(i) if i.to_string() == *n => Val::Int(i),
+            _ => Val::Json(v.clone()),
         },
-        Value::String(s) => Val::Text(s.clone()),
+        J::Str(s) => Val::Text(s.clone()),
         other => Val::Json(other.clone()),
     }
+}
+
+/// A JSON number as a decimal: exactly, from its digits.
+fn dec_of_num(n: &str) -> Option<Dec> {
+    Dec::parse(n).or_else(|| n.parse::<f64>().ok().and_then(Dec::of_f64))
 }
 
 /// The column's value, after `path` (into json), `join` (a list into text)
@@ -943,25 +1347,29 @@ fn extract(v: &Val, fm: &FieldMap) -> Result<Val, String> {
         let j = match &v {
             Val::Null => return Ok(Val::Null),
             Val::Json(j) => j.clone(),
-            other => match serde_json::from_str::<Value>(&other.text().unwrap_or_default()) {
-                Ok(j) => j,
-                Err(_) => return Err(format!("`path` reads into JSON, and {:?} is not JSON", other.text().unwrap_or_default())),
+            // json held as text (SQLite, CSV): read with its numbers as written
+            other => match J::parse(&other.text().unwrap_or_default()) {
+                Some(j) => j,
+                None => return Err(format!("`path` reads into JSON, and {:?} is not JSON", other.text().unwrap_or_default())),
             },
         };
-        let mut cur = &j;
+        let mut cur = Some(&j);
         for p in &fm.path {
-            cur = match cur {
-                Value::Object(o) => o.get(p).unwrap_or(&Value::Null),
-                Value::Array(a) => p.parse::<usize>().ok().and_then(|i| a.get(i)).unwrap_or(&Value::Null),
-                _ => &Value::Null,
-            };
+            cur = cur.and_then(|c| c.get(p));
         }
-        v = json_val(cur);
+        v = cur.map(j_val).unwrap_or(Val::Null);
     }
     if let Some(sep) = &fm.join {
         v = match v {
-            Val::Json(Value::Array(a)) => {
-                let parts: Vec<String> = a.iter().filter(|x| !x.is_null()).map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect();
+            Val::Json(J::Arr(a)) => {
+                let parts: Vec<String> = a
+                    .iter()
+                    .filter(|x| **x != J::Null)
+                    .map(|x| match x {
+                        J::Str(s) => s.clone(),
+                        other => other.text(),
+                    })
+                    .collect();
                 if parts.is_empty() {
                     Val::Null
                 } else {
@@ -1044,7 +1452,9 @@ pub fn convert(v: Val, fm: &FieldMap, ty: &str, tz: Option<i32>) -> Result<Optio
                 Val::Int(i) => Dec { units: *i as i128, scale: 0 },
                 Val::Float(f) => Dec::of_f64(*f).ok_or_else(|| format!("{} is not a number", f))?,
                 Val::Dec(s) | Val::Text(s) => Dec::parse(s).ok_or_else(|| format!("{} is not a number (write it as 1234.50: no thousands separators or currency)", shown()))?,
-                Val::Json(j) => Dec::of_json(j).ok_or_else(|| format!("{} is not a number", j))?,
+                Val::Json(J::Num(n)) => dec_of_num(n).ok_or_else(|| format!("{} is not a number", n))?,
+                Val::Json(J::Str(s)) => Dec::parse(s).ok_or_else(|| format!("{:?} is not a number", s))?,
+                Val::Json(j) => return Err(format!("{} is not a number", j.text())),
                 _ => return Err(format!("{} is not a number", shown())),
             };
             let d = if conv == Some("cents") { d.shift(2) } else { d };
@@ -1089,9 +1499,10 @@ pub fn convert(v: Val, fm: &FieldMap, ty: &str, tz: Option<i32>) -> Result<Optio
         _ => {
             // text-like: text, enum, email, phone, url, user, ref
             let s = match &v {
+                // json copied as text: compact, numbers exactly as the source wrote them
                 Val::Json(j) if conv != Some("text") => match j {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
+                    J::Str(s) => s.clone(),
+                    other => other.text(),
                 },
                 Val::Bytes(b) => String::from_utf8(b.clone()).map_err(|_| "binary data is not text".to_string())?,
                 Val::Dec(d) => Dec::parse(d).map(|x| x.text()).unwrap_or_else(|| d.clone()),
@@ -1198,19 +1609,45 @@ mod tests {
         assert_eq!(convert(Val::Text("Y".into()), &col, "bool", None).unwrap(), Some(json!(true)));
         assert_eq!(convert(Val::At("2025-01-31T20:00:00+00:00".into()), &col, "date", Some(480)).unwrap(), Some(json!("2025-02-01")), "the day in the map's zone");
         assert_eq!(convert(Val::Text("2025-01-31".into()), &col, "date", None).unwrap(), Some(json!("2025-01-31")));
-        assert_eq!(convert(Val::Json(json!({"a": 1})), &col, "text", None).unwrap(), Some(json!("{\"a\":1}")));
+        assert_eq!(convert(Val::Json(J::of_value(&json!({"a": 1}))), &col, "text", None).unwrap(), Some(json!("{\"a\":1}")));
         assert_eq!(convert(Val::Dec("7.50".into()), &col, "text", None).unwrap(), Some(json!("7.5")));
+    }
+
+    #[test]
+    fn numbers_inside_json_are_never_rounded() {
+        let col = fm(Kind::Column("x".into()));
+        let doc = Val::Json(J::parse("{\"total\": 1020.00, \"big\": 12345678901234567890, \"lines\": [{\"p\": 0.10}]}").unwrap());
+        // copied as JSON text: exactly as the source wrote it
+        assert_eq!(convert(doc.clone(), &col, "text", None).unwrap(), Some(json!("{\"total\":1020.00,\"big\":12345678901234567890,\"lines\":[{\"p\":0.10}]}")));
+        let at = |p: &str| {
+            let mut f = fm(Kind::Column("x".into()));
+            f.path = p.split('.').map(String::from).collect();
+            extract(&doc, &f).unwrap()
+        };
+        // a number read with `path`: to text as written, to a number exactly (or refused)
+        assert_eq!(convert(at("total"), &col, "text", None).unwrap(), Some(json!("1020.00")));
+        assert_eq!(convert(at("big"), &col, "text", None).unwrap(), Some(json!("12345678901234567890")));
+        assert_eq!(convert(at("total"), &col, "money", None).unwrap(), Some(json!(1020)));
+        assert_eq!(convert(at("lines.0.p"), &col, "money", None).unwrap(), Some(json!(0.1)));
+        assert!(convert(at("big"), &col, "number", None).is_err(), "20 digits do not fit a JSON number exactly: refused, not rounded");
+        // json held as text (SQLite, CSV) is read the same way
+        let mut f = fm(Kind::Column("x".into()));
+        f.path = vec!["big".into()];
+        assert_eq!(extract(&Val::Text("{\"big\": 12345678901234567890}".into()), &f).unwrap().text().as_deref(), Some("12345678901234567890"));
+        let mut j = fm(Kind::Column("x".into()));
+        j.join = Some(",".into());
+        assert_eq!(extract(&Val::Json(J::parse("[1.50, \"a\", null, 2]").unwrap()), &j).unwrap(), Val::Text("1.50,a,2".into()));
     }
 
     #[test]
     fn paths_joins_templates_and_maps() {
         let mut f = fm(Kind::Column("meta".into()));
         f.path = vec!["terms".into(), "days".into()];
-        assert_eq!(extract(&Val::Json(json!({"terms": {"days": 30}})), &f).unwrap(), Val::Int(30));
+        assert_eq!(extract(&Val::Json(J::of_value(&json!({"terms": {"days": 30}}))), &f).unwrap(), Val::Int(30));
         assert_eq!(extract(&Val::Text("{\"terms\": {\"days\": 14}}".into()), &f).unwrap(), Val::Int(14), "json held as text");
         let mut j = fm(Kind::Column("tags".into()));
         j.join = Some("\n".into());
-        assert_eq!(extract(&Val::Json(json!(["a", "b"])), &j).unwrap(), Val::Text("a\nb".into()));
+        assert_eq!(extract(&Val::Json(J::of_value(&json!(["a", "b"]))), &j).unwrap(), Val::Text("a\nb".into()));
         let parts = template_parts("{first} {last} ({code})").unwrap();
         let get = |c: &str| match c {
             "first" => Val::Text("Ali".into()),
@@ -1226,6 +1663,47 @@ mod tests {
         assert_eq!(apply_map(Val::Int(1), &m, "f", &mut misses).unwrap(), Val::Text("ONE".into()));
         apply_map(Val::Text("gone".into()), &m, "f", &mut misses).unwrap();
         assert_eq!(misses["f"].iter().collect::<Vec<_>>(), vec!["gone"]);
+    }
+
+    #[test]
+    fn file_bytes_from_the_source_are_decoded_sized_and_sniffed() {
+        let png = b"\x89PNG\r\n\x1a\nrest of the image".to_vec();
+        let b64 = keelson_core::assets::base64(&png);
+        let b = FileFrom::Base64("c".into());
+        // base64 split over lines, the type sniffed from the bytes
+        let wrapped = format!("{}\n{}", &b64[..10], &b64[10..]);
+        assert_eq!(source_bytes(&Val::Text(wrapped), &b, None, 1000).unwrap(), (png.clone(), Some("image/png".into()), None));
+        // a data: URL; a declared type the bytes are not: the bytes win, with a warning
+        let (_, mime, warn) = source_bytes(&Val::Text(format!("data:image/jpeg;base64,{}", b64)), &b, None, 1000).unwrap();
+        assert_eq!(mime.as_deref(), Some("image/png"));
+        assert!(warn.unwrap().contains("given is image/jpeg, but the bytes are image/png"));
+        // bytes Keelson does not recognise keep the declared type (or none)
+        let txt = Val::Text(keelson_core::assets::base64(b"hello"));
+        assert_eq!(source_bytes(&txt, &b, Some("text/plain; charset=utf-8".into()), 1000).unwrap().1.as_deref(), Some("text/plain"));
+        assert_eq!(source_bytes(&txt, &b, None, 1000).unwrap().1, None);
+        // too big, not base64, empty, text where bytes are expected
+        assert!(source_bytes(&Val::Text(b64.clone()), &b, None, 10).unwrap_err().contains("larger than"));
+        assert!(source_bytes(&Val::Bytes(png.clone()), &FileFrom::Bytes("c".into()), None, 10).unwrap_err().contains("larger than"));
+        assert!(source_bytes(&Val::Text("!!!!".into()), &b, None, 1000).unwrap_err().contains("not base64"));
+        assert!(source_bytes(&Val::Text("".into()), &b, None, 1000).unwrap_err().contains("empty"));
+        assert!(source_bytes(&Val::Text(b64), &FileFrom::Bytes("c".into()), None, 1000).unwrap_err().contains("use `base64:`"));
+        assert_eq!(source_bytes(&Val::Bytes(b"%PDF-1.4".to_vec()), &FileFrom::Bytes("c".into()), None, 1000).unwrap().1.as_deref(), Some("application/pdf"));
+        // the map's shape
+        let m = parse("entities:\n  C:\n    from: c\n    fields:\n      a: { file: { base64: x }, content_type: { column: m } }\n      b: { file: { bytes: y }, name: n }\n").unwrap();
+        assert!(matches!(&m.entities[0].fields[0].1.kind, Kind::File { from: FileFrom::Base64(c), content_type: Some(Given::Column(t)), .. } if c == "x" && t == "m"));
+        let e = parse("entities:\n  C:\n    from: c\n    fields:\n      a: { file: { base64: x, bytes: y } }\n      b: { file: x, content_type: { col: m } }\n").unwrap_err().join("\n");
+        assert!(e.contains("fields.a.file: give one column") && e.contains("fields.b.content_type: give a type"), "{}", e);
+    }
+
+    #[test]
+    fn the_names_a_query_reads() {
+        let n = sql_names("SELECT q.*, d.Customer_ID, x AS alias, \"Odd Name\" AS \"Shown\", sales.orders.total, 'not_a_table' s, $$ hidden $$ /* gone */ -- gone too\nFROM quotations q JOIN [br] ON $1 = E'it''s' WHERE a::text = 'b' AND z = ANY(ARRAY[(SELECT v FROM arr_tbl)])");
+        for want in ["q", "d", "customer_id", "d.customer_id", "x", "Odd Name", "sales.orders.total", "sales", "orders", "total", "quotations", "br", "a", "text", "s", "arr_tbl", "v"] {
+            assert!(n.contains(want), "{} missing from {:?}", want, n);
+        }
+        for not in ["alias", "Shown", "not_a_table", "hidden", "gone", "too", "it"] {
+            assert!(!n.contains(not), "{} in {:?}", not, n);
+        }
     }
 
     #[test]

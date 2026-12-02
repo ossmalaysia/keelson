@@ -186,12 +186,16 @@ keelson import --from <postgres://... | env:NAME | file.sqlite | csv-folder> --m
                [--also extra.jsonl] [--files-dir <dir>] [--dry-run] [--replace] [--check-refs] [--json]
 The map is checked against the contract and the source before any row is
 read; the source is only read. --also adds records a custom step wrote (JSON
-Lines) to the same transaction. --json prints the outcome as JSON.
+Lines) to the same transaction; a line with \"merge\": true adds fields to the
+record the map makes with that entity and id (\"override\": [field, ...] to
+change a mapped value). --json prints the outcome as JSON.
 
 keelson import --verify --from <source> --map map.yaml [--also ...] [--all | --sample N] [--json]
 compares the source with Keelson: counts and ids per entity, every mapped
 field of a sample of rows (--all: every row), files by checksum, and the
-map's verify: totals. PASS or FAIL (exit code 1), as markdown or JSON.
+map's verify: totals. --also records are compared with their source row on
+the fields the map defines; what only the custom step vouches for is counted.
+PASS or FAIL (exit code 1), as markdown or JSON.
 
 Details: docs/import.md, docs/migrate.md",
         "source" => "\

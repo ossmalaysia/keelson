@@ -17,6 +17,200 @@
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+/// A JSON value of the source with every number kept exactly as written
+/// (`1020.00`, a 20-digit id): parsing into `serde_json::Value` would turn
+/// them into floats. Object keys keep their order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    /// The number as written in the JSON text.
+    Num(String),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+impl J {
+    /// Reads JSON text; `None` when it is not one JSON value.
+    pub fn parse(s: &str) -> Option<J> {
+        let b = s.as_bytes();
+        let mut i = 0;
+        let v = json_value(s, b, &mut i, 0)?;
+        skip_ws(b, &mut i);
+        (i == b.len()).then_some(v)
+    }
+
+    /// Compact JSON text, numbers exactly as they were written.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            J::Null => out.push_str("null"),
+            J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            J::Num(n) => out.push_str(n),
+            J::Str(s) => out.push_str(&Value::String(s.clone()).to_string()),
+            J::Arr(a) => {
+                out.push('[');
+                for (n, x) in a.iter().enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    x.write(out);
+                }
+                out.push(']');
+            }
+            J::Obj(o) => {
+                out.push('{');
+                for (n, (k, x)) in o.iter().enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    x.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// A JSON value (a constant of the map) as a source value.
+    pub fn of_value(v: &Value) -> J {
+        match v {
+            Value::Null => J::Null,
+            Value::Bool(b) => J::Bool(*b),
+            Value::Number(n) => J::Num(n.to_string()),
+            Value::String(s) => J::Str(s.clone()),
+            Value::Array(a) => J::Arr(a.iter().map(J::of_value).collect()),
+            Value::Object(o) => J::Obj(o.iter().map(|(k, v)| (k.clone(), J::of_value(v))).collect()),
+        }
+    }
+
+    /// One step of a `path`: a key of an object or an index of a list.
+    pub fn get(&self, step: &str) -> Option<&J> {
+        match self {
+            J::Obj(o) => o.iter().rev().find(|(k, _)| k == step).map(|(_, v)| v),
+            J::Arr(a) => step.parse::<usize>().ok().and_then(|i| a.get(i)),
+            _ => None,
+        }
+    }
+}
+
+/// Deepest nesting read; deeper JSON is refused rather than overflowing the stack.
+const MAX_JSON_DEPTH: usize = 256;
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+fn json_string(s: &str, b: &[u8], i: &mut usize) -> Option<String> {
+    let start = *i;
+    *i += 1; // the opening quote
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i += 2,
+            b'"' => {
+                *i += 1;
+                return serde_json::from_str::<String>(s.get(start..*i)?).ok();
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn json_value(s: &str, b: &[u8], i: &mut usize, depth: usize) -> Option<J> {
+    if depth > MAX_JSON_DEPTH {
+        return None;
+    }
+    skip_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => json_string(s, b, i).map(J::Str),
+        b'{' => {
+            *i += 1;
+            let mut o = vec![];
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(J::Obj(o));
+            }
+            loop {
+                skip_ws(b, i);
+                if b.get(*i) != Some(&b'"') {
+                    return None;
+                }
+                let k = json_string(s, b, i)?;
+                skip_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                o.push((k, json_value(s, b, i, depth + 1)?));
+                skip_ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(J::Obj(o));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            let mut a = vec![];
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(J::Arr(a));
+            }
+            loop {
+                a.push(json_value(s, b, i, depth + 1)?);
+                skip_ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(J::Arr(a));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' if s[*i..].starts_with("true") => {
+            *i += 4;
+            Some(J::Bool(true))
+        }
+        b'f' if s[*i..].starts_with("false") => {
+            *i += 5;
+            Some(J::Bool(false))
+        }
+        b'n' if s[*i..].starts_with("null") => {
+            *i += 4;
+            Some(J::Null)
+        }
+        b'-' | b'0'..=b'9' => {
+            let start = *i;
+            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                *i += 1;
+            }
+            let n = &s[start..*i];
+            // the JSON number grammar, checked by serde_json; the text is kept as it is
+            serde_json::from_str::<serde_json::Number>(n).ok()?;
+            Some(J::Num(n.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// One value read from the source.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -27,7 +221,8 @@ pub enum Val {
     /// An exact decimal (PostgreSQL `numeric`), as written: `1020.00`.
     Dec(String),
     Text(String),
-    Json(Value),
+    /// json / jsonb (and PostgreSQL arrays), numbers exactly as written.
+    Json(J),
     /// `YYYY-MM-DD`
     Date(String),
     /// A date and time with its zone, ISO 8601.
@@ -49,8 +244,8 @@ impl Val {
             Val::Int(i) => i.to_string(),
             Val::Float(f) => f.to_string(),
             Val::Dec(s) | Val::Text(s) | Val::Date(s) | Val::At(s) | Val::Naive(s) => s.clone(),
-            Val::Json(Value::String(s)) => s.clone(),
-            Val::Json(v) => v.to_string(),
+            Val::Json(J::Str(s)) => s.clone(),
+            Val::Json(v) => v.text(),
             Val::Bytes(b) => String::from_utf8_lossy(b).to_string(),
         })
     }
@@ -471,7 +666,8 @@ fn pg_val(ty: &str, raw: &str) -> Val {
             }
         }
         "bool" => Val::Bool(raw == "true"),
-        "json" | "jsonb" | "array" => Val::Json(parsed()),
+        // numbers inside stay exactly as written (`1020.00`, 20-digit ids)
+        "json" | "jsonb" | "array" => J::parse(raw).map(Val::Json).unwrap_or_else(|| Val::Text(raw.to_string())),
         "date" => Val::Date(string()),
         "timestamptz" => Val::At(string()),
         "timestamp" => Val::Naive(string()),
@@ -612,8 +808,23 @@ mod tests {
         assert_eq!(pg_val("timestamp", "\"2025-01-05T10:00:00\""), Val::Naive("2025-01-05T10:00:00".into()));
         assert_eq!(pg_val("int8", "42"), Val::Int(42));
         assert_eq!(pg_val("enum:st", "\"sent\""), Val::Text("sent".into()));
-        assert_eq!(pg_val("jsonb", "{\"a\": [1]}"), Val::Json(json!({"a": [1]})));
+        assert_eq!(pg_val("jsonb", "{\"a\": [1]}"), Val::Json(J::of_value(&json!({"a": [1]}))));
         assert_eq!(pg_val("bytea", "\"\\\\x6869\""), Val::Bytes(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn json_numbers_are_kept_exactly_as_written() {
+        let raw = "{\"total\": 1020.00, \"id\": 12345678901234567890, \"neg\": -0.5e-3, \"s\": \"a\\\"b\\u00e9\", \"l\": [1, true, null, {}], \"e\": []}";
+        let j = J::parse(raw).unwrap();
+        assert_eq!(j.text(), "{\"total\":1020.00,\"id\":12345678901234567890,\"neg\":-0.5e-3,\"s\":\"a\\\"bé\",\"l\":[1,true,null,{}],\"e\":[]}");
+        assert_eq!(j.get("total"), Some(&J::Num("1020.00".into())));
+        assert_eq!(j.get("l").and_then(|l| l.get("1")), Some(&J::Bool(true)));
+        assert_eq!(serde_json::from_str::<Value>(&j.text()).unwrap(), serde_json::from_str::<Value>(raw).unwrap(), "still the same JSON");
+        for bad in ["", "{", "[1,]", "{\"a\" 1}", "01", "+1", "1 2", "\"open", "nul", "[1e]"] {
+            assert_eq!(J::parse(bad), None, "{:?}", bad);
+        }
+        assert!(J::parse(&"[".repeat(300)).is_none(), "too deep is refused, not a stack overflow");
+        assert_eq!(pg_val("jsonb", "{\"a\": 1020.00}").text(), Some("{\"a\":1020.00}".into()));
     }
 
     #[test]

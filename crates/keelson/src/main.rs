@@ -22,9 +22,12 @@ mod lookup_tests;
 mod parts_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod import_tests;
 mod backends;
 mod filestore;
 mod help;
+mod import_cli;
 mod service;
 mod update;
 
@@ -864,6 +867,7 @@ fn main() {
                 }
             }
         }
+        Some("import") => import_cli::main(rest),
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
         _ => {

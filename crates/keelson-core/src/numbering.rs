@@ -337,6 +337,50 @@ fn fill(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bo
     Ok(())
 }
 
+/// Where an existing number sits in its field's pattern, for an import: the
+/// series it belongs to, written as `list` shows it (`INV-2026-{seq}`), and its
+/// counter. `field` gives the value of a `{field}` or `{link.field}` part for
+/// this record; one it cannot give matches any text. Date parts match their
+/// digits, whatever the date. `None` when the value does not follow the
+/// pattern (a number from an older scheme), and then no series is touched.
+pub fn locate(pattern: &str, value: &str, field: &dyn Fn(&str) -> Option<String>) -> Option<(String, i64)> {
+    let parts = parse(pattern).ok()?;
+    let mut seq = None;
+    if !match_from(&parts, value, 0, field, &mut seq) {
+        return None;
+    }
+    let (a, b) = seq?;
+    let n: i64 = value[a..b].parse().ok().filter(|n| (1..=MAX_NEXT).contains(n))?;
+    Some((format!("{}{{seq}}{}", &value[..a], &value[b..]), n))
+}
+
+fn match_from(parts: &[Part], s: &str, pos: usize, field: &dyn Fn(&str) -> Option<String>, seq: &mut Option<(usize, usize)>) -> bool {
+    let Some(p) = parts.first() else { return pos == s.len() };
+    let rest = &s[pos..];
+    let next = |at: usize, seq: &mut Option<(usize, usize)>| match_from(&parts[1..], s, at, field, seq);
+    match p {
+        Part::Text(t) => rest.starts_with(t.as_str()) && next(pos + t.len(), seq),
+        Part::Date(d) => {
+            let n = if d == "yyyy" { 4 } else { 2 };
+            rest.len() >= n && rest.as_bytes()[..n].iter().all(u8::is_ascii_digit) && next(pos + n, seq)
+        }
+        Part::Field(f) => match field(f).filter(|v| !v.is_empty()) {
+            Some(v) => rest.starts_with(v.as_str()) && next(pos + v.len(), seq),
+            None => (1..=rest.len()).filter(|end| rest.is_char_boundary(*end)).any(|end| next(pos + end, seq)),
+        },
+        Part::Seq(w) => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            for len in ((*w).max(1)..=digits).rev() {
+                if next(pos + len, seq) {
+                    *seq = Some((pos, pos + len));
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Every series in use: `{ items: [{ entity, field, series, last }] }`.
 pub fn list(db: &Connection) -> Value {
     let mut items = vec![];
@@ -392,6 +436,20 @@ mod tests {
         assert!(parse("{a-b}{seq}").unwrap_err().contains("not a known part"));
         assert!(parse("{a.}{seq}").unwrap_err().contains("not a known part"));
         assert_eq!(parse("{customer.code}-{seq}").unwrap()[0], Part::Field("customer.code".into()));
+    }
+
+    #[test]
+    fn numbers_are_located_in_their_series() {
+        let none = |_: &str| None;
+        assert_eq!(locate("Q-{yyyy}-{seq:4}", "Q-2025-0042", &none), Some(("Q-2025-{seq}".to_string(), 42)));
+        assert_eq!(locate("Q-{yyyy}-{seq:4}", "Q-2025-12345", &none), Some(("Q-2025-{seq}".to_string(), 12345)));
+        assert_eq!(locate("Q-{yyyy}-{seq:4}", "QT/2025/42", &none), None, "an older scheme is left alone");
+        assert_eq!(locate("Q-{yyyy}-{seq:4}", "Q-2025-0000", &none), None);
+        let branch = |f: &str| (f == "branch").then(|| "KL".to_string());
+        assert_eq!(locate("INV-{branch}-{yy}{mm}-{seq:3}", "INV-KL-2611-007", &branch), Some(("INV-KL-2611-{seq}".to_string(), 7)));
+        assert_eq!(locate("INV-{branch}-{yy}{mm}-{seq:3}", "INV-PG-2611-007", &branch), None, "the record's own branch must match");
+        // a value not known matches any text
+        assert_eq!(locate("{customer.code}-Q{seq}/{yy}", "ABC-Q12/26", &none), Some(("ABC-Q{seq}/26".to_string(), 12)));
     }
 
     #[test]

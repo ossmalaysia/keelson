@@ -27,6 +27,7 @@ Change a live app
 Run and maintain
   keelson service install|start|stop|status|uninstall
   keelson backup --out <new folder>
+  keelson import <records.jsonl>        load records from another system (ids, states, numbers kept)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
 
@@ -120,6 +121,23 @@ keelson update [--check] [--version v0.0.5]
 Replaces this program with the latest release (or the one given), after
 checking its checksum. --check only says whether a new version exists.
 Data and the contract are unchanged. Restart Keelson afterwards.",
+        "import" => "\
+keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
+               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+
+Loads records from another system, one JSON object per line:
+  {\"entity\":\"Customer\",\"id\":\"...\",\"created_at\":\"...\",\"updated_at\":\"...\",\"data\":{...}}
+Ids, timestamps, versions, lifecycle states and numbers are kept as given; no
+rules or automations run. All or nothing, in one transaction. Afterwards each
+numbering series carries on after the highest imported number.
+
+  --files-dir   folder that file fields' {\"file\": \"<path>\"} are relative to
+  --dry-run     check everything and print the counts; write nothing
+  --replace     overwrite records whose id already exists
+  --lenient     drop unknown fields (and skip unknown entities) with a warning
+  --check-refs  list ref values that point at no record
+
+Details: docs/import.md",
         "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
         _ => return None,
     })

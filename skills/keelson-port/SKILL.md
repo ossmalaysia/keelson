@@ -11,8 +11,9 @@ where it is and is only ever read; Keelson gets a contract that describes the
 business, and the records are loaded into it with their ids, dates, states and
 numbers.
 
-Read `skills/keelson/SKILL.md` first for how Keelson itself works (the
-contract, `keelson dev`, accounts, proposing changes). Command details:
+Read the Keelson build guide first for how Keelson itself works (the
+contract, `keelson dev`, accounts, proposing changes): `keelson skills print
+keelson`, or the MCP resource `keelson://skills/keelson`. Command details:
 `keelson help source`, `keelson help import`, `keelson help export`, and
 `docs/migrate.md` / `docs/import.md` in the Keelson repository.
 
@@ -20,7 +21,7 @@ contract, `keelson dev`, accounts, proposing changes). Command details:
 
 - Someone has an app that already holds real data (its own database, or
   data they can export to CSV) and wants it running on Keelson.
-- Not for a new app with no data: use `skills/keelson/SKILL.md` alone.
+- Not for a new app with no data: use the Keelson build guide alone.
 - Not for keeping two systems in sync: this is a one-way move with a
   cutover date.
 

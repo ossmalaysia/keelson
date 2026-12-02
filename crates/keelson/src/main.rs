@@ -38,6 +38,10 @@ mod import_tests;
 mod remote_access_tests;
 #[cfg(test)]
 mod migrate_tests;
+#[cfg(test)]
+mod guides_tests;
+#[cfg(test)]
+mod skills_tests;
 mod backends;
 mod filestore;
 mod help;
@@ -49,6 +53,7 @@ mod export_cli;
 mod verify;
 mod asset_cli;
 mod service;
+mod skills_cli;
 mod source;
 mod source_cli;
 mod tunnel;
@@ -872,20 +877,9 @@ fn main() {
                 }
             }
         }
-        Some("claude-skill") => {
-            // install the Keelson skill into a project so Claude Code knows the build flow
-            let dir = std::path::Path::new(&positional(rest).unwrap_or_else(|| ".".to_string())).join(".claude/skills/keelson");
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("SKILL.md"), include_str!("../../../skills/keelson/SKILL.md"))) {
-                Ok(()) => {
-                    println!("wrote {}", dir.join("SKILL.md").display());
-                    0
-                }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    1
-                }
-            }
-        }
+        // the guides for AI coding tools; `claude-skill` is the older name for the Claude Code part
+        Some("skills") => skills_cli::main(rest),
+        Some("claude-skill") => skills_cli::install_cmd(rest, "claude"),
         Some("mcp") => match Scope::parse(&opt(rest, "--scope", "build")).filter(|s| *s != Scope::Owner) {
             Some(scope) => mcp_stdio(&opt(rest, "--contract", "contract.yaml"), &database_target(rest, "keelson.db"), scope),
             None => {

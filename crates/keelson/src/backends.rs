@@ -65,7 +65,7 @@ fn sslmode(url: &str) -> String {
 /// - `require`: must be encrypted; the server's identity is not checked.
 /// - `verify-full`: must be encrypted and the server must prove who it is with
 ///   a certificate from a public authority or from `KEELSON_DB_CA_FILE`.
-fn pg_connect(url: &str) -> Result<postgres::Client, DbErr> {
+pub(crate) fn pg_connect(url: &str) -> Result<postgres::Client, DbErr> {
     let mode = sslmode(url);
     if mode == "disable" {
         return postgres::Client::connect(url, postgres::NoTls).or_else(pg_fail);

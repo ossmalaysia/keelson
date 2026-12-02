@@ -63,23 +63,33 @@ impl Report {
 
 /// A file to copy in: where it is (relative to the files folder), and what to call it.
 #[derive(Debug, Clone)]
-struct FileSpec {
-    path: String,
-    name: String,
-    mime: String,
+pub struct FileSpec {
+    pub path: String,
+    pub name: String,
+    pub mime: String,
 }
 
+/// One record to import, checked against the contract and normalised as it
+/// will be stored (timestamps and datetimes in UTC).
 #[derive(Debug)]
-struct Item {
-    line: usize,
-    ent: String,
-    id: String,
-    created: String,
-    updated: String,
-    version: i64,
-    data: Map<String, Value>,
+pub struct Item {
+    /// Where the record came from, for messages: `line 3`, `Customer row 7`.
+    pub at: String,
+    pub ent: String,
+    pub id: String,
+    pub created: String,
+    pub updated: String,
+    pub version: i64,
+    pub data: Map<String, Value>,
     /// (field, files, multiple)
-    files: Vec<(String, Vec<FileSpec>, bool)>,
+    pub files: Vec<(String, Vec<FileSpec>, bool)>,
+}
+
+/// A record to import, as a JSON object in the import format, and where it
+/// came from (used in messages).
+pub struct Input {
+    pub at: String,
+    pub record: Value,
 }
 
 /// At most this many errors are listed; the rest are counted.
@@ -92,6 +102,32 @@ const TOP_KEYS: [&str; 6] = ["entity", "id", "created_at", "updated_at", "versio
 /// the caller decides where that is). Returns what was done, or every problem
 /// found, in which case nothing was written.
 pub fn run(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>, text: &str, opts: &Options) -> Result<Report, Vec<String>> {
+    let (inputs, errors) = parse_lines(text);
+    run_inputs(db, contract, store, read_file, inputs, errors, opts)
+}
+
+/// The lines of a JSON Lines text as records (empty lines skipped), and the
+/// lines that are not JSON.
+pub fn parse_lines(text: &str) -> (Vec<Input>, Vec<String>) {
+    let mut inputs = vec![];
+    let mut errors = vec![];
+    for (i, raw) in text.lines().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let at = format!("line {}", i + 1);
+        match serde_json::from_str::<Value>(raw) {
+            Ok(v) => inputs.push(Input { at, record: v }),
+            Err(e) => errors.push(format!("{}: not valid JSON: {}", at, e)),
+        }
+    }
+    (inputs, errors)
+}
+
+/// Import records that are already JSON values (one per [`Input`]): the same
+/// checks, the same single transaction and the same report as [`run`].
+/// `errors` are problems the caller already found; with any, nothing is written.
+pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>, inputs: Vec<Input>, mut errors: Vec<String>, opts: &Options) -> Result<Report, Vec<String>> {
     if contract.get("entities").and_then(|e| e.as_object()).is_none() {
         return Err(vec!["there is no contract with entities to import into".to_string()]);
     }
@@ -99,18 +135,13 @@ pub fn run(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, rea
         return Err(vec!["this database cannot undo a failed import, so importing into it is not supported".to_string()]);
     }
     let mut report = Report::default();
-    let mut errors: Vec<String> = vec![];
     let mut items: Vec<Item> = vec![];
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    for (i, raw) in text.lines().enumerate() {
-        let line = i + 1;
-        if raw.trim().is_empty() {
-            continue;
-        }
-        match parse_line(contract, line, raw, opts, &mut report.warnings) {
+    for input in inputs {
+        match check_record(contract, &input.at, &input.record, opts, &mut report.warnings) {
             Ok(Some(item)) => {
                 if !seen.insert((item.ent.clone(), item.id.clone())) {
-                    errors.push(format!("line {}: {} `{}` appears more than once in the file", line, item.ent, item.id));
+                    errors.push(format!("{}: {} `{}` appears more than once in the import", item.at, item.ent, item.id));
                     continue;
                 }
                 items.push(item);
@@ -133,7 +164,7 @@ pub fn run(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, rea
         let mut finals: Vec<Map<String, Value>> = Vec::with_capacity(items.len());
         let (actor, _) = ctx();
         for it in &items {
-            let at = |msg: String| format!("line {}: {}", it.line, msg);
+            let at = |msg: String| format!("{}: {}", it.at, msg);
             let existing: Option<i64> = db
                 .query_row(&format!("SELECT version FROM \"{}\" WHERE id = ?1", it.ent), params![it.id], |r| r.get(0))
                 .map(Some)
@@ -209,7 +240,7 @@ pub fn run(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, rea
         for (it, data) in items.iter().zip(&finals) {
             let edef = &contract["entities"][&it.ent];
             if let Err(e) = check_unique(db, &it.ent, edef, data, Some(&it.id)) {
-                errors.push(format!("line {}: {} `{}`: {}", it.line, it.ent, it.id, e.2));
+                errors.push(format!("{}: {} `{}`: {}", it.at, it.ent, it.id, e.2));
             }
         }
         if !errors.is_empty() {
@@ -262,13 +293,13 @@ fn cap(mut errors: Vec<String>) -> Vec<String> {
     errors
 }
 
-/// One line: its record, `None` for a record skipped (`lenient`), or what is wrong with it.
-fn parse_line(contract: &Value, line: usize, raw: &str, opts: &Options, warnings: &mut Vec<String>) -> Result<Option<Item>, Vec<String>> {
-    let at = |msg: String| format!("line {}: {}", line, msg);
-    let obj = match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(o)) => o,
-        Ok(_) => return Err(vec![at("must be a JSON object".to_string())]),
-        Err(e) => return Err(vec![at(format!("not valid JSON: {}", e))]),
+/// One record: checked and normalised, `None` for a record skipped
+/// (`lenient`), or what is wrong with it. `at` says where it came from.
+pub fn check_record(contract: &Value, at_: &str, raw: &Value, opts: &Options, warnings: &mut Vec<String>) -> Result<Option<Item>, Vec<String>> {
+    let at = |msg: String| format!("{}: {}", at_, msg);
+    let obj = match raw {
+        Value::Object(o) => o,
+        _ => return Err(vec![at("must be a JSON object".to_string())]),
     };
     let mut errs = vec![];
     for k in obj.keys().filter(|k| !TOP_KEYS.contains(&k.as_str())) {
@@ -390,7 +421,7 @@ fn parse_line(contract: &Value, line: usize, raw: &str, opts: &Options, warnings
     if !errs.is_empty() {
         return Err(errs);
     }
-    Ok(Some(Item { line, ent, id, created, updated, version, data, files: file_specs }))
+    Ok(Some(Item { at: at_.to_string(), ent, id, created, updated, version, data, files: file_specs }))
 }
 
 fn valid_id(s: &str) -> bool {
@@ -576,7 +607,7 @@ fn dangling(db: &Connection, contract: &Value, items: &[Item], finals: &[Map<Str
             if there {
                 found.insert(key);
             } else {
-                out.push(format!("line {}: {} `{}`: {} = `{}` is not the id of any {}", it.line, it.ent, it.id, fname, target_id, target));
+                out.push(format!("{}: {} `{}`: {} = `{}` is not the id of any {}", it.at, it.ent, it.id, fname, target_id, target));
             }
         }
     }

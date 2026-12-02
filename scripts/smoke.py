@@ -838,5 +838,100 @@ if PG:
     after = second_get("/api/v1/meta")
     check("postgres: a second instance shares sessions and follows an approved change", "region" not in before["entities"]["Deal"]["fields"] and "region" in after["entities"]["Deal"]["fields"], str(after)[:200])
     second.terminate()
+# --- moving an existing app onto Keelson: inspect, import through a map, verify, export, import again (CLI only)
+import sqlite3 as _sq
+mig = tempfile.mkdtemp(prefix="keelson-migrate-")
+legacy = os.path.join(mig, "legacy.db")
+_c = _sq.connect(legacy)
+_c.executescript("""
+CREATE TABLE clients (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL, state TEXT NOT NULL, added TEXT NOT NULL);
+CREATE TABLE bills (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id), ref TEXT, amount TEXT NOT NULL, paid INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0);
+INSERT INTO clients VALUES (1, 'Acme', 'ACME', 'active', '2024-01-05 10:00:00+08'), (2, 'Beta', 'BETA', 'gone', '2024-02-01 09:00:00+08');
+INSERT INTO bills VALUES (1, 1, 'INV-0041', '1150.05', 1, 0), (2, 1, 'INV-0042', '0.10', 0, 0), (3, 2, 'INV-0043', '99.90', 0, 1);
+""")
+_c.commit(); _c.close()
+mig_contract = os.path.join(mig, "contract.yaml")
+open(mig_contract, "w").write("""app: { name: billing }
+entities:
+  Client:
+    fields:
+      name: { type: text, required: true }
+      code: { type: text, required: true }
+      status: { type: enum, values: [ACTIVE, CHURNED] }
+  Bill:
+    fields:
+      client: { type: ref, entity: Client, required: true }
+      number: { type: text, numbering: { pattern: "INV-{seq:4}" } }
+      amount: { type: money }
+      paid: { type: bool }
+""")
+mig_map = os.path.join(mig, "map.yaml")
+def write_map(where):
+    open(mig_map, "w").write(f"""entities:
+  Client:
+    from: clients
+    id_prefix: "c"
+    created_at: added
+    fields:
+      name: name
+      code: code
+      status: {{ column: state, map: {{ active: ACTIVE, gone: CHURNED }} }}
+  Bill:
+    from: bills
+    where: "{where}"
+    id_prefix: "b"
+    fields:
+      client: {{ ref: Client, column: client_id }}
+      number: ref
+      amount: amount
+      paid: paid
+    drop: [voided]
+verify:
+  - {{ entity: Bill, sum: amount }}
+  - {{ entity: Bill, count: true, by: paid }}
+""")
+write_map("voided = 0")
+legacy_bytes = open(legacy, "rb").read()
+r = cli("source", "inspect", legacy, "--json")
+check("source inspect: tables, keys and links of the old app as JSON", r.returncode == 0 and any(t["name"] == "bills" and t["foreign_keys"][0]["table"] == "clients" for t in json.loads(r.stdout)["tables"]), r.stderr)
+mig_db = dbargs("migrate", os.path.join(mig, "keelson.db"))
+base = ["--contract", mig_contract, *mig_db, "--map", mig_map]
+r = cli("import", "--from", legacy, *base, "--dry-run", "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --from --map --dry-run: checks every row, writes nothing", r.returncode == 0 and out.get("records") == 4 and out.get("written") is False, r.stdout + r.stderr)
+r = cli("import", "--from", legacy, *base, "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --from --map: records, numbering carried on", r.returncode == 0 and out["entities"]["Bill"]["created"] == 2 and out["sequences"][0]["next"] == 43, r.stdout + r.stderr)
+r = cli("import", "--verify", "--from", legacy, *base, "--all", "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --verify: PASS, exact totals", r.returncode == 0 and out.get("result") == "PASS" and out["checks"][0]["source"] == "1150.15", r.stdout + r.stderr)
+check("the old app's database is only read", open(legacy, "rb").read() == legacy_bytes)
+# a map that tries to write is refused and the source is unchanged
+open(os.path.join(mig, "bad.yaml"), "w").write("entities:\n  Client:\n    sql: \"DELETE FROM clients RETURNING *\"\n    id: id\n    fields: { name: name, code: code }\n")
+r = cli("import", "--from", legacy, "--contract", mig_contract, *dbargs("migrate_bad", os.path.join(mig, "bad.db")), "--map", os.path.join(mig, "bad.yaml"))
+check("a map that would write to the source is refused", r.returncode == 1 and open(legacy, "rb").read() == legacy_bytes, r.stderr)
+# export, then import into a fresh workspace: verify again
+out_dir = os.path.join(mig, "export")
+r = cli("export", "--contract", mig_contract, *mig_db, "--out", out_dir, "--json")
+check("export: every record in the import format", r.returncode == 0 and json.loads(r.stdout)["records"] == 4, r.stdout + r.stderr)
+fresh = os.path.join(mig, "fresh"); os.makedirs(fresh)
+fresh_db = dbargs("migrate_fresh", os.path.join(fresh, "keelson.db"))
+r = cli("import", os.path.join(out_dir, "records.jsonl"), "--files-dir", os.path.join(out_dir, "files"), "--contract", mig_contract, *fresh_db)
+check("an export imports again unchanged", r.returncode == 0, r.stderr)
+r = cli("import", "--verify", "--from", legacy, "--contract", mig_contract, *fresh_db, "--map", mig_map)
+check("verify after the round trip: PASS (markdown report)", r.returncode == 0 and r.stdout.startswith("# Verify: PASS"), r.stdout + r.stderr)
+# the same app as CSV files, with the same map
+csv_dir = os.path.join(mig, "csv"); os.makedirs(csv_dir)
+open(os.path.join(csv_dir, "clients.csv"), "w").write("id,name,code,state,added\n1,Acme,ACME,active,2024-01-05 10:00:00+08\n2,Beta,BETA,gone,2024-02-01 09:00:00+08\n")
+open(os.path.join(csv_dir, "bills.csv"), "w").write("id,client_id,ref,amount,paid,voided\n1,1,INV-0041,1150.05,1,0\n2,1,INV-0042,0.20,0,0\n3,2,INV-0043,99.90,0,1\n")
+write_map("voided = '0'")
+csv_db = dbargs("migrate_csv", os.path.join(mig, "csv.db"))
+r = cli("import", "--from", csv_dir, "--contract", mig_contract, *csv_db, "--map", mig_map)
+r2 = cli("import", "--verify", "--from", csv_dir, "--contract", mig_contract, *csv_db, "--map", mig_map, "--json")
+check("a folder of CSV files imports and verifies with the same map", r.returncode == 0 and r2.returncode == 0 and json.loads(r2.stdout)["result"] == "PASS", r.stderr + r2.stdout)
+# the CSV export had another amount: checked against the database, verify fails
+r = cli("import", "--verify", "--from", legacy, "--contract", mig_contract, *csv_db, "--map", mig_map)
+check("verify against data that differs: FAIL, exit code 1", r.returncode == 1 and r.stdout.startswith("# Verify: FAIL"), r.stdout)
+
 srv.terminate()
 print(f"\nall {passed} checks passed" + (" on PostgreSQL" if PG else ""))

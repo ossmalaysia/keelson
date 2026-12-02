@@ -10,10 +10,12 @@ pub mod automations;
 pub mod blocks;
 pub mod changes;
 pub mod db;
+pub mod display;
 pub mod documents;
 pub mod files;
 pub mod http;
 pub mod import;
+pub mod labels;
 pub mod lookups;
 pub mod mcp;
 pub mod numbering;
@@ -1179,6 +1181,26 @@ pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<V
     Ok((items, if limit.is_some() && next < total { Some(next) } else { None }, total))
 }
 
+/// Takes `labels=1` (or `true`) out of a query string. Like `q`, `sort`,
+/// `limit` and `offset` it is a word of the API, never a filter on a field
+/// (an entity with a field called `labels` cannot be filtered on it).
+pub fn labels_flag(_edef: &Value, query: &str) -> (String, bool) {
+    let mut on = false;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, "1"));
+            if pct(k) == "labels" {
+                on = matches!(pct(v).as_str(), "1" | "true" | "yes" | "");
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (rest.join("&"), on)
+}
+
 pub fn denied(what: &str) -> ApiErr {
     (403, "not_allowed", format!("your role does not allow you to {}", what), None)
 }
@@ -1432,6 +1454,10 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     if parts.len() == 4 {
         match method {
             "GET" => {
+                // `labels=1` (unless the entity has a field called `labels`): name the
+                // records listed and the records they point at (see labels.rs)
+                let (query, want_labels) = labels_flag(edef, query);
+                let query = query.as_str();
                 // Exact-match filters on text-like fields run in the database,
                 // where the contract's indexes serve them; `apply_query` then
                 // applies every filter again in memory, after access rules.
@@ -1507,6 +1533,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 if let Some(n) = next_offset {
                     out["next_offset"] = json!(n);
                 }
+                if want_labels {
+                    out["_labels"] = labels::for_items(db, contract, actor, ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+                }
                 Ok((200, out))
             }
             "POST" => {
@@ -1532,7 +1561,14 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
             return Err((404, "not_found", format!("{} `{}` not found", ent, id), None));
         }
         match method {
-            "GET" => Ok((200, shown(cur))),
+            "GET" => {
+                let mut r = shown(cur);
+                if labels_flag(edef, query).1 {
+                    let names = labels::for_items(db, contract, actor, ent, edef, std::slice::from_ref(&r));
+                    r["_labels"] = names;
+                }
+                Ok((200, r))
+            }
             "PATCH" | "PUT" => {
                 if !access::can(contract, edef, actor, "update", &cur) {
                     return Err(denied(&format!("change this {}", ent)));
@@ -1758,6 +1794,13 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
                     }
                 }
             }
+            // how each entity's records are named (labels.rs), when this person may read what it is made from
+            for (name, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+                let label = app.contract.get("entities").and_then(|x| x.get(name)).and_then(|d| labels::template_for(&app.contract, d, actor));
+                e["label"] = json!(label);
+            }
+            // names people see, the menu and list columns (display.rs)
+            display::annotate(&app.contract, &mut m);
             approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))

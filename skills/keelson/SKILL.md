@@ -179,6 +179,46 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
+- **Names people see** (optional): `title: Quotation line` on an entity
+  is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
+  gives every entity a `title` (its own, or its name in words:
+  `QuotationLine` → "Quotation line") and every field and computed value a
+  `title` (its `label`, or its name in words: `created_by` → "Created by";
+  a word in capitals stays, `SST_rate` → "SST rate"). Show these rather
+  than working names out in a front-end.
+- **The menu** (optional): `menu: { group: Sales, order: 10 }` lists an
+  entity under a heading, lower `order` first (entities without one keep
+  their contract order, after those with one); `menu: false` leaves it out
+  of the menu (lines edited inside their header, lookup tables). It is
+  only presentation: the records stay readable through the API as before.
+  `/api/v1/meta` gives every entity `menu: { show, group, order }`.
+- **List columns** (optional): `list: [number, customer, status,
+  display_total]` are the columns a list shows, in that order: stored
+  fields, computed values and `id` (shown only when listed). Search, sort
+  and filters still cover every field. `/api/v1/meta` gives `list` (the
+  columns this person may read, or `null`: every field).
+- **Header and lines on one screen**: `/api/v1/meta` gives each entity
+  `parts: [{ entity, via }]`, the entities whose `part_of: true` link
+  points at it (only those the person may read). A front-end shows a
+  header's lines with `GET /api/v1/records/{entity}?{via}={header id}&labels=1&limit=200`
+  and adds, changes or deletes them with the record endpoints (or
+  `POST /api/v1/batch` for several at once); locks and roles are checked
+  there as for any write. The built-in UI does exactly this in a header's
+  form. Its pickers for a `ref` field offer the first 200 records by name
+  (`?labels=1&limit=200`) and, when there are more, a search box that asks
+  the list endpoint (`?q=`); a front-end should do the same rather than
+  read a whole list.
+- **Record names** (`label` on the entity): what a record is called where
+  another points at it (lists, pickers, AI clients). One field
+  (`label: company_name`) or a text with `{field}` placeholders and the
+  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only the
+  entity's own stored fields and `id`: not a `ref`, a `file` or a computed
+  value (the check refuses them). Without `label`: the first required `text`
+  field, else a field called `title` or `name`, else a numbered field; with
+  none of these a record is shown by its id. `/api/v1/meta` (MCP `describe_app`) gives each
+  entity's `label` (`null` when there is none, or the person may not read a
+  field it is made from). A person gets a record's name only if they may
+  read that record and every field of its label.
 - **Fields unique together**: `unique: [item, currency]` on the entity (next
   to `fields`) means no two records may share that pair (one price per item
   and currency). Give a list of lists for several sets:
@@ -749,12 +789,12 @@ A misspelt field, an unknown function or a wrong number of arguments to
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists. Add `?labels=1` for `_labels: { Entity: { id: name } }`: the names of the records listed and of every record their `ref` fields point at (only the ids on the page are read; show these instead of ids). Like `q`, `sort`, `limit` and `offset`, `labels` is never a filter on a field. MCP `list_records` takes `labels: true` |
 | `POST /api/v1/records/{Entity}` | create |
-| `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
+| `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete. `GET ...?labels=1` adds `_labels` as on a list, for this record and the records it points at (MCP `get_record` with `labels: true`) |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
 | `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
-| `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON; OpenAPI 3.1 |
+| `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON (as the person may know it), with what a screen needs: each entity's `title`, `label` (how its records are named), `menu: { show, group, order }`, `list` (its columns, or `null`), `parts` (`[{ entity, via }]`, its lines) and each field's `title` (see Contract format); OpenAPI 3.1. MCP: `describe_app` |
 | `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` | automations and their runs (see Automations) |
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
@@ -847,13 +887,13 @@ print only.
 
 | Block | Options |
 |---|---|
-| `header` | `logo` (an image asset), `title`, `text` (lines) |
+| `header` | `logo` (an image asset, or `{ field, asset }`: see Images below), `title`, `text` (lines) |
 | `boxes` | a list of `{ title, width (share, 2 = twice as wide), text, then: { title, text } }` side by side |
 | `box` | `{ title, text, at: bottom }` (`at: bottom`: at the foot of the last page) |
 | `text` | text, a list of lines, or `{ text, size, align, color }` |
-| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum } }` |
+| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum }, when }`, or a list of such rows (see Total rows) |
 | `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
-| `image` | `{ asset }` or `{ field }` (a file field), `width`, `height`, `align` |
+| `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
 
@@ -870,6 +910,35 @@ print only.
   `doc.final`, `company_about`); a value that is not true or false shows the
   part when it is not empty. Read linked values through a computed lookup
   field, not `customer.name`.
+- **Total rows**: `total` is one row or a list of rows under the lines.
+  A row with `group: <a line field>` becomes one row per value of that
+  field among the lines shown, each adding up only its own lines (its
+  `sums` must all be `sum`); in its `label` and `when`, `{rate}` is that
+  group's value and every other name is the record's. Rows come in the
+  order the lines first show each value; a line with no value in the
+  field is in no group; a group whose sum is 0 still shows (hide it with
+  `when`). Per-rate tax under the total:
+
+  ```yaml
+  total:
+    - { label: SUBTOTAL, sums: { amount: subtotal } }
+    - { label: "SST {rate}%", group: rate, sums: { tax: sum }, when: "rate > 0" }
+    - { label: "TOTAL (MYR)", sums: { net: total } }
+  ```
+- **Images from a record's file field, here or through a link**: a
+  header's `logo: { field: issuing_company.logo, asset: logo }` and an
+  `image: { field: ..., asset: ... }` show the image in that file field:
+  the record's own (`logo`), a computed value holding one, or one read
+  through links (`issuing_company.logo`, up to 3 links, ending on a stored
+  `file` field). When it is empty, not an image, or the person opening the
+  document may not read it (a `read` list on the way, or an entity whose
+  records they may not all read), the `asset` is shown instead, or no image
+  without one. A customer or supplier document may not name a path its
+  audience may not see (the check refuses it), and someone who may not read
+  it cannot issue one (403). The data object (`?format=json`) has the file
+  under the path (`record["issuing_company.logo"]`). An issued copy keeps
+  the exact image drawn: changing the company's logo later changes drafts
+  and the next issue, never a kept version.
 - **Lengths**: `14mm`, `1.5cm`, `12pt`, `0.5in` (a bare number is mm).
   `margin` takes one to four, as in CSS.
 - **PDF**: `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf`. Text is
@@ -1189,6 +1258,10 @@ that puts the app on the internet, so ask the person first.
   `template` (Keelson draws PDFs of `layout` documents only; a template is
   printed to PDF by the browser). Text shaping for scripts that join letters
   (Tamil, Arabic) in a PDF.
+- A record name (`label`) made from computed or linked values
+  (`{customer.name}`): a label uses the entity's own stored fields. Grouped
+  total rows in an order other than the lines' own, cell fills, and fitting
+  a document onto fewer pages.
 
 ## Do not
 

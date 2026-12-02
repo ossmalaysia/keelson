@@ -7,7 +7,11 @@ mod assets_tests;
 #[cfg(test)]
 mod automation_tests;
 #[cfg(test)]
+mod display_tests;
+#[cfg(test)]
 mod documents_tests;
+#[cfg(test)]
+mod labels_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

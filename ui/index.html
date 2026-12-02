@@ -86,7 +86,7 @@ tbody tr:last-child td{border-bottom:0}
 .f input:not([type=checkbox]),.f select{width:100%}
 .er{color:var(--danger);font-size:var(--fs-sm);margin-top:2px}
 form{width:min(440px,100%)}
-#ov form{width:min(440px,94vw);max-height:90vh;overflow:auto;padding:var(--s-4);box-shadow:var(--shadow)}
+#ov form{width:min(440px,94vw);max-height:90vh;overflow:auto;padding:var(--s-4);box-shadow:var(--shadow)}#ov form.wide{width:min(960px,96vw)}
 form.plain{background:none;border:0;padding:0;box-shadow:none}
 form h3{margin:0 0 var(--s-3)}
 #ov{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}
@@ -162,7 +162,7 @@ const root=document.documentElement;let fold={};try{fold=JSON.parse(ls.get('keel
 function theme(k){if(k==='light'||k==='dark')root.dataset.theme=k;else delete root.dataset.theme;ls.set('keelson.theme',k)}
 const closeMenu=()=>document.body.classList.remove('open');
 const tw=t=>{const w=$('div',{className:'table-wrap'});w.append(t);return w};
-const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'use'};
+const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},refMore={},labs={},me={scope:'use'};
 const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
 const ROLE={use:'Staff',build:'Builder',owner:'Admin'};
 async function post(u,b){const r=await fetch(A+u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=null;try{j=await r.json()}catch(e){}
@@ -200,38 +200,47 @@ function foot(v){const d=$('div',{id:'foot'}),s=$('div',{className:'seg',title:'
  d.append(s);if(v)d.append($('a',{className:'ver',href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+v));return d}
 function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
  // each item shows initials in the collapsed rail; the title is its tooltip
- const item=(n,p,fn)=>{const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:n,tabIndex:0}),w=n.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:n[0]).toUpperCase()),$('span',0,n));
+ const item=(n,p,fn,t)=>{t=t||n;const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:t,tabIndex:0}),w=t.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:t[0]).toUpperCase()),$('span',0,t));
   a.onclick=()=>{closeMenu();fn?fn():show(n)};a.onkeydown=e=>{if(e.key==='Enter')a.onclick()};p.append(a)};
  const grp=(k,label,fill)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('div',{className:'sec',tabIndex:0,title:'Fold or unfold'},label),b=$('div',{className:'gi'});
   l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;ls.set('keelson.fold',JSON.stringify(fold))};l.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();l.onclick()}};
   fill(b);g.append(l,b);side.append(g)};
- for(const n of Object.keys(meta.entities))item(n,side);if(can('owner'))item('Audit',side);
+ // the menu as /meta describes it: ungrouped entities first, then each group; `show: false` leaves one out
+ const ens=menuEntities();for(const[n,m]of ens)if(!m.group)item(n,side,null,etitle(n));if(can('owner'))item('Audit',side);
+ for(const g of[...new Set(ens.filter(x=>x[1].group).map(x=>x[1].group))])grp('m:'+g,g,b=>{for(const[n,m]of ens)if(m.group===g)item(n,b,null,etitle(n))});
  grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b)});
  grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);
   item('Sign out',b,async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()})});
  side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
 const PS=100;let off=0,total=0,ftimer;
-async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(filt.trim())q.set('q',filt.trim());
+async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(cur!=='Audit')q.set('labels','1');if(filt.trim())q.set('q',filt.trim());
  if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);
- const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length}
+ const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length;
+ for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}
 async function show(n){cur=n;sort=null;filt='';off=0;nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{await load()}catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
-function colName(c){const f=cur!=='Audit'&&meta.entities[cur].fields[c];return f&&f.label?f.label:c}
+function menuEntities(){return Object.keys(meta.entities).map((n,i)=>[n,meta.entities[n].menu||{show:true},i]).filter(x=>x[1].show!==false).sort((a,b)=>(a[1].order==null?1e9:a[1].order)-(b[1].order==null?1e9:b[1].order)||a[2]-b[2])}
+function etitle(n){const e=meta.entities[n];return e&&e.title||n}
+function ftitle(e,c){const d=meta.entities[e]||{},f=(d.fields||{})[c]||(d.computed||{})[c];return f?f.title||f.label||c:c}
+function colName(c){return cur==='Audit'?c:ftitle(cur,c)}
 // A web address, email or phone opens as a link; clicking it does not open the record.
 function cell(c,v){const td=$('td');const f=cur!=='Audit'&&c!=='id'&&meta.entities[cur].fields[c];const s=fmt(c,v);const href=f&&s?{url:/^https?:\/\//.test(s)?s:'',email:'mailto:'+s,phone:'tel:'+s.replace(/[^+\d]/g,'')}[f.type]:'';
  if(f&&f.type==='file'&&v!=null){[].concat(v).forEach((x,n)=>{if(n)td.append(', ');td.append(fileLink(x))});return td}
  if(href){const a=$('a',{href,target:f.type==='url'?'_blank':'',rel:'noopener'},s);a.onclick=e=>e.stopPropagation();td.append(a)}else td.textContent=s;return td}
 function fileLink(x){const a=$('a',{href:A+'/files/'+x.id,download:x.name,rel:'noopener'},x.name);a.onclick=e=>e.stopPropagation();return a}
-function cols(){if(cur==='Audit')return['at','actor','ip','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
+function cols(){if(cur==='Audit')return['at','actor','ip','surface','entity','id','action'];const l=meta.entities[cur].list;return l&&l.length?l:['id',...Object.keys(meta.entities[cur].fields)]}
+function lab(e,id){const r=(labs[e]||{})[id];if(r)return r;const x=(refs[e]||[]).find(y=>y.id===id);return x&&(x.title||x.name)||String(id)}
+function money(v){return v.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}
 function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
- if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='datetime'){return when(v)}
-  if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}
+ if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c]||(meta.entities[cur].computed||{})[c];if(f&&f.type==='datetime'){return when(v)}
+  if(f&&f.type==='money'&&typeof v==='number')return money(v)
+  if(f&&f.type==='ref')return lab(f.entity,v)
   if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ')}
  return typeof v==='object'?JSON.stringify(v):String(v)}
-function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
+function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur==='Audit'?cur:etitle(cur)));
  const er=$('p',{className:'er'}),re=async()=>{er.textContent='';try{await load()}catch(e){er.textContent=e.message}body()};
  const fi=$('input',{placeholder:'Search...',value:filt});fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
  if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
@@ -388,10 +397,17 @@ function fileInput(k,f,v,fl){const i=$('input',{type:'file',multiple:!!f.multipl
  const ks=fl[k]=v==null?[]:[v].flat(),ls=$('div');
  const draw=()=>{ls.replaceChildren();ks.forEach((x,n)=>{const r=$('div'),rm=$('button',{type:'button',className:'d sm'},'Remove');rm.onclick=()=>{ks.splice(n,1);ks.changed=true;draw()};r.append(fileLink(x),' ',rm);ls.append(r)})};draw();
  return{i,pre:ls}}
+// A ref picker: the first 200 records by name; with more, a search box asks the server for others (?q=)
+function refInput(E,val){const opts=(refs[E]||[]).map(r=>[r.id,lab(E,r.id)]);if(val&&!opts.some(o=>o[0]===val))opts.unshift([val,lab(E,val)]);const i=pick(true,opts,val);
+ if(!refMore[E])return{i};const q=$('input',{type:'search',placeholder:'Search '+etitle(E)+'...'});let tm;
+ q.oninput=()=>{clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/records/'+E+'?'+new URLSearchParams({q:q.value,limit:'50',labels:'1'}));
+  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);const keep=i.value,seen=new Set();i.replaceChildren($('option',{value:''},''));
+  if(keep){i.append($('option',{value:keep},lab(E,keep)));seen.add(keep)}for(const r of j.items||[])if(!seen.has(r.id))i.append($('option',{value:r.id},lab(E,r.id)));i.value=keep}catch(e){}},300)};
+ return{i,pre:q}}
 function fieldInput(k,f,v,rec,lc,fl){const val=v==null?'':v;
  switch(f.type){
   case'enum':return{i:pick(!f.required||!f.default,stageValues(f,k,v,rec,lc).map(o=>[o,o]),val)};
-  case'ref':return{i:pick(true,(refs[f.entity]||[]).map(r=>[r.id,String(r.title||r.name||r.id)]),val)};
+  case'ref':return refInput(f.entity,val);
   case'user':return{i:pick(true,(people||[]).map(n=>[n,n]),v==null?(f.default==='current_user'&&!rec?me.actor:''):v)};
   case'bool':return{i:$('input',{type:'checkbox',checked:!!v})};
   case'file':return fileInput(k,f,v,fl);
@@ -404,43 +420,78 @@ function readValue(f,i,rec){if(f.type==='bool'){return i.checked}if(i.value===''
  if(f.type==='number'||f.type==='money'){return Number(i.value)}
  if(f.type==='datetime'){const d=new Date(i.value);return Number.isNaN(d.getTime())?i.value:d.toISOString()}
  return i.value}
-async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities[cur].lifecycle,cando=meta.entities[cur].can||{create:true,update:true,delete:true};
+// `ent`: the entity (the open list's by default); `fixed`: values the form keeps (a line's link to its header);
+// `back`: what to open after a save or delete (the header, for one of its lines)
+async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const fields=meta.entities[ent].fields,lc=meta.entities[ent].lifecycle,cando=meta.entities[ent].can||{create:true,update:true,delete:true};
+ const done=()=>{ov.className='';back?back():show(cur)};
  if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
- for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
+ for(const[k,f]of Object.entries(fields))if(f.type==='ref'&&!(k in fixed)&&!refs[f.entity]){try{const j=await api('GET','/records/'+f.entity+'?labels=1&limit=200');refs[f.entity]=j.items||[];refMore[f.entity]=j.next_offset!=null;for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}catch(e){refs[f.entity]=[]}}
  const filled=new Set(((lc&&lc.transitions)||[]).flatMap(t=>Object.keys(t.set||{})));
  // a locked record: final (lock_terminal) takes nothing; in a lock_states stage only its moves
  const st=rec&&lc?rec[lc.field]:undefined,fin=!!(lc&&lc.lock_terminal&&(lc.terminal||[]).includes(st)),held=!fin&&!!(lc&&(lc.lock_states||[]).includes(st));
  const moves=held?(lc.transitions||[]).filter(t=>(t.from||[]).includes(st)&&t.allowed!==false):[];
- const fm=$('form'),inp={},errs={},fl={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
- if(fin||held)fm.append($('p',{className:'mut'},'This '+cur+' is '+st+(held&&moves.length?': only its moves can be made.':' and can no longer be changed.')));
- for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,(f.label||k)+(f.required?' *':''));let i,pre;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
-  ({i,pre}=fieldInput(k,f,v,rec,lc,fl));
+ const fm=$('form'),inp={},errs={},fl={},wrap={};fm.append($('h3',0,(rec?'Edit ':'New ')+etitle(ent)));
+ if((meta.entities[ent].parts||[]).length)fm.className='wide';
+ // `form` in the contract: the fields shown, in that order; a move's `inputs` are added (shown when the move is picked)
+ const fv=meta.entities[ent].form,mvin=new Set(((lc&&lc.transitions)||[]).flatMap(t=>t.inputs||[])),onlyIn=k=>fv&&!fv.includes(k)&&mvin.has(k),shown=k=>!fv||fv.includes(k)||mvin.has(k)||k in fixed;
+ const order=(o,isc)=>{const ks=Object.keys(o).filter(k=>isc?(!fv||fv.includes(k)):shown(k));return fv?ks.sort((a,b)=>(fv.indexOf(a)<0?1e9:fv.indexOf(a))-(fv.indexOf(b)<0?1e9:fv.indexOf(b))):ks};
+ if(fin||held)fm.append($('p',{className:'mut'},'This '+etitle(ent)+' is '+st+(held&&moves.length?': only its moves can be made.':' and can no longer be changed.')));
+ for(const k of order(fields,false)){const f=fields[k];const w=$('div',{className:'f'});wrap[k]=w;if(onlyIn(k))w.hidden=true;const l=$('label',0,(f.title||f.label||k)+(f.required?' *':''));let i,pre;const v=k in fixed?fixed[k]:rec?rec[k]:(f.default!=null?f.default:undefined);
+  // a line's link to its header is kept, shown by the header's name; no list of every header is read
+  if(k in fixed&&f.type==='ref'){i=$('input',{type:'text',value:lab(f.entity,v)});pre=''}else({i,pre}=fieldInput(k,f,v,rec,lc,fl));
   // fields a move fills in (approved_by, approved_on, ...) are not typed in
   // a numbered field gets its value from its series, never from the form
   if(f.numbering&&!v){i.placeholder='Numbered automatically '+(f.numbering.on&&f.numbering.on!=='create'?'on '+f.numbering.on:'when saved')}
-  if(f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update)||fin||(held&&(k!==lc.field||!moves.length)))i.disabled=true;
+  if(k in fixed||f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update)||fin||(held&&(k!==lc.field||!moves.length)))i.disabled=true;
+  if(pre&&pre.tagName==='INPUT'&&i.disabled)pre.hidden=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);fm.append(w)}
  // computed values: worked out by Keelson on every save, shown read-only
- for(const[k,c]of Object.entries(meta.entities[cur].computed||{})){const w=$('div',{className:'f'}),v=rec?rec[k]:null;
-  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?v.toLocaleString(undefined,{maximumFractionDigits:2}):fmt(k,v);
-  w.append($('label',0,(c.label||k.replace(/_/g,' ').replace(/^./,x=>x.toUpperCase()))+' (computed)'),$('input',{type:'text',value:s,disabled:true,title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')}));fm.append(w)}
+ const comp=meta.entities[ent].computed||{};for(const k of order(comp,true)){const c=comp[k];const w=$('div',{className:'f'}),v=rec?rec[k]:null;
+  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?(c.type==='money'?money(v):v.toLocaleString(undefined,{maximumFractionDigits:2})):fmt(k,v);
+  w.append($('label',0,(c.title||c.label||k)+' (computed)'),$('input',{type:'text',value:s,disabled:true,title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')}));fm.append(w)}
+ // in a lock_states stage, the move picked opens the fields it takes (its `inputs` in /meta); they are sent with it
+ if(held&&moves.length&&inp[lc.field]){const si=inp[lc.field][0];const sync=()=>{const t=moves.find(m=>m.to===si.value);const ins=new Set((t&&t.inputs)||[]);
+  for(const[k,[i]]of Object.entries(inp))if(k!==lc.field){i.disabled=!ins.has(k);if(onlyIn(k))wrap[k].hidden=!ins.has(k)}};si.addEventListener('change',sync);sync()}
+ // any form: picking a move shows the fields it takes (its `inputs`) that the `form` leaves out
+ if(fv&&lc&&rec&&inp[lc.field]&&!held){const si=inp[lc.field][0];const sync2=()=>{const t=(lc.transitions||[]).find(m=>m.to===si.value&&(m.from||[]).includes(st));const ins=new Set((t&&t.inputs)||[]);for(const k of Object.keys(wrap))if(onlyIn(k))wrap[k].hidden=!ins.has(k)};si.addEventListener('change',sync2);sync2()}
  const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
- const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
+ const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},back?'Back':'Cancel');ca.onclick=()=>{ov.className='';if(back)back()};
  if(rec?cando.update&&!fin&&!(held&&!moves.length):cando.create)acts.append(sv);if(rec&&cando.delete&&!fin&&!held){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
-  try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
- const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
- if(rec&&Object.keys(meta.entities[cur].documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb);acts.append(d)}
+  try{await api('DELETE','/records/'+ent+'/'+rec.id);done()}catch(e){g.textContent=e.message}};acts.append(d)}
+ const xb=$('div');if(rec&&ent===cur){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
+ if(rec&&ent===cur&&Object.keys(meta.entities[ent].documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb);acts.append(d)}
  acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);
- fm.onsubmit=async e=>{e.preventDefault();const b={};
+ // its lines (entities whose `part_of` link points here, from /meta `parts`), edited from this form
+ if(rec)for(const pt of meta.entities[ent].parts||[])if(meta.entities[pt.entity])fm.insertBefore(await linesBox(ent,rec,pt,fin||held),g);
+ fm.onsubmit=async e=>{e.preventDefault();const b=Object.assign({},fixed);
   for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled)continue;errs[k].textContent='';let v;
    if(f.type==='file'){const fs=[...i.files],ks=fl[k];if(!fs.length&&!ks.changed)continue;const ids=[];
     for(const x of fs)try{ids.push((await upload(x)).id)}catch(er){errs[k].textContent=er.message;return}
     b[k]=f.multiple?[...ks,...ids]:ids.length?ids[0]:(ks[0]||null);continue}
    v=readValue(f,i,rec);
    if(v!==undefined)b[k]=v}
-  g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+cur+'/'+rec.id,b)}else await api('POST','/records/'+cur,b);ov.className='';show(cur)}
+  g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+ent+'/'+rec.id,b)}else{const r=await api('POST','/records/'+ent,b);
+   // a new header with lines stays open, so its lines can be added at once
+   if(!back&&(meta.entities[ent].parts||[]).length){ov.className='';await show(cur);return form(r,ent)}}done()}
   catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
  ov.replaceChildren(fm);ov.className='on'}
+// The lines of a header in its form: a table read one page at a time
+// (GET /records/{Line}?{via}={id}&labels=1), each opened in its own form and
+// saved through the same record endpoints; locks and roles are the server's.
+async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],box=$('div',{className:'box'}),er=$('p',{className:'er'});
+ const reopen=async()=>{try{form(await api('GET','/records/'+ent+'/'+rec.id),ent)}catch(e){ov.className='';show(cur)}};
+ const h=$('h3',0,etitle(L));box.append(h);
+ const cs=(d.list&&d.list.length?d.list:Object.keys(d.fields)).filter(c=>c!==pt.via);
+ let j={items:[]};try{j=await api('GET','/records/'+L+'?'+new URLSearchParams({[pt.via]:rec.id,labels:'1',limit:'200'}))}catch(e){er.textContent=e.message}
+ for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
+ const t=$('table',{className:'clk'}),hr=$('tr');for(const c of cs)hr.append($('th',0,ftitle(L,c)));const th=$('thead');th.append(hr);const tb=$('tbody');t.append(th,tb);
+ const show1=(c,v)=>{const f=d.fields[c]||(d.computed||{})[c];if(f&&f.type==='money'&&typeof v==='number')return money(v);if(v==null)return'';if(f&&f.type==='ref')return lab(f.entity,v);if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ');if(typeof v==='number')return v.toLocaleString(undefined,{maximumFractionDigits:2});if(typeof v==='boolean')return v?'Yes':'No';return typeof v==='object'?JSON.stringify(v):String(v)};
+ for(const x of j.items||[]){const tr=$('tr');for(const c of cs)tr.append($('td',0,show1(c,x[c])));tr.onclick=()=>form(x,L,{[pt.via]:rec.id},reopen);tb.append(tr)}
+ if(!(j.items||[]).length){const tr=$('tr');tr.append($('td',{colSpan:cs.length,className:'mut'},'No lines yet'));tb.append(tr)}
+ const wr=$('div',{className:'table-wrap'});wr.append(t);box.append(wr);
+ if(j.next_offset!=null)box.append($('p',{className:'mut'},'Showing the first '+(j.items||[]).length+' of '+j.total+'; open '+etitle(L)+' for the rest.'));
+ if(!locked&&(!d.can||d.can.create)){const a=$('button',{type:'button'},'Add '+etitle(L).toLowerCase());a.onclick=()=>form(null,L,{[pt.via]:rec.id},reopen);box.append(a)}
+ box.append(er);return box}
 ov.onclick=e=>{if(e.target===ov&&!locked)ov.className=''};
 async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
@@ -451,6 +502,6 @@ async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('o
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
 async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
- show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
+ show((menuEntities()[0]||[n[0]])[0])}catch(e){main.textContent='Failed to load: '+e.message}}
 start();
 </script></body></html>

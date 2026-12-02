@@ -134,16 +134,45 @@ fn outsider() -> Actor {
 /// every lookup and rollup); they are applied with the viewer's own rights in
 /// `hidden_for`, which adds the viewer's hidden fields to these.
 fn outside_hidden(contract: &Value, ent: &str) -> BTreeSet<String> {
+    let open = without_access(contract);
+    match open.get("entities").and_then(|e| e.get(ent)) {
+        Some(edef) => access::hidden(&open, edef, &outsider()),
+        None => BTreeSet::new(),
+    }
+}
+
+/// The contract with every entity's `access` rules set aside (see `outside_hidden`).
+fn without_access(contract: &Value) -> Value {
     let mut open = contract.clone();
     for (_, e) in open.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
         if let Some(o) = e.as_object_mut() {
             o.remove("access");
         }
     }
+    open
+}
+
+/// Would a customer or supplier document leave out the value `path` reads
+/// through links from a record of `ent` (a field on the way has a `read` list)?
+pub(crate) fn outside_path_hidden(contract: &Value, ent: &str, path: &[String]) -> bool {
+    let open = without_access(contract);
     match open.get("entities").and_then(|e| e.get(ent)) {
-        Some(edef) => access::hidden(&open, edef, &outsider()),
-        None => BTreeSet::new(),
+        Some(edef) => access::lookup_hidden(&open, edef, &outsider(), path),
+        None => true,
     }
+}
+
+/// The image paths through links (`issuing_company.logo`) a document shows
+/// that this person may not read (a field with a `read` list on the way, or
+/// an entity they may not read every record of), as `a.b`; for a customer
+/// or supplier document also those its audience may not see.
+fn hidden_paths_for(contract: &Value, ent: &str, edef: &Value, ddef: &Value, viewer: &Actor) -> BTreeSet<String> {
+    let outside = audience(ddef) != "internal";
+    crate::blocks::image_paths(ddef)
+        .into_iter()
+        .filter(|p| access::lookup_hidden(contract, edef, viewer, p) || (outside && outside_path_hidden(contract, ent, p)))
+        .map(|p| p.join("."))
+        .collect()
 }
 
 // ---- reading a template without running it
@@ -292,7 +321,7 @@ pub fn check(contract: &Value) -> Vec<String> {
                 (Some(_), None) => {
                     let le = ddef.pointer("/lines/entity").and_then(|e| e.as_str()).unwrap_or("");
                     let lhide = if fixed && line_def.is_some() { outside_hidden(contract, le) } else { BTreeSet::new() };
-                    let scope = crate::blocks::Scope { at: at.clone(), ent: ename, edef, line_ent: line_def.map(|d| (le, d)), hide: &hide, lhide: &lhide, aud, assets: &declared_assets };
+                    let scope = crate::blocks::Scope { contract, at: at.clone(), ent: ename, edef, line_ent: line_def.map(|d| (le, d)), hide: &hide, lhide: &lhide, aud, assets: &declared_assets };
                     errs.extend(crate::blocks::check(&scope, ddef));
                     continue;
                 }
@@ -694,6 +723,7 @@ fn with_banner(html: &str) -> String {
 /// a customer or supplier document also what `outside_hidden` leaves out.
 fn hidden_for(contract: &Value, ent: &str, edef: &Value, ddef: &Value, viewer: &Actor) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut rec = access::hidden(contract, edef, viewer);
+    rec.extend(hidden_paths_for(contract, ent, edef, ddef, viewer));
     let mut lines = line_entity(contract, ddef).map(|(_, ld, _)| access::hidden(contract, ld, viewer)).unwrap_or_default();
     if audience(ddef) != "internal" {
         rec.extend(outside_hidden(contract, ent));
@@ -742,8 +772,19 @@ fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef:
     let id = rec.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
     let loader = if pending { lookups::Loader::with_pending(db, contract, ent, &id, Some(rec.clone())) } else { lookups::Loader::new(db, contract) };
     let mut lines_left_out = 0;
+    // images read through links (`issuing_company.logo`): the file's
+    // description, under the path, for what the viewer may see
+    let linked: Vec<(String, Value)> = crate::blocks::image_paths(ddef)
+        .into_iter()
+        .filter(|p| !hide.contains(&p.join(".")))
+        .map(|p| (p.join("."), loader.value(edef, &rec, &p)))
+        .filter(|(_, v)| !v.is_null())
+        .collect();
     let mut record = crate::fresh_with(&loader, ent, edef, rec);
     access::strip(&mut record, &hide);
+    if let Some(o) = record.as_object_mut() {
+        o.extend(linked);
+    }
     let mut lines: Vec<Value> = vec![];
     if let Some((lent, ldef, via)) = line_entity(contract, ddef) {
         let sql = format!(
@@ -848,6 +889,7 @@ fn may_issue(contract: &Value, ent: &str, edef: &Value, name: &str, ddef: &Value
         return Ok(());
     }
     let mut short = lines_left_out > 0 || !access::hidden(contract, edef, actor).is_subset(&outside_hidden(contract, ent));
+    short = short || crate::blocks::image_paths(ddef).iter().any(|p| access::lookup_hidden(contract, edef, actor, p) && !outside_path_hidden(contract, ent, p));
     if let Some((le, ld, _)) = line_entity(contract, ddef) {
         short = short || !access::hidden(contract, ld, actor).is_subset(&outside_hidden(contract, le));
     }
@@ -1121,7 +1163,9 @@ fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &V
         return true;
     }
     let shown_hidden = |k: &str| -> BTreeSet<String> { f.hidden.get(k).and_then(|h| h.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
-    let (mine, my_lines) = hidden_for(contract, ent, edef, ddef, actor);
+    let (mut mine, my_lines) = hidden_for(contract, ent, edef, ddef, actor);
+    // an image read through a link counts if this copy shows it (a layout changed since may name one it never had)
+    mine.retain(|k| !k.contains('.') || f.data.pointer("/record").and_then(|r| r.get(k)).is_some());
     if !mine.is_subset(&shown_hidden("record")) || !my_lines.is_subset(&shown_hidden("lines")) {
         return false;
     }

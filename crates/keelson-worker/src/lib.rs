@@ -381,6 +381,8 @@ impl DurableObject for Workspace {
             headers,
             // nothing reaches a Worker "from this machine"
             peer_loopback: false,
+            // set by Cloudflare itself on a Worker, for the audit log
+            peer_ip: req.headers().get("CF-Connecting-IP").ok().flatten(),
         };
         // A write may issue a document, which embeds its assets: fetch those
         // first (only the assets of documents this write may keep, a font

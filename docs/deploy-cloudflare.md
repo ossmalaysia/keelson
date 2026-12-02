@@ -2,11 +2,13 @@
 
 Checked against Cloudflare and Claude documentation on 2026-11-27. Source URLs are inline. "Not confirmed" means the docs do not state it; test before relying on it.
 
+**Shortcut:** `keelson serve --tunnel quick` (or `--tunnel <token>` for a named tunnel) runs and supervises `cloudflared` for you, and `--trust-proxy` records real client addresses. See [remote-access.md](remote-access.md). The manual steps below still apply for the dashboard side.
+
 ## Security position (read first)
 
 - **Create the admin account before starting any tunnel.** The first account on a new server is its admin. Created on the server machine it needs nothing extra; from any other address Keelson also demands the setup code printed in its console, so a stranger who finds the URL first cannot claim it. Do it locally first anyway.
 - **Decide who sees what before you publish.** Without `roles` and `access` rules in the contract, everyone who can sign in sees all records. See the README section on roles.
-- A published tunnel hostname is public by default: "Anyone on the Internet can reach a published application" unless an Access application restricts it ([Cloudflare: create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)). Keelson's own sign-in is then the only gate, so use strong passwords. There is no two-factor sign-in yet; five wrong passwords lock that user name for a minute.
+- A published tunnel hostname is public by default: "Anyone on the Internet can reach a published application" unless an Access application restricts it ([Cloudflare: create a tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)). Keelson's own sign-in is then the only gate, so use strong passwords. There is no two-factor sign-in yet. Wrong passwords are braked: with `--tunnel` or `--trust-proxy`, per address and per user name ([remote-access.md](remote-access.md#--trust-proxy-keelson_trust_proxy1)); otherwise five wrong passwords lock that user name for a minute.
 - One account per person, so access can be removed individually. API keys are for scripts only; never put a key in a URL.
 
 ## 1. Run locally
@@ -29,10 +31,10 @@ Open `http://localhost:8080/` on that machine and create the admin account, then
 ## 2. Quick test: quick tunnel
 
 ```sh
-cloudflared tunnel --url http://localhost:8080
+keelson serve --tunnel quick        # or, by hand: cloudflared tunnel --url http://127.0.0.1:8080
 ```
 
-This prints a random `trycloudflare.com` URL. Limits, per [Cloudflare: Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/):
+This prints a random `trycloudflare.com` URL. Run by hand, add `--trust-proxy` to `keelson serve` so client addresses are recorded. Limits, per [Cloudflare: Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/):
 
 - For testing and development only; no uptime guarantee.
 - Up to 200 in-flight requests; more return `429`.

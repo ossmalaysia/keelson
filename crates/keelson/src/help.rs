@@ -49,17 +49,29 @@ Check the contract loaded after each edit:
         "serve" => "\
 keelson serve [--contract contract.yaml] [--db keelson.db | --database-url postgres://...]
               [--host 127.0.0.1] [--port 8080] [--public-url https://...]
+              [--trust-proxy] [--tunnel quick|<token>] [--cloudflared <path>]
 
 The real server: people sign in, roles apply, contract changes need approval.
 Your front-end is a separate app that calls this server's API.
 
   --host 0.0.0.0    accept connections from other devices on the network
   --public-url      the https address people use, when behind a proxy or tunnel
+  --trust-proxy     a tunnel or proxy on this machine names the client: take its
+                    address from Cf-Connecting-Ip / X-Forwarded-For (only for
+                    connections from 127.0.0.1), for the audit log and sign-in brake
+  --tunnel quick    also run cloudflared: a temporary https://*.trycloudflare.com
+                    address, printed when ready (testing only)
+  --tunnel <token>  also run cloudflared for a named tunnel made in the Cloudflare
+                    dashboard (point its route at http://127.0.0.1:<port>)
+                    A tunnel implies --trust-proxy and is never on unless asked for.
+  --cloudflared     where cloudflared is, if not on PATH
+See docs/remote-access.md.
 
 The first admin account: create it with  keelson user add --name <you> --role owner
 (no browser needed), or open http://localhost:8080 on this machine.
 Environment instead of flags: KEELSON_DATA_DIR, KEELSON_HOST, KEELSON_PORT or PORT,
-KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL. Also KEELSON_WORKERS (request threads,
+KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL, KEELSON_TRUST_PROXY=1, KEELSON_TUNNEL,
+KEELSON_CLOUDFLARED. Also KEELSON_WORKERS (request threads,
 default one per processor up to 8) and KEELSON_MAX_UPLOAD_MB (default 10).",
         "user" => "\
 keelson user add --name <name> [--roles r1,r2] [--role use|build|owner] [--password <pw>] [--db keelson.db]

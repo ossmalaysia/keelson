@@ -225,7 +225,7 @@ function cell(c,v){const td=$('td');const f=cur!=='Audit'&&c!=='id'&&meta.entiti
  if(f&&f.type==='file'&&v!=null){[].concat(v).forEach((x,n)=>{if(n)td.append(', ');td.append(fileLink(x))});return td}
  if(href){const a=$('a',{href,target:f.type==='url'?'_blank':'',rel:'noopener'},s);a.onclick=e=>e.stopPropagation();td.append(a)}else td.textContent=s;return td}
 function fileLink(x){const a=$('a',{href:A+'/files/'+x.id,download:x.name,rel:'noopener'},x.name);a.onclick=e=>e.stopPropagation();return a}
-function cols(){if(cur==='Audit')return['at','actor','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
+function cols(){if(cur==='Audit')return['at','actor','ip','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
 function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
  if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='datetime'){return when(v)}
   if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}

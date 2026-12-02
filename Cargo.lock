@@ -748,6 +748,7 @@ version = "0.0.8"
 dependencies = [
  "keelson-core",
  "keelson-engine",
+ "libc",
  "lopdf",
  "postgres",
  "rusqlite",

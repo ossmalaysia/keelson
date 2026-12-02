@@ -69,7 +69,7 @@ impl T {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let mut headers = vec![("Host".to_string(), "localhost".to_string()), ("Authorization".to_string(), format!("Bearer {}", key))];
         headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        self.s.handle(&Request { method: method.into(), path: path.into(), query: query.into(), body, headers, peer_loopback: true })
+        self.s.handle(&Request { method: method.into(), path: path.into(), query: query.into(), body, headers, peer_loopback: true, peer_ip: Some("127.0.0.1".into()) })
     }
     pub fn json(&mut self, key: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
         let b = if body.is_null() { vec![] } else { body.to_string().into_bytes() };

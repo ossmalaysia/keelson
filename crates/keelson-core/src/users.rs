@@ -180,18 +180,107 @@ pub fn list(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
     out
 }
 
-/// In-memory brute-force brake: after MAX_FAILS wrong passwords for a name,
-/// that name is locked for LOCK_SECS. Clones share one count, so a server
-/// answering on several threads keeps one brake for all of them.
+/// Wrong passwords from one client address before that address is locked out
+/// of every sign-in, and for how long (each wrong one restarts the window).
+pub const IP_MAX_FAILS: u32 = 20;
+pub const IP_WINDOW_SECS: i64 = 600;
+/// Wrong passwords for one user name from all addresses together before the
+/// name is locked even for addresses that have not failed yet. Caps guessing
+/// spread over many addresses; one address alone (IP_MAX_FAILS) cannot reach it.
+pub const NAME_MAX_FAILS_ALL: u32 = 50;
+
+/// In-memory brute-force brake. Clones share one count, so a server answering
+/// on several threads keeps one brake for all of them.
+///
+/// When the client address is known and reliable (`crate::throttle_ip`):
+/// - MAX_FAILS wrong passwords for a name *from one address* lock that name for
+///   that address for LOCK_SECS. A stranger cannot lock the real person out:
+///   the person signs in from another address.
+/// - IP_MAX_FAILS wrong passwords from one address (any names) lock that
+///   address out of all sign-ins for IP_WINDOW_SECS.
+/// - NAME_MAX_FAILS_ALL wrong passwords for a name from all addresses lock the
+///   name for IP_WINDOW_SECS, so rotating addresses (or a forged
+///   `X-Forwarded-For` behind a proxy that appends) gives no unlimited guesses.
+///
+/// When it is not (this machine, or a proxy that is not trusted, where every
+/// client shares one address), MAX_FAILS wrong passwords lock the name for
+/// LOCK_SECS, as before.
 #[derive(Default, Clone)]
 pub struct Throttle {
     fails: std::sync::Arc<std::sync::Mutex<HashMap<String, (u32, i64)>>>,
+}
+
+/// The counters one sign-in attempt is checked against: key, limit, window.
+fn buckets(name: &str, ip: Option<&str>) -> Vec<(String, u32, i64)> {
+    let name = name.to_lowercase();
+    let ip = ip.map(address_block);
+    match ip.as_deref() {
+        Some(ip) => vec![
+            (format!("ip:{}", ip), IP_MAX_FAILS, IP_WINDOW_SECS),
+            (format!("all:{}", name), NAME_MAX_FAILS_ALL, IP_WINDOW_SECS),
+            (format!("name-ip:{}|{}", name, ip), MAX_FAILS, LOCK_SECS),
+        ],
+        None => vec![(format!("name:{}", name), MAX_FAILS, LOCK_SECS)],
+    }
+}
+
+/// What the brake counts as one client: an IPv4 address, or an IPv6 /64 (one
+/// home or office line gets a whole /64 and can pick any address in it).
+pub fn address_block(ip: &str) -> String {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Ok(std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().map(|v4| v4.to_string()).unwrap_or_default(),
+        _ => ip.to_string(),
+    }
 }
 
 impl Throttle {
     fn fails(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, i64)>> {
         // a thread that panicked while holding it left valid data behind
         self.fails.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Seconds left if this attempt is locked out, `None` if it may go ahead.
+    pub fn locked(&self, name: &str, ip: Option<&str>, now: i64) -> Option<i64> {
+        let fails = self.fails();
+        buckets(name, ip)
+            .iter()
+            .filter_map(|(k, max, _)| fails.get(k).filter(|(n, until)| *n >= *max && *until > now).map(|(_, until)| *until - now))
+            .max()
+    }
+
+    /// Counts one wrong password.
+    pub fn record_failure(&self, name: &str, ip: Option<&str>, now: i64) {
+        let mut fails = self.fails();
+        if fails.len() > 10_000 {
+            fails.retain(|_, (_, until)| *until > now);
+            if fails.len() > 10_000 {
+                fails.clear();
+            }
+        }
+        for (k, _, window) in buckets(name, ip) {
+            let e = fails.entry(k).or_insert((0, 0));
+            if e.1 <= now {
+                e.0 = 0; // a quiet window: start counting again
+            }
+            e.0 += 1;
+            e.1 = now + window;
+        }
+    }
+
+    /// A right password: the name's own counters start again. The address
+    /// counter and the all-addresses one do not, so one valid account cannot
+    /// be used to reset them.
+    pub fn record_success(&self, name: &str, ip: Option<&str>) {
+        let mut fails = self.fails();
+        for (k, _, _) in buckets(name, ip) {
+            if k.starts_with("name:") || k.starts_with("name-ip:") {
+                fails.remove(&k);
+            }
+        }
     }
 }
 
@@ -201,13 +290,12 @@ pub enum Login {
     Locked(i64),
 }
 
-pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &str) -> Login {
+/// Checks a user name and password, under the brute-force brake. `ip` is the
+/// client address when it is reliable (`crate::throttle_ip`), else `None`.
+pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &str, ip: Option<&str>) -> Login {
     let now = epoch();
-    let key = name.to_lowercase();
-    if let Some((n, until)) = throttle.fails().get(&key) {
-        if *n >= MAX_FAILS && *until > now {
-            return Login::Locked(*until - now);
-        }
+    if let Some(secs) = throttle.locked(name, ip, now) {
+        return Login::Locked(secs);
     }
     // the slow password check runs without holding the brake's lock
     let row: Option<(String, String, String, u32)> =
@@ -221,20 +309,11 @@ pub fn verify(db: &Connection, throttle: &mut Throttle, name: &str, password: &s
         }
     };
     if ok {
-        throttle.fails().remove(&key);
+        throttle.record_success(name, ip);
         let role = row.and_then(|r| Scope::parse(&r.0)).unwrap_or(Scope::Use);
         return Login::Ok(actor(db, name, role));
     }
-    let mut fails = throttle.fails();
-    if fails.len() > 10_000 {
-        fails.clear();
-    }
-    let e = fails.entry(key).or_insert((0, 0));
-    if e.1 <= now && e.0 >= MAX_FAILS {
-        e.0 = 0;
-    }
-    e.0 += 1;
-    e.1 = now + LOCK_SECS;
+    throttle.record_failure(name, ip, now);
     Login::Wrong
 }
 

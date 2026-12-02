@@ -24,11 +24,14 @@ mod parts_tests;
 mod test_support;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod remote_access_tests;
 mod backends;
 mod filestore;
 mod help;
 mod import_cli;
 mod service;
+mod tunnel;
 mod update;
 
 use keelson_core::auth::{self, Actor, Scope};
@@ -94,7 +97,15 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default(), files })
 }
 
-fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool) -> i32 {
+fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool, remote: &tunnel::Remote) -> i32 {
+    // refuse a tunnel in dev mode, and find cloudflared, before anything is opened
+    let cloudflared = match tunnel::check(remote, dev, host).and_then(|_| remote.tunnel.as_ref().map(|_| tunnel::find_cloudflared(remote.cloudflared.as_deref())).transpose()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
     let app = match open_app(contract_path, db_path) {
         Ok(a) => a,
         Err(e) => {
@@ -122,6 +133,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     // the contract file between requests.
     let workers = if dev { 1 } else { worker_count() };
     let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres || workers > 1);
+    core.trust_proxy = remote.trust_proxy;
     if host == "0.0.0.0" {
         println!("keelson: other devices on this network can connect at http://<this computer's IP>:{}", port);
     }
@@ -151,6 +163,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     if postgres {
         println!("keelson: using PostgreSQL; {}", backends::postgres_security_note(db_path));
     }
+    println!("{}", tunnel::exposure_summary(host, port, public_url, remote));
     {
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -177,7 +190,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
         // one setup code and one brute-force brake for the whole server
-        let (setup_code, setup_code_file, throttle) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone());
+        let (setup_code, setup_code_file, throttle, trust_proxy) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), core.trust_proxy);
         // threads open their connections one at a time (PostgreSQL can trip
         // over simultaneous CREATE TABLE IF NOT EXISTS)
         let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
@@ -195,6 +208,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             worker.setup_code = setup_code;
             worker.setup_code_file = setup_code_file;
             worker.app.throttle = throttle;
+            worker.trust_proxy = trust_proxy;
             while let Ok(req) = server.recv() {
                 answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
             }
@@ -203,6 +217,13 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     }
     if workers > 1 {
         println!("keelson: answering on {} threads (set KEELSON_WORKERS to change)", workers);
+    }
+    // the tunnel starts only once the server is listening and its threads are up
+    if let (Some(exe), Some(mode)) = (cloudflared, remote.tunnel.clone()) {
+        if users::count(&core.app.db) == 0 {
+            println!("keelson: tunnel on and no admin account yet: create it on this machine before sharing the address");
+        }
+        tunnel::start(exe, mode, port);
     }
     // dev mode has no runner thread: it works through due runs (retries, runs
     // left from before a restart) when idle for a tick, or a tick has passed
@@ -239,6 +260,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         }
         answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
     }
+    tunnel::stop();
     0
 }
 
@@ -312,9 +334,14 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
     };
     if too_big {
         let msg = keelson_core::assets::too_large_message(limit, max_upload, max_upload_mb);
-        let resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
+        let mut resp = tiny_http::Response::from_data(json!({"error": {"code": "too_large", "message": msg, "field": null}}).to_string().into_bytes())
             .with_status_code(413)
             .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+        for (k, v) in keelson_core::http::security_headers(false) {
+            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                resp = resp.with_header(h);
+            }
+        }
         let _ = req.respond(resp);
         return;
     }
@@ -326,6 +353,7 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         headers: req.headers().iter().map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string())).collect(),
         // "this machine" = a direct loopback connection, not one relayed by a tunnel or proxy
         peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
+        peer_ip: req.remote_addr().map(|a| a.ip().to_canonical().to_string()),
     };
     let reads_only = matches!(request.method.as_str(), "GET" | "HEAD");
     let _writing = write_lock.filter(|_| !reads_only).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
@@ -645,6 +673,13 @@ pub fn serve_from_args(rest: &[String]) -> i32 {
         let _ = std::fs::create_dir_all(d);
     }
     let port = opt(rest, "--port", &env("KEELSON_PORT").or_else(|| env("PORT")).unwrap_or_else(|| "8080".into())).parse().unwrap_or(8080);
+    let remote = match tunnel::Remote::from_args(rest, env) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
     serve(
         &opt(rest, "--contract", &in_dir("contract.yaml")),
         &database_target(rest, &in_dir("keelson.db")),
@@ -652,6 +687,7 @@ pub fn serve_from_args(rest: &[String]) -> i32 {
         port,
         &opt(rest, "--public-url", &env("KEELSON_PUBLIC_URL").unwrap_or_default()),
         rest.iter().any(|a| a == "--dev"),
+        &remote,
     )
 }
 
@@ -764,7 +800,14 @@ fn main() {
                 }
             }
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
-            serve(&contract, &database_target(rest, "keelson-dev.db"), "127.0.0.1", port, "", true)
+            // a tunnel (flag or KEELSON_TUNNEL) is refused in dev mode by `serve`
+            match tunnel::Remote::from_args(rest, |k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+                Ok(remote) => serve(&contract, &database_target(rest, "keelson-dev.db"), "127.0.0.1", port, "", true, &remote),
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    2
+                }
+            }
         }
         Some(cmd @ ("propose" | "diff")) => remote_cmd(cmd, rest),
         Some("pull") => {

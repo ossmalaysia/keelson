@@ -326,7 +326,7 @@ pub fn authorize_submit(db: &Connection, throttle: &mut Throttle, app_title: &st
     }
     let person = match signed_in {
         Some(a) => a.clone(),
-        None => match users::verify(db, throttle, f.get("username").map(|s| s.trim()).unwrap_or(""), f.get("password").map(|s| s.as_str()).unwrap_or("")) {
+        None => match users::verify(db, throttle, f.get("username").map(|s| s.trim()).unwrap_or(""), f.get("password").map(|s| s.as_str()).unwrap_or(""), crate::throttle_ip().as_deref()) {
             Login::Ok(a) => a,
             Login::Wrong => return Err(authorize_page(db, app_title, f, Some("That user name and password were not accepted."), None)),
             Login::Locked(secs) => return Err(authorize_page(db, app_title, f, Some(&format!("Too many wrong attempts. Try again in {} seconds.", secs)), None)),

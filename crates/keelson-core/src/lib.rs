@@ -55,6 +55,33 @@ pub fn ctx() -> (String, String) {
 }
 
 thread_local! {
+    /// The client address of the request being answered, and whether it can
+    /// be relied on to tell one client from another (see `http::client_ip`).
+    static CLIENT: RefCell<(Option<String>, bool)> = const { RefCell::new((None, false)) };
+}
+
+/// Sets the client address for this thread's current request (`None`: no
+/// request, such as the command line or the automation runner).
+pub fn set_client_ip(ip: Option<String>, reliable: bool) {
+    CLIENT.with(|c| *c.borrow_mut() = (ip, reliable));
+}
+
+/// The client address of the current request, as recorded in the audit log.
+pub fn client_ip() -> Option<String> {
+    CLIENT.with(|c| c.borrow().0.clone())
+}
+
+/// The client address when it really tells one client from another, for the
+/// per-address login brake; `None` for this machine, an unknown address, or
+/// one behind a proxy that is not trusted.
+pub fn throttle_ip() -> Option<String> {
+    CLIENT.with(|c| {
+        let c = c.borrow();
+        if c.1 { c.0.clone() } else { None }
+    })
+}
+
+thread_local! {
     /// A time fixed with `set_time`, instead of the platform's.
     static FIXED_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -178,9 +205,9 @@ pub fn template_list() -> Value {
 pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     // PostgreSQL has no implicit row order, so the audit log gets its own counter there
     let mut ddl = String::from(if db.is_postgres() {
-        "CREATE TABLE IF NOT EXISTS _audit (seq BIGSERIAL PRIMARY KEY, entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);"
+        "CREATE TABLE IF NOT EXISTS _audit (seq BIGSERIAL PRIMARY KEY, entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT, ip TEXT);"
     } else {
-        "CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT);"
+        "CREATE TABLE IF NOT EXISTS _audit (entity TEXT, record_id TEXT, action TEXT, at TEXT, actor TEXT, surface TEXT, ip TEXT);"
     });
     // databases created before actor/surface existed
     if !db.is_postgres() {
@@ -201,6 +228,8 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         }
     }
     db.execute_batch(&ddl).map_err(|e| format!("schema: {}", e))?;
+    // audit logs from before the client address was recorded
+    let _ = db.execute(if db.is_postgres() { "ALTER TABLE _audit ADD COLUMN IF NOT EXISTS ip TEXT" } else { "ALTER TABLE _audit ADD COLUMN ip TEXT" }, params![]);
     documents::migrate(db);
     // databases created by an earlier build of automations
     for m in automations::MIGRATIONS {
@@ -569,8 +598,8 @@ pub fn visible(edef: &Value, mut rec: Value) -> Value {
 pub fn audit(db: &Connection, ent: &str, id: &str, action: &str) {
     let (actor, surface) = CTX.with(|c| c.borrow().clone());
     let _ = db.execute(
-        "INSERT INTO _audit (entity, record_id, action, at, actor, surface) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![ent, id, action, now(), actor, surface],
+        "INSERT INTO _audit (entity, record_id, action, at, actor, surface, ip) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![ent, id, action, now(), actor, surface, client_ip()],
     );
 }
 
@@ -1074,11 +1103,11 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
             let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
             let filter = "(?1 = '%%' OR LOWER(COALESCE(entity,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(record_id,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(action,'')) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(actor,'')) LIKE ?1 ESCAPE '\\')";
             let total: i64 = db.query_row(&format!("SELECT COUNT(*) FROM _audit WHERE {}", filter), params![like], |r| r.get(0)).map_err(dberr)?;
-            let mut st = db.prepare(&format!("SELECT entity, record_id, action, at, actor, surface FROM _audit WHERE {} ORDER BY {} DESC LIMIT ?2 OFFSET ?3", filter, db.insertion_order())).map_err(dberr)?;
+            let mut st = db.prepare(&format!("SELECT entity, record_id, action, at, actor, surface, ip FROM _audit WHERE {} ORDER BY {} DESC LIMIT ?2 OFFSET ?3", filter, db.insertion_order())).map_err(dberr)?;
             let items: Vec<Value> = st
                 .query_map(params![like, limit, offset], |r| {
                     Ok(json!({"entity": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "action": r.get::<_, String>(2)?, "at": r.get::<_, String>(3)?,
-                        "actor": r.get::<_, Option<String>>(4)?, "surface": r.get::<_, Option<String>>(5)?}))
+                        "actor": r.get::<_, Option<String>>(4)?, "surface": r.get::<_, Option<String>>(5)?, "ip": r.get::<_, Option<String>>(6)?}))
                 })
                 .map_err(dberr)?
                 .filter_map(|x| x.ok())
@@ -1422,7 +1451,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("POST", ["account", "password"]) => {
             let b = parse_body(body)?;
             let cur = b.get("current").and_then(|v| v.as_str()).unwrap_or("");
-            match users::verify(&app.db, &mut app.throttle, &actor.name, cur) {
+            match users::verify(&app.db, &mut app.throttle, &actor.name, cur, throttle_ip().as_deref()) {
                 users::Login::Ok(_) => {}
                 users::Login::Locked(s) => return Err((429, "locked", format!("too many wrong attempts; try again in {} seconds", s), None)),
                 users::Login::Wrong => return Err((422, "wrong_password", "current password is not correct".to_string(), Some("current".to_string()))),

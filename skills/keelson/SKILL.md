@@ -312,6 +312,28 @@ a `ref` to its parent, then:
 - **`lock_terminal: true`** makes a record read-only once it reaches a
   terminal state: any edit or delete is refused with `409 record_locked`.
   Without it, `terminal` only stops the lifecycle field from changing.
+- **`lock_states: [Issued]`** makes a record read-only while it is in one of
+  those (non-terminal) states, except for its moves: a save may change the
+  lifecycle field along a transition, and the move's `set` fills its fields
+  (and a numbering `on:` the move gives the number); any other change, an
+  empty save, or a delete is refused with `409 record_locked`, e.g. "this
+  Invoice is Issued and `notes` can no longer be changed; only its moves can
+  be made (pay, void)". Fields sent back with the value they have are fine
+  (a form sends every field). Use it for an issued quotation or invoice that
+  can still be accepted, paid or voided. The save that moves *into* the
+  state is not locked yet, so it may still edit fields. Automations write
+  through the same checks, so an automation `update` of a record in a locked
+  state is refused too: copy values with the move's `set` instead.
+  `/api/v1/meta` carries `lock_terminal` and `lock_states` on the lifecycle:
+  show such a record's form read-only, with only the allowed moves.
+- **`inputs: [field, …]`** on a transition lists fields the person fills
+  *when making that move*, accepted in the same save even in a locked state:
+  a void reason, a payment reference, a reject comment. E.g.
+  `{ name: void, from: [Draft, Issued], to: Void, inputs: [void_reason], guard: "trim(void_reason) != ''" }`.
+  Only that move takes them (another move, or the field alone, is still
+  `record_locked`); the lifecycle field and numbered fields cannot be inputs.
+  `/api/v1/meta` lists each move's `inputs`: a form shows those fields when the
+  person picks the move.
 
 ### Header and lines
 
@@ -334,7 +356,9 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
 - **Lines of a locked header are locked.** With `lock_terminal: true` on the
   header, its lines cannot be added, changed, moved or deleted once it is in a
   terminal state: `409 record_locked`, "this Quotation is Accepted and its
-  QuotationLine records can no longer be changed".
+  QuotationLine records can no longer be changed". The same holds while the
+  header is in one of its `lock_states`, though the header itself can still
+  make its moves.
 - Both follow the chain up: a part of a part counts for the grandparent.
 - `part_of` is only for `ref` fields; an entity may have several. A `ref`
   without it is only a link: a rollup over it is current on every read, but
@@ -361,11 +385,27 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
   `$q.number`. Use it to turn a quotation into an invoice: read the quotation
   and its lines, then one batch that creates the invoice (`ref: inv`) and each
   line with `"invoice": "$inv.id"`.
-- Every operation runs as the caller with all the checks of a single request.
-  Invariants (each record's own, and its header's) are checked once, at the
-  end, on the records as the batch leaves them; guards and access as each
-  operation runs, so a move's guard sees the lines added before it. Documents
-  a move keeps are rendered after those checks, from the final records.
+- Every operation runs as the caller with all the checks of a single request:
+  guards, access, locks and each record's own invariants as the operation
+  runs, so a move's guard sees the lines added before it, and a line whose
+  rule reads its header (`quotation.status == 'Draft'`) is checked against
+  the header as it is then. So lines can be added and the header issued
+  (or moved into a `lock_states` stage) in one batch, lines first; a line
+  written after the move meets the header's lock or rule at its own
+  operation.
+- An invariant that fails at its operation does not refuse the batch yet: it
+  is checked again at the end, on the records as the batch leaves them, and
+  refuses only if it still fails there. That is how a header with a rule such
+  as `line_count > 0` is created before its lines. A header's rules are also
+  checked at the end whenever one of its lines (`part_of`) changed in the
+  batch. A rule that held at a record's last write is not re-checked because
+  another record changed later, exactly as with separate requests (a line
+  is not re-checked when its header moves). Like a single request, a rule is
+  judged before its own write is stored: a line rule that reads a header
+  total (`quotation.subtotal <= 1000`) sees the total without this line, so
+  put a limit on the total as a rule of the header instead (it is checked
+  whenever a line changes). Documents a move keeps are rendered after the end
+  checks, from the final records.
 - Success: `200 { "results": [ { "status": 201, "body": {...} }, ... ] }`.
   Any failure saves nothing (no audit entry, no document number used, no
   document kept) and
@@ -467,7 +507,19 @@ entities:
   product. The field must hold the same type (`number` and `money` mix; any
   text-like value fits a `text` field), and it must not be readable by
   someone who could not read the linked value (or the contract is refused).
-  It replaces whatever the client
+- **`set` can copy the record's own values**, stored or computed (rollups
+  included): `set: { issued_subtotal: subtotal, issued_total: total }` keeps
+  the totals as they were when the quotation was issued, in the same save as
+  the move (no automation afterwards). The values are worked out just before
+  the move: the other changes sent in the same save count, and so do lines
+  saved earlier in the same batch; the stage is still the one it leaves, and
+  nothing the move fills is filled yet (`left_from: status` stores the stage
+  it left). The same rules apply: a type the field can hold (a computed
+  value needs a `type`), not the field itself, and the field must not be
+  readable by someone who could not read the value it copies, e.g. give
+  `issued_total` the same `read` list as `total`. A keyword (`today`, `now`,
+  `current_user`) wins over a field of the same name.
+- A value a move fills replaces whatever the client
   sent for them, and works even when the person may not write those fields.
   A move that sets `current_user` must be made by a person, not an API key.
   A field a move fills can only be changed by that move afterwards (no one
@@ -530,7 +582,7 @@ tool:
 | You want | Use |
 |---|---|
 | a value worked out from this record or its lines (total, days taken, stock on hand, "overdue") | a computed field or rollup |
-| a value stamped when a move happens (approved by, approved on, the price at the time) | the move's `set` |
+| a value stamped when a move happens (approved by, approved on, the price at the time, the totals when issued) | the move's `set` |
 | a change refused when something does not hold | an invariant or a guard |
 | a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
 | the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |

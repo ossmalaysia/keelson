@@ -27,7 +27,9 @@
 //!   them, and whether or not the caller may write those fields. Besides the
 //!   keywords in `SET_VALUES`, it can copy a value through a link
 //!   (`unit_price: product.price`): the value at the moment of the move is
-//!   stored, so a later change to the product does not alter it.
+//!   stored, so a later change to the product does not alter it. It can also
+//!   copy one of the record's own fields or computed values (`issued_total:
+//!   total`), as they are just before the move, in the same save.
 use crate::access;
 use crate::auth::Actor;
 use crate::lookups::{self, Loader};
@@ -110,7 +112,7 @@ pub fn protect_set_fields(edef: &Value, t: Option<&Value>, old: Option<&Value>, 
             }
             let before = old.and_then(|o| o.get(name)).cloned().unwrap_or(Value::Null);
             let after = rec.get(name).cloned().unwrap_or(Value::Null);
-            if before != after {
+            if !crate::same_value(&before, &after) {
                 let fdef = edef.pointer(&format!("/fields/{}", name)).cloned().unwrap_or(Value::Null);
                 return Err((
                     403,
@@ -146,20 +148,53 @@ fn copied_path(v: &str) -> Option<Vec<String>> {
     v.contains('.').then(|| v.split('.').map(String::from).collect())
 }
 
-/// Checks that `actor` may make move `t`, then fills its `set` fields in `rec`.
-pub fn apply(loader: &Loader, edef: &Value, t: &Value, actor: &Actor, rec: &mut Value) -> Result<(), ApiErr> {
+/// `total` in a move's `set`: one of the record's own fields or computed
+/// values (rollups included). A keyword in `SET_VALUES` wins over a field of
+/// the same name.
+fn own_value<'a>(edef: &'a Value, v: &str) -> Option<&'a Value> {
+    if v.contains('.') || SET_VALUES.iter().any(|(k, _)| *k == v) {
+        return None;
+    }
+    edef.get("fields").and_then(|f| f.get(v)).or_else(|| edef.get("computed").and_then(|c| c.get(v)))
+}
+
+/// Checks that `actor` may make move `t` from `old`, then fills its `set`
+/// fields in `rec` (record `id` of `ent`, as this write leaves it).
+#[allow(clippy::too_many_arguments)]
+pub fn apply(loader: &Loader, ent: &str, edef: &Value, id: Option<&str>, old: Option<&Value>, t: &Value, actor: &Actor, rec: &mut Value) -> Result<(), ApiErr> {
     let (db, contract) = (loader.db, loader.contract);
     let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).map(String::from);
     if !may_move(contract, actor, t) {
         return Err((403, "not_allowed", refusal(contract, edef, t), field));
     }
     let now = crate::now();
-    for (name, keyword) in t.get("set").and_then(|s| s.as_object()).into_iter().flatten() {
-        let keyword = keyword.as_str().unwrap_or("");
+    let set: Vec<(&String, &str)> = t.get("set").and_then(|s| s.as_object()).into_iter().flatten().map(|(k, v)| (k, v.as_str().unwrap_or(""))).collect();
+    // the record's own values as they are just before the move: this save's
+    // other changes count, the stage is still the old one and nothing the move
+    // fills is filled yet. Worked out once, and only when a value is copied.
+    let before: Option<Value> = set.iter().any(|(_, v)| own_value(edef, v).is_some()).then(|| {
+        let mut b = rec.clone();
+        if let (Some(f), Some(o), Some(old)) = (field.as_deref(), b.as_object_mut(), old) {
+            o.insert(f.to_string(), old.get(f).cloned().unwrap_or(Value::Null));
+        }
+        crate::work_out(loader, ent, edef, id, &mut b);
+        b
+    });
+    for (name, keyword) in set {
         // a value read through a link, as it is at the moment of the move;
         // `''` (an empty text) is stored as no value
         if let Some(path) = copied_path(keyword) {
             let value = match loader.value(edef, rec, &path) {
+                Value::String(s) if s.is_empty() => Value::Null,
+                v => v,
+            };
+            if let Some(o) = rec.as_object_mut() {
+                o.insert(name.clone(), value);
+            }
+            continue;
+        }
+        if let (Some(_), Some(b)) = (own_value(edef, keyword), before.as_ref()) {
+            let value = match b.get(keyword).cloned().unwrap_or(Value::Null) {
                 Value::String(s) if s.is_empty() => Value::Null,
                 v => v,
             };
@@ -306,9 +341,16 @@ fn check_set(contract: &Value, t: &Value, ename: &str, edef: &Value, at: &str, e
             check_copy(contract, ename, edef, fname, ftype, &path, &format!("{}.set.{}", at, fname), errs);
             continue;
         }
+        if let (Some(_), Some(src)) = (fdef, v.as_str().and_then(|v| own_value(edef, v).map(|d| (v, d)))) {
+            check_own(contract, edef, fname, ftype, src, &format!("{}.set.{}", at, fname), errs);
+            continue;
+        }
         match (fdef, v.as_str().and_then(|v| SET_VALUES.iter().find(|(k, _)| *k == v))) {
             (None, _) => errs.push(format!("{}.set: `{}` is not a field of {}", at, fname, ename)),
-            (_, None) => errs.push(format!("{}.set.{}: `{}` is not a value a move can set; use {}", at, fname, v.as_str().unwrap_or("?"), known.join(" or "))),
+            (_, None) => errs.push(format!(
+                "{}.set.{}: `{}` is not a value a move can set; use {}, a field or computed value of {}, or a value through a link such as `customer.name`",
+                at, fname, v.as_str().unwrap_or("?"), known.join(" or "), ename
+            )),
             (Some(_), Some((k, need))) if *need != ftype => errs.push(format!("{}.set.{}: `{}` needs a `{}` field, but {} is `{}`", at, fname, k, need, fname, ftype)),
             _ => {}
         }
@@ -342,6 +384,35 @@ fn check_copy(contract: &Value, ename: &str, edef: &Value, fname: &str, ftype: &
         ));
     }
     let _ = ename;
+}
+
+/// `set: { issued_total: total }`: a value of the record itself, copied as it
+/// is just before the move. It must be of a type the field can hold, not the
+/// field itself, and copying it must not show it to someone who could not read
+/// it on the record.
+fn check_own(contract: &Value, edef: &Value, fname: &str, ftype: &str, (src, sdef): (&str, &Value), at: &str, errs: &mut Vec<String>) {
+    if src == fname {
+        return errs.push(format!("{}: a field cannot be set from itself", at));
+    }
+    let from = sdef.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if ftype == "file" || from == "file" {
+        return errs.push(format!("{}: a file cannot be copied by a move", at));
+    }
+    if from.is_empty() {
+        return errs.push(format!("{}: `{}` is a computed field with no `type`; give it one (e.g. `type: money`) so it can be copied", at, src));
+    }
+    if (ftype == "ref" || from == "ref") && (from != ftype || sdef.get("entity") != edef.pointer(&format!("/fields/{}/entity", fname))) {
+        return errs.push(format!("{}: `{}` is a `{}`, which `{}` (a `{}` field) cannot hold", at, src, from, fname, ftype));
+    }
+    if !copy_fits(from, ftype) {
+        return errs.push(format!("{}: `{}` is a `{}`, which `{}` (a `{}` field) cannot hold", at, src, from, fname, ftype));
+    }
+    if let Some(role) = access::lookup_leak(contract, edef, fname, &[src.to_string()]) {
+        errs.push(format!(
+            "{}: `{}` is not visible to everyone who can read `{}` ({} cannot read it), so copying it would show it to them; give `{}` a `read` list that only allows people who can read `{}`",
+            at, src, fname, role, fname, src
+        ));
+    }
 }
 
 fn check_guard_user(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut Vec<String>) {

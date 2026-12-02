@@ -21,6 +21,8 @@ mod unique_tests;
 #[cfg(test)]
 mod oauth_tests;
 #[cfg(test)]
+mod locked_tests;
+#[cfg(test)]
 mod lookup_tests;
 #[cfg(test)]
 mod parts_tests;

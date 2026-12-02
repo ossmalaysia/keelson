@@ -261,7 +261,7 @@ pub struct Plan {
     pub detach: Vec<(String, String)>,
 }
 
-fn ids_in(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn ids_in(v: Option<&Value>) -> Vec<String> {
     let one = |x: &Value| match x {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Object(o) => o.get("id").and_then(|i| i.as_str()).map(String::from),

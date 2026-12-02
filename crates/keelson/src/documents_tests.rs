@@ -756,7 +756,10 @@ fn a_batch_that_fails_leaves_no_document_file_behind() {
     assert_eq!(count(&t, "SELECT COUNT(*) FROM _documents"), 0);
     assert_eq!(count(&t, "SELECT COUNT(*) FROM _sequences"), 0, "no number used");
     // a rule that fails at the end: nothing was rendered before it, nothing left
-    let yaml = failing_on_attention().replace("    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:", "    invariants:\n      - { id: small, expr: \"subtotal <= 10000\", message: too large }\n    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:");
+    // (the line is part of the quotation, so adding it re-checks the quotation's rule)
+    let yaml = failing_on_attention()
+        .replace("    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:", "    invariants:\n      - { id: small, expr: \"subtotal <= 10000\", message: too large }\n    access:\n      - { roles: [sales], allow: [all] }\n    lifecycle:")
+        .replace("quotation: { type: ref, entity: Quotation, required: true }", "quotation: { type: ref, entity: Quotation, required: true, part_of: true }");
     let mut t = workspace(&yaml);
     let admin = t.admin.clone();
     t.upload_asset(&admin, "logo", png("l"));

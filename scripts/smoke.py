@@ -450,6 +450,48 @@ c2, l = dj("GET", "/api/v1/records/Quotation?number=Q-003")
 check("batch: one failure saves nothing", c == 422 and r["error"]["operation"] == 1 and l["total"] == 0, f"{r} {l}")
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+# --- locked stages: an issued record takes its moves and nothing else
+LOCKS = """keelson: 1
+app: { name: billing, title: Billing }
+entities:
+  Invoice:
+    fields:
+      customer: { type: text, required: true }
+      notes: { type: text }
+      issued_total: { type: money }
+      status: { type: enum, values: [Draft, Issued, Paid], default: Draft }
+    computed:
+      total: { type: money, rollup: { entity: InvoiceLine, via: invoice, op: sum, field: amount } }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued, Paid]
+      terminal: [Paid]
+      lock_states: [Issued]
+      transitions:
+        - { name: issue, from: [Draft], to: Issued, set: { issued_total: total } }
+        - { name: pay, from: [Issued], to: Paid }
+  InvoiceLine:
+    fields:
+      invoice: { type: ref, entity: Invoice, required: true, part_of: true }
+      amount: { type: money, required: true }
+    invariants:
+      - { id: draft_only, expr: "invoice.status == 'Draft'", message: "Lines can be added only to a draft" }
+"""
+open(DEVC, "w").write(LOCKS)
+c, inv = dj("POST", "/api/v1/records/Invoice", {"customer": "Acme"}); IP = f"/api/v1/records/Invoice/{inv['id']}"
+c, ln = dj("POST", "/api/v1/records/InvoiceLine", {"invoice": inv["id"], "amount": 100})
+c, r = dj("PATCH", IP, {"status": "Issued"}); check("lock_states: the move into the locked stage", c == 200 and r["status"] == "Issued", str(r))
+check("set: a move copies the record's own total in the same save", r["issued_total"] == 100, str(r))
+c, r = dj("PATCH", IP, {"notes": "late edit"}); check("lock_states: an issued record refuses an edit", c == 409 and r["error"]["code"] == "record_locked" and "only its moves" in r["error"]["message"], str(r))
+c, r = dj("PATCH", f"/api/v1/records/InvoiceLine/{ln['id']}", {"amount": 5}); check("lock_states: its lines are locked", c == 409 and r["error"]["code"] == "record_locked", str(r))
+c, m = dj("GET", "/api/v1/meta"); check("lock_states: /meta says which stages are locked", m["entities"]["Invoice"]["lifecycle"]["lock_states"] == ["Issued"], str(m["entities"]["Invoice"]["lifecycle"]))
+c, r = dj("PATCH", IP, {"status": "Paid", "customer": "Acme"}); check("lock_states: its moves can still be made", c == 200 and r["status"] == "Paid", str(r))
+c, r = dj("POST", "/api/v1/batch", {"operations": [
+    {"method": "POST", "path": "/api/v1/records/Invoice", "body": {"customer": "Beta"}, "ref": "i"},
+    {"method": "POST", "path": "/api/v1/records/InvoiceLine", "body": {"invoice": "$i.id", "amount": 70}},
+    {"method": "PATCH", "path": "/api/v1/records/Invoice/$i.id", "body": {"status": "Issued"}}]})
+check("batch: lines whose rule reads their draft header, then the header issued, in one step", c == 200 and r["results"][2]["body"]["issued_total"] == 70, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }

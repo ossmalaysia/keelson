@@ -408,13 +408,17 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
  if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
  for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
  const filled=new Set(((lc&&lc.transitions)||[]).flatMap(t=>Object.keys(t.set||{})));
+ // a locked record: final (lock_terminal) takes nothing; in a lock_states stage only its moves
+ const st=rec&&lc?rec[lc.field]:undefined,fin=!!(lc&&lc.lock_terminal&&(lc.terminal||[]).includes(st)),held=!fin&&!!(lc&&(lc.lock_states||[]).includes(st));
+ const moves=held?(lc.transitions||[]).filter(t=>(t.from||[]).includes(st)&&t.allowed!==false):[];
  const fm=$('form'),inp={},errs={},fl={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
+ if(fin||held)fm.append($('p',{className:'mut'},'This '+cur+' is '+st+(held&&moves.length?': only its moves can be made.':' and can no longer be changed.')));
  for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,(f.label||k)+(f.required?' *':''));let i,pre;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
   ({i,pre}=fieldInput(k,f,v,rec,lc,fl));
   // fields a move fills in (approved_by, approved_on, ...) are not typed in
   // a numbered field gets its value from its series, never from the form
   if(f.numbering&&!v){i.placeholder='Numbered automatically '+(f.numbering.on&&f.numbering.on!=='create'?'on '+f.numbering.on:'when saved')}
-  if(f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update))i.disabled=true;
+  if(f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update)||fin||(held&&(k!==lc.field||!moves.length)))i.disabled=true;
   inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);fm.append(w)}
  // computed values: worked out by Keelson on every save, shown read-only
  for(const[k,c]of Object.entries(meta.entities[cur].computed||{})){const w=$('div',{className:'f'}),v=rec?rec[k]:null;
@@ -422,7 +426,7 @@ async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities
   w.append($('label',0,(c.label||k.replace(/_/g,' ').replace(/^./,x=>x.toUpperCase()))+' (computed)'),$('input',{type:'text',value:s,disabled:true,title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')}));fm.append(w)}
  const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
  const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
- if(rec?cando.update:cando.create)acts.append(sv);if(rec&&cando.delete){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
+ if(rec?cando.update&&!fin&&!(held&&!moves.length):cando.create)acts.append(sv);if(rec&&cando.delete&&!fin&&!held){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
   try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
  const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
  if(rec&&Object.keys(meta.entities[cur].documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb);acts.append(d)}

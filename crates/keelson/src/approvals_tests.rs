@@ -194,3 +194,120 @@ fn a_key_named_like_a_person_is_still_a_key() {
     let e = patch(&db, &c, &key, &id, json!({"status": "Approved"})).unwrap_err();
     assert_eq!((e.0, e.1.as_str()), (422, "invalid_user"), "{}", e.2);
 }
+
+// ---- `set` from the record's own values
+
+const OWN: &str = r#"
+roles:
+  clerk:   { title: Clerk }
+  manager: { title: Manager, inherits: [clerk] }
+entities:
+  Quote:
+    fields:
+      customer: { type: text, required: true }
+      tax_rate: { type: number, default: 8 }
+      issued_subtotal: { type: money }
+      issued_total: { type: money }
+      issued_rate: { type: number }
+      left_from: { type: text }
+      status: { type: enum, values: [Draft, Issued, Done], default: Draft }
+    computed:
+      subtotal: { type: money, rollup: { entity: Line, via: quote, op: sum, field: amount } }
+      total: { type: money, expr: "round(subtotal * (1 + tax_rate / 100), 2)" }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued, Done]
+      transitions:
+        - name: issue
+          from: [Draft]
+          to: Issued
+          set: { issued_subtotal: subtotal, issued_total: total, issued_rate: tax_rate, left_from: status }
+        - { name: finish, from: [Issued], to: Done }
+  Line:
+    fields:
+      quote: { type: ref, entity: Quote, required: true, part_of: true }
+      amount: { type: money, required: true }
+"#;
+
+fn own_setup(yaml: &str) -> (Db, Value) {
+    let db = backends::open(":memory:").unwrap();
+    let c = changes::parse_and_check(yaml).unwrap_or_else(|e| panic!("{:?}", e));
+    keelson_core::ensure_tables(&db, &c).unwrap();
+    (db, c)
+}
+
+fn rec(db: &Db, c: &Value, method: &str, path: &str, body: Value) -> Value {
+    handle(db, c, &admin(), method, &format!("/api/v1/records/{}", path), &body.to_string()).unwrap_or_else(|e| panic!("{:?}", e)).1
+}
+
+#[test]
+fn a_move_copies_the_records_own_values_as_they_are_before_it() {
+    let (db, c) = own_setup(OWN);
+    let q = rec(&db, &c, "POST", "Quote", json!({"customer": "Acme"}));
+    let qid = q["id"].as_str().unwrap().to_string();
+    let line = rec(&db, &c, "POST", "Line", json!({"quote": qid, "amount": 100}));
+    rec(&db, &c, "POST", "Line", json!({"quote": qid, "amount": 50}));
+    // the rate changed in the same save counts; the stage is the one it leaves
+    let got = rec(&db, &c, "PATCH", &format!("Quote/{}", qid), json!({"status": "Issued", "tax_rate": 10}));
+    assert_eq!(got["issued_subtotal"].as_f64(), Some(150.0), "a rollup");
+    assert_eq!(got["issued_total"].as_f64(), Some(165.0), "a computed value over the rollup and this save's rate");
+    assert_eq!(got["issued_rate"].as_f64(), Some(10.0), "a stored field");
+    assert_eq!(got["left_from"], "Draft", "the stage before the move");
+    // a copy: later changes to the lines do not alter it
+    rec(&db, &c, "PATCH", &format!("Line/{}", line["id"].as_str().unwrap()), json!({"amount": 1000}));
+    let now = rec(&db, &c, "GET", &format!("Quote/{}", qid), json!({}));
+    assert_eq!((now["total"].as_f64(), now["issued_total"].as_f64()), (Some(1155.0), Some(165.0)));
+    // and nobody can rewrite it
+    let e = handle(&db, &c, &admin(), "PATCH", &format!("/api/v1/records/Quote/{}", qid), &json!({"issued_total": 1}).to_string()).unwrap_err();
+    assert_eq!(e.1, "not_allowed", "{}", e.2);
+}
+
+#[test]
+fn lines_added_in_the_same_batch_are_in_the_copied_total() {
+    let (db, c) = own_setup(OWN);
+    let ops = json!({"operations": [
+        {"method": "POST", "path": "/api/v1/records/Quote", "body": {"customer": "Acme", "tax_rate": 0}, "ref": "q"},
+        {"method": "POST", "path": "/api/v1/records/Line", "body": {"quote": "$q.id", "amount": 40}},
+        {"method": "POST", "path": "/api/v1/records/Line", "body": {"quote": "$q.id", "amount": 2}},
+        {"method": "PATCH", "path": "/api/v1/records/Quote/$q.id", "body": {"status": "Issued"}},
+    ]});
+    let (s, r) = keelson_core::parts::batch(&db, &c, &admin(), &ops.to_string()).unwrap();
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["results"][3]["body"]["issued_total"].as_f64(), Some(42.0), "{r}");
+}
+
+#[test]
+fn copying_an_own_value_is_checked_in_the_contract() {
+    let bad = |from: &str, to: &str| {
+        assert!(OWN.contains(from), "{from}");
+        changes::parse_and_check(&OWN.replace(from, to)).unwrap_err().join("\n")
+    };
+    // a value the field cannot hold
+    let e = bad("left_from: { type: text }", "left_from: { type: date }");
+    assert!(e.contains("Quote.lifecycle.issue.set.left_from: `status` is a `enum`, which `left_from` (a `date` field) cannot hold"), "{e}");
+    // a computed value with no type
+    let e = bad("total: { type: money, expr:", "total: { expr:");
+    assert!(e.contains("`total` is a computed field with no `type`"), "{e}");
+    // itself
+    assert!(bad("issued_rate: tax_rate", "issued_rate: issued_rate").contains("a field cannot be set from itself"));
+    // a name that is no field, no keyword and no link
+    assert!(bad("issued_rate: tax_rate", "issued_rate: rate").contains("`rate` is not a value a move can set"));
+    // a hidden source: by its `read` list, through a computed value worked out
+    // from it, or a total over lines some role cannot all read
+    let leak = "is not visible to everyone who can read";
+    let e = bad("tax_rate: { type: number, default: 8 }", "tax_rate: { type: number, default: 8, read: [manager] }");
+    assert!(e.contains(&format!("set.issued_rate: `tax_rate` {} `issued_rate`", leak)), "{e}");
+    assert!(e.contains(&format!("set.issued_total: `total` {}", leak)), "{e}");
+    let e = bad(
+        "      amount: { type: money, required: true }\n",
+        "      amount: { type: money, required: true }\n    access:\n      - { roles: [manager], allow: [all] }\n      - { roles: [clerk], allow: [read], where: \"amount < 100\" }\n",
+    );
+    assert!(e.contains(&format!("set.issued_subtotal: `subtotal` {}", leak)), "{e}");
+    // giving the copies the same `read` list is fine
+    let ok = OWN
+        .replace("tax_rate: { type: number, default: 8 }", "tax_rate: { type: number, default: 8, read: [manager] }")
+        .replace("issued_total: { type: money }", "issued_total: { type: money, read: [manager] }")
+        .replace("issued_rate: { type: number }", "issued_rate: { type: number, read: [manager] }");
+    changes::parse_and_check(&ok).unwrap_or_else(|e| panic!("{:?}", e));
+}

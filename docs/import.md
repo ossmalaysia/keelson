@@ -100,5 +100,13 @@ downloads like any other. `name` defaults to the file's own name, and
 
 ## Databases
 
-SQLite. The code uses only SQL that works on PostgreSQL too, but has not yet
-been run against PostgreSQL. The Cloudflare Worker build has no import.
+SQLite and PostgreSQL (`--database-url`); the tests import, export and import
+again on both. The Cloudflare Worker build has no import.
+
+## From another app's database, and back out
+
+`keelson import --from <source> --map map.yaml` reads another app's
+PostgreSQL or SQLite database, or a folder of CSV files, through a map and
+loads the records through this same import; `--verify` compares the two
+afterwards, and `keelson export` writes every record in this file format. See
+[migrate.md](migrate.md).

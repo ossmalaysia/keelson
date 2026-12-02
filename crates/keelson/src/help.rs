@@ -5,9 +5,10 @@
 pub const OVERVIEW: &str = "\
 Keelson: the backend for business apps, driven by one file (contract.yaml).
 
-Building with Claude Code or another AI coding tool? Run this first, in the
-project folder, so the AI knows the whole workflow:
-  keelson claude-skill
+Building with an AI coding tool (Codex, Gemini CLI, Claude Code, Cursor,
+Copilot or another)? Run this first, in the project folder, so the AI knows the
+whole workflow:
+  keelson skills install
 
 Start
   keelson dev [--template crm|empty]    local build-and-test server, reloads contract.yaml on save
@@ -28,9 +29,16 @@ Run and maintain
   keelson service install|start|stop|status|uninstall
   keelson backup --out <new folder>
   keelson import <records.jsonl>        load records from another system (ids, states, numbers kept)
+
+Move an existing app onto Keelson (read-only on the old system)
+  keelson source inspect <source>       tables, columns, keys, values of the old database or CSV folder
+  keelson import --from <source> --map map.yaml [--dry-run]   load it through a map
+  keelson import --verify --from <source> --map map.yaml      compare source and Keelson: PASS/FAIL
+  keelson export --out <folder>         every record as an import file (+ files): round-trips through import
   keelson asset put <name> <file>       upload a logo, stamp or font for documents (no server needed)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
+  keelson skills install | print        the guides for AI coding tools (AGENTS.md, GEMINI.md, skills, rules)
 
 Details for any command:  keelson help <command>   or   keelson <command> --help
 Docs: https://github.com/ossmalaysia/keelson";
@@ -102,7 +110,7 @@ keelson key revoke <name>
 
 An API key acts as a key, not a person: rules such as owner == user.name
 cannot apply to it. For an app where each person sees their own records,
-sign the people in instead (see keelson claude-skill).",
+sign the people in instead (see keelson skills print).",
         "init" => "\
 keelson init [--template crm] [dir]
 
@@ -113,12 +121,25 @@ keelson validate [contract.yaml]
 
 Checks the contract (syntax, field types, expressions, roles) and prints
 every problem. Starts nothing and writes nothing.",
-        "claude-skill" => "\
-keelson claude-skill [project dir]
+        "skills" => "\
+keelson skills install [--for all|agents|gemini|claude|cursor] [project dir]
+keelson skills print [keelson|port]
 
-Writes .claude/skills/keelson/SKILL.md into the project, so Claude Code knows
-how to build on Keelson: the contract format, roles, sign-in for front-ends,
-testing, and proposing changes to a live server. Run it first.",
+install writes the Keelson guides (how to build or change an app, and how to
+port an existing app and its data) where AI coding tools read them:
+  agents   AGENTS.md (Codex, Cursor, Copilot and others) + .keelson/guides/
+  gemini   GEMINI.md + .keelson/guides/
+  claude   .claude/skills/keelson/ and .claude/skills/keelson-port/ (Claude Code)
+  cursor   .cursor/rules/keelson.mdc and keelson-port.mdc
+The default is all: one folder may be opened by any of them. AGENTS.md and
+GEMINI.md get a short Keelson section between keelson:begin/end markers that
+points at the guides; the rest of those files is never changed, and running
+install again replaces only that section. --for takes a comma-separated list.
+
+print writes a guide to stdout, for any other tool or a chat. A connected
+Keelson server serves the same guides over MCP: keelson://skills/keelson,
+keelson://skills/port, and keelson://app/guide for the app itself.",
+        "claude-skill" => "keelson claude-skill [project dir]\n\nThe older name for  keelson skills install --for claude : writes the Keelson guides as Claude Code skills. See  keelson help skills.",
         "pull" => "keelson pull --url <server> --key <build key> [--contract contract.yaml] [--force]\n\nWrites the live server's contract to contract.yaml, to start a change from what is really running.",
         "diff" => "keelson diff --url <server> --key <build key> [--contract contract.yaml]\n\nShows what the local contract would change on the server, and the effect on its data. Stores nothing.",
         "propose" => "keelson propose --url <server> --key <build key> --summary \"what and why\" [--contract contract.yaml]\n\nSubmits the local contract to the server; an admin approves it there.",
@@ -160,7 +181,47 @@ numbering series carries on after the highest imported number.
   --lenient     drop unknown fields (and skip unknown entities) with a warning
   --check-refs  list ref values that point at no record
 
-Details: docs/import.md",
+From another app's database or CSV files, through a map (docs/migrate.md):
+keelson import --from <postgres://... | env:NAME | file.sqlite | csv-folder> --map map.yaml
+               [--also extra.jsonl] [--files-dir <dir>] [--dry-run] [--replace] [--check-refs] [--json]
+The map is checked against the contract and the source before any row is
+read; the source is only read. --also adds records a custom step wrote (JSON
+Lines) to the same transaction; a line with \"merge\": true adds fields to the
+record the map makes with that entity and id (\"override\": [field, ...] to
+change a mapped value). --json prints the outcome as JSON.
+
+keelson import --verify --from <source> --map map.yaml [--also ...] [--all | --sample N] [--json]
+compares the source with Keelson: counts and ids per entity, every mapped
+field of a sample of rows (--all: every row), files by checksum, and the
+map's verify: totals. --also records are compared with their source row on
+the fields the map defines; what only the custom step vouches for is counted.
+PASS or FAIL (exit code 1), as markdown or JSON.
+
+Details: docs/import.md, docs/migrate.md",
+        "source" => "\
+keelson source inspect <postgres://... | env:NAME | file.sqlite | csv-folder> [--json] [--no-samples]
+
+Shows what is in the system being moved off: tables, columns with their types
+and nullability, primary and foreign keys, enum types and their values, row
+counts, and for text columns whose values repeat (statuses, types) the
+distinct values with their counts. --json prints it all as one JSON document,
+the starting point for writing the contract and the map. --no-samples leaves
+the values out.
+
+The source is opened read-only and never written: PostgreSQL in a READ ONLY
+transaction the server confirms, SQLite read-only, CSV files only read.
+env:NAME reads the location from that environment variable, so a password
+stays off the command line. Details: docs/migrate.md",
+        "export" => "\
+keelson export --out <new folder> [--entities A,B] [--contract contract.yaml] [--db keelson.db | --database-url URL] [--json]
+
+Writes every record (or those of the entities listed) to <out>/records.jsonl
+in exactly the format `keelson import` reads, and their files to
+<out>/files. Import it again with:
+  keelson import <out>/records.jsonl --files-dir <out>/files
+Ids, timestamps, versions, states and numbers are kept; computed values are
+left out. People, keys, the audit log and contract history are not exported.
+Details: docs/migrate.md",
         "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
         _ => return None,
     })

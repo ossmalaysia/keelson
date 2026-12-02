@@ -748,9 +748,11 @@ version = "0.0.8"
 dependencies = [
  "keelson-core",
  "keelson-engine",
+ "keelson-expr",
  "libc",
  "lopdf",
  "postgres",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pemfile",
@@ -781,6 +783,7 @@ dependencies = [
  "sha2 0.10.9",
  "subsetter",
  "ttf-parser",
+ "url",
 ]
 
 [[package]]

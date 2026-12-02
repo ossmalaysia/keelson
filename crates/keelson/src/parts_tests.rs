@@ -337,3 +337,63 @@ fn values_read_through_the_link_stay_current() {
     let got = call(&db, &c, "GET", &format!("records/QuotationLine/{}", l), json!({})).unwrap();
     assert_eq!(got["share"].as_f64(), Some(0.5), "the total over both lines, not the one stored with the first");
 }
+
+// ---- a record's own rules in a batch: at its operation, and again at the end only if they failed there
+
+/// parts_contract with a line rule that reads its quotation: lines change only on a draft.
+fn draft_lines() -> (Db, Value) {
+    let rule = "      - { id: positive, expr: \"quantity > 0\", message: \"Quantity must be more than zero\" }\n";
+    assert!(CONTRACT.contains(rule));
+    let yaml = CONTRACT.replace(rule, &format!("{}      - {{ id: draft_only, expr: \"quotation.status == 'Draft'\", message: \"Lines change only on a draft\" }}\n", rule));
+    test_support::open(&yaml)
+}
+
+#[test]
+fn a_batch_adds_lines_then_moves_their_header() {
+    let (db, c) = draft_lines();
+    let (s, r) = batch(&db, &c, json!([
+        {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"title": "Desks"}, "ref": "q"},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "quantity": 1, "unit_price": 300}},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "quantity": 2, "unit_price": 100}},
+        {"method": "PATCH", "path": "/api/v1/records/Quotation/$q.id", "body": {"status": "Sent"}},
+    ]));
+    assert_eq!(s, 200, "the lines held their rule when they were written: {r}");
+    assert_eq!(r["results"][3]["body"]["status"], "Sent");
+    // the header's own rules still hold at the end (its lines changed after it was created)
+    let (s, r) = batch(&db, &c, json!([
+        {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"title": "Chairs"}, "ref": "q"},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "quantity": 1, "unit_price": 3000}},
+        {"method": "PATCH", "path": "/api/v1/records/Quotation/$q.id", "body": {"status": "Sent"}},
+    ]));
+    assert_eq!((s, r["error"]["message"].as_str()), (422, Some("The total is more than the approved amount")), "{r}");
+}
+
+#[test]
+fn a_rule_that_fails_at_its_operation_is_checked_again_at_the_end() {
+    let (db, c) = draft_lines();
+    // a line written after its quotation moved breaks its rule there and at the end
+    let (s, r) = batch(&db, &c, json!([
+        {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"title": "Desks"}, "ref": "q"},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "quantity": 1, "unit_price": 300}},
+        {"method": "PATCH", "path": "/api/v1/records/Quotation/$q.id", "body": {"status": "Sent"}},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$q.id", "quantity": 1, "unit_price": 5}},
+    ]));
+    assert_eq!((s, r["error"]["code"].as_str(), r["error"]["operation"].as_i64()), (422, Some("invariant_failed"), Some(3)), "{r}");
+    assert_eq!(r["error"]["message"], "Lines change only on a draft");
+    assert_eq!(count(&db, "Quotation"), 0, "nothing stored");
+    // broken by one write and mended by a later one: fine
+    let (s, r) = batch(&db, &c, json!([
+        {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"title": "B"}, "ref": "b"},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$b.id", "quantity": 1, "unit_price": 1}, "ref": "l"},
+        {"method": "PATCH", "path": "/api/v1/records/QuotationLine/$l.id", "body": {"quantity": -1}},
+        {"method": "PATCH", "path": "/api/v1/records/QuotationLine/$l.id", "body": {"quantity": 2}},
+    ]));
+    assert_eq!(s, 200, "{r}");
+    // held at one write and broken by its last: refused, naming that last write
+    let (s, r) = batch(&db, &c, json!([
+        {"method": "POST", "path": "/api/v1/records/Quotation", "body": {"title": "C"}, "ref": "c"},
+        {"method": "POST", "path": "/api/v1/records/QuotationLine", "body": {"quotation": "$c.id", "quantity": 1, "unit_price": 1}, "ref": "l"},
+        {"method": "PATCH", "path": "/api/v1/records/QuotationLine/$l.id", "body": {"quantity": -1}},
+    ]));
+    assert_eq!((s, r["error"]["message"].as_str(), r["error"]["operation"].as_i64()), (422, Some("Quantity must be more than zero"), Some(2)), "{r}");
+}

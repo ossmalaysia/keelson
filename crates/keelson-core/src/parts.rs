@@ -11,8 +11,8 @@
 //! counts. Then:
 //!
 //! - **Locks.** While a parent is locked (`lock_terminal` and in a terminal
-//!   state), its parts cannot be created, changed, moved in or out, or deleted:
-//!   `409 record_locked`.
+//!   state, or in one of its `lock_states`), its parts cannot be created,
+//!   changed, moved in or out, or deleted: `409 record_locked`.
 //! - **The parent's rules.** Creating, changing or deleting a part re-checks
 //!   the invariants of its parent (both parents when it moves) with the totals
 //!   and lookups as they would be after the write; a rule that would fail
@@ -26,14 +26,17 @@
 //!
 //! The check runs before the write is stored, against a `Loader` that sees the
 //! pending write, so it holds on every host, including the Cloudflare Worker
-//! where a transaction cannot be rolled back. In a batch (`batch`), the checks
-//! of parents and of every record written are made once, at the end, against
-//! the records as the batch leaves them.
+//! where a transaction cannot be rolled back. In a batch (`batch`), a record's
+//! own invariants are checked at each operation that writes it, as the batch
+//! has the records then; one that held at the record's last write is not
+//! checked again, unless a part of it changed in the batch. Everything else
+//! (a failure at the operation, the parents of every part written) is checked
+//! once at the end, against the records as the batch leaves them.
 use crate::auth::Actor;
 use crate::db::Db as Connection;
 use crate::{access, get_one, handle, lookups, work_out, ApiErr};
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// How far up a chain of parts the locks and rules are followed.
 pub const MAX_CHAIN: usize = 8;
@@ -205,6 +208,8 @@ struct Deferred {
     id: String,
     op: usize,
     part: Option<(String, String)>,
+    /// For a record's own check: its invariants held at this operation.
+    held: bool,
 }
 
 /// A move that keeps documents, made by operation `op`: they are rendered
@@ -224,6 +229,15 @@ struct BatchState {
 
 thread_local! {
     static BATCH: RefCell<Option<BatchState>> = const { RefCell::new(None) };
+    /// Whether the record being written held its own invariants, from the
+    /// rules (`note_own`) to the deferral of its check (`before_write`).
+    static HELD: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// In a batch: the record now being written held (`true`) or broke its own
+/// invariants, as the batch has the records at this operation.
+pub fn note_own(held: bool) {
+    HELD.with(|h| h.set(Some(held)));
 }
 
 /// Is a batch running, so invariants wait for its end?
@@ -232,10 +246,12 @@ pub fn deferring() -> bool {
 }
 
 fn defer(ent: &str, id: &str, part: Option<(&str, &str)>) {
+    // a record's own check takes what its rules found (a delete has none)
+    let held = part.is_none() && HELD.with(|h| h.take()) == Some(true);
     BATCH.with(|b| {
         if let Some(s) = b.borrow_mut().as_mut() {
             let op = s.op;
-            s.checks.push(Deferred { entity: ent.to_string(), id: id.to_string(), op, part: part.map(|(e, f)| (e.to_string(), f.to_string())) });
+            s.checks.push(Deferred { entity: ent.to_string(), id: id.to_string(), op, part: part.map(|(e, f)| (e.to_string(), f.to_string())), held });
         }
     });
 }
@@ -256,6 +272,7 @@ struct BatchGuard;
 impl Drop for BatchGuard {
     fn drop(&mut self) {
         BATCH.with(|b| *b.borrow_mut() = None);
+        HELD.with(|h| h.set(None));
     }
 }
 
@@ -317,10 +334,15 @@ fn substitute(v: &mut Value, results: &Map<String, Value>) -> Result<(), ApiErr>
 /// ```
 ///
 /// Each operation runs as the caller with every check a single request has,
-/// in one transaction. Invariants (a record's own, and those of the parents
-/// of every part written) are checked once at the end, on the records as the
-/// batch leaves them, so a header can be created with its lines even when the
-/// header alone would break a rule such as `line_count > 0`. Documents kept on
+/// in one transaction. A record's own invariants are checked at each
+/// operation that writes it, as one request would; one that fails there is
+/// not refused yet but checked again at the end, on the records as the batch
+/// leaves them, so a header can be created with its lines even when the
+/// header alone would break a rule such as `line_count > 0`. The rules of the
+/// parents of every part written are checked at the end. So a line whose
+/// rule reads its header (`quotation.status == 'Draft'`) is checked when it
+/// is written, and the header can make its move later in the same batch, as
+/// with separate requests. Documents kept on
 /// a move (`freeze_on`) are rendered after those checks, from the records as
 /// the batch leaves them, so a line added after the move is on the issued
 /// copy; one that cannot be made fails the batch. Any failure undoes
@@ -459,20 +481,30 @@ fn deferred_freezes(db: &Connection, contract: &Value, actor: &Actor, freezes: V
 
 /// The checks left for the end of a batch, each record once (its latest
 /// operation; its own rules before a parent's on behalf of a part), in
-/// operation order. A record the batch deleted has nothing left to check.
+/// operation order. A record the batch deleted has nothing left to check, nor
+/// has one whose own rules held at its last write when no part of it changed.
 fn deferred_checks(db: &Connection, contract: &Value, actor: &Actor, checks: Vec<Deferred>) -> Result<(), (usize, ApiErr)> {
-    let mut todo: Vec<Deferred> = vec![];
+    // each record, with whether a part of it changed in the batch
+    let mut todo: Vec<(Deferred, bool)> = vec![];
     for d in checks {
-        match todo.iter_mut().find(|t| t.entity == d.entity && t.id == d.id) {
-            Some(t) => {
+        match todo.iter_mut().find(|(t, _)| t.entity == d.entity && t.id == d.id) {
+            Some((t, parted)) => {
                 t.op = t.op.max(d.op);
                 if d.part.is_none() {
+                    // its latest own write decides whether its rules held
                     t.part = None;
+                    t.held = d.held;
+                } else {
+                    *parted = true;
                 }
             }
-            None => todo.push(d),
+            None => {
+                let parted = d.part.is_some();
+                todo.push((d, parted));
+            }
         }
     }
+    let mut todo: Vec<Deferred> = todo.into_iter().filter(|(d, parted)| !(d.part.is_none() && d.held && !parted)).map(|(d, _)| d).collect();
     todo.sort_by_key(|d| d.op);
     // every check runs, and a failure whose rule the caller may not see is
     // reported only if nothing else failed: otherwise the order of failures

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 const LOGO: &[u8] = include_bytes!("../tests-fixtures/logo.png");
 const STAMP: &[u8] = include_bytes!("../tests-fixtures/stamp.png");
+/// A 4 x 3 PNG, told apart from the logo (340 x 80) and stamp (220 x 220) by its size.
+const TINY: &[u8] = include_bytes!("../tests-fixtures/pal.png");
 /// A test-only font with three CJK characters (报价单), drawn as boxes.
 const CJK: &[u8] = include_bytes!("../tests-fixtures/test-cjk.ttf");
 
@@ -330,4 +332,249 @@ fn a_document_without_its_stamp_is_not_issued_and_leaves_no_pdf() {
     assert!(e["error"]["message"].as_str().unwrap().contains("stamp"), "{}", e);
     let n: i64 = t.s.app.db.query_row("SELECT COUNT(*) FROM _documents", keelson_core::params![], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);
+}
+
+/// The sample, with each company's own logo (a file field) in the header,
+/// falling back to the `logo` asset.
+fn company_logo_sample() -> String {
+    let y = SAMPLE
+        .replace("      contact: { type: text }\n      about: { type: text }\n", "      contact: { type: text }\n      about: { type: text }\n      logo: { type: file, accept: [image/*] }\n")
+        .replace("              logo: logo\n", "              logo: { field: company.logo, asset: logo }\n");
+    assert!(y.contains("field: company.logo") && y.contains("logo: { type: file"));
+    y
+}
+
+/// The sizes (width, height) of the images a PDF draws.
+fn image_sizes(d: &lopdf::Document) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = d
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .filter(|st| st.dict.get(b"Subtype").ok().and_then(|s| s.as_name().ok()) == Some(b"Image"))
+        .map(|st| (st.dict.get(b"Width").unwrap().as_i64().unwrap(), st.dict.get(b"Height").unwrap().as_i64().unwrap()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn upload_file(t: &mut T, bytes: &[u8]) -> String {
+    let admin = t.admin.clone();
+    let r = t.call(&admin, "POST", "/api/v1/files", bytes.to_vec(), &[("X-Filename", "logo.png"), ("Content-Type", "image/png")]);
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(r.status, 201, "{}", v);
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_header_logo_comes_from_the_linked_company_and_a_kept_copy_keeps_its_bytes() {
+    let mut t = ready(&company_logo_sample());
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 0);
+    let path = format!("/api/v1/documents/Quotation/{}/quotation", id);
+    let pdf = |t: &mut T, key: &str, q: &str| {
+        let r = get(t, key, &format!("{}?format=pdf{}", path, q));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        r.body
+    };
+    // no company logo yet: the asset
+    assert_eq!(image_sizes(&pdf_doc(&pdf(&mut t, &admin, ""))), vec![(340, 80)]);
+    // the company's own logo wins over the asset
+    let (_, q) = t.json(&admin, "GET", &format!("/api/v1/records/Quotation/{}", id), Value::Null);
+    let co = q["company"].as_str().unwrap().to_string();
+    let f1 = upload_file(&mut t, STAMP);
+    let (c, r) = t.json(&admin, "PATCH", &format!("/api/v1/records/Company/{}", co), json!({"logo": f1}));
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(image_sizes(&pdf_doc(&pdf(&mut t, &admin, ""))), vec![(220, 220)], "the company logo, not the asset");
+    let (_, data) = t.json(&admin, "GET", &format!("{}?format=json", path), Value::Null);
+    assert_eq!(data["record"]["company.logo"]["id"], json!(f1), "the data object says which file: {}", data);
+    // issue: the kept copy holds the bytes used then, whatever the company uploads later
+    let (c, r) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    let v1 = pdf(&mut t, &admin, "");
+    let f2 = upload_file(&mut t, TINY);
+    t.json(&admin, "PATCH", &format!("/api/v1/records/Company/{}", co), json!({"logo": f2}));
+    assert_eq!(pdf(&mut t, &admin, "&version=1"), v1, "a kept PDF is never drawn again");
+    assert!(!image_sizes(&pdf_doc(&v1)).contains(&(4, 3)));
+    assert!(image_sizes(&pdf_doc(&pdf(&mut t, &admin, "&preview=1"))).contains(&(4, 3)), "a draft shows the new logo");
+    // revise and issue again: version 2 has the new logo, version 1 still the old
+    t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Revised"}));
+    let (c, r) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    assert!(image_sizes(&pdf_doc(&pdf(&mut t, &admin, "&version=2"))).contains(&(4, 3)));
+    assert_eq!(pdf(&mut t, &admin, "&version=1"), v1);
+}
+
+#[test]
+fn a_logo_through_a_link_follows_the_read_rules() {
+    // only managers read companies: a sales person's draft falls back to the asset
+    let yaml = company_logo_sample().replace("      about: { type: text }\n      logo:", "      about: { type: text }\n      logo:").replace(
+        "  Customer:\n    fields:",
+        "  Customer:\n    fields:",
+    );
+    let yaml = yaml.replacen("      logo: { type: file, accept: [image/*] }\n", "      logo: { type: file, accept: [image/*] }\n    access:\n      - { roles: [manager], allow: [all] }\n", 1);
+    let mut t = ready(&yaml);
+    let (admin, sales, manager) = (t.admin.clone(), t.sales.clone(), t.manager.clone());
+    let id = anchor(&mut t, 0);
+    let (_, q) = t.json(&admin, "GET", &format!("/api/v1/records/Quotation/{}", id), Value::Null);
+    let f = upload_file(&mut t, STAMP);
+    t.json(&admin, "PATCH", &format!("/api/v1/records/Company/{}", q["company"].as_str().unwrap()), json!({"logo": f}));
+    let sizes = |t: &mut T, key: &str| {
+        let r = get(t, key, &format!("/api/v1/documents/Quotation/{}/quotation?format=pdf", id));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        image_sizes(&pdf_doc(&r.body))
+    };
+    assert_eq!(sizes(&mut t, &manager), vec![(220, 220)]);
+    assert_eq!(sizes(&mut t, &sales), vec![(340, 80)], "sales may not read companies: the asset instead");
+    let (_, data) = t.json(&sales, "GET", &format!("/api/v1/documents/Quotation/{}/quotation?format=json", id), Value::Null);
+    assert!(data["record"].get("company.logo").is_none(), "{}", data);
+
+    // a customer document cannot name a file a customer may not see
+    let e = check(&company_logo_sample().replace("logo: { type: file, accept: [image/*] }", "logo: { type: file, accept: [image/*], read: [manager] }"));
+    assert!(e.contains("`company.logo` is not shown to a customer"), "{}", e);
+    for (from, to, want) in [
+        ("field: company.logo, asset: logo", "field: company.nope, asset: logo", "`nope` is not a field of Company"),
+        ("field: company.logo, asset: logo", "field: company.name", "`company.name` is not a file field of Company"),
+        ("field: company.logo, asset: logo", "asset: logo", "logo: needs `field`"),
+        ("field: company.logo, asset: logo", "field: company.logo, asset: signature", "asset `signature` is not declared"),
+        ("field: company.logo, asset: logo", "field: company.logo, size: 3", "unknown option `size`"),
+        ("field: company.logo, asset: logo", "field: tax_rate.logo", "is not a link"),
+    ] {
+        let e = check(&company_logo_sample().replace(from, to));
+        assert!(e.contains(want), "expected `{}` in:\n{}", want, e);
+    }
+    // an image block takes the same, falling back to its asset
+    let img = company_logo_sample().replace("image: { asset: stamp, height: 28mm }", "image: { field: company.logo, asset: stamp, height: 28mm }");
+    assert_eq!(check(&img), "");
+    assert!(check(&img.replace("field: company.logo, asset: stamp", "field: company.address")).contains("not a file field"));
+}
+
+/// The sample with a tax rate per line, and total rows: the subtotal, one
+/// row per tax rate, and the total.
+fn per_rate_sample() -> String {
+    let y = SAMPLE
+        .replace("      unit_price: { type: money, required: true }\n", "      unit_price: { type: money, required: true }\n      rate: { type: number, default: 8 }\n")
+        .replace("expr: \"round(amount * coalesce(quotation.tax_rate, 0) / 100, 2)\"", "expr: \"round(amount * rate / 100, 2)\"")
+        .replace(
+            "              total: { label: \"TOTAL (MYR)\", sums: { amount: subtotal, tax: tax, net: total } }\n",
+            "              total:\n                - { label: SUBTOTAL, sums: { amount: subtotal } }\n                - { label: \"SST {rate}%\", group: rate, sums: { tax: sum }, when: \"rate > 0\" }\n                - { label: \"TOTAL (MYR)\", sums: { net: total } }\n",
+        );
+    assert!(y.contains("group: rate") && y.contains("amount * rate"), "{}", y);
+    y
+}
+
+#[test]
+fn a_total_row_per_tax_rate_sums_its_own_lines() {
+    let mut t = ready(&per_rate_sample());
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 1);
+    // the second line (5 x 1,519.00 = 7,595.00) at 6%, the optional one at 0%
+    let (_, lines) = t.json(&admin, "GET", &format!("/api/v1/records/QuotationLine?quotation={}&sort=position", id), Value::Null);
+    let ids: Vec<String> = lines["items"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/QuotationLine/{}", ids[1]), json!({"rate": 6})).0, 200);
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/QuotationLine/{}", ids[2]), json!({"rate": 0})).0, 200);
+    let path = format!("/api/v1/documents/Quotation/{}/quotation", id);
+    let r = get(&mut t, &admin, &format!("{}?format=pdf", path));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let text = page_text(&pdf_doc(&r.body), 1);
+    // 28,500.00 at 8% = 2,280.00; 7,595.00 at 6% = 455.70; 36,095.00 + 2,735.70 = 38,830.70
+    for want in ["SUBTOTAL", "36,095.00", "SST 8%", "2,280.00", "SST 6%", "455.70", "TOTAL (MYR)", "38,830.70"] {
+        assert!(text.contains(want), "`{}` not in:\n{}", want, text);
+    }
+    assert!(!text.contains("SST 0%"), "a row's `when` hides the 0% group: {}", text);
+    assert!(text.find("SST 8%").unwrap() < text.find("SST 6%").unwrap(), "in the order the lines first show each rate");
+    let html = String::from_utf8_lossy(&get(&mut t, &admin, &path).body).to_string();
+    assert!(html.contains("<tr class=\"total more\"><td colspan=") && html.contains("SST 6%") && html.contains("455.70"), "{}", html);
+    // a line taken out of a group by having no rate is in no row
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/QuotationLine/{}", ids[1]), json!({"rate": null})).0, 200);
+    let text = page_text(&pdf_doc(&get(&mut t, &admin, &format!("{}?format=pdf", path)).body), 1);
+    assert!(text.contains("SST 8%") && !text.contains("SST 6%"), "{}", text);
+}
+
+#[test]
+fn grouped_total_rows_are_checked() {
+    let y = per_rate_sample();
+    assert_eq!(check(&y), "");
+    for (from, to, want) in [
+        ("group: rate, sums: { tax: sum }", "group: rte, sums: { tax: sum }", "total[1].group: `rte` is not a field of QuotationLine"),
+        ("group: rate, sums: { tax: sum }", "group: rate, sums: { tax: tax }", "a row per `rate` adds up its own lines; write `sum`"),
+        ("group: rate, sums: { tax: sum }", "group: rate, sums: { taxes: sum }", "`taxes` is not the `value` of a column"),
+        ("label: \"SST {rate}%\"", "label: \"SST {rat}%\"", "`rat` is not a field of Quotation"),
+        ("when: \"rate > 0\" }", "when: \"rat > 0\" }", "total[1].when: `rat` is not a field"),
+        ("group: rate, sums", "group: cost, sums", "`cost` is not shown to a customer"),
+        ("group: rate, sums: { tax: sum }", "group: rate, sums: { tax: sum }, order: desc", "unknown option `order`"),
+        ("label: \"SST {rate}%\"", "label: \"SST {rate|fancy}%\"", "`{rate|fancy}`: unknown format"),
+    ] {
+        let e = check(&y.replace(from, to));
+        assert!(e.contains(want), "expected `{}` in:\n{}", want, e);
+    }
+    let e = check(&SAMPLE.replace("total: { label: \"TOTAL (MYR)\", sums: { amount: subtotal, tax: tax, net: total } }", "total: 3"));
+    assert!(e.contains("total: must be a row"), "{}", e);
+}
+
+#[test]
+fn an_image_through_a_link_decides_who_may_issue_and_open_the_kept_copy() {
+    // companies are for managers only; a customer letter shows the company's logo
+    let yaml = r#"
+keelson: 1
+app: { name: letters, title: Letters }
+roles:
+  sales:   { title: Sales }
+  manager: { title: Manager, inherits: [sales] }
+assets:
+  logo: { kind: image, title: Logo }
+entities:
+  Company:
+    fields:
+      name: { type: text, required: true }
+      logo: { type: file, accept: [image/*] }
+    access:
+      - { roles: [manager], allow: [all] }
+  Letter:
+    fields:
+      company: { type: ref, entity: Company }
+      status: { type: enum, values: [Draft, Sent], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Sent]
+      transitions:
+        - { name: send, from: [Draft], to: Sent }
+        - { name: redo, from: [Sent], to: Draft }
+    documents:
+      letter:
+        title: Letter
+        audience: customer
+        freeze_on: send
+        layout:
+          - header: { logo: { field: company.logo, asset: logo }, title: LETTER }
+"#;
+    let mut t = workspace(yaml);
+    let (admin, sales, manager) = (t.admin.clone(), t.sales.clone(), t.manager.clone());
+    assert_eq!(t.upload_asset(&admin, "logo", LOGO.to_vec()).0, 201);
+    let f = upload_file(&mut t, STAMP);
+    let (_, co) = t.json(&admin, "POST", "/api/v1/records/Company", json!({"name": "Anchor", "logo": f}));
+    let (c, l) = t.json(&admin, "POST", "/api/v1/records/Letter", json!({"company": co["id"]}));
+    assert_eq!(c, 201, "{}", l);
+    let id = l["id"].as_str().unwrap().to_string();
+    // sales may not read the company: the customer would see a logo they cannot, so they may not send it
+    let (c, e) = t.json(&sales, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Sent"}));
+    assert_eq!(c, 403, "{}", e);
+    assert!(e["error"]["message"].as_str().unwrap().contains("would leave out"), "{}", e);
+    let (c, e) = t.json(&manager, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Sent"}));
+    assert_eq!(c, 200, "{}", e);
+    // the kept copy shows the company's logo: the manager opens it, sales does not
+    let path = format!("/api/v1/documents/Letter/{}/letter?format=pdf", id);
+    let r = get(&mut t, &manager, &path);
+    assert_eq!(r.status, 200);
+    assert_eq!(image_sizes(&pdf_doc(&r.body)), vec![(220, 220)]);
+    let r = get(&mut t, &sales, &path);
+    assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
+    let (_, list) = t.json(&sales, "GET", &format!("/api/v1/documents/Letter/{}", id), Value::Null);
+    assert_eq!(list["items"][0]["versions"][0]["may_open"], json!(false), "{}", list);
+    // a sales draft falls back to the asset
+    t.json(&manager, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Draft"}));
+    let r = get(&mut t, &sales, &format!("{}&preview=1", path));
+    assert_eq!(r.status, 200);
+    assert_eq!(image_sizes(&pdf_doc(&r.body)), vec![(340, 80)]);
 }

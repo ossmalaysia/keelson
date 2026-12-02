@@ -3,7 +3,7 @@
 //! Tools are only a thin skin over the same routes the REST API uses, so
 //! validation, rules, scopes and audit are identical on every surface.
 use crate::auth::{Actor, Scope};
-use crate::{automations, App};
+use crate::{automations, guides, App};
 use serde_json::{json, Value};
 
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -23,16 +23,22 @@ fn tools(scope: Scope) -> Vec<Value> {
     let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record. date fields take YYYY-MM-DD; datetime fields take ISO 8601 with a time zone (2026-11-29T09:30:00+08:00) and come back in UTC."});
     let mut t = vec![
         tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
-        tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest.",
-            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}}), &["entity"], true, false),
-        tool("get_record", "Get one record by id.", json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+        tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest. With labels=true the result also has _labels: {Entity: {id: name}} for the records returned and the records their ref fields point at, so you can say \"Happy Client\" instead of an id.",
+            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}, "labels": {"type": "boolean", "description": "Also return the names (labels) of these records and of the records they link to"}}), &["entity"], true, false),
+        tool("search_records", "Find records anywhere in the app by name or by a searchable field (a customer name, a quotation number, an email) when you do not know the entity or the id. Returns {items: [{entity, id, label, match: {field, value}}], truncated}: only records you may read, in menu order, names starting with the text first. Then use get_record with the entity and id.",
+            json!({"q": {"type": "string", "description": "Text to look for, ignoring case"}, "limit": {"type": "integer", "description": "At most this many in all (default 20, max 50)"}, "per_entity": {"type": "integer", "description": "At most this many from one entity (default 5, max 20)"}, "entities": {"type": "array", "items": {"type": "string"}, "description": "Only these entities (any readable entity with a name or searchable field, even one left out of the search)"}}), &["q"], true, false),
+        tool("list_notifications", "Your own notifications (what the app's automations told you about), newest first, with how many are unread. Each has title, body, url (a link inside the app such as #/Quotation/<id>), entity and record_id.",
+            json!({"unread": {"type": "boolean", "description": "Only unread ones"}, "limit": {"type": "integer", "description": "Default 50, max 200"}}), &[], true, false),
+        tool("mark_notifications_read", "Mark one of your notifications read (id), or all of them (all=true).",
+            json!({"id": {"type": "string"}, "all": {"type": "boolean"}}), &[], false, false),
+        tool("get_record","Get one record by id. With labels=true the result also has _labels: {Entity: {id: name}} for it and the records its ref fields point at.", json!({"entity": ent, "id": id, "labels": {"type": "boolean", "description": "Also return the names (labels) of this record and of the records it links to"}}), &["entity", "id"], true, false),
         tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
             json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
         tool("update_record", "Update fields of a record (partial). Lifecycle transitions, guards and who may make each move are enforced, e.g. a Deal cannot skip stages; describe_app marks each move `allowed` for you.",
             json!({"entity": ent, "id": id, "data": data}), &["entity", "id", "data"], false, false),
         tool("delete_record", "Permanently delete a record. Ask the user to confirm first, then pass confirm=true.",
             json!({"entity": ent, "id": id, "confirm": {"type": "boolean"}}), &["entity", "id", "confirm"], false, true),
-        tool("batch_records", "Save several records in one all-or-nothing step, e.g. a quotation with its lines, or an invoice from a quotation with its lines copied. Each operation is {method: POST|PATCH|DELETE, path: /api/v1/records/{Entity} (POST) or /api/v1/records/{Entity}/{id}, body: field values, ref: optional name}. A value (or path segment) that is exactly \"$<ref>.<field>\" takes that field from an earlier operation's result, e.g. {\"quotation\": \"$q.id\"}. Every check of a single write applies; invariants (including a header's rules affected by its lines) are checked at the end. If anything fails, nothing is saved and the error names the operation's index. At most 200 operations. If any operation deletes, ask the user to confirm first, then pass confirm=true.",
+        tool("batch_records", "Save several records in one all-or-nothing step, e.g. a quotation with its lines, or an invoice from a quotation with its lines copied. Each operation is {method: POST|PATCH|DELETE, path: /api/v1/records/{Entity} (POST) or /api/v1/records/{Entity}/{id}, body: field values, ref: optional name}. A value (or path segment) that is exactly \"$<ref>.<field>\" takes that field from an earlier operation's result, e.g. {\"quotation\": \"$q.id\"}. Every check of a single write applies. A record's own invariants are checked at its operation (so lines that check their header is a draft can be added before the header is issued in the same batch); one that fails there is checked again at the end, and a header's rules affected by its lines are checked at the end. If anything fails, nothing is saved and the error names the operation's index. At most 200 operations. If any operation deletes, ask the user to confirm first, then pass confirm=true.",
             json!({"operations": {"type": "array", "items": {"type": "object", "properties": {
                 "method": {"type": "string", "enum": ["POST", "PATCH", "DELETE"]}, "path": {"type": "string"}, "body": {"type": "object"}, "ref": {"type": "string"}}, "required": ["method", "path"]}},
                 "confirm": {"type": "boolean", "description": "true once the user has agreed to the deletes in this batch"}}), &["operations"], false, true),
@@ -80,7 +86,38 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
     let (method, path, body) = match name {
         "describe_app" => ("GET", "/api/v1/meta".to_string(), String::new()),
         "list_records" => ("GET", format!("/api/v1/records/{}", seg("entity")?), String::new()),
-        "get_record" => ("GET", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "list_notifications" => {
+            let mut q = vec![];
+            if a.get("unread").and_then(|v| v.as_bool()) == Some(true) {
+                q.push("unread=1".to_string());
+            }
+            if let Some(n) = a.get("limit").and_then(|v| v.as_u64()) {
+                q.push(format!("limit={}", n));
+            }
+            ("GET", format!("/api/v1/notifications?{}", q.join("&")), String::new())
+        }
+        "mark_notifications_read" => match (a.get("all").and_then(|v| v.as_bool()), s("id")) {
+            (Some(true), _) => ("POST", "/api/v1/notifications/read-all".to_string(), String::new()),
+            (_, id) if !id.is_empty() => ("POST", format!("/api/v1/notifications/{}/read", seg("id")?), String::new()),
+            _ => return Err("give the notification's id, or all=true".into()),
+        },
+        "search_records" => {
+            let enc = |v: &str| v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect::<String>();
+            let mut q = vec![format!("q={}", enc(&s("q")))];
+            for k in ["limit", "per_entity"] {
+                if let Some(n) = a.get(k).and_then(|v| v.as_u64()) {
+                    q.push(format!("{}={}", k, n));
+                }
+            }
+            for e in a.get("entities").and_then(|e| e.as_array()).into_iter().flatten().filter_map(|e| e.as_str()) {
+                q.push(format!("entity={}", enc(e)));
+            }
+            ("GET", format!("/api/v1/search?{}", q.join("&")), String::new())
+        }
+        "get_record" => {
+            let q = if a.get("labels").and_then(|l| l.as_bool()) == Some(true) { "?labels=1" } else { "" };
+            ("GET", format!("/api/v1/records/{}/{}{}", seg("entity")?, seg("id")?, q), String::new())
+        }
         "create_record" => ("POST", format!("/api/v1/records/{}", seg("entity")?), body("data")),
         "update_record" => ("PATCH", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), body("data")),
         "delete_record" => {
@@ -147,6 +184,13 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         if next < total {
             out["next_offset"] = json!(next);
         }
+        // names for this page only, as the REST list gives them with ?labels=1
+        if a.get("labels").and_then(|l| l.as_bool()) == Some(true) {
+            let ent = s("entity");
+            if let Some(edef) = app.contract.get("entities").and_then(|e| e.get(&ent)) {
+                out["_labels"] = crate::labels::for_items(&app.db, &app.contract, actor, &ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+            }
+        }
     }
     Ok(out)
 }
@@ -169,9 +213,9 @@ pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
             let title = app.contract["app"]["title"].as_str().unwrap_or("Keelson");
             ok(json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false }, "prompts": { "listChanged": false } },
                 "serverInfo": { "name": "keelson", "title": format!("Keelson - {}", title), "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Keelson is a governed business app backend. Call describe_app first to learn the entities and rules. All writes are validated by the engine (required fields, enums, lifecycle transitions, invariants); when a write is refused, read the error and fix the input rather than retrying. Use explain_record to answer 'why' from engine facts. To change the app itself (fields, rules), use get_contract, validate_change and propose_change: a human owner must approve in the Keelson UI before anything goes live.",
+                "instructions": guides::instructions(actor),
             }))
         }
         "ping" => ok(json!({})),
@@ -187,8 +231,12 @@ pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
                 Err(e) => ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true })),
             }
         }
-        "resources/list" => ok(json!({ "resources": [] })),
-        "prompts/list" => ok(json!({ "prompts": [] })),
+        // the guides, for any MCP client (guides.rs)
+        "resources/list" => ok(guides::resources(actor)),
+        "resources/templates/list" => ok(json!({ "resourceTemplates": [] })),
+        "resources/read" => guides::read(app, actor, &params).map_or_else(|(c, m)| err(c, &m), ok),
+        "prompts/list" => ok(guides::prompts(actor)),
+        "prompts/get" => guides::get_prompt(app, actor, &params).map_or_else(|(c, m)| err(c, &m), ok),
         _ => err(-32601, &format!("method `{}` not found", method)),
     }
 }

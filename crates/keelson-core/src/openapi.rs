@@ -108,13 +108,16 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         let inp = json!({"content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{}Input", name)}}}});
         let ok = |schema: Value| json!({"description": "OK", "content": {"application/json": {"schema": schema}}});
         let id = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+        // record names (labels.rs): `?labels=1` adds `_labels: { Entity: { id: name } }`
+        let labels_param = json!({"name": "labels", "in": "query", "required": false, "description": "1: also return _labels, the names of these records and of the records their ref fields point at", "schema": {"type": "string", "enum": ["1"]}});
+        let labels_map = json!({"type": "object", "description": "{ Entity: { id: name } }", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}});
         paths.insert(format!("/api/v1/records/{}", name), json!({
-            "get": {"operationId": format!("list{}", name), "tags": [name], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}}}))}},
+            "get": {"operationId": format!("list{}", name), "tags": [name], "parameters": [labels_param.clone()], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}, "_labels": labels_map}}))}},
             "post": {"operationId": format!("create{}", name), "tags": [name], "requestBody": inp, "responses": {"201": ok(rec.clone()), "422": err}},
         }));
         paths.insert(format!("/api/v1/records/{}/{{id}}", name), json!({
             "parameters": id,
-            "get": {"operationId": format!("get{}", name), "tags": [name], "responses": {"200": ok(rec.clone()), "404": err}},
+            "get": {"operationId": format!("get{}", name), "tags": [name], "parameters": [labels_param], "description": "With labels=1 the record also has _labels: { Entity: { id: name } }.", "responses": {"200": ok(rec.clone()), "404": err}},
             "patch": {"operationId": format!("update{}", name), "tags": [name], "description": "Partial update. Lifecycle transitions, guards and invariants are enforced.",
                 "requestBody": inp, "responses": {"200": ok(rec.clone()), "404": err, "409": err, "422": err}},
             "delete": {"operationId": format!("delete{}", name), "tags": [name], "responses": {"200": {"description": "Deleted"}, "404": err}},
@@ -124,6 +127,34 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             "get": {"operationId": format!("explain{}", name), "tags": [name], "description": "Computed values and invariants with their evaluation trace.", "responses": {"200": {"description": "OK"}}},
         }));
     }
+    paths.insert("/api/v1/search".into(), json!({
+        "get": {"operationId": "search", "tags": ["search"],
+            "description": "Find records across the app by their name (label) and searchable fields, ignoring case: only entities in the search (`search`, default: those in the menu), only fields and records the caller may read. Entities in menu order; names starting with the text first. Bounded: at most per_entity from each entity and limit in all; truncated is true when more may exist.",
+            "parameters": [
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "required": false, "description": "default 20, at most 50", "schema": {"type": "integer"}},
+                {"name": "per_entity", "in": "query", "required": false, "description": "default 5, at most 20", "schema": {"type": "integer"}},
+                {"name": "entity", "in": "query", "required": false, "description": "only this entity (repeatable)", "schema": {"type": "string"}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "entity": {"type": "string"}, "id": {"type": "string"}, "label": {"type": ["string", "null"]},
+                    "match": {"type": "object", "properties": {"field": {"type": "string"}, "value": {"type": "string"}}}}}},
+                "truncated": {"type": "boolean"}}})), "400": err.clone()}},
+    }));
+    let obj = json!({"type": "object"});
+    paths.insert("/api/v1/notifications".into(), json!({
+        "get": {"operationId": "listNotifications", "tags": ["notifications"], "description": "The caller's own notifications (from automations' notify actions), newest first, with the unread count.",
+            "parameters": [{"name": "unread", "in": "query", "required": false, "schema": {"type": "string", "enum": ["1"]}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}}, {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer"}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"unread": {"type": "integer"}, "items": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"}, "title": {"type": "string"}, "body": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}, "entity": {"type": ["string", "null"]}, "record_id": {"type": ["string", "null"]}, "created_at": {"type": "string"}, "read_at": {"type": ["string", "null"]}}}}}}))}},
+    }));
+    paths.insert("/api/v1/notifications/{id}/read".into(), json!({"post": {"operationId": "readNotification", "tags": ["notifications"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": ok_json(obj.clone()), "404": err.clone()}}}));
+    paths.insert("/api/v1/notifications/read-all".into(), json!({"post": {"operationId": "readAllNotifications", "tags": ["notifications"], "responses": {"200": ok_json(obj.clone())}}}));
+    paths.insert("/api/v1/push/key".into(), json!({"get": {"operationId": "pushKey", "tags": ["notifications"], "description": "The server's VAPID public key (base64url) for PushManager.subscribe, or null when this server sends no pushes; and how many devices the caller has subscribed.", "responses": {"200": ok_json(obj.clone())}}}));
+    paths.insert("/api/v1/push/subscriptions".into(), json!({
+        "post": {"operationId": "subscribePush", "tags": ["notifications"], "description": "Store this browser's PushSubscription ({ endpoint, keys: { p256dh, auth } }) for the signed-in person. The endpoint must be a browser push service.", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"201": ok_json(obj.clone()), "403": err.clone(), "422": err.clone(), "501": err.clone()}},
+        "delete": {"operationId": "unsubscribePush", "tags": ["notifications"], "description": "Forget this browser ({ endpoint }).", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"200": ok_json(obj)}},
+    }));
     paths.insert("/api/v1/files".into(), json!({
         "post": {"operationId": "uploadFile", "tags": ["files"],
             "description": "Upload a file as the raw request body. It stays pending, visible only to the uploader, until a record write sets a file field to its id. Server cap: KEELSON_MAX_UPLOAD_MB (default 10). Not available on the Cloudflare Worker yet (501 files_not_configured).",
@@ -141,7 +172,7 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
     }));
     paths.insert("/api/v1/batch".into(), json!({
         "post": {"operationId": "batch", "tags": ["batch"],
-            "description": "Several record writes in one all-or-nothing step, e.g. a quotation with its lines. Each operation runs as the caller with every check a single request has. A string that is exactly `$<ref>.<field>`, in a body value or as a whole path segment, takes that field from the result of the earlier operation named by `ref` (e.g. `$q.id`). Invariants, a record's own and those of the parents of every part (`part_of`) written, are checked once at the end, on the records as the batch leaves them. Any failure undoes everything and answers with that operation's status and error, plus `operation` (its index). At most 200 operations. Not available on the Cloudflare Worker (501 batch_not_supported).",
+            "description": "Several record writes in one all-or-nothing step, e.g. a quotation with its lines. Each operation runs as the caller with every check a single request has. A string that is exactly `$<ref>.<field>`, in a body value or as a whole path segment, takes that field from the result of the earlier operation named by `ref` (e.g. `$q.id`). A record's own invariants are checked at each operation that writes it; one that fails there is checked again at the end, on the records as the batch leaves them. The invariants of the parents of every part (`part_of`) written are checked at the end. Any failure undoes everything and answers with that operation's status and error, plus `operation` (its index). At most 200 operations. Not available on the Cloudflare Worker (501 batch_not_supported).",
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["operations"], "properties": {
                 "operations": {"type": "array", "maxItems": crate::parts::BATCH_MAX, "items": {"type": "object", "required": ["method", "path"], "properties": {
                     "method": {"type": "string", "enum": ["POST", "PATCH", "DELETE"]},

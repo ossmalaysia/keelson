@@ -5,10 +5,12 @@ use keelson_core::import::{self, Options, Report};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <import.jsonl>
-                      [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]";
+                      [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+       keelson import --from <source> --map map.yaml [--also extra.jsonl] [--files-dir <dir>] [--dry-run] [--replace] [--check-refs] [--json]
+       keelson import --verify --from <source> --map map.yaml [--also extra.jsonl] [--files-dir <dir>] [--all | --sample N] [--json]";
 
 /// Options that take a value; every other `--option` stands alone.
-const WITH_VALUE: [&str; 4] = ["--contract", "--db", "--database-url", "--files-dir"];
+const WITH_VALUE: [&str; 8] = ["--contract", "--db", "--database-url", "--files-dir", "--from", "--map", "--also", "--sample"];
 
 #[derive(Debug, PartialEq, Default)]
 pub struct Args {
@@ -18,6 +20,14 @@ pub struct Args {
     pub opts_replace: bool,
     pub opts_dry_run: bool,
     pub opts_check_refs: bool,
+    /// `--from`: a source to read through a map (docs/migrate.md).
+    pub from: Option<String>,
+    pub map: Option<String>,
+    pub also: Vec<String>,
+    pub json: bool,
+    pub verify: bool,
+    pub all: bool,
+    pub sample: Option<usize>,
 }
 
 /// Reads the command line. The input file may come before or after the options.
@@ -31,10 +41,18 @@ pub fn parse_args(rest: &[String]) -> Result<Args, String> {
             "--replace" => a.opts_replace = true,
             "--lenient" => a.opts_lenient = true,
             "--check-refs" => a.opts_check_refs = true,
+            "--json" => a.json = true,
+            "--verify" => a.verify = true,
+            "--all" => a.all = true,
             _ if WITH_VALUE.contains(&s) => {
                 let v = rest.get(i + 1).ok_or_else(|| format!("{} needs a value", s))?;
-                if s == "--files-dir" {
-                    a.files_dir = Some(v.clone());
+                match s {
+                    "--files-dir" => a.files_dir = Some(v.clone()),
+                    "--from" => a.from = Some(v.clone()),
+                    "--map" => a.map = Some(v.clone()),
+                    "--also" => a.also.push(v.clone()),
+                    "--sample" => a.sample = Some(v.parse().map_err(|_| format!("--sample takes a number of rows, not {}", v))?),
+                    _ => {}
                 }
                 i += 1;
             }
@@ -55,6 +73,13 @@ pub fn main(rest: &[String]) -> i32 {
             return 2;
         }
     };
+    if args.from.is_some() || args.map.is_some() || args.verify {
+        return crate::migrate_cli::main(&args, rest);
+    }
+    if !args.also.is_empty() || args.json || args.all || args.sample.is_some() {
+        eprintln!("error: --also, --json, --all and --sample go with --from and --map\n{}", USAGE);
+        return 2;
+    }
     let Some(input) = args.input.clone() else {
         eprintln!("{}", USAGE);
         return 2;

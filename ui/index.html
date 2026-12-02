@@ -2,6 +2,8 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Keelson</title>
 <link rel="icon" href="/assets/icon.png?v=2">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<meta name="theme-color" content="#2f6fed"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default">
 <script>try{var d=document.documentElement,t=localStorage.getItem('keelson.theme');if(t==='light'||t==='dark')d.dataset.theme=t;if(localStorage.getItem('keelson.menu')==='rail')d.classList.add('rail')}catch(e){}</script>
 <style>
 /* Design tokens. Colours live only in these blocks; everything below uses var(--name). See docs/ui.md. */
@@ -12,7 +14,7 @@
  --shadow:0 1px 2px rgba(16,24,40,.06),0 2px 8px rgba(16,24,40,.06);
  --s-1:4px;--s-2:8px;--s-3:12px;--s-4:16px;--s-5:24px;--s-6:32px;
  --r-sm:4px;--r-md:8px;--fs-sm:12px;--fs-md:14px;--fs-lg:16px;--fs-xl:20px;
- --side-w:220px;--rail-w:56px;--tap:40px;
+ --side-w:220px;--rail-w:56px;--tap:44px;
  --font:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,Menlo,Consolas,monospace}
 :root[data-theme=dark]{color-scheme:dark;
  --bg:#111317;--surface:#181b20;--surface-2:#1f232a;--fg:#e6e8eb;--muted:#99a2af;--border:#2f353d;
@@ -49,7 +51,7 @@ input:disabled,select:disabled{background:var(--surface-2);opacity:.75}
 textarea{font:var(--fs-sm)/1.5 var(--mono);width:100%;max-width:860px;height:52vh;padding:10px;tab-size:2}
 
 /* Card / box */
-.box,.card,.table-wrap,#ov form{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md)}
+.box,.card,.table-wrap,:is(#ov,#si,#dl) form{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md)}
 .box{padding:var(--s-4);margin-bottom:var(--s-3);max-width:860px;box-shadow:var(--shadow)}
 .box h3{margin:0 0 var(--s-1)}.box ul{margin:6px 0;padding-left:20px}.box .acts{margin-top:var(--s-3)}
 .gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:var(--s-3);max-width:900px}
@@ -86,11 +88,44 @@ tbody tr:last-child td{border-bottom:0}
 .f input:not([type=checkbox]),.f select{width:100%}
 .er{color:var(--danger);font-size:var(--fs-sm);margin-top:2px}
 form{width:min(440px,100%)}
-#ov form{width:min(440px,94vw);max-height:90vh;overflow:auto;padding:var(--s-4);box-shadow:var(--shadow)}
+:is(#ov,#si,#dl) form{width:min(440px,94vw);max-height:90vh;overflow:auto;padding:var(--s-4);box-shadow:var(--shadow)}:is(#ov,#si,#dl) form.wide{width:min(960px,96vw)}
 form.plain{background:none;border:0;padding:0;box-shadow:none}
 form h3{margin:0 0 var(--s-3)}
-#ov{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}
-#ov.on{display:flex}
+#ov,#si,#dl,#pal{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:50}#dl{z-index:60}#si{z-index:70}#pal{z-index:65;align-items:flex-start;padding-top:10vh}
+#ov.on,#si.on,#dl.on,#pal.on{display:flex}
+.cnt{display:inline-block;min-width:18px;padding:0 5px;border-radius:9px;background:var(--danger);color:var(--accent-fg);font-size:var(--fs-sm);font-style:normal;line-height:18px;text-align:center;margin-left:auto}
+#top #ttl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#bell,#find{position:relative;background:none;border-color:transparent;color:var(--fg)}#bell .cnt{position:absolute;top:2px;right:0}
+.note{display:block;padding:var(--s-3);border-bottom:1px solid var(--border);cursor:pointer;color:var(--fg);text-decoration:none}.note:hover{background:var(--hover)}.note.new{border-left:3px solid var(--accent)}.note small{color:var(--muted);display:block}
+/* Record page, stage and moves, chips, filters, search palette */
+.btn{display:inline-flex;align-items:center;justify-content:center;text-decoration:none;border:1px solid var(--border);border-radius:var(--r-sm);padding:6px 10px;min-height:32px;color:var(--fg);background:var(--surface)}
+.btn.p{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+form.page{width:auto;max-width:1100px}form.page h2{margin:var(--s-1) 0 var(--s-3);display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2)}
+.crumbs{font-size:var(--fs-sm);color:var(--muted)}
+.fl{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:0 var(--s-4)}
+form:not(.page) .fl{grid-template-columns:1fr}form.wide .fl{grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+.ro{display:block;min-height:32px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface-2)}
+h4.sub{margin:var(--s-3) 0 var(--s-2);font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.chip{display:inline-block;border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:0 var(--s-2);font-size:var(--fs-sm);font-weight:600;white-space:nowrap}
+.stage{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);padding:var(--s-3);margin-bottom:var(--s-3);border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface-2)}
+.stage .mv{border-color:var(--accent);color:var(--link);font-weight:600}
+a.go{font-size:var(--fs-sm);margin-left:var(--s-1)}
+form.page .box{max-width:none}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td.empty{text-align:center;padding:var(--s-6) var(--s-3);color:var(--muted);white-space:normal}td.empty p{margin:0 0 var(--s-3)}
+.filters{display:flex;flex-wrap:wrap;gap:var(--s-2);margin:0 0 var(--s-3)}.filters select{max-width:220px}.filters select.on{border-color:var(--accent);color:var(--link)}
+.xp{border-top:1px solid var(--border);padding:var(--s-2) 0}.xp summary{cursor:pointer}.xp code{display:block;font:var(--fs-sm)/1.5 var(--mono);color:var(--muted);margin:var(--s-1) 0 0 var(--s-4);white-space:pre-wrap}.xp ul{margin:var(--s-1) 0 0}
+.flash{position:fixed;left:50%;bottom:var(--s-5);transform:translateX(-50%);z-index:90;background:var(--fg);color:var(--bg);padding:var(--s-2) var(--s-4);border-radius:var(--r-md);box-shadow:var(--shadow)}
+.sec{display:block;width:calc(100% - 2*var(--s-4));text-align:left;background:none;border:0;padding:0;min-height:0}
+.gi .grp .sec{margin-left:var(--s-5);width:auto}.gi .grp .nv{padding-left:var(--s-5)}
+.srch{display:flex;align-items:center;gap:var(--s-2);margin:0 var(--s-3) var(--s-2);color:var(--muted);text-align:left}.srch span{flex:1}
+kbd{font:var(--fs-sm) var(--mono);border:1px solid var(--border);border-radius:var(--r-sm);padding:0 var(--s-1);color:var(--muted)}
+#pal .pane{width:min(640px,94vw);background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);overflow:hidden}
+#pal input{width:100%;border:0;border-bottom:1px solid var(--border);border-radius:0;padding:var(--s-3) var(--s-4);font-size:var(--fs-lg);min-height:48px}
+#pal ul{list-style:none;margin:0;padding:var(--s-1) 0;max-height:60vh;overflow:auto}#pal li{display:flex;gap:var(--s-3);align-items:baseline;padding:var(--s-2) var(--s-4);cursor:pointer}
+#pal li[aria-selected=true]{background:var(--hover)}#pal li small{color:var(--muted);margin-left:auto;white-space:nowrap}#pal li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pal .pcl{margin:0 var(--s-4) var(--s-3)}
+#pal .hint{padding:var(--s-2) var(--s-4);color:var(--muted);font-size:var(--fs-sm)}
+#off{position:fixed;left:0;right:0;bottom:0;z-index:80;padding:var(--s-3) var(--s-4) calc(var(--s-3) + env(safe-area-inset-bottom));background:var(--fg);color:var(--bg);text-align:center;font-weight:600}
 #dv{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:60}
 #dv.on{display:flex}
 #dv .pane{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);width:min(960px,96vw);height:92vh;display:flex;flex-direction:column;overflow:hidden}
@@ -126,11 +161,13 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
 @media (min-width:769px){
  html.rail #side{width:var(--rail-w)}
  html.rail #side h1{flex-direction:column;margin:0 0 var(--s-2);gap:var(--s-2)}
- html.rail #side h1 span,html.rail .nv span,html.rail .sec,html.rail #foot{display:none}
+ html.rail #side h1 span,html.rail .nv span,html.rail .sec,html.rail .srch span,html.rail .srch kbd,html.rail #foot{display:none}
  html.rail .cbtn{transform:rotate(180deg)}
  html.rail .nv{justify-content:center;padding:var(--s-2) 0}html.rail .nv i{display:flex}
  html.rail .grp{border-top:1px solid var(--border);margin-top:var(--s-2);padding-top:var(--s-2)}
  html.rail .grp.shut .gi{display:block}
+ html.rail .srch{margin:0 var(--s-2) var(--s-2);justify-content:center;min-height:32px}html.rail .srch::before{content:"\2315"}
+ html.rail .gi .grp .nv{padding-left:0}
 }
 
 /* Phones: drawer menu, top bar, full-width content, full-screen dialog */
@@ -148,12 +185,28 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
  .bar input{flex:1 1 100%;order:3;width:100%}
  button,input:not([type=checkbox]),select,button.sm{min-height:var(--tap)}
  input[type=checkbox]{width:22px;height:22px}
- #ov form{width:100%;height:100%;max-height:none;border:0;border-radius:0}
+ :is(#ov,#si,#dl) form{width:100%;height:100%;max-height:none;border:0;border-radius:0;padding-bottom:0}
+ :is(#ov,#si,#dl) form>.acts,form.page>.acts{position:sticky;bottom:0;background:var(--surface);margin:0 calc(-1*var(--s-4));padding:var(--s-2) var(--s-4) calc(var(--s-2) + env(safe-area-inset-bottom));border-top:1px solid var(--border);z-index:2}
  .row select{max-width:none}
+ /* a list becomes a stack of cards: each row a card, each cell "Column  value" */
+ table.cards thead{display:none}
+ table.cards,table.cards tbody{display:block}
+ table.cards tr{display:block;padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--border)}
+ table.cards td{display:flex;gap:var(--s-3);justify-content:space-between;padding:2px 0;border:0;max-width:none;white-space:normal;text-align:right}
+ table.cards td::before{content:attr(data-l);color:var(--muted);text-align:left;flex:none;max-width:45%}
+ table.cards td:first-child{font-weight:600;font-size:var(--fs-lg);text-align:left}
+ table.cards td:first-child::before{display:none}
+ table.cards td:empty,table.cards td.nil{display:none}
+ .table-wrap.tall{max-height:none;min-height:0}
+ .pg button{flex:1}
+ .btn{min-height:var(--tap)}.filters select{flex:1 1 40%;max-width:none}
+ .sec{min-height:var(--tap);display:flex;align-items:center}.seg button{min-height:var(--tap)}#pal li{min-height:var(--tap);align-items:center}.note{min-height:var(--tap)}a.go{display:inline-flex;align-items:center;min-height:var(--tap);padding:0 var(--s-2)}
+ #pal{padding-top:0}#pal .pane{width:100%;height:100%;border:0;border-radius:0}#pal ul{max-height:none}
+ form.page{padding-bottom:0}.fl{grid-template-columns:1fr}.srch{display:none}
 }
 </style></head><body>
-<header id="top"><button id="burger" type="button" title="Menu">&#9776;</button><span id="ttl">Keelson</span></header>
-<nav id="side"><h1></h1></nav><div id="bk"></div><div id="main"></div><div id="ov"></div>
+<header id="top"><button id="burger" type="button" title="Menu" aria-label="Menu">&#9776;</button><span id="ttl">Keelson</span><button id="find" type="button" title="Search" aria-label="Search"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M10 2a8 8 0 0 1 6.32 12.9l5.39 5.4-1.42 1.4-5.39-5.38A8 8 0 1 1 10 2zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg></button><button id="bell" type="button" title="Notifications" aria-label="Notifications"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1z"/></svg><b class="cnt" hidden></b></button></header>
+<nav id="side"><h1></h1></nav><div id="bk"></div><div id="main"></div><div id="ov"></div><div id="dl"></div><div id="si"></div><div id="off" role="status" hidden>You&rsquo;re offline. Nothing shown here is saved or up to date until the connection is back.</div>
 <script>
 const $=(t,p,x)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];if(x!=null)e.textContent=x;return e};
 // Preferences live in localStorage; it can be blocked, so every access is guarded.
@@ -162,7 +215,7 @@ const root=document.documentElement;let fold={};try{fold=JSON.parse(ls.get('keel
 function theme(k){if(k==='light'||k==='dark')root.dataset.theme=k;else delete root.dataset.theme;ls.set('keelson.theme',k)}
 const closeMenu=()=>document.body.classList.remove('open');
 const tw=t=>{const w=$('div',{className:'table-wrap'});w.append(t);return w};
-const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},me={scope:'use'};
+const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},refMore={},labs={},me={scope:'use'};
 const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
 const ROLE={use:'Staff',build:'Builder',owner:'Admin'};
 async function post(u,b){const r=await fetch(A+u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=null;try{j=await r.json()}catch(e){}
@@ -171,8 +224,8 @@ function field(fm,label,props){const w=$('div',{className:'f'}),i=$('input',prop
 function signIn(msg){return new Promise(res=>{const fm=$('form');fm.append($('h3',0,'Sign in to Keelson'));if(msg)fm.append($('p',{className:'mut'},msg));
  const u=field(fm,'User name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password',{type:'password',autocomplete:'current-password',required:true});
  const er=$('div',{className:'er'}),a=$('div',{className:'acts'});a.append($('button',{className:'p',type:'submit'},'Sign in'));fm.append(er,a);
- fm.onsubmit=async e=>{e.preventDefault();er.textContent='';try{await post('/auth/login',{name:u.value.trim(),password:p.value});ov.className='';locked=false;res()}catch(x){er.textContent=x.message}};
- locked=true;ov.replaceChildren(fm);ov.className='on';u.focus()})}
+ fm.onsubmit=async e=>{e.preventDefault();er.textContent='';try{const w=await post('/auth/login',{name:u.value.trim(),password:p.value});si.className='';si.replaceChildren();locked=false;res(w&&w.name)}catch(x){er.textContent=x.message}};
+ locked=true;si.replaceChildren(fm);si.className="on";u.focus()})}
 function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head('Keelson'),foot());const fm=$('form',{className:'plain'});
  const u=field(fm,'Your user name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password (at least 10 characters)',{type:'password',autocomplete:'new-password',required:true,minLength:10}),
   p2=field(fm,'Password again',{type:'password',autocomplete:'new-password',required:true});
@@ -182,14 +235,19 @@ function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head
   try{await post('/auth/setup',{name:u.value.trim(),password:p.value,setup_code:c?c.value:undefined});res()}catch(x){er.textContent=x.message}};
  main.replaceChildren($('h2',0,'Welcome to Keelson'),$('p',{className:'mut'},'This server has no accounts yet. The first account is the admin: it can add people, approve changes to the app and manage access.'),fm);u.focus()})}
 let locked=false,signing=null;
-async function api(m,u,b){const r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined});
- if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});await signing;return api(m,u,b)}
+// No connection: say so, rather than show what may be out of date (nothing is kept offline).
+function offline(on){offBar.hidden=!on}addEventListener('online',()=>offline(false));addEventListener('offline',()=>offline(true));
+async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined})}
+ catch(x){offline(true);throw new Error('You’re offline: this was not '+(m==='GET'?'loaded':'saved')+'. Try again when the connection is back.')}offline(false);
+ if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});const who=await signing;
+  // someone else signed in here: start again as them, rather than show what the last person had open
+  if(me&&me.actor&&who&&who!==me.actor){location.reload();return new Promise(()=>{})}return api(m,u,b)}
  let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
-const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),ttl=document.getElementById('ttl');
+const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),dl=document.getElementById('dl'),si=document.getElementById('si'),offBar=document.getElementById('off'),ttl=document.getElementById('ttl');
 document.getElementById('burger').onclick=()=>document.body.classList.toggle('open');document.getElementById('bk').onclick=closeMenu;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage()};
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Notifications:()=>notificationsPage()};
 function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',textContent:'«'});ttl.textContent=t;
  const lab=()=>b.title=root.classList.contains('rail')?'Expand menu':'Collapse menu';lab();
  b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
@@ -200,54 +258,134 @@ function foot(v){const d=$('div',{id:'foot'}),s=$('div',{className:'seg',title:'
  d.append(s);if(v)d.append($('a',{className:'ver',href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+v));return d}
 function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
  // each item shows initials in the collapsed rail; the title is its tooltip
- const item=(n,p,fn)=>{const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:n,tabIndex:0}),w=n.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:n[0]).toUpperCase()),$('span',0,n));
-  a.onclick=()=>{closeMenu();fn?fn():show(n)};a.onkeydown=e=>{if(e.key==='Enter')a.onclick()};p.append(a)};
- const grp=(k,label,fill)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('div',{className:'sec',tabIndex:0,title:'Fold or unfold'},label),b=$('div',{className:'gi'});
-  l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;ls.set('keelson.fold',JSON.stringify(fold))};l.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();l.onclick()}};
-  fill(b);g.append(l,b);side.append(g)};
- for(const n of Object.keys(meta.entities))item(n,side);if(can('owner'))item('Audit',side);
- grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b)});
- grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);
-  item('Sign out',b,async()=>{try{await post('/auth/logout',{})}catch(e){}location.reload()})});
+ // every item is a link to its address (#/Name), so it opens in a new tab too
+ const item=(n,p,fn,t)=>{t=t||n;const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:t,href:fn?'#':'#/'+n}),w=t.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:t[0]).toUpperCase()),$('span',0,t));
+  if(n===cur&&!fn)a.setAttribute('aria-current','page');a.onclick=e=>{closeMenu();if(fn){e.preventDefault();fn()}};p.append(a);return a};
+ // a group folds (remembered in keelson.fold); groups can sit inside groups
+ const grp=(k,label,fill,p)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('button',{type:'button',className:'sec',title:'Fold or unfold'},label),b=$('div',{className:'gi'});
+  l.setAttribute('aria-expanded',String(!fold[k]));l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;l.setAttribute('aria-expanded',String(!fold[k]));ls.set('keelson.fold',JSON.stringify(fold))};
+  fill(b);g.append(l,b);(p||side).append(g)};
+ const sb=$('button',{type:'button',className:'srch',title:'Search and go to (/ or Ctrl+K)'});sb.append($('span',0,'Search…'),$('kbd',0,'/'));sb.onclick=()=>{closeMenu();palette()};side.append(sb);
+ const nb=item('Notifications',side,null,'Notifications');nb.id='nvn';paintCount();
+ // the menu as /meta gives it (`menu`: a tree, already in order); an older server: entities by `order`
+ const tree=meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)}));
+ const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p)}};
+ walk(tree,side);
+ grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')});
+ grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+  item('Sign out',b,async()=>{if(!leaveOk())return;dirty=false;
+   // this device stops getting this person's notifications: the next person here must not see them
+   try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
+   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})});
  side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
-const PS=100;let off=0,total=0,ftimer;
-async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(filt.trim())q.set('q',filt.trim());
- if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);
- const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length}
-async function show(n){cur=n;sort=null;filt='';off=0;nav();main.replaceChildren($('p',{className:'mut'},'Loading...'));
+// Filters are the list endpoint's own `?field=value` (exact match); `filters` holds the ones picked.
+const PS=100;let off=0,total=0,ftimer,filters={};
+async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(cur!=='Audit')q.set('labels','1');if(filt.trim())q.set('q',filt.trim());
+ if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);if(cur!=='Audit')for(const[k,v]of Object.entries(filters))q.set(k,v);
+ const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length;
+ for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}
+// The address says what is open, so a link can be shared and Back works:
+// #/Entity (a list; ?q=, sort=, offset= and field=value filters), #/Entity/<id>, #/Entity/new, #/Notifications ...
+function listHash(){const q=new URLSearchParams();if(filt.trim())q.set('q',filt.trim());if(sort)q.set('sort',(sort.d<0?'-':'')+sort.c);if(off)q.set('offset',off);for(const[k,v]of Object.entries(filters))q.set(k,v);const s=q.toString();return'#/'+cur+(s?'?'+s:'')}
+let listState={};
+function keepHash(){const h=listHash();listState[cur]=h;if(location.hash!==h){history.replaceState(null,'',h);lastHash=h}}
+function go(h){closeMenu();if(location.hash===h)route();else location.hash=h}
+let lastHash='',dirty=false;
+// a form with changes not saved asks before anything else opens
+function leaveOk(){return!dirty||confirm('Leave without saving your changes?')}
+addEventListener('hashchange',()=>{if(!meta)return;if(dirty&&!leaveOk()){history.replaceState(null,'',lastHash);return}dirty=false;route()});
+async function route(){if(!meta)return;lastHash=location.hash;ov.className='';const m=/^#\/([^/?]+)(?:\/([^?]+))?(?:\?(.*))?$/.exec(location.hash)||[];const n=m[1]&&decodeURIComponent(m[1]),id=m[2]&&decodeURIComponent(m[2]),q=new URLSearchParams(m[3]||'');
+ if(!n){const f=firstEntity();if(f)history.replaceState(null,'','#/'+f);return f?route():null}
+ if(PAGES[n]||n==='Audit'){await show(n);return}
+ if(!meta.entities[n]){cur=null;nav();main.replaceChildren($('h2',0,'Not found'),$('p',{className:'mut'},'There is nothing called “'+n+'” here, or you may not see it.'));return}
+ if(id)return openRecord(n,id==='new'?null:id);
+ await show(n,q)}
+function firstEntity(){const f=x=>{for(const i of x){if(i.entity)return i.entity;const r=i.items&&f(i.items);if(r)return r}};return meta.menu?f(meta.menu):(menuEntities()[0]||[])[0]||Object.keys(meta.entities)[0]}
+async function show(n,q){q=q||new URLSearchParams();cur=n;filt=q.get('q')||'';off=Number(q.get('offset'))||0;const s=q.get('sort');sort=s?{c:s.replace(/^-/,''),d:s.startsWith('-')?-1:1}:null;
+ filters={};for(const[k,v]of q)if(!['q','sort','offset'].includes(k))filters[k]=v;
+ nav();ttl.textContent=PAGES[n]||n==='Audit'?n:etitle(n);document.title=ttl.textContent+' \u00b7 '+((meta.app&&(meta.app.title||meta.app.name))||'Keelson');main.replaceChildren($('p',{className:'mut'},'Loading…'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{await load()}catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
-function colName(c){const f=cur!=='Audit'&&meta.entities[cur].fields[c];return f&&f.label?f.label:c}
+// One record on its own page (its address is #/Entity/<id>); `null`: a new one.
+async function openRecord(n,id){if(cur!==n){cur=n;sort=null;filt='';off=0;filters={}}nav();ttl.textContent=etitle(n);main.replaceChildren($('p',{className:'mut'},'Loading…'));
+ let rec=null;if(id)try{rec=await api('GET','/records/'+n+'/'+encodeURIComponent(id)+'?labels=1');for(const[e,m]of Object.entries(rec._labels||{}))labs[e]=Object.assign(labs[e]||{},m);delete rec._labels}
+  catch(e){main.replaceChildren(crumbs(n),$('p',{className:'er'},e.message));return}
+ await form(rec,n)}
+function crumbs(n,last){const d=$('nav',{className:'crumbs'});d.setAttribute('aria-label','Breadcrumb');const a=$('a',{href:listState[n]||'#/'+n},etitle(n));d.append(a);if(last)d.append(' › ',$('span',0,last));return d}
+function menuEntities(){return Object.keys(meta.entities).map((n,i)=>[n,meta.entities[n].menu||{show:true},i]).filter(x=>x[1].show!==false).sort((a,b)=>(a[1].order==null?1e9:a[1].order)-(b[1].order==null?1e9:b[1].order)||a[2]-b[2])}
+function etitle(n){const e=meta.entities[n];return e&&e.title||n}
+function ftitle(e,c){const d=meta.entities[e]||{},f=(d.fields||{})[c]||(d.computed||{})[c];return f?f.title||f.label||c:c}
+function colName(c){return cur==='Audit'?c:ftitle(cur,c)}
 // A web address, email or phone opens as a link; clicking it does not open the record.
-function cell(c,v){const td=$('td');const f=cur!=='Audit'&&c!=='id'&&meta.entities[cur].fields[c];const s=fmt(c,v);const href=f&&s?{url:/^https?:\/\//.test(s)?s:'',email:'mailto:'+s,phone:'tel:'+s.replace(/[^+\d]/g,'')}[f.type]:'';
+function fdef(e,c){const d=meta.entities[e]||{};return(d.fields||{})[c]||(d.computed||{})[c]}
+// A web address, email or phone opens as a link; clicking it does not open the record. A choice
+// (enum) shows as a chip; numbers line up on the right; a date's full time is its tooltip.
+function cell(c,v){const td=$('td');td.dataset.l=colName(c);const f=cur!=='Audit'&&c!=='id'&&fdef(cur,c);const s=fmt(c,v);const href=f&&s?{url:/^https?:\/\//.test(s)?s:'',email:'mailto:'+s,phone:'tel:'+s.replace(/[^+\d]/g,'')}[f.type]:'';
+ if(v==null||s==='')td.className='nil';
  if(f&&f.type==='file'&&v!=null){[].concat(v).forEach((x,n)=>{if(n)td.append(', ');td.append(fileLink(x))});return td}
+ if(f&&(f.type==='number'||f.type==='money'))td.classList.add('num');
+ if((f&&/date/.test(f.type)||/^(at|created_at|updated_at)$/.test(c))&&v)td.title=new Date(v).toLocaleString();
+ if(f&&f.type==='enum'&&s){td.append($('span',{className:'chip'},s));return td}
  if(href){const a=$('a',{href,target:f.type==='url'?'_blank':'',rel:'noopener'},s);a.onclick=e=>e.stopPropagation();td.append(a)}else td.textContent=s;return td}
 function fileLink(x){const a=$('a',{href:A+'/files/'+x.id,download:x.name,rel:'noopener'},x.name);a.onclick=e=>e.stopPropagation();return a}
-function cols(){if(cur==='Audit')return['at','actor','ip','surface','entity','id','action'];return['id',...Object.keys(meta.entities[cur].fields)]}
-function fmt(c,v){if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return when(v);
- if(cur!=='Audit'&&c!=='id'){const f=meta.entities[cur].fields[c];if(f&&f.type==='datetime'){return when(v)}
-  if(f&&f.type==='ref'&&refs[f.entity]){const r=refs[f.entity].find(x=>x.id===v);if(r)return r.title||r.name||v}
+function cols(){if(cur==='Audit')return['at','actor','ip','surface','entity','id','action'];const l=meta.entities[cur].list;return l&&l.length?l:Object.keys(meta.entities[cur].fields)}
+function lab(e,id){const r=(labs[e]||{})[id];if(r)return r;const x=(refs[e]||[]).find(y=>y.id===id);return x&&(x.title||x.name)||String(id)}
+function money(v){return v.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}
+function fmt(c,v,ent){ent=ent||cur;if(v==null)return'';if(typeof v==='boolean')return v?'Yes':'No';if(c==='at'||c==='created_at'||c==='updated_at')return ago(v);
+ if(ent!=='Audit'&&c!=='id'){const f=fdef(ent,c);if(f&&f.type==='datetime')return when(v);if(f&&f.type==='date')return day(v);
+  if(f&&f.type==='money'&&typeof v==='number')return money(v)
+  if(f&&f.type==='number'&&typeof v==='number')return v.toLocaleString(undefined,{maximumFractionDigits:4})
+  if(f&&f.type==='ref')return lab(f.entity,v)
   if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ')}
  return typeof v==='object'?JSON.stringify(v):String(v)}
-function render(){const bar=$('div',{className:'bar'});bar.append($('h2',0,cur));
- const er=$('p',{className:'er'}),re=async()=>{er.textContent='';try{await load()}catch(e){er.textContent=e.message}body()};
- const fi=$('input',{placeholder:'Search...',value:filt});fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
- if(cur!=='Audit'&&(!meta.entities[cur].can||meta.entities[cur].can.create)){const b=$('button',{className:'p'},'New');b.onclick=()=>form(null);bar.append(b)}
- const t=$('table',{className:cur==='Audit'?'':'clk'}),th=$('thead'),tr=$('tr');
- for(const c of cols()){const h=$('th',0,colName(c)+(sort&&sort.c===c?(sort.d>0?' ▲':' ▼'):''));
-  if(cur!=='Audit')h.onclick=async()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};off=0;try{await load()}catch(e){er.textContent=e.message;return}render()};tr.append(h)}
- th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts pg'}),wr=$('div',{className:'table-wrap tall'});wr.append(t);main.replaceChildren(bar,er,wr,pg);
+// Dates in the reader's own way of writing them: "3 Dec 2026"; a datetime at midnight is a date;
+// otherwise without seconds. When a record was made or changed: "5 min ago", then the date.
+function day(v){const m=/^(\d{4})-(\d\d)-(\d\d)$/.exec(v);const d=m?new Date(+m[1],m[2]-1,+m[3]):new Date(v);return isNaN(d)?String(v):d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'})}
+function when(v){if(v==null||v==='')return'';const n=Number(v),d=new Date(n>1e9?n*1000:v);if(isNaN(d))return String(v);
+ const date=d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});return d.getHours()||d.getMinutes()?date+', '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}):date}
+function ago(v){const d=new Date(v),s=(Date.now()-d)/1000;if(isNaN(d))return String(v);if(s<0||s>6*86400)return when(v);const r=new Intl.RelativeTimeFormat(undefined,{numeric:'auto'});
+ return s<60?r.format(0,'second'):s<3600?r.format(-Math.floor(s/60),'minute'):s<86400?r.format(-Math.floor(s/3600),'hour'):r.format(-Math.floor(s/86400),'day')}
+// The choices a list can be filtered by: its columns (and the lifecycle field) that are a choice,
+// yes/no, a person, or a link to a short list; each is the list endpoint's `?field=value`.
+async function filterChoices(){const e=meta.entities[cur],lc=e.lifecycle,out=[];const ks=[...new Set([...(lc?[lc.field]:[]),...cols()])];
+ for(const k of ks){const f=(e.fields||{})[k];if(!f)continue;
+  if(f.type==='enum')out.push([k,(f.values||[]).map(v=>[v,v])]);
+  else if(f.type==='bool')out.push([k,[['true','Yes'],['false','No']]]);
+  else if(f.type==='user'){if(!people)try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(x){people=[]}if(people.length)out.push([k,people.map(p=>[p,p])])}
+  else if(f.type==='ref'){await refList(f.entity);if(!refMore[f.entity]&&(refs[f.entity]||[]).length)out.push([k,refs[f.entity].map(r=>[r.id,lab(f.entity,r.id)]).sort((a,b)=>a[1].localeCompare(b[1]))])}}
+ return out}
+async function refList(E){if(refs[E])return;try{const j=await api('GET','/records/'+E+'?labels=1&limit=200');refs[E]=j.items||[];refMore[E]=j.next_offset!=null;for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}catch(e){refs[E]=[]}}
+async function relist(){try{await load()}catch(x){}render()}
+async function render(){const bar=$('div',{className:'bar'}),aud=cur==='Audit',e=meta.entities[cur];bar.append($('h2',0,aud?cur:etitle(cur)));keepHash();
+ const er=$('p',{className:'er',role:'alert'}),re=async()=>{er.textContent='';keepHash();try{await load()}catch(x){er.textContent=x.message}body()};
+ const fi=$('input',{type:'search',placeholder:'Search '+(aud?'the log':etitle(cur).toLowerCase())+'…',value:filt});fi.setAttribute('aria-label','Search this list');
+ fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
+ const canNew=!aud&&(!e.can||e.can.create);if(canNew){const b=$('a',{className:'btn p',href:'#/'+cur+'/new'},'New');bar.append(b)}
+ // filters
+ const fb=$('div',{className:'filters'});if(!aud)for(const[k,opts]of await filterChoices()){const s=pick(true,opts,filters[k]||'');s.options[0].textContent=ftitle(cur,k)+': all';s.setAttribute('aria-label','Filter by '+ftitle(cur,k));if(filters[k])s.className='on';
+  s.onchange=()=>{if(s.value)filters[k]=s.value;else delete filters[k];off=0;relist()};fb.append(s)}
+ if(Object.keys(filters).length||filt){const c=$('button',{type:'button',className:'sm'},'Clear');c.onclick=()=>{filters={};filt='';off=0;relist()};fb.append(c)}
+ const t=$('table',{className:aud?'cards':'clk cards'}),th=$('thead'),tr=$('tr');
+ for(const c of cols()){const h=$('th',0,colName(c));const f=!aud&&fdef(cur,c);if(f&&(f.type==='number'||f.type==='money'))h.className='num';
+  if(sort&&sort.c===c){h.setAttribute('aria-sort',sort.d>0?'ascending':'descending');h.append(sort.d>0?' ▲':' ▼')}
+  if(!aud&&(!f||f.type!=='file')){h.tabIndex=0;h.title='Sort';h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};off=0;re().then(render)};h.onkeydown=x=>{if(x.key==='Enter')h.onclick()}}tr.append(h)}
+ th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts pg'}),wr=$('div',{className:'table-wrap tall'});wr.append(t);
+ main.replaceChildren(bar);if(fb.children.length)main.append(fb);main.append(er,wr,pg);
  function body(){tb.replaceChildren();const r=rows;
   const pv=$('button',{type:'button',disabled:off===0},'Previous'),nx=$('button',{type:'button',disabled:off+r.length>=total},'Next');
   pv.onclick=()=>{off=Math.max(0,off-PS);re()};nx.onclick=()=>{off+=PS;re()};
   pg.replaceChildren($('span',{className:'mut'},total?(off+1)+'–'+(off+r.length)+' of '+total.toLocaleString():''),$('span',{className:'sp'}),pv,nx);
-  for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(cur!=='Audit')tr.onclick=()=>form(x);tb.append(tr)}
-  if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'mut'},'No rows');tr.append(td);tb.append(tr)}}
+  pg.hidden=!r.length;
+  // a row opens its record's page; Enter does the same from the keyboard
+  for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(!aud){tr.tabIndex=0;tr.onclick=ev=>{if(ev.target.closest('a'))return;go('#/'+cur+'/'+encodeURIComponent(x.id))};tr.onkeydown=ev=>{if(ev.key==='Enter')tr.onclick(ev)}}tb.append(tr)}
+  if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'empty'});
+   if(filt||Object.keys(filters).length){td.append($('p',0,'Nothing matches.'));const c=$('button',{type:'button'},'Clear search and filters');c.onclick=()=>{filters={};filt='';off=0;relist()};td.append(c)}
+   else{td.append($('p',0,aud?'The log is empty.':'No '+etitle(cur).toLowerCase()+' yet.'));if(canNew)td.append($('a',{className:'btn p',href:'#/'+cur+'/new'},'New '+etitle(cur).toLowerCase()))}
+   tr.append(td);tb.append(tr)}}
  body()}
-function localDT(v){if(!v){return''}const d=new Date(v);if(Number.isNaN(d.getTime())){return''}const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())}
-function when(v){if(v==null||v==='')return'';const n=Number(v),d=new Date(n>1e9?n*1000:v);return isNaN(d)?String(v):d.toLocaleString()}
+function localDT(v){if(!v){return''}const d=new Date(v);if(Number.isNaN(d.getTime())){return''}const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+(d.getSeconds()?':'+p(d.getSeconds()):'')}
 function reportBox(r){const d=$('div');if(!r)return d;
  if(r.changes&&r.changes.length){const u=$('ul');for(const c of r.changes)u.append($('li',0,c.text));d.append(u)}else d.append($('p',{className:'mut'},'No differences from the live contract.'));
  if(r.impact&&r.impact.length){d.append($('b',0,'Impact on existing data'));const u=$('ul',{className:'warn'});for(const c of r.impact)u.append($('li',0,c));d.append(u)}
@@ -267,7 +405,7 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
  const chk=$('button',0,'Check'),pr=$('button',{className:'p'},'Propose change'),row=$('div',{className:'row'});row.append(sm,chk,pr);
  chk.onclick=async()=>{er.textContent='';out.replaceChildren();try{out.append(reportBox(await api('POST','/changes/validate',{contract:ta.value})))}catch(e){er.textContent=e.message}};
  pr.onclick=async()=>{er.textContent='';if(!sm.value.trim()){er.textContent='Add a one-line summary first.';return}
-  try{await api('POST','/changes',{contract:ta.value,summary:sm.value.trim()});show('Changes')}catch(e){er.textContent=e.message}};
+  try{await api('POST','/changes',{contract:ta.value,summary:sm.value.trim()});go('#/Changes')}catch(e){er.textContent=e.message}};
  main.replaceChildren(bar,$('p',{className:'mut'},'The contract is the app. Edit it here, check the impact, then propose the change for approval.'),ta,row,er,out,$('h3',0,'Versions'));
  const t=$('table'),tb=$('tbody'),wr=tw(t);wr.style.maxWidth='860px';t.append(tb);
  for(const v of vs.items){const tr=$('tr');tr.append($('td',0,'v'+v.version+(v.version===vs.current?' (live)':'')),$('td',0,when(v.applied_at)),$('td',0,v.applied_by||''),$('td',0,v.note||''));const td=$('td');
@@ -321,18 +459,23 @@ function connectPage(){const u=location.origin+'/mcp';const bar=$('div',{classNa
   $('h3',0,'Claude Code'),$('pre',0,'claude mcp add --transport http keelson '+u),$('p',{className:'mut'},'Claude Code opens the same sign-in page in your browser. For a script that cannot sign in, an admin can create an API key in Settings and send it as: Authorization: Bearer <key>'),
   $('h3',0,'Local (stdio), on the machine that runs Keelson'),$('pre',0,'keelson mcp --contract contract.yaml --db keelson.db'),
   $('p',{className:'mut'},'Roles: Staff = work with records · Builder = also propose changes to the app · Admin = also approve them. A connected AI client can propose changes at most; approving is always done by an admin here.'))}
-async function explain(rec,box){try{const j=await api('GET','/explain/'+cur+'/'+rec.id);const L=[];
-  for(const[k,c]of Object.entries(j.computed||{})){L.push(k+' = '+JSON.stringify(c.result)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
-  for(const c of j.invariants||[]){L.push((c.result===true?'✓ ':'✗ ')+(c.message||c.id)+'   ('+c.expr+')');for(const t of c.trace||[])L.push('    '+t.source+' → '+JSON.stringify(t.value))}
-  box.replaceChildren($('pre',0,L.length?L.join('\n'):'No computed fields or rules on this entity.'))}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
+// Explain (GET /explain): each worked-out value and rule with its result; the formula and the values
+// it read fold open underneath.
+async function explain(rec,box,ent){ent=ent||cur;try{const j=await api('GET','/explain/'+ent+'/'+rec.id);const d=$('div',{className:'box'});d.append($('h3',0,'How this '+etitle(ent).toLowerCase()+' is worked out'));
+  const show=v=>v==null?'(empty)':typeof v==='number'?v.toLocaleString(undefined,{maximumFractionDigits:4}):typeof v==='object'?JSON.stringify(v):String(v);
+  const item=(head,res,expr,trace,bad)=>{const x=$('details',{className:'xp'+(bad?' bad':'')});const s=$('summary');s.append($('b',0,head),' ',$('span',{className:bad?'er':'mut'},res));x.append(s,$('code',0,expr||''));
+   if((trace||[]).length){const u=$('ul');for(const t of trace)u.append($('li',0,t.source+' = '+show(t.value)));x.append(u)}d.append(x)};
+  const cs=Object.entries(j.computed||{});if(cs.length)d.append($('h4',{className:'sub'},'Worked-out values'));for(const[k,c]of cs)item(ftitle(ent,k),'= '+show(c.result),c.expr,c.trace,false);
+  const iv=j.invariants||[];if(iv.length)d.append($('h4',{className:'sub'},'Rules'));for(const c of iv)item(c.message||c.id,c.result===true?'holds':'does not hold',c.expr,c.trace,c.result!==true);
+  if(!cs.length&&!iv.length)d.append($('p',{className:'mut'},'Nothing here is worked out, and no rules apply.'));box.replaceChildren(d)}catch(e){box.replaceChildren($('p',{className:'er'},e.message))}}
 // A record's documents: each opens in the viewer (a draft until it is issued), with every issued version listed.
 // A layout document opens as the PDF Keelson draws (its HTML a click away); a template as HTML.
-async function documents(rec,box){try{const j=await api('GET','/documents/'+cur+'/'+rec.id);const d=$('div',{className:'box'});
+async function documents(rec,box,ent){ent=ent||cur;try{const j=await api('GET','/documents/'+ent+'/'+rec.id);const d=$('div',{className:'box'});
   // a link opens the document in a viewer on this page; ctrl/cmd-click still opens a tab
   const open=(u,t,pdf)=>{const a=$('a',{href:u,target:'_blank',rel:'noopener'});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent,pdf)};return a};
   const q=(x,p)=>{const v=[p,x.pdf?'format=pdf':''].filter(Boolean).join('&');return A+x.url.slice(A.length)+(v?'?'+v:'')};
   for(const x of j.items){const h=$('div',{className:'row'}),o=open(q(x,''),x.title,x.pdf);o.textContent='Open '+x.title+(x.pdf?' (PDF)':'')+(x.versions.length?'':' (draft)');
-   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.pdf){const w=open(A+x.url.slice(A.length),x.title,false);w.textContent='HTML';h.append(w)}
+   h.append($('b',0,x.title),$('span',{className:'badge'},x.audience),o);if(x.pdf){const dl=$('a',{href:q(x,''),download:'',rel:'noopener'},'Download PDF');h.append(dl)}if(x.pdf){const w=open(A+x.url.slice(A.length),x.title,false);w.textContent='HTML';h.append(w)}
    if(x.versions.length){const p=open(q(x,'preview=1'),x.title,x.pdf);p.textContent='Draft from the record as it is now';h.append(p)}d.append(h);
    if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(q(x,'version='+v.version),x.title,x.pdf);a.textContent='Version '+v.version;
      li.append(a,$('span',{className:'mut'},' · issued '+when(v.rendered_at)+' by '+(v.rendered_by||'?')));u.append(li)}d.append(u)}
@@ -388,15 +531,22 @@ function fileInput(k,f,v,fl){const i=$('input',{type:'file',multiple:!!f.multipl
  const ks=fl[k]=v==null?[]:[v].flat(),ls=$('div');
  const draw=()=>{ls.replaceChildren();ks.forEach((x,n)=>{const r=$('div'),rm=$('button',{type:'button',className:'d sm'},'Remove');rm.onclick=()=>{ks.splice(n,1);ks.changed=true;draw()};r.append(fileLink(x),' ',rm);ls.append(r)})};draw();
  return{i,pre:ls}}
+// A ref picker: the first 200 records by name; with more, a search box asks the server for others (?q=)
+function refInput(E,val){const opts=(refs[E]||[]).map(r=>[r.id,lab(E,r.id)]);if(val&&!opts.some(o=>o[0]===val))opts.unshift([val,lab(E,val)]);const i=pick(true,opts,val);
+ if(!refMore[E])return{i};const q=$('input',{type:'search',placeholder:'Search '+etitle(E)+'...'});let tm;
+ q.oninput=()=>{clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/records/'+E+'?'+new URLSearchParams({q:q.value,limit:'50',labels:'1'}));
+  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);const keep=i.value,seen=new Set();i.replaceChildren($('option',{value:''},''));
+  if(keep){i.append($('option',{value:keep},lab(E,keep)));seen.add(keep)}for(const r of j.items||[])if(!seen.has(r.id))i.append($('option',{value:r.id},lab(E,r.id)));i.value=keep}catch(e){}},300)};
+ return{i,pre:q}}
 function fieldInput(k,f,v,rec,lc,fl){const val=v==null?'':v;
  switch(f.type){
   case'enum':return{i:pick(!f.required||!f.default,stageValues(f,k,v,rec,lc).map(o=>[o,o]),val)};
-  case'ref':return{i:pick(true,(refs[f.entity]||[]).map(r=>[r.id,String(r.title||r.name||r.id)]),val)};
+  case'ref':return refInput(f.entity,val);
   case'user':return{i:pick(true,(people||[]).map(n=>[n,n]),v==null?(f.default==='current_user'&&!rec?me.actor:''):v)};
   case'bool':return{i:$('input',{type:'checkbox',checked:!!v})};
   case'file':return fileInput(k,f,v,fl);
   case'date':return{i:$('input',{type:'date',value:v||''})};
-  case'datetime':return{i:$('input',{type:'datetime-local',step:1,value:localDT(v)})};
+  case'datetime':return{i:$('input',{type:'datetime-local',step:v&&new Date(v).getSeconds()?1:60,value:localDT(v)})};
   case'number':case'money':return{i:$('input',{type:'number',step:'any',value:val})};
   default:return{i:$('input',{type:{email:'email',phone:'tel',url:'url'}[f.type]||'text',value:val,placeholder:{email:'name@example.com',phone:'+60 12-345 6789',url:'https://'}[f.type]||''})}}}
 // What the form sends for one field: undefined leaves it out of a new record.
@@ -404,40 +554,109 @@ function readValue(f,i,rec){if(f.type==='bool'){return i.checked}if(i.value===''
  if(f.type==='number'||f.type==='money'){return Number(i.value)}
  if(f.type==='datetime'){const d=new Date(i.value);return Number.isNaN(d.getTime())?i.value:d.toISOString()}
  return i.value}
-async function form(rec){const fields=meta.entities[cur].fields,lc=meta.entities[cur].lifecycle,cando=meta.entities[cur].can||{create:true,update:true,delete:true};
+// `ent`: the entity (the open list's by default); `fixed`: values the form keeps (a line's link to its header);
+// `back`: what to open after a save or delete (the header, for one of its lines)
+async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle,cando=E.can||{create:true,update:true,delete:true};
+ // a record opens on its own page; a header's line (`back`) opens over its header
+ const modal=!!back;dirty=false;
+ const done=()=>{dirty=false;if(modal){ov.className='';back()}else go(listState[ent]||'#/'+ent)};
  if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
- for(const f of Object.values(fields))if(f.type==='ref'&&!refs[f.entity]){try{refs[f.entity]=(await api('GET','/records/'+f.entity)).items||[]}catch(e){refs[f.entity]=[]}}
+ for(const[k,f]of Object.entries(fields))if(f.type==='ref'&&!(k in fixed))await refList(f.entity);
  const filled=new Set(((lc&&lc.transitions)||[]).flatMap(t=>Object.keys(t.set||{})));
- const fm=$('form'),inp={},errs={},fl={};fm.append($('h3',0,(rec?'Edit ':'New ')+cur));
- for(const[k,f]of Object.entries(fields)){const w=$('div',{className:'f'});const l=$('label',0,(f.label||k)+(f.required?' *':''));let i,pre;const v=rec?rec[k]:(f.default!=null?f.default:undefined);
-  ({i,pre}=fieldInput(k,f,v,rec,lc,fl));
-  // fields a move fills in (approved_by, approved_on, ...) are not typed in
+ // a locked record: final (lock_terminal) takes nothing; in a lock_states stage only its moves
+ const st=rec&&lc?rec[lc.field]:lc&&lc.initial,fin=!!(rec&&lc&&lc.lock_terminal&&(lc.terminal||[]).includes(st)),held=!fin&&!!(rec&&lc&&(lc.lock_states||[]).includes(st));
+ // the moves this person may make from here (from /meta: `allowed`), one button per place it leads
+ const seen=new Set(),moves=rec&&lc&&!fin?(lc.transitions||[]).filter(t=>(t.from||[]).includes(st)&&t.allowed!==false&&!seen.has(t.to)&&seen.add(t.to)):[];
+ const name=rec?((labs[ent]||{})[rec.id]||String(rec.id)):'New '+etitle(ent).toLowerCase();
+ const fm=$('form',{className:modal?((E.parts||[]).length?'wide':''):'page'}),inp={},errs={},fl={},wrap={};fm.noValidate=true;
+ if(modal)fm.append($('h3',0,(rec?'Edit ':'New ')+etitle(ent)));
+ else{fm.append(crumbs(ent,rec?name:'New'));const h=$('h2',0,name);if(rec&&lc&&st!=null)h.append(' ',$('span',{className:'chip'},String(st)));fm.append(h)}
+ // `form` in the contract: the fields shown, in that order; a move's `inputs` are asked for when the move is made
+ const fv=E.form,mvin=new Set(((lc&&lc.transitions)||[]).flatMap(t=>t.inputs||[])),onlyIn=k=>fv&&!fv.includes(k)&&mvin.has(k),shown=k=>!fv||fv.includes(k)||mvin.has(k)||k in fixed;
+ const order=(o,isc)=>{const ks=Object.keys(o).filter(k=>isc?(!fv||fv.includes(k)):shown(k));return fv?ks.sort((a,b)=>(fv.indexOf(a)<0?1e9:fv.indexOf(a))-(fv.indexOf(b)<0?1e9:fv.indexOf(b))):ks};
+ const g=$('div',{className:'er',role:'alert'});
+ // the stage: where the record is, and a button for each move this person may make
+ if(rec&&lc&&(moves.length||fin||held)){const sb=$('div',{className:'stage'});
+  if(fin||held)sb.append($('span',{className:'mut'},fin?'This '+etitle(ent).toLowerCase()+' is '+st+' and can no longer be changed.':'This '+etitle(ent).toLowerCase()+' is '+st+(moves.length?': only these moves can be made.':' and cannot be changed by you.')));
+  else sb.append($('span',{className:'mut'},'Move to:'));
+  for(const t of moves){const b=$('button',{type:'button',className:'mv',title:(t.title||t.name||'')+' → '+t.to},(t.title||t.name||'Move')+' → '+t.to);b.onclick=()=>move(t);sb.append(b)}fm.append(sb)}
+ const grid=$('div',{className:'fl'});fm.append(grid);
+ for(const k of order(fields,false)){const f=fields[k];const w=$('div',{className:'f'});wrap[k]=w;if(onlyIn(k))w.hidden=true;const id='f_'+k;const l=$('label',{htmlFor:id},(f.title||f.label||k)+(f.required?' *':''));let i,pre;
+  const v=k in fixed?fixed[k]:rec?rec[k]:lc&&k===lc.field?lc.initial:(f.default!=null?f.default:undefined);
+  // a line's link to its header is kept, shown by the header's name; no list of every header is read
+  if(k in fixed&&f.type==='ref'){i=$('input',{type:'text',value:lab(f.entity,v)});pre=''}else({i,pre}=fieldInput(k,f,v,rec,lc,fl));i.id=id;
   // a numbered field gets its value from its series, never from the form
   if(f.numbering&&!v){i.placeholder='Numbered automatically '+(f.numbering.on&&f.numbering.on!=='create'?'on '+f.numbering.on:'when saved')}
-  if(f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update))i.disabled=true;
-  inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);fm.append(w)}
+  // fields a move fills in (approved_by, ...) are not typed in; the stage changes only by a move
+  if(k in fixed||f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update)||fin||held||(lc&&k===lc.field))i.disabled=true;
+  if(pre&&pre.tagName==='INPUT'&&i.disabled)pre.hidden=true;
+  if(f.type==='ref'&&v&&!(k in fixed)&&meta.entities[f.entity]){const a=$('a',{className:'go',href:'#/'+f.entity+'/'+encodeURIComponent(v),title:'Open '+lab(f.entity,v)},'Open');l.append(' ',a)}
+  inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);grid.append(w)}
  // computed values: worked out by Keelson on every save, shown read-only
- for(const[k,c]of Object.entries(meta.entities[cur].computed||{})){const w=$('div',{className:'f'}),v=rec?rec[k]:null;
-  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?v.toLocaleString(undefined,{maximumFractionDigits:2}):fmt(k,v);
-  w.append($('label',0,(c.label||k.replace(/_/g,' ').replace(/^./,x=>x.toUpperCase()))+' (computed)'),$('input',{type:'text',value:s,disabled:true,title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')}));fm.append(w)}
- const g=$('div',{className:'er'}),acts=$('div',{className:'acts'});
- const sv=$('button',{className:'p',type:'submit'},'Save'),ca=$('button',{type:'button'},'Cancel');ca.onclick=()=>ov.className='';
- if(rec?cando.update:cando.create)acts.append(sv);if(rec&&cando.delete){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete this record?'))return;
-  try{await api('DELETE','/records/'+cur+'/'+rec.id);ov.className='';show(cur)}catch(e){g.textContent=e.message}};acts.append(d)}
- const xb=$('div');if(rec){const x=$('button',{type:'button'},'Explain');x.onclick=()=>explain(rec,xb);acts.append(x)}
- if(rec&&Object.keys(meta.entities[cur].documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb);acts.append(d)}
+ const comp=E.computed||{},cg=$('div',{className:'fl'});for(const k of order(comp,true)){const c=comp[k];const w=$('div',{className:'f'}),v=rec?rec[k]:null;
+  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?(c.type==='money'?money(v):v.toLocaleString(undefined,{maximumFractionDigits:2})):fmt(k,v,ent);
+  const o=$('output',{className:'ro',title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')},s||'—');w.append($('label',0,(c.title||c.label||k)),o);cg.append(w)}
+ if(cg.children.length){fm.append($('h4',{className:'sub'},'Worked out'),cg)}
+ const acts=$('div',{className:'acts'});
+ const sv=$('button',{className:'p',type:'submit'},rec?'Save':'Create'),ca=$('button',{type:'button'},modal?'Back':rec?'Close':'Cancel');ca.onclick=()=>{if(leaveOk())done()};
+ if(rec?cando.update&&!fin&&!held:cando.create)acts.append(sv);if(rec&&cando.delete&&!fin&&!held){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete '+name+'? This cannot be undone.'))return;
+  try{await api('DELETE','/records/'+ent+'/'+rec.id);done()}catch(e){g.textContent=e.message}};acts.append(d)}
+ const xb=$('div');if(rec&&!modal){const x=$('button',{type:'button'},'Explain');x.title='How each worked-out value and rule came out';x.onclick=()=>explain(rec,xb,ent);acts.append(x)}
+ if(rec&&!modal&&Object.keys(E.documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb,ent);acts.append(d)}
  acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);
- fm.onsubmit=async e=>{e.preventDefault();const b={};
-  for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled)continue;errs[k].textContent='';let v;
+ // its lines (entities whose `part_of` link points here, from /meta `parts`), edited from this form
+ if(rec)for(const pt of E.parts||[])if(meta.entities[pt.entity])fm.insertBefore(await linesBox(ent,rec,pt,fin||held),g);
+ // what the form sends: the fields that can be changed (undefined: leave out of a new record)
+ async function collect(){const b=Object.assign({},fixed);let ok=true;
+  for(const[k,[i,f]]of Object.entries(inp)){if(i.disabled||wrap[k].hidden)continue;errs[k].textContent='';
    if(f.type==='file'){const fs=[...i.files],ks=fl[k];if(!fs.length&&!ks.changed)continue;const ids=[];
-    for(const x of fs)try{ids.push((await upload(x)).id)}catch(er){errs[k].textContent=er.message;return}
+    for(const x of fs)try{ids.push((await upload(x)).id)}catch(er){errs[k].textContent=er.message;ok=false}
     b[k]=f.multiple?[...ks,...ids]:ids.length?ids[0]:(ks[0]||null);continue}
-   v=readValue(f,i,rec);
-   if(v!==undefined)b[k]=v}
-  g.textContent='';try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+cur+'/'+rec.id,b)}else await api('POST','/records/'+cur,b);ov.className='';show(cur)}
-  catch(er){const x=er.err;if(x&&x.field&&errs[x.field])errs[x.field].textContent=x.message;else g.textContent=er.message}};
- ov.replaceChildren(fm);ov.className='on'}
-ov.onclick=e=>{if(e.target===ov&&!locked)ov.className=''};
+   const v=readValue(f,i,rec);if(v!==undefined)b[k]=v}
+  return ok?b:null}
+ const fail=er=>{const x=er.err;if(x&&x.field&&errs[x.field]&&!wrap[x.field].hidden){errs[x.field].textContent=x.message;inp[x.field][0].focus()}else{g.textContent=er.message;g.scrollIntoView({block:'nearest'})}};
+ fm.onsubmit=async e=>{e.preventDefault();g.textContent='';const b=await collect();if(!b)return;sv.disabled=true;
+  try{if(rec){if(rec.version!=null)b.version=rec.version;await api('PATCH','/records/'+ent+'/'+rec.id,b);dirty=false;if(modal)done();else{await openRecord(ent,rec.id);flash('Saved')}}
+   else{const r=await api('POST','/records/'+ent,b);dirty=false;
+    // a new record opens on its own page (with its lines, if it has some); a new line goes back to its header
+    if(modal)done();else{history.replaceState(null,'','#/'+ent+'/'+encodeURIComponent(r.id));await openRecord(ent,r.id);flash('Created')}}}
+  catch(er){fail(er)}finally{sv.disabled=false}};
+ // a move: the lifecycle field to where it leads, with the fields it asks for (its `inputs`) and any edits
+ async function move(t){g.textContent='';const ins=(t.inputs||[]).filter(k=>fields[k]);let extra={},msg='',prev={};
+  if(!ins.length&&!confirm((t.title||t.name)+': move '+name+' to '+t.to+'?'))return;
+  // a move that asks for fields: the server's answer (a guard's message) is shown in the same dialog
+  for(;;){if(ins.length){extra=await askInputs(t,ins,msg,prev);if(!extra)return;prev=extra}
+   const b=held?{}:await collect();if(!b)return;delete b[lc.field];Object.assign(b,extra,{[lc.field]:t.to});if(rec.version!=null)b.version=rec.version;
+   try{await api('PATCH','/records/'+ent+'/'+rec.id,b);dirty=false;if(modal)done();else{await openRecord(ent,rec.id);flash((t.title||t.name)+': done')}return}
+   catch(er){if(!ins.length){fail(er);return}msg=er.message}}}
+ async function askInputs(t,ins,msg,prev){return new Promise(res=>{const d=$('form'),ii={};d.append($('h3',0,(t.title||t.name)+' → '+t.to));if(msg)d.append($('p',{className:'er',role:'alert'},msg));
+  for(const k of ins){const f=fields[k],w=$('div',{className:'f'}),id='m_'+k;const{i,pre}=fieldInput(k,f,k in prev?prev[k]:rec[k],rec,lc,{});i.id=id;w.append($('label',{htmlFor:id},(f.title||k)+' *'),pre||'',i);ii[k]=[i,f];d.append(w)}
+  const a=$('div',{className:'acts'}),okb=$('button',{type:'submit',className:'p'},t.title||'Move'),no=$('button',{type:'button'},'Cancel');a.append(okb,$('span',{className:'sp'}),no);d.append(a);
+  const close=v=>{dl.className='';dl.replaceChildren();res(v)};no.onclick=()=>close(null);
+  d.onsubmit=e=>{e.preventDefault();const o={};for(const[k,[i,f]]of Object.entries(ii))o[k]=readValue(f,i,rec);close(o)};
+  dl.replaceChildren(d);dl.className='on';const first=d.querySelector('input,select,textarea');if(first)first.focus()})}
+ fm.addEventListener('input',()=>{dirty=true});fm.addEventListener('change',()=>{dirty=true});
+ if(modal){ov.replaceChildren(fm);ov.className='on';const f1=fm.querySelector('input:not([disabled]),select:not([disabled])');if(f1)f1.focus()}
+ else{main.replaceChildren(fm);ttl.textContent=name;document.title=name+' · '+etitle(ent)}}
+function flash(m){const s=$('div',{className:'flash',role:'status'},m);document.body.append(s);setTimeout(()=>s.remove(),2500)}
+// The lines of a header on its page: one page of them (GET /records/{Line}?{via}={id}&labels=1), each
+// opened over the page and saved through the same record endpoints; locks and roles are the server's.
+async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],box=$('div',{className:'box'}),er=$('p',{className:'er'});
+ const reopen=async()=>{ov.className='';await openRecord(ent,rec.id)};
+ const h=$('h3',0,etitle(L));box.append(h);
+ const cs=(d.list&&d.list.length?d.list:Object.keys(d.fields)).filter(c=>c!==pt.via);
+ let j={items:[]};try{j=await api('GET','/records/'+L+'?'+new URLSearchParams({[pt.via]:rec.id,labels:'1',limit:'200'}))}catch(e){er.textContent=e.message}
+ for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
+ const t=$('table',{className:'clk cards'}),hr=$('tr');for(const c of cs)hr.append($('th',0,ftitle(L,c)));const th=$('thead');th.append(hr);const tb=$('tbody');t.append(th,tb);
+ const show1=(c,v)=>{const f=d.fields[c]||(d.computed||{})[c];if(f&&f.type==='money'&&typeof v==='number')return money(v);if(v==null)return'';if(f&&f.type==='ref')return lab(f.entity,v);if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ');if(typeof v==='number')return v.toLocaleString(undefined,{maximumFractionDigits:2});if(typeof v==='boolean')return v?'Yes':'No';return typeof v==='object'?JSON.stringify(v):String(v)};
+ for(const x of j.items||[]){const tr=$('tr');tr.tabIndex=0;for(const c of cs){const f=fdef(L,c),td=$('td',0,show1(c,x[c]));td.dataset.l=ftitle(L,c);if(f&&(f.type==='number'||f.type==='money'))td.className='num';tr.append(td)}
+  tr.onclick=()=>{if(leaveOk()){dirty=false;form(x,L,{[pt.via]:rec.id},reopen)}};tr.onkeydown=e=>{if(e.key==='Enter')tr.onclick()};tb.append(tr)}
+ if(!(j.items||[]).length){const tr=$('tr');tr.append($('td',{colSpan:cs.length,className:'mut'},'No lines yet'));tb.append(tr)}
+ const wr=$('div',{className:'table-wrap'});wr.append(t);box.append(wr);
+ if(j.next_offset!=null)box.append($('p',{className:'mut'},'Showing the first '+(j.items||[]).length+' of '+j.total+'; open '+etitle(L)+' for the rest.'));
+ if(!locked&&(!d.can||d.can.create)){const a=$('button',{type:'button'},'Add '+etitle(L).toLowerCase());a.onclick=()=>{if(leaveOk()){dirty=false;form(null,L,{[pt.via]:rec.id},reopen)}};box.append(a)}
+ box.append(er);return box}
+ov.onclick=e=>{if(e.target===ov&&!locked&&leaveOk()){dirty=false;ov.className=''}};
 async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('owner')){main.replaceChildren($('h2',0,'Not set up yet'),$('p',{className:'mut'},'An admin needs to choose a template for this workspace first.'));return}
  const er=$('p',{className:'er'});let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){er.textContent=e.message}
  const g=$('div',{className:'gal'});
@@ -445,8 +664,69 @@ async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('o
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append($('span',{className:'tag'},n));c.append(d)}
   c.onclick=async()=>{er.textContent='';try{await api('POST','/workspace',{template:x.id});start()}catch(e){er.textContent=e.message}};g.append(c)}
  main.replaceChildren($('h2',0,'Start a workspace'),$('p',{className:'mut'},'Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();const n=Object.keys(meta.entities);
+async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();poll();if(meta.app&&meta.app.theme_color)document.querySelector('meta[name=theme-color]').content=meta.app.theme_color;const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
- show(n[0])}catch(e){main.textContent='Failed to load: '+e.message}}
+ route()}catch(e){if(!navigator.onLine||e instanceof TypeError||/offline/.test(e.message)){offline(true);const b=$('button',{className:'p'},'Try again');b.onclick=()=>location.reload();main.replaceChildren($('h2',0,'You\u2019re offline'),$('p',{className:'mut'},'This app shows only what the server sends; nothing is kept on this device. Connect, then try again.'),b);return}main.textContent='Failed to load: '+e.message}}
+// Installable: the service worker keeps only the page, so the installed app opens and can say it is offline.
+// Notifications (GET /notifications): a count on the bell and the menu, the list on its own page,
+// and Web Push on this device when the person turns it on (only on their click).
+let unread=0;
+function paintCount(){const t=unread>99?'99+':String(unread);for(const el of[document.querySelector('#bell .cnt'),document.querySelector('#nvn .cnt')||(()=>{const n=document.getElementById('nvn');if(!n)return null;const b=$('b',{className:'cnt'});n.append(b);return b})()])if(el){el.textContent=t;el.hidden=!unread}
+ document.getElementById('bell').title=unread?unread+' unread notifications':'Notifications'}
+async function poll(){if(!meta||document.hidden)return;try{const j=await api('GET','/notifications?unread=1&limit=1');if(j.unread!==unread){unread=j.unread;paintCount()}}catch(e){}}
+setInterval(poll,60000);document.addEventListener('visibilitychange',poll);
+document.getElementById('bell').onclick=()=>go('#/Notifications');document.getElementById('find').onclick=()=>palette();
+// a link inside the app: '#/Entity/id' opens that record
+function openUrl(u){const m=/^\/?(#\/.*)$/.exec(u||'');if(leaveOk()){dirty=false;go(m?m[1]:'#/Notifications')}}
+if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
+const keyBytes=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');const b=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(b,c=>c.charCodeAt(0))};
+async function pushBox(){const d=$('div',{className:'box'});d.append($('h3',0,'On this device'));const p=$('p',{className:'mut'}),acts=$('div',{className:'acts'}),er=$('p',{className:'er'});d.append(p,acts,er);
+ const ios=/iP(hone|ad|od)/.test(navigator.userAgent),standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+ let k={};try{k=await api('GET','/push/key')}catch(e){}
+ if(!k.public_key){p.textContent='This server does not send push notifications. They are listed here; the bell shows how many are new.';return d}
+ if(!('serviceWorker' in navigator)||!('PushManager' in window)||!window.isSecureContext){p.textContent=ios&&!standalone?'On iPhone and iPad, add this app to the Home Screen first (Share, then Add to Home Screen) and open it from there to turn on notifications.':'This browser cannot receive notifications from this address. Use the https address of this app (or localhost on the server itself).';return d}
+ const reg=await navigator.serviceWorker.ready;let sub=await reg.pushManager.getSubscription();
+ // the server may have dropped it (expired, or another person signed in here): tell it again
+ if(sub&&Notification.permission==='granted')try{await api('POST','/push/subscriptions',sub.toJSON())}catch(e){}
+ const draw=()=>{acts.replaceChildren();er.textContent='';
+  if(Notification.permission==='denied'){p.textContent='Notifications are blocked for this app in the browser settings. Allow them there, then reload.';return}
+  if(sub){p.textContent='Notifications are on for this device. You are told about the records you can see when the app’s rules say so.';const off=$('button',0,'Turn off on this device');
+   off.onclick=async()=>{try{await api('DELETE','/push/subscriptions',{endpoint:sub.endpoint});await sub.unsubscribe();sub=null;draw()}catch(e){er.textContent=e.message}};acts.append(off)}
+  else{p.textContent='Get a notification on this device when something needs you, even when the app is closed.';const on=$('button',{className:'p'},'Turn on notifications');
+   on.onclick=async()=>{er.textContent='';try{if(await Notification.requestPermission()!=='granted'){draw();return}
+    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(k.public_key)});await api('POST','/push/subscriptions',sub.toJSON());draw()}catch(e){er.textContent=e.message}};acts.append(on)}};
+ draw();return d}
+async function notificationsPage(){const j=await api('GET','/notifications?limit=100');unread=j.unread;paintCount();
+ const bar=$('div',{className:'bar'});bar.append($('h2',0,'Notifications'));
+ if(j.unread){const all=$('button',0,'Mark all read');all.onclick=async()=>{await api('POST','/notifications/read-all');show('Notifications')};bar.append(all)}
+ const list=$('div',{className:'table-wrap'});
+ for(const n of j.items){const a=$('a',{className:'note'+(n.read_at?'':' new'),href:n.url&&n.url.startsWith('#')?n.url:'#',tabIndex:0});a.append($('b',0,n.title));if(n.body)a.append($('span',0,' '+n.body));a.append($('small',0,when(n.created_at)));
+  a.onclick=async e=>{e.preventDefault();if(!n.read_at)try{await api('POST','/notifications/'+encodeURIComponent(n.id)+'/read')}catch(x){}poll();openUrl(n.url)};list.append(a)}
+ if(!j.items.length)list.append($('p',{className:'mut',style:'padding:var(--s-3)'},'Nothing yet. The app’s automations tell you here when something needs you.'));
+ main.replaceChildren(bar,list,await pushBox())}
+// Search and go to (/ or Ctrl/Cmd+K): menu entries by name, then records anywhere by name and
+// searchable fields (GET /search: only what this person may read).
+function palette(){let pal=document.getElementById('pal');if(!pal){pal=$('div',{id:'pal'});pal.onclick=e=>{if(e.target===pal)close()};document.body.append(pal)}
+ const back=document.activeElement,inp=$('input',{type:'search',placeholder:'Search records or go to…',autocomplete:'off'}),ul=$('ul',{role:'listbox',id:'palres'}),hint=$('div',{className:'hint'},'Type to search. ↑↓ to choose, Enter to open, Esc to close.');
+ inp.setAttribute('role','combobox');inp.setAttribute('aria-controls','palres');inp.setAttribute('aria-label','Search records or go to');
+ const pane=$('div',{className:'pane'}),cb=$('button',{type:'button',className:'sm pcl'},'Close');cb.onclick=()=>close();pane.append(inp,ul,hint,cb);pal.replaceChildren(pane);pal.className='on';inp.focus();
+ let items=[],sel=0,tm,seq=0;
+ function close(){pal.className='';pal.replaceChildren();if(back&&back.focus)back.focus()}
+ function draw(){ul.replaceChildren();items.forEach((x,i)=>{const li=$('li',{id:'pr'+i});li.setAttribute('role','option');li.setAttribute('aria-selected',String(i===sel));li.append($('span',0,x.t),$('small',0,x.k));li.onmousedown=e=>{e.preventDefault();sel=i;pickIt()};ul.append(li)});
+  inp.setAttribute('aria-activedescendant',items.length?'pr'+sel:'');const c=ul.children[sel];if(c)c.scrollIntoView({block:'nearest'})}
+ function pickIt(){const x=items[sel];if(!x)return;close();if(leaveOk()){dirty=false;go(x.h)}}
+ const menu=[];const walk=(a,p)=>{for(const x of a){if(x.entity)menu.push({t:x.title,k:p||'List',h:'#/'+x.entity});else walk(x.items||[],(p?p+' / ':'')+x.title)}};walk(meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)})),'');
+ for(const p of['Notifications','Settings','Assets','Connect'].concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p,k:'Page',h:'#/'+p});
+ async function find(){const q=inp.value.trim().toLowerCase(),my=++seq;items=menu.filter(m=>!q||m.t.toLowerCase().includes(q)).slice(0,q?8:12);sel=0;draw();
+  if(q.length<2)return;clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/search?'+new URLSearchParams({q,limit:'20'}));if(my!==seq)return;
+   for(const r of j.items){const v=r.match&&r.match.value;items.push({t:r.label||v||r.id,k:etitle(r.entity)+(r.label&&v&&!r.label.includes(v)?' · '+ftitle(r.entity,r.match.field)+': '+v:''),h:'#/'+r.entity+'/'+encodeURIComponent(r.id)})}
+   if(!j.items.length&&!items.length)hint.textContent='Nothing found for “'+inp.value.trim()+'”.';else hint.textContent=j.truncated?'Showing the first matches; type more to narrow down.':'↑↓ to choose, Enter to open, Esc to close.';draw()}catch(e){hint.textContent=e.message}},200)}
+ inp.oninput=find;inp.onkeydown=e=>{if(e.key==='ArrowDown'){e.preventDefault();sel=Math.min(items.length-1,sel+1);draw()}else if(e.key==='ArrowUp'){e.preventDefault();sel=Math.max(0,sel-1);draw()}
+  else if(e.key==='Enter'){e.preventDefault();pickIt()}else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}};find()}
+document.addEventListener('keydown',e=>{if(!meta||si.className==='on')return;const t=e.target,typing=t&&(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)||t.isContentEditable);
+ if((e.key==='k'||e.key==='K')&&(e.ctrlKey||e.metaKey)){e.preventDefault();palette()}else if(e.key==='/'&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();palette()}
+ else if(e.key==='Escape'&&dl.className!=='on'&&ov.className==='on'&&!locked&&leaveOk()){dirty=false;ov.className=''}});
+let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;if(meta)nav()});
+if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
 start();
 </script></body></html>

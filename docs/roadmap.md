@@ -88,6 +88,20 @@ acting, other records, or time passing.
     disk, and removal of files no longer attached to a record after a
     retention period.
 
+15. **CI/CD for apps built on Keelson.** A Keelson app is its contract, so a
+    pipeline checks the contract, tests its rules, and delivers it to the running
+    server; no app code to build and no schema migrations. Planned pieces, all
+    commands any CI (or a plain local script) can run, and any AI can use:
+    - `keelson test`: business-rule tests in YAML (act as a role, create, move,
+      expect a value or an error) against a throwaway database.
+    - `keelson plan --to <server>`: what a contract change does to the live app
+      (the change report, before anyone approves it).
+    - `keelson deploy --to <server>`: propose the change; a person approves it in
+      the UI as today (optionally a dedicated deploy key approves, recorded in the
+      history); rollback restores the previous version.
+    - `keelson ci init --github | --gitlab | --local`: writes a ready pipeline
+      (validate, test, plan, deploy) or a local script and pre-push hook.
+
 ## Recently done
 
 What each release added is in the [release notes](https://keelson.ossmalaysia.com/releases)

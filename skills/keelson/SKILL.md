@@ -56,6 +56,15 @@ When someone describes an app they want, do this in order:
    Keep the project out of temporary folders before real data goes in.
 7. **Say what is not possible yet** (list at the end) instead of working around it.
 
+### Moving an existing app onto Keelson
+
+If the app already exists and holds data (its own PostgreSQL or SQLite
+database, or a CSV export), follow the Keelson port guide
+(`keelson skills print port`, or the MCP resource `keelson://skills/port`): inspect the old database read-only with
+`keelson source inspect`, write the contract, map the old tables to it in a
+`map.yaml`, then `keelson import --from ... --map map.yaml` and prove it with
+`keelson import --verify`. Never load old records through the API or MCP.
+
 ### Accounts
 
 ```bash
@@ -179,6 +188,68 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
+- **Names people see** (optional): `title: Quotation line` on an entity
+  is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
+  gives every entity a `title` (its own, or its name in words:
+  `QuotationLine` → "Quotation line") and every field and computed value a
+  `title` (its `label`, or its name in words: `created_by` → "Created by";
+  a word in capitals stays, `SST_rate` → "SST rate"). Show these rather
+  than working names out in a front-end.
+- **The menu** (optional): `menu: { group: Sales, order: 10 }` lists an
+  entity under a heading; `menu: { group: [Sales, Quotations], order: 12 }`
+  under Quotations inside Sales (groups in groups, outermost first, at most
+  4 levels; a `/` in a name is just a character, so the list form is the
+  only way to nest). `menu: false` leaves it out of the menu (lines edited
+  inside their header, lookup tables). Order: siblings (entities and
+  groups side by side) come lowest `order` first; a group's order is the
+  lowest `order` of anything inside it, so `Sales` with orders 110–147
+  comes before `Settings` with 910–930 whichever entity the contract lists
+  first; anything without an order keeps its contract position, after
+  those with one. To give a group its own place or heading, add a top-level
+  `menu_groups: { Settings: { title: Administration, order: 900 } }`
+  (keyed by group name, at any level). It is only presentation: the
+  records stay readable through the API as before. `/api/v1/meta` gives
+  every entity `menu: { show, group, path, order }` (`group` is the path
+  joined with " / ", for one-level front-ends) and, at the top, `menu`:
+  the whole menu as a tree already in order, of only the entities the
+  person may know: `[{ entity, title } | { group, title, path, items }]`.
+  Show that tree rather than sorting entities in a front-end.
+- **Search** (optional): the search across the app (`GET /api/v1/search`,
+  see REST API) covers the entities shown in the menu that have a record
+  name (`label`) or a `searchable: true` field, matching those fields.
+  `search: false` on an entity leaves it out; `search: true` puts one in
+  that is not in the menu. Mark the fields people look records up by
+  (codes, numbers, emails) `searchable: true`; they are indexed too.
+- **Move names**: a transition can have `title: Back to draft`;
+  `/api/v1/meta` gives every move a `title` (its own, or its `name` in
+  words: `start_quoting` → "Start quoting"), for buttons.
+- **List columns** (optional): `list: [number, customer, status,
+  display_total]` are the columns a list shows, in that order: stored
+  fields, computed values and `id` (shown only when listed). Search, sort
+  and filters still cover every field. `/api/v1/meta` gives `list` (the
+  columns this person may read, or `null`: every field).
+- **Header and lines on one screen**: `/api/v1/meta` gives each entity
+  `parts: [{ entity, via }]`, the entities whose `part_of: true` link
+  points at it (only those the person may read). A front-end shows a
+  header's lines with `GET /api/v1/records/{entity}?{via}={header id}&labels=1&limit=200`
+  and adds, changes or deletes them with the record endpoints (or
+  `POST /api/v1/batch` for several at once); locks and roles are checked
+  there as for any write. The built-in UI does exactly this in a header's
+  form. Its pickers for a `ref` field offer the first 200 records by name
+  (`?labels=1&limit=200`) and, when there are more, a search box that asks
+  the list endpoint (`?q=`); a front-end should do the same rather than
+  read a whole list.
+- **Record names** (`label` on the entity): what a record is called where
+  another points at it (lists, pickers, AI clients). One field
+  (`label: company_name`) or a text with `{field}` placeholders and the
+  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only the
+  entity's own stored fields and `id`: not a `ref`, a `file` or a computed
+  value (the check refuses them). Without `label`: the first required `text`
+  field, else a field called `title` or `name`, else a numbered field; with
+  none of these a record is shown by its id. `/api/v1/meta` (MCP `describe_app`) gives each
+  entity's `label` (`null` when there is none, or the person may not read a
+  field it is made from). A person gets a record's name only if they may
+  read that record and every field of its label.
 - **Fields unique together**: `unique: [item, currency]` on the entity (next
   to `fields`) means no two records may share that pair (one price per item
   and currency). Give a list of lists for several sets:
@@ -312,6 +383,28 @@ a `ref` to its parent, then:
 - **`lock_terminal: true`** makes a record read-only once it reaches a
   terminal state: any edit or delete is refused with `409 record_locked`.
   Without it, `terminal` only stops the lifecycle field from changing.
+- **`lock_states: [Issued]`** makes a record read-only while it is in one of
+  those (non-terminal) states, except for its moves: a save may change the
+  lifecycle field along a transition, and the move's `set` fills its fields
+  (and a numbering `on:` the move gives the number); any other change, an
+  empty save, or a delete is refused with `409 record_locked`, e.g. "this
+  Invoice is Issued and `notes` can no longer be changed; only its moves can
+  be made (pay, void)". Fields sent back with the value they have are fine
+  (a form sends every field). Use it for an issued quotation or invoice that
+  can still be accepted, paid or voided. The save that moves *into* the
+  state is not locked yet, so it may still edit fields. Automations write
+  through the same checks, so an automation `update` of a record in a locked
+  state is refused too: copy values with the move's `set` instead.
+  `/api/v1/meta` carries `lock_terminal` and `lock_states` on the lifecycle:
+  show such a record's form read-only, with only the allowed moves.
+- **`inputs: [field, …]`** on a transition lists fields the person fills
+  *when making that move*, accepted in the same save even in a locked state:
+  a void reason, a payment reference, a reject comment. E.g.
+  `{ name: void, from: [Draft, Issued], to: Void, inputs: [void_reason], guard: "trim(void_reason) != ''" }`.
+  Only that move takes them (another move, or the field alone, is still
+  `record_locked`); the lifecycle field and numbered fields cannot be inputs.
+  `/api/v1/meta` lists each move's `inputs`: a form shows those fields when the
+  person picks the move.
 
 ### Header and lines
 
@@ -334,7 +427,9 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
 - **Lines of a locked header are locked.** With `lock_terminal: true` on the
   header, its lines cannot be added, changed, moved or deleted once it is in a
   terminal state: `409 record_locked`, "this Quotation is Accepted and its
-  QuotationLine records can no longer be changed".
+  QuotationLine records can no longer be changed". The same holds while the
+  header is in one of its `lock_states`, though the header itself can still
+  make its moves.
 - Both follow the chain up: a part of a part counts for the grandparent.
 - `part_of` is only for `ref` fields; an entity may have several. A `ref`
   without it is only a link: a rollup over it is current on every read, but
@@ -361,11 +456,27 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
   `$q.number`. Use it to turn a quotation into an invoice: read the quotation
   and its lines, then one batch that creates the invoice (`ref: inv`) and each
   line with `"invoice": "$inv.id"`.
-- Every operation runs as the caller with all the checks of a single request.
-  Invariants (each record's own, and its header's) are checked once, at the
-  end, on the records as the batch leaves them; guards and access as each
-  operation runs, so a move's guard sees the lines added before it. Documents
-  a move keeps are rendered after those checks, from the final records.
+- Every operation runs as the caller with all the checks of a single request:
+  guards, access, locks and each record's own invariants as the operation
+  runs, so a move's guard sees the lines added before it, and a line whose
+  rule reads its header (`quotation.status == 'Draft'`) is checked against
+  the header as it is then. So lines can be added and the header issued
+  (or moved into a `lock_states` stage) in one batch, lines first; a line
+  written after the move meets the header's lock or rule at its own
+  operation.
+- An invariant that fails at its operation does not refuse the batch yet: it
+  is checked again at the end, on the records as the batch leaves them, and
+  refuses only if it still fails there. That is how a header with a rule such
+  as `line_count > 0` is created before its lines. A header's rules are also
+  checked at the end whenever one of its lines (`part_of`) changed in the
+  batch. A rule that held at a record's last write is not re-checked because
+  another record changed later, exactly as with separate requests (a line
+  is not re-checked when its header moves). Like a single request, a rule is
+  judged before its own write is stored: a line rule that reads a header
+  total (`quotation.subtotal <= 1000`) sees the total without this line, so
+  put a limit on the total as a rule of the header instead (it is checked
+  whenever a line changes). Documents a move keeps are rendered after the end
+  checks, from the final records.
 - Success: `200 { "results": [ { "status": 201, "body": {...} }, ... ] }`.
   Any failure saves nothing (no audit entry, no document number used, no
   document kept) and
@@ -451,6 +562,10 @@ entities:
           set: { approved_by: current_user, approved_on: today }
 ```
 
+  `set: { approved_at: null }` clears a field when the move is made (an
+  approval reset when a document is sent back); a required or numbered field
+  cannot be cleared.
+
 - **`roles`** on a transition: only someone holding one of them (inherited
   roles count) may make the move; others get `403 not_allowed`, e.g. "Only
   Manager may approve". Admins may make any move. A move without `roles` is
@@ -467,7 +582,19 @@ entities:
   product. The field must hold the same type (`number` and `money` mix; any
   text-like value fits a `text` field), and it must not be readable by
   someone who could not read the linked value (or the contract is refused).
-  It replaces whatever the client
+- **`set` can copy the record's own values**, stored or computed (rollups
+  included): `set: { issued_subtotal: subtotal, issued_total: total }` keeps
+  the totals as they were when the quotation was issued, in the same save as
+  the move (no automation afterwards). The values are worked out just before
+  the move: the other changes sent in the same save count, and so do lines
+  saved earlier in the same batch; the stage is still the one it leaves, and
+  nothing the move fills is filled yet (`left_from: status` stores the stage
+  it left). The same rules apply: a type the field can hold (a computed
+  value needs a `type`), not the field itself, and the field must not be
+  readable by someone who could not read the value it copies, e.g. give
+  `issued_total` the same `read` list as `total`. A keyword (`today`, `now`,
+  `current_user`) wins over a field of the same name.
+- A value a move fills replaces whatever the client
   sent for them, and works even when the person may not write those fields.
   A move that sets `current_user` must be made by a person, not an API key.
   A field a move fills can only be changed by that move afterwards (no one
@@ -530,7 +657,7 @@ tool:
 | You want | Use |
 |---|---|
 | a value worked out from this record or its lines (total, days taken, stock on hand, "overdue") | a computed field or rollup |
-| a value stamped when a move happens (approved by, approved on, the price at the time) | the move's `set` |
+| a value stamped when a move happens (approved by, approved on, the price at the time, the totals when issued) | the move's `set` |
 | a change refused when something does not hold | an invariant or a guard |
 | a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
 | the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |
@@ -571,6 +698,30 @@ tool:
   `"amount * 0.1"`, `"id"` for a link back to it.
   `move:` makes exactly that move: the run fails if the record is not in
   one of its `from` states (already where it leads included).
+- **`notify: { to, title, body, url }`** tells people: `to` is a `user`
+  field of the record (`owner`), a path through links ending at a `user`
+  field (`owner.login` when people are kept as Staff records with their
+  account in `login`; up to 3 links, and never through a link the person may
+  not read), a role (everyone holding it or a role that inherits it), or a
+  list of them; `title` (required), `body` and `url` are
+  texts with `{field}` placeholders of the record's own fields and computed
+  values (`"Quotation {number} issued"`; not through a link: add a computed
+  value); `url` is a link inside the app, default `#/<Entity>/{id}`.
+  Each person gets it in their notification list (`GET
+  /api/v1/notifications`, MCP `list_notifications`; mark read with `POST
+  /api/v1/notifications/{id}/read` or `/read-all`, MCP
+  `mark_notifications_read`) and, on each device where they turned
+  notifications on, as a push. It is never sent about a record they cannot
+  read, nor when the title, body, link, the automation's `if`, a date
+  trigger's date or a schedule's `where` reads a value hidden from them (on
+  the record or through a link); the push carries only title, body and
+  link. It is a step of the run (off the request, in the queue, not
+  repeated). Pushes are sent by the native program's automation runner, a
+  slice of at most about 5 seconds per pass, each claimed first so two
+  servers on one database never both send it; they are retried after 1
+  minute, 10 minutes and an hour, and a device the push service reports
+  gone (404/410) is forgotten, as are a removed person's devices. The
+  built-in screen turns the device off when the person signs out.
 - **It acts as `run_as` and nothing more**: the actor `automation:<name>`
   with only that role, never an admin and never a person. Every rule,
   access rule, `roles:` on a move, guard and invariant applies; a refusal
@@ -697,12 +848,13 @@ A misspelt field, an unknown function or a wrong number of arguments to
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists. Add `?labels=1` for `_labels: { Entity: { id: name } }`: the names of the records listed and of every record their `ref` fields point at (only the ids on the page are read; show these instead of ids). Like `q`, `sort`, `limit` and `offset`, `labels` is never a filter on a field. MCP `list_records` takes `labels: true` |
 | `POST /api/v1/records/{Entity}` | create |
-| `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete |
+| `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete. `GET ...?labels=1` adds `_labels` as on a list, for this record and the records it points at (MCP `get_record` with `labels: true`) |
+| `GET /api/v1/search?q=text` | find records across the app by name and `searchable` fields, ignoring case → `{ items: [{ entity, id, label, match: { field, value } }], truncated }`. Only entities in the search (see Contract format), only fields and records the caller may read; entities in menu order, names starting with the text first. Bounded: `per_entity` (default 5, max 20), `limit` (default 20, max 50), a fixed number of rows read per entity and a time budget; `truncated: true` when more may exist. `&entity=Customer` (repeatable) searches only those. For a go-to box: show `label` (or `match.value` when it is `null`) and open `/records/{entity}/{id}`. MCP: `search_records` |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
 | `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
-| `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON; OpenAPI 3.1 |
+| `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON (as the person may know it), with what a screen needs: each entity's `title`, `label` (how its records are named), `menu: { show, group, path, order }`, `list` (its columns, or `null`), `parts` (`[{ entity, via }]`, its lines), each field's and each move's `title`, and at the top `menu`, the menu tree in order (see Contract format); OpenAPI 3.1. MCP: `describe_app` |
 | `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` | automations and their runs (see Automations) |
 
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
@@ -795,13 +947,13 @@ print only.
 
 | Block | Options |
 |---|---|
-| `header` | `logo` (an image asset), `title`, `text` (lines) |
+| `header` | `logo` (an image asset, or `{ field, asset }`: see Images below), `title`, `text` (lines) |
 | `boxes` | a list of `{ title, width (share, 2 = twice as wide), text, then: { title, text } }` side by side |
 | `box` | `{ title, text, at: bottom }` (`at: bottom`: at the foot of the last page) |
 | `text` | text, a list of lines, or `{ text, size, align, color }` |
-| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum } }` |
+| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum }, when }`, or a list of such rows (see Total rows) |
 | `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
-| `image` | `{ asset }` or `{ field }` (a file field), `width`, `height`, `align` |
+| `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
 
@@ -818,6 +970,35 @@ print only.
   `doc.final`, `company_about`); a value that is not true or false shows the
   part when it is not empty. Read linked values through a computed lookup
   field, not `customer.name`.
+- **Total rows**: `total` is one row or a list of rows under the lines.
+  A row with `group: <a line field>` becomes one row per value of that
+  field among the lines shown, each adding up only its own lines (its
+  `sums` must all be `sum`); in its `label` and `when`, `{rate}` is that
+  group's value and every other name is the record's. Rows come in the
+  order the lines first show each value; a line with no value in the
+  field is in no group; a group whose sum is 0 still shows (hide it with
+  `when`). Per-rate tax under the total:
+
+  ```yaml
+  total:
+    - { label: SUBTOTAL, sums: { amount: subtotal } }
+    - { label: "SST {rate}%", group: rate, sums: { tax: sum }, when: "rate > 0" }
+    - { label: "TOTAL (MYR)", sums: { net: total } }
+  ```
+- **Images from a record's file field, here or through a link**: a
+  header's `logo: { field: issuing_company.logo, asset: logo }` and an
+  `image: { field: ..., asset: ... }` show the image in that file field:
+  the record's own (`logo`), a computed value holding one, or one read
+  through links (`issuing_company.logo`, up to 3 links, ending on a stored
+  `file` field). When it is empty, not an image, or the person opening the
+  document may not read it (a `read` list on the way, or an entity whose
+  records they may not all read), the `asset` is shown instead, or no image
+  without one. A customer or supplier document may not name a path its
+  audience may not see (the check refuses it), and someone who may not read
+  it cannot issue one (403). The data object (`?format=json`) has the file
+  under the path (`record["issuing_company.logo"]`). An issued copy keeps
+  the exact image drawn: changing the company's logo later changes drafts
+  and the next issue, never a kept version.
 - **Lengths**: `14mm`, `1.5cm`, `12pt`, `0.5in` (a bare number is mm).
   `margin` takes one to four, as in CSS.
 - **PDF**: `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf`. Text is
@@ -1116,6 +1297,56 @@ network only, and that Windows Firewall may ask to allow it. Away from the
 office it needs a public https address (see the Keelson deployment docs);
 that puts the app on the internet, so ask the person first.
 
+### The built-in screen as an installed app (PWA)
+
+The screen at `/` installs as an app on phones and computers, for any
+contract, with nothing to add. Keelson serves, without sign-in and with no
+business data in them:
+
+- `GET /manifest.webmanifest` (`application/manifest+json`): `name` and
+  `short_name` from `app.title` and `app.name`, `start_url: /`,
+  `display: standalone`, `theme_color` from `app.theme_color` (optional,
+  `"#rrggbb"`, checked) or the screen's blue. Icons: the `logo` asset at
+  `/app-icon.png` when it is a square PNG of 144 px or more (its real size
+  declared; a wide letterhead logo is not used, and serving it there makes
+  that logo public), and always Keelson's own at 192 and 512 px and a
+  maskable 512 px one.
+- `GET /sw.js` (`Service-Worker-Allowed: /`, `Cache-Control: no-store`), a
+  service worker that keeps only the app shell: the page, its icons and the
+  manifest, under a name made of the engine version and a hash of the page,
+  so an update replaces it on the next visit. The page comes from the
+  network first; the kept copy is used only offline, where the screen says
+  "You're offline" instead of showing anything. It never answers for
+  `/api/`, `/mcp`, `/oauth/`, documents or files: data and sign-in always go
+  to the server.
+
+**Notifications on a device (Web Push).** The native program makes a VAPID
+key pair on its first start and keeps it in the database; only the public
+key is served: `GET /api/v1/push/key` → `{ public_key, devices }`
+(`public_key` is `null` where no pushes are sent: the Cloudflare Worker,
+which keeps the notification list only). A browser subscribes with
+`PushManager.subscribe({ userVisibleOnly: true, applicationServerKey })` and
+sends its `PushSubscription` JSON to `POST /api/v1/push/subscriptions` (a
+signed-in person, not an API key; one per device, several per person);
+`DELETE /api/v1/push/subscriptions` with `{ endpoint }` turns that device
+off. Endpoints must be a browser push service (Google, Mozilla, Microsoft,
+Apple; more with `KEELSON_PUSH_HOSTS`), so the server never posts anywhere
+else. `KEELSON_PUSH_SUBJECT` (`mailto:` or `https:`) is the contact the
+push services see (default: the public https address). The built-in screen
+does all this: Notifications in the menu (and a bell on phones) with the
+unread count, the list, and "Turn on notifications" (permission is asked
+only when the person clicks it); a click on a notification opens its
+record. Android and computers: in the browser, over https (or localhost).
+iPhone and iPad (iOS/iPadOS 16.4 or later): only once the app is added to
+the Home Screen and opened from there, over https.
+
+Install works on `http://localhost` and over https. A phone needs the https
+address (a tunnel or a deployment): browsers refuse service workers on plain
+http to another machine, so on `http://<IP>:<port>` the screen still works
+but does not install. iPhone and iPad: Share → Add to Home Screen.
+Your own front-end should have its own manifest and service worker; never
+let one cache `/api/` responses (they are per person and change).
+
 ## Not possible yet (say so rather than work around silently)
 
 - Saving several records in one step on the Cloudflare Worker (it works on
@@ -1129,14 +1360,19 @@ that puts the app on the internet, so ask the person first.
 - Automations that send email, call a webhook or another system, or change
   a record other than the one that fired, the record it is `part_of`, or a
   new one. Say so; until then a person makes that move, or the automation
+  notifies them (`notify`) or
   creates a Task for them. Schedules in a named time zone with daylight
   saving (`app.timezone` is a fixed offset).
 - Serving your front-end from Keelson: build it as its own app.
-- File attachments on the Cloudflare Worker (the native program and container support them).
+- File attachments and push notifications on the Cloudflare Worker (the native program and container have them; the Worker keeps the in-app notification list).
 - Emailing a document, or making many at once. A PDF from a free HTML
   `template` (Keelson draws PDFs of `layout` documents only; a template is
   printed to PDF by the browser). Text shaping for scripts that join letters
   (Tamil, Arabic) in a PDF.
+- A record name (`label`) made from computed or linked values
+  (`{customer.name}`): a label uses the entity's own stored fields. Grouped
+  total rows in an order other than the lines' own, cell fills, and fitting
+  a document onto fewer pages.
 
 ## Do not
 

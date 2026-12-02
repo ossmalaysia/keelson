@@ -156,6 +156,11 @@ pub fn set_roles(db: &Connection, name: &str, roles: &[String]) -> Result<(), St
     Ok(())
 }
 
+/// The person `name` as they act (their access, roles and contract roles), if they have an account.
+pub fn actor_for(db: &Connection, name: &str) -> Option<Actor> {
+    role_of(db, name).map(|s| actor(db, name, s))
+}
+
 fn actor(db: &Connection, name: &str, scope: Scope) -> Actor {
     Actor { key: false, name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
 }
@@ -167,6 +172,8 @@ pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
     }
     db.execute("DELETE FROM _users WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
     sign_out_everywhere(db, name);
+    // their devices get no more notifications (the table may not exist on an old database)
+    let _ = db.execute("DELETE FROM _push_subscriptions WHERE \"user\" = ?1", params![name]);
     Ok(())
 }
 

@@ -192,6 +192,14 @@ c, r = http("GET", "/api/v1/keys", key=use_key); check("non-admin cannot list ke
 c, r = mcp("tools/list", key=use_key); names = {t["name"] for t in r["result"]["tools"]}
 check("use scope hides build tools", "propose_change" not in names and "create_record" in names)
 c, r = mcp("tools/call", {"name": "propose_change", "arguments": {"contract": smaller, "summary": "x"}}, key=use_key); check("use key cannot call build tool", "error" in r)
+c, r = mcp("initialize", {"protocolVersion": "2025-06-18"}, key=use_key)
+check("mcp advertises guides as resources and prompts", "resources" in r["result"]["capabilities"] and "prompts" in r["result"]["capabilities"] and "keelson://app/guide" in r["result"]["instructions"], str(r))
+c, r = mcp("resources/list", key=use_key); check("use scope lists only the app guide", [x["uri"] for x in r["result"]["resources"]] == ["keelson://app/guide"], str(r))
+c, r = mcp("resources/read", {"uri": "keelson://skills/port"}, key=use_key); check("use scope cannot read the port guide", r.get("error", {}).get("code") == -32002, str(r))
+c, r = mcp("resources/read", {"uri": "keelson://app/guide"}, key=use_key); check("the app guide is made from the live contract", "### Deal (`Deal`)" in r["result"]["contents"][0]["text"], str(r)[:500])
+c, r = mcp("resources/read", {"uri": "keelson://skills/keelson"}, key=build_key); check("build scope reads the build guide", r["result"]["contents"][0]["text"].startswith("# Building with Keelson"))
+c, r = mcp("prompts/get", {"name": "port-an-app", "arguments": {"source": "an old CRM on PostgreSQL"}}, key=build_key)
+check("mcp prompt carries the port guide", r["result"]["messages"][1]["content"]["resource"]["uri"] == "keelson://skills/port", str(r)[:500])
 c, r = http("GET", "/api/v1/contract", key=use_key); check("use key cannot read contract", c == 403)
 err, chg3 = tool("propose_change", {"contract": smaller, "summary": "AI proposes dropping website"}, key=build_key); check("build key proposes", not err)
 c, r = http("POST", f"/api/v1/changes/{chg3['id']}/approve", {}, key=build_key); check("build key cannot approve", c == 403)
@@ -450,6 +458,48 @@ c2, l = dj("GET", "/api/v1/records/Quotation?number=Q-003")
 check("batch: one failure saves nothing", c == 422 and r["error"]["operation"] == 1 and l["total"] == 0, f"{r} {l}")
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+# --- locked stages: an issued record takes its moves and nothing else
+LOCKS = """keelson: 1
+app: { name: billing, title: Billing }
+entities:
+  Invoice:
+    fields:
+      customer: { type: text, required: true }
+      notes: { type: text }
+      issued_total: { type: money }
+      status: { type: enum, values: [Draft, Issued, Paid], default: Draft }
+    computed:
+      total: { type: money, rollup: { entity: InvoiceLine, via: invoice, op: sum, field: amount } }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued, Paid]
+      terminal: [Paid]
+      lock_states: [Issued]
+      transitions:
+        - { name: issue, from: [Draft], to: Issued, set: { issued_total: total } }
+        - { name: pay, from: [Issued], to: Paid }
+  InvoiceLine:
+    fields:
+      invoice: { type: ref, entity: Invoice, required: true, part_of: true }
+      amount: { type: money, required: true }
+    invariants:
+      - { id: draft_only, expr: "invoice.status == 'Draft'", message: "Lines can be added only to a draft" }
+"""
+open(DEVC, "w").write(LOCKS)
+c, inv = dj("POST", "/api/v1/records/Invoice", {"customer": "Acme"}); IP = f"/api/v1/records/Invoice/{inv['id']}"
+c, ln = dj("POST", "/api/v1/records/InvoiceLine", {"invoice": inv["id"], "amount": 100})
+c, r = dj("PATCH", IP, {"status": "Issued"}); check("lock_states: the move into the locked stage", c == 200 and r["status"] == "Issued", str(r))
+check("set: a move copies the record's own total in the same save", r["issued_total"] == 100, str(r))
+c, r = dj("PATCH", IP, {"notes": "late edit"}); check("lock_states: an issued record refuses an edit", c == 409 and r["error"]["code"] == "record_locked" and "only its moves" in r["error"]["message"], str(r))
+c, r = dj("PATCH", f"/api/v1/records/InvoiceLine/{ln['id']}", {"amount": 5}); check("lock_states: its lines are locked", c == 409 and r["error"]["code"] == "record_locked", str(r))
+c, m = dj("GET", "/api/v1/meta"); check("lock_states: /meta says which stages are locked", m["entities"]["Invoice"]["lifecycle"]["lock_states"] == ["Issued"], str(m["entities"]["Invoice"]["lifecycle"]))
+c, r = dj("PATCH", IP, {"status": "Paid", "customer": "Acme"}); check("lock_states: its moves can still be made", c == 200 and r["status"] == "Paid", str(r))
+c, r = dj("POST", "/api/v1/batch", {"operations": [
+    {"method": "POST", "path": "/api/v1/records/Invoice", "body": {"customer": "Beta"}, "ref": "i"},
+    {"method": "POST", "path": "/api/v1/records/InvoiceLine", "body": {"invoice": "$i.id", "amount": 70}},
+    {"method": "PATCH", "path": "/api/v1/records/Invoice/$i.id", "body": {"status": "Issued"}}]})
+check("batch: lines whose rule reads their draft header, then the header issued, in one step", c == 200 and r["results"][2]["body"]["issued_total"] == 70, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }
@@ -539,6 +589,11 @@ raw("GET", "/api/v1/meta")
 srv.terminate(); srv.wait()
 
 r = cli("claude-skill", dev_dir); check("claude skill installed into a project", r.returncode == 0 and "keelson propose" in open(os.path.join(dev_dir, ".claude/skills/keelson/SKILL.md")).read())
+open(os.path.join(dev_dir, "AGENTS.md"), "w").write("# Mine\n\nKeep this.\n")
+r = cli("skills", "install", dev_dir); r2 = cli("skills", "install", "--for", "agents", dev_dir); agents = open(os.path.join(dev_dir, "AGENTS.md")).read()
+check("skills install: every tool, one marked section, the user's text kept", r.returncode == 0 and r2.returncode == 0 and agents.startswith("# Mine\n\nKeep this.\n") and agents.count("<!-- keelson:begin") == 1
+      and all(os.path.exists(os.path.join(dev_dir, f)) for f in ["GEMINI.md", ".keelson/guides/port.md", ".claude/skills/keelson-port/SKILL.md", ".cursor/rules/keelson.mdc"]), r.stdout + r.stderr)
+r = cli("skills", "print", "port"); check("skills print", r.returncode == 0 and r.stdout.startswith("# Port an existing app onto Keelson"), r.stderr)
 # "production": the first server's workspace (admin jazz, live CRM contract, key builder-ai)
 srv = start(["serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)])
 pulled = os.path.join(dev_dir, "pulled.yaml")
@@ -586,6 +641,20 @@ c, r = http("GET", DEALS, session=siti); check("another sales person sees none o
 c, r = http("GET", DEALS, session=mei); check("manager sees every deal", len(r["items"]) > 1)
 c, r = http("GET", DEALS, session=fin); check("someone with no role sees no deals", r["items"] == [])
 c, r = http("GET", "/api/v1/records/Company", session=fin); check("an entity without access rules stays open", c == 200 and len(r["items"]) > 0)
+c, r = http("GET", DEALS + "?labels=1", session=sam); check("a list names the company a deal points at, not just its id", c == 200 and r["_labels"]["Company"][d["company"]] == co["name"] and r["_labels"]["Deal"][d["id"]] == "Sam deal", str(r.get("_labels")))
+c, r = http("GET", "/api/v1/push/key", session=sam); check("push: the server made its key pair and serves only the public key", c == 200 and len(r["public_key"] or "") == 87 and "private" not in json.dumps(r), str(r))
+c, r = http("POST", "/api/v1/push/subscriptions", {"endpoint": "https://169.254.169.254/x", "keys": {"p256dh": "x", "auth": "y"}}, session=sam); check("push: a subscription must be a browser push service", c == 422, str(r))
+c, r = http("GET", "/api/v1/notifications", session=sam); check("notifications: each person has a list", c == 200 and r["unread"] == 0, str(r))
+st, hd, body = raw("GET", "/sw.js"); check("the service worker is served for the whole site and never cached", st == 200 and hd.get("service-worker-allowed") == "/" and hd.get("cache-control") == "no-store" and "'/api/'" in body)
+st, hd, body = raw("GET", "/manifest.webmanifest"); check("the app manifest", st == 200 and hd.get("content-type") == "application/manifest+json" and json.loads(body)["display"] == "standalone")
+c, r = http("GET", "/api/v1/search?q=sam%20de", session=sam); check("search finds a record by its name", c == 200 and [(x["entity"], x["label"]) for x in r["items"]] == [("Deal", "Sam deal")], str(r))
+c, r = http("GET", "/api/v1/search?q=sam%20de", session=siti); check("search never finds a record you may not read", c == 200 and r["items"] == [], str(r))
+err, r = tool("search_records", {"q": co["name"]}); check("MCP search_records", not err and any(x["entity"] == "Company" and x["id"] == co["id"] for x in r["items"]), str(r))
+c, r = http("GET", "/api/v1/meta", session=sam); check("/meta gives entities and fields the titles people see", r["entities"]["Deal"]["title"] == "Deal" and r["entities"]["Company"]["fields"]["name"]["title"] == "Company name", str(r["entities"]["Deal"].get("title")))
+check("/meta describes the menu (shown, no group, by default)", r["entities"]["Deal"]["menu"] == {"show": True, "group": None, "path": [], "order": None} and any(x.get("entity") == "Deal" for x in r["menu"]), str(r["entities"]["Deal"].get("menu")))
+check("/meta gives no list columns unless the contract chooses them", r["entities"]["Deal"]["list"] is None, str(r["entities"]["Deal"].get("list")))
+check("/meta lists no lines for an entity nothing is part of", r["entities"]["Company"]["parts"] == [], str(r["entities"]["Company"].get("parts")))
+check("/meta says how a record is named", r["entities"]["Company"]["label"] == "{name}" and r["entities"]["Deal"]["label"] == "{title}", str(r["entities"]["Company"].get("label")))
 c, r = http("GET", f"{DEALS}/{d['id']}", session=siti); check("a record you may not read looks like it does not exist", c == 404)
 c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "hijack"}, session=siti); check("and cannot be changed", c == 404)
 c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=siti); check("or explained", c == 404)
@@ -736,6 +805,12 @@ check("documents: a draft with a banner, the logo inside, no cost, no scripts; 4
 # --- the same offer as a layout of blocks, drawn as a PDF by Keelson itself
 c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace('"Amount: RM {amount|money}"', '"Cost: {cost}"')})
 check("a customer layout that shows cost is refused", c == 422 and "`cost` is not shown to a customer" in r["error"]["message"], str(r))
+LOGO_VIA = DOCS.replace("header: { logo: logo,", "header: { logo: { field: company.logo, asset: logo },", 1)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": LOGO_VIA}); check("a logo through a link must end on a file field", c == 422 and "`company.logo`" in r["error"]["message"], str(r))
+LOGO_VIA = LOGO_VIA.replace("searchable: true }\n", "searchable: true }\n      logo: { type: file, accept: [image/*] }\n", 1)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": LOGO_VIA}); check("a header logo may come from the linked company's file field", c == 200, str(r))
+GROUPS = DOCS.replace('          - text: "Amount: RM {amount|money}"\n', '          - text: "Amount: RM {amount|money}"\n          - table: { rows: lines, columns: [{ title: AMOUNT, value: amount }], total: [{ label: "Rate {stage}", group: stage, sums: { amount: amount } }] }\n', 1)
+c, r = http("POST", "/api/v1/changes/validate", {"contract": GROUPS}); check("a grouped total row is checked (lines needed, sums are its own)", c == 422 and "the document has no `lines`" in r["error"]["message"] and "write `sum`" in r["error"]["message"], str(r))
 st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/sheet", None, {"Cookie": mei})
 check("layout: a draft served as HTML", st == 200 and "OFFER" in text and "DRAFT" in text and "Amount: RM" in text, f"{st} {text[:300]}")
 req = urllib.request.Request(f"{BASE}/api/v1/documents/Deal/{d['id']}/sheet?format=pdf", headers={"Cookie": mei})
@@ -784,5 +859,100 @@ if PG:
     after = second_get("/api/v1/meta")
     check("postgres: a second instance shares sessions and follows an approved change", "region" not in before["entities"]["Deal"]["fields"] and "region" in after["entities"]["Deal"]["fields"], str(after)[:200])
     second.terminate()
+# --- moving an existing app onto Keelson: inspect, import through a map, verify, export, import again (CLI only)
+import sqlite3 as _sq
+mig = tempfile.mkdtemp(prefix="keelson-migrate-")
+legacy = os.path.join(mig, "legacy.db")
+_c = _sq.connect(legacy)
+_c.executescript("""
+CREATE TABLE clients (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL, state TEXT NOT NULL, added TEXT NOT NULL);
+CREATE TABLE bills (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id), ref TEXT, amount TEXT NOT NULL, paid INTEGER NOT NULL, voided INTEGER NOT NULL DEFAULT 0);
+INSERT INTO clients VALUES (1, 'Acme', 'ACME', 'active', '2024-01-05 10:00:00+08'), (2, 'Beta', 'BETA', 'gone', '2024-02-01 09:00:00+08');
+INSERT INTO bills VALUES (1, 1, 'INV-0041', '1150.05', 1, 0), (2, 1, 'INV-0042', '0.10', 0, 0), (3, 2, 'INV-0043', '99.90', 0, 1);
+""")
+_c.commit(); _c.close()
+mig_contract = os.path.join(mig, "contract.yaml")
+open(mig_contract, "w").write("""app: { name: billing }
+entities:
+  Client:
+    fields:
+      name: { type: text, required: true }
+      code: { type: text, required: true }
+      status: { type: enum, values: [ACTIVE, CHURNED] }
+  Bill:
+    fields:
+      client: { type: ref, entity: Client, required: true }
+      number: { type: text, numbering: { pattern: "INV-{seq:4}" } }
+      amount: { type: money }
+      paid: { type: bool }
+""")
+mig_map = os.path.join(mig, "map.yaml")
+def write_map(where):
+    open(mig_map, "w").write(f"""entities:
+  Client:
+    from: clients
+    id_prefix: "c"
+    created_at: added
+    fields:
+      name: name
+      code: code
+      status: {{ column: state, map: {{ active: ACTIVE, gone: CHURNED }} }}
+  Bill:
+    from: bills
+    where: "{where}"
+    id_prefix: "b"
+    fields:
+      client: {{ ref: Client, column: client_id }}
+      number: ref
+      amount: amount
+      paid: paid
+    drop: [voided]
+verify:
+  - {{ entity: Bill, sum: amount }}
+  - {{ entity: Bill, count: true, by: paid }}
+""")
+write_map("voided = 0")
+legacy_bytes = open(legacy, "rb").read()
+r = cli("source", "inspect", legacy, "--json")
+check("source inspect: tables, keys and links of the old app as JSON", r.returncode == 0 and any(t["name"] == "bills" and t["foreign_keys"][0]["table"] == "clients" for t in json.loads(r.stdout)["tables"]), r.stderr)
+mig_db = dbargs("migrate", os.path.join(mig, "keelson.db"))
+base = ["--contract", mig_contract, *mig_db, "--map", mig_map]
+r = cli("import", "--from", legacy, *base, "--dry-run", "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --from --map --dry-run: checks every row, writes nothing", r.returncode == 0 and out.get("records") == 4 and out.get("written") is False, r.stdout + r.stderr)
+r = cli("import", "--from", legacy, *base, "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --from --map: records, numbering carried on", r.returncode == 0 and out["entities"]["Bill"]["created"] == 2 and out["sequences"][0]["next"] == 43, r.stdout + r.stderr)
+r = cli("import", "--verify", "--from", legacy, *base, "--all", "--json")
+out = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+check("import --verify: PASS, exact totals", r.returncode == 0 and out.get("result") == "PASS" and out["checks"][0]["source"] == "1150.15", r.stdout + r.stderr)
+check("the old app's database is only read", open(legacy, "rb").read() == legacy_bytes)
+# a map that tries to write is refused and the source is unchanged
+open(os.path.join(mig, "bad.yaml"), "w").write("entities:\n  Client:\n    sql: \"DELETE FROM clients RETURNING *\"\n    id: id\n    fields: { name: name, code: code }\n")
+r = cli("import", "--from", legacy, "--contract", mig_contract, *dbargs("migrate_bad", os.path.join(mig, "bad.db")), "--map", os.path.join(mig, "bad.yaml"))
+check("a map that would write to the source is refused", r.returncode == 1 and open(legacy, "rb").read() == legacy_bytes, r.stderr)
+# export, then import into a fresh workspace: verify again
+out_dir = os.path.join(mig, "export")
+r = cli("export", "--contract", mig_contract, *mig_db, "--out", out_dir, "--json")
+check("export: every record in the import format", r.returncode == 0 and json.loads(r.stdout)["records"] == 4, r.stdout + r.stderr)
+fresh = os.path.join(mig, "fresh"); os.makedirs(fresh)
+fresh_db = dbargs("migrate_fresh", os.path.join(fresh, "keelson.db"))
+r = cli("import", os.path.join(out_dir, "records.jsonl"), "--files-dir", os.path.join(out_dir, "files"), "--contract", mig_contract, *fresh_db)
+check("an export imports again unchanged", r.returncode == 0, r.stderr)
+r = cli("import", "--verify", "--from", legacy, "--contract", mig_contract, *fresh_db, "--map", mig_map)
+check("verify after the round trip: PASS (markdown report)", r.returncode == 0 and r.stdout.startswith("# Verify: PASS"), r.stdout + r.stderr)
+# the same app as CSV files, with the same map
+csv_dir = os.path.join(mig, "csv"); os.makedirs(csv_dir)
+open(os.path.join(csv_dir, "clients.csv"), "w").write("id,name,code,state,added\n1,Acme,ACME,active,2024-01-05 10:00:00+08\n2,Beta,BETA,gone,2024-02-01 09:00:00+08\n")
+open(os.path.join(csv_dir, "bills.csv"), "w").write("id,client_id,ref,amount,paid,voided\n1,1,INV-0041,1150.05,1,0\n2,1,INV-0042,0.20,0,0\n3,2,INV-0043,99.90,0,1\n")
+write_map("voided = '0'")
+csv_db = dbargs("migrate_csv", os.path.join(mig, "csv.db"))
+r = cli("import", "--from", csv_dir, "--contract", mig_contract, *csv_db, "--map", mig_map)
+r2 = cli("import", "--verify", "--from", csv_dir, "--contract", mig_contract, *csv_db, "--map", mig_map, "--json")
+check("a folder of CSV files imports and verifies with the same map", r.returncode == 0 and r2.returncode == 0 and json.loads(r2.stdout)["result"] == "PASS", r.stderr + r2.stdout)
+# the CSV export had another amount: checked against the database, verify fails
+r = cli("import", "--verify", "--from", legacy, "--contract", mig_contract, *csv_db, "--map", mig_map)
+check("verify against data that differs: FAIL, exit code 1", r.returncode == 1 and r.stdout.startswith("# Verify: FAIL"), r.stdout)
+
 srv.terminate()
 print(f"\nall {passed} checks passed" + (" on PostgreSQL" if PG else ""))

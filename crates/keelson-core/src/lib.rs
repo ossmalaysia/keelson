@@ -10,10 +10,13 @@ pub mod automations;
 pub mod blocks;
 pub mod changes;
 pub mod db;
+pub mod display;
 pub mod documents;
 pub mod files;
+pub mod guides;
 pub mod http;
 pub mod import;
+pub mod labels;
 pub mod lookups;
 pub mod mcp;
 pub mod numbering;
@@ -21,6 +24,9 @@ pub mod oauth;
 pub mod openapi;
 pub mod parts;
 pub mod pdf;
+pub mod push;
+pub mod pwa;
+pub mod search;
 pub mod users;
 
 use auth::{Actor, Scope};
@@ -219,6 +225,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(assets::DDL);
     ddl.push_str(documents::DDL);
     ddl.push_str(automations::DDL);
+    ddl.push_str(push::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -419,6 +426,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
         }
     }
     errs.extend(parts::check(c));
+    errs.extend(check_locks(c));
     errs
 }
 
@@ -822,19 +830,157 @@ pub fn fresh_with(loader: &lookups::Loader, ent: &str, edef: &Value, mut rec: Va
     visible(edef, rec)
 }
 
-/// With `lock_terminal: true` on a lifecycle, a record that has reached a
-/// terminal state can no longer be edited or deleted.
-pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> {
-    let Some(lc) = edef.get("lifecycle").filter(|l| l.is_object()) else { return Ok(()) };
-    if lc.get("lock_terminal").and_then(|l| l.as_bool()) != Some(true) {
-        return Ok(());
-    }
+/// How a record is locked by its lifecycle, if it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lock {
+    /// `lock_terminal: true` and in a terminal state: nothing may change.
+    Final,
+    /// In one of `lock_states`: only the lifecycle's moves may be made (and
+    /// the fields their `set` fills are filled); nothing else may change.
+    Moves,
+}
+
+/// The lock a record of `edef` is under in its current state `cur`.
+pub fn lock_of(edef: &Value, cur: &Value) -> Option<Lock> {
+    let lc = edef.get("lifecycle").filter(|l| l.is_object())?;
     let field = lc.get("field").and_then(|f| f.as_str()).unwrap_or("");
     let state = cur.get(field).cloned().unwrap_or(Value::Null);
-    if lc.get("terminal").and_then(|t| t.as_array()).map(|t| t.contains(&state)).unwrap_or(false) {
-        return Err((409, "record_locked", format!("this {} is {} and can no longer be changed", ent, state.as_str().unwrap_or("final")), Some(field.to_string())));
+    let listed = |k: &str| lc.get(k).and_then(|t| t.as_array()).map(|t| t.contains(&state)).unwrap_or(false);
+    if lc.get("lock_terminal").and_then(|l| l.as_bool()) == Some(true) && listed("terminal") {
+        return Some(Lock::Final);
+    }
+    listed("lock_states").then_some(Lock::Moves)
+}
+
+/// The names of the moves that lead out of the state `cur` is in.
+fn moves_from(edef: &Value, cur: &Value) -> Vec<String> {
+    let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
+    let state = cur.get(field).cloned().unwrap_or(Value::Null);
+    edef.pointer("/lifecycle/transitions")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|t| t.get("from").and_then(|f| f.as_array()).map(|f| f.contains(&state)).unwrap_or(false))
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()).or_else(|| t.get("to").and_then(|n| n.as_str())).map(String::from))
+        .collect()
+}
+
+/// A locked record (`lock_terminal` in a terminal state, or one of
+/// `lock_states`) cannot be deleted, and its parts cannot change.
+pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> {
+    let Some(lock) = lock_of(edef, cur) else { return Ok(()) };
+    let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
+    let state = cur.get(field).and_then(|s| s.as_str()).unwrap_or("final");
+    let msg = match lock {
+        Lock::Final => format!("this {} is {} and can no longer be changed", ent, state),
+        Lock::Moves => format!("this {} is {} and can no longer be changed; only its moves can be made", ent, state),
+    };
+    Err((409, "record_locked", msg, Some(field.to_string())))
+}
+
+/// An update of a record in one of its `lock_states` (`old`, as stored) to
+/// `new` (validated, before the move fills anything): it must change the
+/// lifecycle field and nothing else. A field sent with the value it already
+/// has is fine (a form sends every field); fields the move's `set` fills were
+/// taken out of the request before. A change of stage with no move leading
+/// there is left for the lifecycle check to refuse with its own message.
+pub fn check_lock_moves(ent: &str, edef: &Value, old: &Value, new: &Map<String, Value>) -> Result<(), ApiErr> {
+    if lock_of(edef, old) != Some(Lock::Moves) {
+        return Ok(());
+    }
+    let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
+    let state = old.get(field).and_then(|s| s.as_str()).unwrap_or("locked");
+    let moves = moves_from(edef, old);
+    let only = if moves.is_empty() { "it has no moves from here".to_string() } else { format!("only its moves can be made ({})", moves.join(", ")) };
+    let declared_fields = edef.get("fields").and_then(|f| f.as_object());
+    // the fields the move being made takes as input (a reason, a reference)
+    let from = old.get(field).cloned().unwrap_or(Value::Null);
+    let to = new.get(field).cloned().unwrap_or(Value::Null);
+    let inputs: Vec<&str> = edef
+        .pointer("/lifecycle/transitions")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|t| t.get("to") == Some(&to) && t.get("from").and_then(|f| f.as_array()).map(|f| f.contains(&from)).unwrap_or(false))
+        .flat_map(|t| t.get("inputs").and_then(|i| i.as_array()).into_iter().flatten().filter_map(|i| i.as_str()))
+        .collect();
+    for (k, v) in new {
+        if k == field || !declared_fields.map(|f| f.contains_key(k)).unwrap_or(false) || (to != from && inputs.contains(&k.as_str())) {
+            continue;
+        }
+        let before = old.get(k).unwrap_or(&Value::Null);
+        // a file is the same file whether it is sent as an id or as its description
+        let same = if edef.pointer(&format!("/fields/{}/type", k)).and_then(|t| t.as_str()) == Some("file") { files::ids_in(Some(v)) == files::ids_in(Some(before)) } else { same_value(v, before) };
+        if !same {
+            let fdef = edef.pointer(&format!("/fields/{}", k)).cloned().unwrap_or(Value::Null);
+            return Err((409, "record_locked", format!("this {} is {} and {} can no longer be changed; {}", ent, state, label(k, &fdef), only), Some(k.clone())));
+        }
+    }
+    if new.get(field).unwrap_or(&Value::Null) == old.get(field).unwrap_or(&Value::Null) {
+        return Err((409, "record_locked", format!("this {} is {} and can no longer be changed; {}", ent, state, only), Some(field.to_string())));
     }
     Ok(())
+}
+
+/// Is a value sent back the value a field holds? As a form sends it back:
+/// numbers by value (`100` is `100.0`), and no value, `null` and `''` alike.
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    let empty = |v: &Value| v.is_null() || v.as_str() == Some("");
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        _ if empty(a) && empty(b) => true,
+        _ => a == b,
+    }
+}
+
+/// Contract checks for the locks of a lifecycle: `lock_terminal` is true or
+/// false, `lock_states` a list of its states.
+pub fn check_locks(contract: &Value) -> Vec<String> {
+    let mut errs = vec![];
+    for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+        let Some(lc) = edef.get("lifecycle").filter(|l| l.is_object()) else { continue };
+        if lc.get("lock_terminal").map(|l| !l.is_boolean()).unwrap_or(false) {
+            errs.push(format!("{}.lifecycle.lock_terminal: must be true or false", ename));
+        }
+        // a move's `inputs`: fields of this entity the move may fill when made,
+        // even in a locked state (not the lifecycle field, not a numbered field)
+        let lfield = lc.get("field").and_then(|f| f.as_str()).unwrap_or("");
+        for t in lc.get("transitions").and_then(|t| t.as_array()).into_iter().flatten() {
+            let Some(inp) = t.get("inputs") else { continue };
+            let tname = t.get("name").and_then(|n| n.as_str()).or_else(|| t.get("to").and_then(|n| n.as_str())).unwrap_or("?");
+            let Some(list) = inp.as_array() else {
+                errs.push(format!("{}.lifecycle.transitions.{}.inputs: must be a list of fields, e.g. [void_reason]", ename, tname));
+                continue;
+            };
+            for i in list {
+                match i.as_str() {
+                    Some(f) if f == lfield => errs.push(format!("{}.lifecycle.transitions.{}.inputs: `{}` is the lifecycle field; the move sets it", ename, tname, f)),
+                    Some(f) => match edef.pointer(&format!("/fields/{}", f)) {
+                        None => errs.push(format!("{}.lifecycle.transitions.{}.inputs: `{}` is not a field of {}", ename, tname, f, ename)),
+                        Some(fd) if crate::numbering::is_numbered(fd) => errs.push(format!("{}.lifecycle.transitions.{}.inputs: `{}` is numbered by the engine", ename, tname, f)),
+                        _ => {}
+                    },
+                    None => errs.push(format!("{}.lifecycle.transitions.{}.inputs: each entry must be a field name", ename, tname)),
+                }
+            }
+        }
+        let Some(ls) = lc.get("lock_states") else { continue };
+        let Some(list) = ls.as_array() else {
+            errs.push(format!("{}.lifecycle.lock_states: must be a list of states, e.g. [Issued]", ename));
+            continue;
+        };
+        // the states: `states`, or else the values of the lifecycle field
+        let field = lc.get("field").and_then(|f| f.as_str()).unwrap_or("");
+        let states = lc.get("states").and_then(|s| s.as_array()).or_else(|| edef.pointer(&format!("/fields/{}/values", field)).and_then(|v| v.as_array()));
+        for s in list {
+            match s.as_str() {
+                Some(_) if states.map(|st| st.contains(s)).unwrap_or(false) => {}
+                Some(name) => errs.push(format!("{}.lifecycle.lock_states: `{}` is not a state of the lifecycle", ename, name)),
+                None => errs.push(format!("{}.lifecycle.lock_states: each entry must be a state name", ename)),
+            }
+        }
+    }
+    errs
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,16 +990,19 @@ pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, ede
     // who may make this move, and what it fills in (before anything reads those fields)
     let mv = keelson_engine::find_move(edef, old, &rec);
     if let Some(t) = mv {
-        approvals::apply(&loader, edef, t, actor, &mut rec)?;
+        approvals::apply(&loader, ent, edef, id, old, t, actor, &mut rec)?;
     }
     approvals::protect_set_fields(edef, mv, old, &rec)?;
     numbering::protect(edef, old, &rec)?;
     // totals and the records read through links first, so guards and invariants can use them
     work_out(&loader, ent, edef, id, &mut rec);
     let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
-    // in a batch, invariants are checked once at the end, on the records as the batch leaves them
+    // in a batch, a record's own invariants are checked here too, but a failure
+    // is not final: the record is checked again at the end of the batch
     if !parts::deferring() {
         v.extend(keelson_engine::check_invariants(edef, &rec));
+    } else {
+        parts::note_own(keelson_engine::check_invariants(edef, &rec).is_empty());
     }
     lookups::detach(&mut rec);
     if let Some(x) = v.into_iter().next() {
@@ -1037,6 +1186,26 @@ pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<V
     Ok((items, if limit.is_some() && next < total { Some(next) } else { None }, total))
 }
 
+/// Takes `labels=1` (or `true`) out of a query string. Like `q`, `sort`,
+/// `limit` and `offset` it is a word of the API, never a filter on a field
+/// (an entity with a field called `labels` cannot be filtered on it).
+pub fn labels_flag(_edef: &Value, query: &str) -> (String, bool) {
+    let mut on = false;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, "1"));
+            if pct(k) == "labels" {
+                on = matches!(pct(v).as_str(), "1" | "true" | "yes" | "");
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (rest.join("&"), on)
+}
+
 pub fn denied(what: &str) -> ApiErr {
     (403, "not_allowed", format!("your role does not allow you to {}", what), None)
 }
@@ -1098,6 +1267,8 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             let old = Value::Object(base.clone());
             validated = validate(edef, &input, Some(base))?;
             plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
+            // in one of `lock_states`, a move and nothing else (before a number is taken)
+            check_lock_moves(ent, edef, &old, &validated)?;
             data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
             old_rec = Some(old);
             // the result must still be something this person is allowed to hold
@@ -1288,6 +1459,10 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     if parts.len() == 4 {
         match method {
             "GET" => {
+                // `labels=1` (unless the entity has a field called `labels`): name the
+                // records listed and the records they point at (see labels.rs)
+                let (query, want_labels) = labels_flag(edef, query);
+                let query = query.as_str();
                 // Exact-match filters on text-like fields run in the database,
                 // where the contract's indexes serve them; `apply_query` then
                 // applies every filter again in memory, after access rules.
@@ -1363,6 +1538,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 if let Some(n) = next_offset {
                     out["next_offset"] = json!(n);
                 }
+                if want_labels {
+                    out["_labels"] = labels::for_items(db, contract, actor, ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+                }
                 Ok((200, out))
             }
             "POST" => {
@@ -1388,12 +1566,22 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
             return Err((404, "not_found", format!("{} `{}` not found", ent, id), None));
         }
         match method {
-            "GET" => Ok((200, shown(cur))),
+            "GET" => {
+                let mut r = shown(cur);
+                if labels_flag(edef, query).1 {
+                    let names = labels::for_items(db, contract, actor, ent, edef, std::slice::from_ref(&r));
+                    r["_labels"] = names;
+                }
+                Ok((200, r))
+            }
             "PATCH" | "PUT" => {
                 if !access::can(contract, edef, actor, "update", &cur) {
                     return Err(denied(&format!("change this {}", ent)));
                 }
-                check_locked(ent, edef, &cur)?;
+                // final: nothing changes; in a `lock_states` state only a move (`write_record`)
+                if lock_of(edef, &cur) == Some(Lock::Final) {
+                    check_locked(ent, edef, &cur)?;
+                }
                 parts::check_locks(db, contract, actor, ent, &parts::parents(db, contract, edef, &cur))?;
                 let mut input = parse_body(body)?;
                 // fields the move fills in itself: the client's value is replaced, not refused
@@ -1480,6 +1668,15 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- notifications: the person's own list, and their browsers for Web Push (push.rs)
+        ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
+        ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),
+        ("POST", ["notifications", id, "read"]) => Ok((200, push::mark_read(&app.db, actor, Some(id))?)),
+        ("GET", ["push", "key"]) => Ok((200, push::key_info(&app.db, actor))),
+        ("POST", ["push", "subscriptions"]) => Ok((201, push::subscribe(&app.db, actor, &parse_body(body)?)?)),
+        ("DELETE", ["push", "subscriptions"]) => Ok((200, push::unsubscribe(&app.db, actor, &parse_body(body)?)?)),
+        // ---- search across the app by record names and searchable fields (search.rs)
+        ("GET", ["search"]) if !setup => Ok((200, search::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         // ---- several record writes, all or nothing
         ("POST", ["batch"]) => parts::batch(&app.db, &app.contract, actor, body),
         // ---- admin: where each automatic number series stands
@@ -1611,6 +1808,13 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
                     }
                 }
             }
+            // how each entity's records are named (labels.rs), when this person may read what it is made from
+            for (name, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+                let label = app.contract.get("entities").and_then(|x| x.get(name)).and_then(|d| labels::template_for(&app.contract, d, actor));
+                e["label"] = json!(label);
+            }
+            // names people see, the menu and list columns (display.rs)
+            display::annotate(&app.contract, &mut m);
             approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
@@ -1688,7 +1892,11 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
 pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match path {
         "/assets/icon.png" | "/favicon.ico" => Some(("image/png", include_bytes!("../../../ui/assets/icon.png"))),
-        "/assets/template-crm.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
+        // the installed app's icons (pwa.rs)
+        "/assets/icon-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-512.png"))),
+        "/assets/icon-maskable-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-maskable-512.png"))),
+        "/assets/apple-touch-icon.png" | "/apple-touch-icon.png" => Some(("image/png", include_bytes!("../../../ui/assets/apple-touch-icon.png"))),
+        "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
         _ => None,
     }

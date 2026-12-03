@@ -39,6 +39,7 @@ Built from tokens only, and reused everywhere:
 
 - Buttons: `button` is the default, `.p` primary, `.d` danger, `.sm` small.
 - Inputs: `input`, `select` and `textarea` share one look. A form field is `.f` with a `label`, the control and an `.er` line for the error.
+- Read view: `.rv` is the value grid; each `.rw` item has a muted `.rl` label above its `.rd` value. `.full` spans the grid for long text and files; `details.rsec` groups a section with a folding summary.
 - `.box` is a card for a block of content. `.card` is the clickable card on the template picker.
 - `.table-wrap` is the card a table sits in. It scrolls sideways on narrow screens; with `.tall` it also scrolls up and down and the header row stays put. `.clk` on the table makes rows and headers clickable.
 - Badges: `.badge`, `.tag`, and `.st` for change status (`.st.proposed`, `.applied`, `.rejected`, `.stale`).

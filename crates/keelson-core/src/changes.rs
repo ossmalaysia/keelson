@@ -258,7 +258,7 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                     push("documents_changed", format!("Change the documents of {} (templates, audience or when they are issued)", name), &mut lines);
                 }
                 // how it is shown: its name for people, its records' names, the menu, list columns
-                for part in ["title", "label", "menu", "list", "form", "search", "card", "page_size"] {
+                for part in ["title", "label", "menu", "list", "form", "sections", "search", "card", "page_size"] {
                     if odef.get(part) != def.get(part) {
                         push("display_changed", format!("Change how {} is shown ({})", name, part), &mut lines);
                     }

@@ -137,6 +137,9 @@ pub fn check(contract: &Value) -> Vec<String> {
                 errs.push(format!("{}.page_size: must be a whole number from 1 to {} (records per page; default 25, 20 on a phone)", ename, MAX_PAGE_SIZE));
             }
         }
+        if let Some(sections) = edef.get("sections") {
+            sections_check(ename, edef, sections, &mut errs);
+        }
         if let Some(c) = edef.get("card") {
             card_check(ename, edef, c, &mut errs);
         }
@@ -208,6 +211,54 @@ pub fn check(contract: &Value) -> Vec<String> {
         Some(_) => errs.push("menu_groups: must be a map of group name to { title, order }".to_string()),
     }
     errs
+}
+
+fn sections_check(ename: &str, edef: &Value, sections: &Value, errs: &mut Vec<String>) {
+    let Some(sections) = sections.as_array() else {
+        errs.push(format!("{}.sections: must be a list", ename));
+        return;
+    };
+    let mut titles = vec![];
+    let mut seen = vec![];
+    for section in sections {
+        let Some(o) = section.as_object() else {
+            errs.push(format!("{}.sections: each section must be an object", ename));
+            continue;
+        };
+        for k in o.keys() {
+            if !["title", "fields", "folded"].contains(&k.as_str()) {
+                errs.push(format!("{}.sections: unknown option `{}` (use title, fields, folded)", ename, k));
+            }
+        }
+        match o.get("title").and_then(|t| t.as_str()).filter(|t| !t.trim().is_empty()) {
+            Some(title) => {
+                if titles.contains(&title) {
+                    errs.push(format!("{}.sections: titles must be unique (`{}`)", ename, title));
+                }
+                titles.push(title);
+            }
+            None => errs.push(format!("{}.sections: title must be non-blank text", ename)),
+        }
+        if o.get("folded").is_some_and(|v| !v.is_boolean()) {
+            errs.push(format!("{}.sections: folded must be true or false", ename));
+        }
+        let Some(fields) = o.get("fields").and_then(|f| f.as_array()).filter(|f| !f.is_empty()) else {
+            errs.push(format!("{}.sections: fields must be a non-empty list", ename));
+            continue;
+        };
+        for field in fields {
+            match field.as_str() {
+                Some(n) if crate::declared(edef, n) => {
+                    if seen.contains(&n) {
+                        errs.push(format!("{}.sections: `{}` is in two sections", ename, n));
+                    }
+                    seen.push(n);
+                }
+                Some(n) => errs.push(format!("{}.sections: `{}` is not a field of {}", ename, n, ename)),
+                None => errs.push(format!("{}.sections: each entry is a field name", ename)),
+            }
+        }
+    }
 }
 
 /// The most records one page of a list may hold.
@@ -409,6 +460,18 @@ pub fn annotate(contract: &Value, meta: &mut Value) {
             cols.iter().filter_map(|c| c.as_str()).filter(|c| crate::declared(e, c)).map(|c| json!(c)).collect::<Vec<_>>()
         });
         e["form"] = json!(form);
+        let sections = full.get("sections").and_then(|s| s.as_array()).map(|sections| {
+            sections.iter().filter_map(|section| {
+                let fields: Vec<_> = section["fields"].as_array()?.iter().filter_map(|c| c.as_str()).filter(|c| crate::declared(e, c)).map(|c| json!(c)).collect();
+                if fields.is_empty() {
+                    return None;
+                }
+                let mut section = section.clone();
+                section["fields"] = json!(fields);
+                Some(section)
+            }).collect::<Vec<_>>()
+        });
+        e["sections"] = json!(sections);
         e["parts"] = parts.remove(&name).unwrap_or_else(|| json!([]));
         // each move's name for people: its own `title`, or its name (or where it goes) in words
         for t in e.pointer_mut("/lifecycle/transitions").and_then(|t| t.as_array_mut()).into_iter().flatten() {
@@ -436,6 +499,29 @@ mod tests {
         assert_eq!(humanise("PDFExport"), "PDF export");
         assert_eq!(humanise("id"), "Id");
         assert_eq!(humanise("line2_total"), "Line2 total");
+    }
+
+    #[test]
+    fn sections_name_fields_once() {
+        let c = |sections: Value| check(&json!({"entities": {"A": {"fields": {"name": {"type": "text"}}, "computed": {"n": {"type": "number", "expr": "1"}}, "sections": sections}}})).join("\n");
+        assert_eq!(c(json!([{"title": "Details", "fields": ["name"]}, {"title": "Totals", "fields": ["n"], "folded": true}])), "");
+        assert_eq!(c(json!([])), "");
+        assert!(c(json!({})).contains("sections: must be a list"));
+        assert!(c(json!(["Details"])).contains("each section must be an object"));
+        assert!(c(json!([{"title": "Details", "fields": ["name"], "other": true}])).contains("unknown option `other`"));
+        for title in [Value::Null, json!(""), json!("  "), json!(1)] {
+            assert!(c(json!([{"title": title, "fields": ["name"]}])).contains("title must be non-blank text"));
+        }
+        assert!(c(json!([{"fields": ["name"]}])).contains("title must be non-blank text"));
+        for fields in [Value::Null, json!([]), json!("name")] {
+            assert!(c(json!([{"title": "Details", "fields": fields}])).contains("fields must be a non-empty list"));
+        }
+        assert!(c(json!([{"title": "Details"}])).contains("fields must be a non-empty list"));
+        assert!(c(json!([{"title": "Details", "fields": [1]}])).contains("each entry is a field name"));
+        assert!(c(json!([{"title": "Details", "fields": ["x"]}])).contains("`x` is not a field of A"));
+        assert!(c(json!([{"title": "Details", "fields": ["name"], "folded": "yes"}])).contains("folded must be true or false"));
+        assert!(c(json!([{"title": "Details", "fields": ["name"]}, {"title": "Other", "fields": ["name"]}])).contains("`name` is in two sections"));
+        assert!(c(json!([{"title": "Details", "fields": ["name"]}, {"title": "Details", "fields": ["n"]}])).contains("titles must be unique"));
     }
 
     #[test]

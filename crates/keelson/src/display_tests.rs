@@ -111,6 +111,21 @@ fn meta_gives_the_list_columns_each_person_may_read() {
 }
 
 #[test]
+fn meta_gives_only_sections_this_person_may_read() {
+    let with = APP.replace("    label: number", "    label: number\n    sections:\n      - { title: Details, fields: [number, cost, display_total] }\n      - { title: Internal, fields: [created_by], folded: true }")
+        .replace("created_by: { type: text }", "created_by: { type: text, read: [manager] }");
+    let mut t = workspace(&with);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    assert_eq!(meta(&mut t, &admin)["entities"]["Quotation"]["sections"], json!([
+        {"title": "Details", "fields": ["number", "cost", "display_total"]},
+        {"title": "Internal", "fields": ["created_by"], "folded": true}
+    ]));
+    let m = meta(&mut t, &sales);
+    assert_eq!(m["entities"]["Quotation"]["sections"], json!([{"title": "Details", "fields": ["number", "display_total"]}]));
+    assert_eq!(m["entities"]["Customer"]["sections"], Value::Null);
+}
+
+#[test]
 fn meta_gives_the_page_size_and_the_phone_card() {
     let with = APP.replace("    list: [number, customer, status, display_total, cost]\n", "    list: [number, customer, status, display_total, cost]\n    page_size: 40\n    card: { subtitle: [customer], amount: display_total, badge: status }\n");
     let mut t = workspace(&with);

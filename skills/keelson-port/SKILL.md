@@ -168,8 +168,9 @@ Rules of thumb:
   and is listed; never "default" an unknown status away without asking.
 - A field that holds the old app's figure for something Keelson computes:
   do not import it; add a `verify:` total so the two are compared.
-- A json column copied to a text field keeps its numbers exactly as stored
-  (`1020.00`, long ids): no need to cast them to text in `sql:` first.
+- **A JSON column is never copied as text.** Split it (see "JSON columns"
+  below). A JSON value read with `path:` keeps its numbers exactly as stored
+  (`1020.00`, long ids): no need to cast them in `sql:` first.
 - Text columns holding numbers with separators (`1,200.00`), dates in a local
   format (`05/01/2025`): convert them in `sql:` (`REPLACE(...)`, `to_date`),
   or in a custom step.
@@ -184,6 +185,41 @@ Rules of thumb:
 
 The full reference (every key, how each type is converted, CSV specifics) is
 in `docs/migrate.md`.
+
+## JSON columns
+
+Old apps often keep lists and small objects in one JSON column (`lines`,
+`meta`, `bands`, `mail`). Keelson has no JSON type, on purpose (see
+"Choosing the shape of the data" in the build guide). For each JSON column:
+
+1. **Look at the real values, all of them.** `keelson source inspect`
+   shows samples; also read the distinct key sets with a query on the
+   source (`SELECT DISTINCT jsonb_object_keys(col) ...` on PostgreSQL,
+   `json_each` on SQLite) and note which are always empty.
+2. **Decide a home for every key**, with the person:
+   - an **object** with fixed keys → typed fields on the same entity, named
+     with a common prefix (`mail_from`, `mail_to`), mapped with
+     `{ column: mail, path: from }`, and shown together with a `sections:`
+     entry;
+   - an **array** of items → a child entity with `part_of: true` to the
+     record, one record per item, with an id made from the parent's id and
+     the position (`{parent}_l1`, `{parent}_l2`) so a rerun gives the same
+     ids. The map cannot yet turn one row into several records: write them
+     in a custom step (`--also lines.jsonl`, below);
+   - a key that is always empty, or the old app's copy of a value Keelson
+     computes → not imported (add a `verify:` total for the second);
+   - a list of plain words → one text field joined with `, `, or a child
+     entity when people filter by them.
+3. **Fail loudly on anything unplanned.** The step that splits the column
+   stops on a key it does not know, or a non-empty value it was told is
+   always empty; nothing is dropped silently.
+4. **Verify**: count the child records against the array lengths in the
+   source, and sum any money in them.
+
+An app already loaded with JSON in text fields is fixed the same way:
+`keelson export`, split with a script that also removes the old keys,
+`keelson import --replace` (files already stored are reused, not copied
+twice), then remove the old fields from the contract.
 
 ## What to leave to a custom step
 
@@ -245,6 +281,8 @@ for.
   live workspace to try something.
 - **Prove it with `--verify`.** A move is done when verify says PASS with
   `--all` on the real data, not when the import finishes.
+- Ids are kept as they were, with any characters (`item:MYR`, `a/b`); a
+  client of the REST API percent-encodes them in the path.
 - `keelson export --out <folder>` writes every record back out in the import
   format. Take one before cutover tasks that touch a live workspace; it
   imports again unchanged.

@@ -44,8 +44,17 @@ When someone describes an app they want, do this in order:
 
    Then sign in as each (see "Front-ends where people sign in") and confirm
    what they can and cannot see or do. Delete `test.db` afterwards.
-5. **Build the front-end** as its own app (Next.js, or a small Node server with
-   pages): see "Front-ends where people sign in".
+5. **Use the built-in screen first.** `keelson serve` already gives every
+   person a working app from the contract alone: menu, lists, search, forms,
+   record views, header and lines, moves, approvals, documents, phones and
+   install as an app. Shape it with the contract's display options (`title`,
+   `label`, `menu`, `list`, `card`, `form`, `sections`, `page_size`, field
+   `label`s; see "How records are shown"). Build a separate front-end only
+   when the person asks for one or needs a screen the built-in one cannot
+   give (a customer-facing site, a branded portal): see "Front-ends where
+   people sign in". If the built-in screen shows something badly, fix it
+   with a display option, or say what is missing; do not build a whole
+   front-end to work around one screen.
 6. **Run it for real**: create the real accounts (`keelson user add`, below),
    start `keelson serve` (not `dev`) and the front-end, and give the person the
    address, the accounts and their temporary passwords. Servers you start in
@@ -269,6 +278,73 @@ entities:
 - A `ref` value must be the id of an existing record of that entity. A record that others refer to cannot be deleted (`409 in_use`).
 - A record is created in the lifecycle's `initial` state; later the field may only move along a transition whose `guard` is true. Give a transition a `message`: it is what the person sees when the guard refuses.
 - Removing a field or entity hides it; stored data is kept.
+
+### Choosing the shape of the data
+
+Decide each piece of data's shape by what it is, not by how the old system
+or an API payload stored it. There is **no JSON field type, on purpose**:
+a blob of JSON in a `text` field cannot be validated, filtered, summed,
+locked, permitted field by field or shown properly, and every person and
+AI has to guess its keys.
+
+| The data is | Model it as | Not as |
+|---|---|---|
+| a list of things inside a record (order lines, price bands, cost items, steps) | a child entity with a `ref ... part_of: true` back to its header (see "Header and lines"); one record per item, with typed fields | a JSON array in a text field |
+| a small fixed group of values about the record (the mail's from/to/cc, the exchange rate used, a matching result) | plain typed fields with a common prefix (`mail_from`, `mail_to`, `fx_rate`), grouped on screen with `sections` | one JSON object field |
+| a value the system works out from others (amount = quantity × price, margin) | a `computed` value | a stored field someone must keep right |
+| one of a fixed set of choices | `enum`; codes in capitals are shown as words (`OUT_OF_SCOPE` → "Out of scope"), short codes such as `MYR` stay as they are | free text |
+| a link to another record | `ref` (its record name is shown, and it cannot point at nothing) | an id typed into a text field |
+| data only some roles may see (cost, margin, internal notes) | the same entity, with field `read:` / `write:` roles, put in its own section | a separate "private" entity or a second copy |
+| a technical value people rarely need (an outside system's id, a reference used by an integration) | a plain field in a `folded: true` section | mixed in with the business fields |
+| long or multi-line text (notes, terms) | `text`; the record view shows it full width with its line breaks | split into several fields |
+| a list of a few plain words (tags) | a child entity, one record per tag (an `enum` or a `ref`); or one comma-separated text field when nothing filters on them | a JSON array |
+
+When a source payload is JSON (an import, a webhook, an AI's output), read
+its keys and decide per key with this table; check that every key has a
+home before loading anything (see the port guide).
+
+### How records are shown
+
+All optional; the built-in screen and `/api/v1/meta` (MCP `describe_app`)
+use them, so any other front-end can show records the same way.
+
+- `list: [number, customer, status, total]`: the columns of a list (see
+  Contract format).
+- `card: { title: name, subtitle: [code, owner], amount: total, badge: status }`:
+  how a record looks as a card in a list on a phone (`subtitle` one or two
+  fields, `amount` a money or number value, no files).
+- `form: [customer, contact, notes]`: the fields a form shows, in that
+  order. Every required field without a default must be on it.
+- `page_size: 25`: records per page (1 to 200).
+- `sections`: groups of fields on the record view and the form, after the
+  fields in no section:
+
+  ```yaml
+  QuotationLine:
+    sections:
+      - { title: Tax, fields: [tax_treatment, tax_rate, tax] }
+      - { title: Costing, fields: [unit_cost, cost_amount, margin_pct] }
+      - { title: How the item was matched, fields: [match_how, match_text, line_ref], folded: true }
+  ```
+
+  `fields` may name stored fields and computed values; a field belongs to
+  one section at most; `folded: true` starts it closed. Meta sends each
+  person only the sections and fields they may read, and leaves out a
+  section left empty. Use sections when an entity has more than about ten
+  fields: keep what people work with at the top, put tax, costing,
+  tracking, audit and integration fields in sections, and fold the ones
+  people rarely open.
+- Field `label: Unit cost`: the field's name for people; give one whenever
+  the field name is short, an abbreviation or code-like.
+
+What the built-in screen does by itself, so do not work around it: a
+record view shows each label above its value, long text full width; a
+dialog widens when it has many values; enum codes appear as words; a
+`ref` shows the other record's name as a link; fields a person may not
+read are left out; empty values are not shown. If it still shows
+something badly for every app (not just this one), that is a change to
+Keelson itself: describe it rather than patching around it in the
+contract.
 
 ### Document numbers
 
@@ -1038,6 +1114,12 @@ navigations in the background, and offers Reload when new HTML is available.
 | `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON (as the person may know it), with what a screen needs: each entity's `title`, `label` (how its records are named), `menu: { show, group, path, order }`, `list` (its columns, or `null`), `parts` (`[{ entity, via }]`, its lines), each field's and each move's `title`, and at the top `menu`, the menu tree in order (see Contract format); OpenAPI 3.1. MCP: `describe_app` |
 | `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` | automations and their runs (see Automations) |
 
+Record ids may hold any character an old system used (`cat_adobe:MYR`,
+`a/b`, `100%`, accented letters): always percent-encode the id as a path
+segment (`encodeURIComponent` in JavaScript, `quote(id, safe='')` in
+Python), e.g. `/api/v1/records/Price/cat_adobe%3AMYR`. MCP tools take the
+plain id.
+
 Errors are `{ "error": { "code", "message", "field" } }` with 4xx status.
 Codes worth handling: `transition_not_allowed`, `guard_failed`,
 `invariant_failed`, `invalid_reference`, `not_unique`, `record_locked`,
@@ -1620,5 +1702,11 @@ let one cache `/api/` responses (they are per person and change).
 - Do not put the API key in client-side code or `NEXT_PUBLIC_*` variables.
 - Do not edit the production `contract.yaml` or database directly.
 - Do not try to approve your own proposal: the server refuses it by design.
+- Do not store JSON in a text field, and do not ask for a JSON type: split
+  it into fields and child entities (see "Choosing the shape of the data").
+- Do not build a separate front-end only to fix how one screen looks: use
+  the display options, or report what the built-in screen lacks.
+- Do not invent business-specific options or code in Keelson itself: a
+  change to the engine must make sense for any business.
 
 Lists and single-record GETs accept `fields=title,amount` as output projection. Metadata (`id`, `version`, `created_at`, `updated_at`) always remains; unknown or hidden names and an empty selection are errors. Repeated `fields` parameters are unioned. Projection never changes filtering, search, sorting or counts. `fields`, like `labels`, is reserved and cannot filter a same-named field. Labels are built before projection and follow only requested ref fields. Only the requested computed dependency closure is evaluated.

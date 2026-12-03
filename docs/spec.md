@@ -847,6 +847,8 @@ ui:
       commands: [close_deal, lose_deal, apply_discount]
 ```
 
+An entity may declare `sections: [{ title: Details, fields: [name, amount], folded: true }]` in the contract to group its read view and edit form. Each section needs a unique, non-blank title and a non-empty list of declared fields or computed values; a field may appear only once. Unsectioned fields come first, followed by sections in order. Read sections start open unless `folded: true`; unreadable fields and empty sections are omitted.
+
 Rules:
 - Field visibility always follows policies (a field the user can't read never renders, whatever `ui.yaml` says).
 - **Personal saved views** are stored per user in `keelson_user_views (id, user_id, entity, name, filter, columns, sort)` and managed via `GET/POST/PATCH/DELETE /api/v1/me/views`. Filters are validated against the SQL-translatable subset. No approval needed.

@@ -82,10 +82,11 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let seg = |k: &str| -> Result<String, String> {
         let v = s(k);
-        if v.is_empty() || v.contains('/') || v.contains('?') {
+        if v.is_empty() {
             Err(format!("`{}` is required", k))
         } else {
-            Ok(v)
+            // encoded, so an id with `:`, `/`, `?` or `%` reaches its record unchanged
+            Ok(crate::path_encode(&v))
         }
     };
     let body = |k: &str| a.get(k).cloned().unwrap_or(json!({})).to_string();

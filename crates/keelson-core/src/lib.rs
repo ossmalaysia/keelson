@@ -1357,9 +1357,42 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     get_one(db, ent, &id)
 }
 
+/// Decodes the `%XX` escapes of one URL path segment, so an id such as `cat_adobe_cc:MYR`
+/// sent as `cat_adobe_cc%3AMYR` finds its record. `+` stays `+` (that is a query-string rule),
+/// and a malformed escape or a result that isn't UTF-8 is kept exactly as sent.
+pub fn path_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Encodes one value for use as a URL path segment: everything but `A-Z a-z 0-9 - . _ ~` becomes `%XX`.
+pub fn path_encode(s: &str) -> String {
+    s.bytes()
+        .map(|c| if c.is_ascii_alphanumeric() || b"-._~".contains(&c) { (c as char).to_string() } else { format!("%{:02X}", c) })
+        .collect()
+}
+
 pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let segs: Vec<String> = path.trim_matches('/').split('/').map(path_decode).collect();
+    let parts: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" {
         return Err((404, "not_found", "no such route".to_string(), None));
     }
@@ -1658,7 +1691,8 @@ pub fn need(actor: &Actor, scope: Scope) -> Result<(), ApiErr> {
 pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str) -> Result<(u16, Value), ApiErr> {
     let full = path;
     let path = path.split('?').next().unwrap_or(path);
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let segs: Vec<String> = path.trim_matches('/').split('/').map(path_decode).collect();
+    let parts: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
     let p: Vec<&str> = if parts.len() >= 2 && parts[0] == "api" && parts[1] == "v1" { parts[2..].to_vec() } else { vec![] };
     let setup = app.contract.is_null();
     set_clock(&app.contract);

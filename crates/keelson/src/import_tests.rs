@@ -321,3 +321,52 @@ fn a_series_is_never_lowered() {
     assert!(r.sequences.is_empty());
     assert_eq!(w.call("POST", "Ticket", json!({"subject": "y"})).unwrap()["ref_no"], "T030");
 }
+
+#[test]
+fn an_imported_id_with_url_characters_is_found_by_rest_and_mcp() {
+    let mut w = workspace();
+    // ids kept from the old system may hold `:`, `/`, `?`, `#` or `%`
+    let ids = ["cat_adobe_cc:MYR", "a/b", "q?x#1", "100%", "ünï"];
+    let lines: Vec<Value> = ids.iter().map(|id| json!({"entity": "Ticket", "id": id, "data": {"subject": id}})).collect();
+    w.import(&lines, Options::default()).unwrap_or_else(|e| panic!("{:?}", e));
+    for id in ids {
+        let enc = keelson_core::path_encode(id);
+        // REST, as the UI sends it: one encoded path segment
+        let r = w.call("GET", &format!("Ticket/{}", enc), Value::Null).unwrap_or_else(|e| panic!("GET {}: {:?}", enc, e));
+        assert_eq!(r["id"], json!(id));
+        let r = w.call("PATCH", &format!("Ticket/{}", enc), json!({"subject": "changed"})).unwrap_or_else(|e| panic!("PATCH {}: {:?}", enc, e));
+        assert_eq!(r["subject"], json!("changed"));
+        // MCP takes the raw id
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_record", "arguments": {"entity": "Ticket", "id": id}}});
+        let out = keelson_core::mcp::handle(&mut w.app, &root(), &msg).unwrap();
+        let text = out["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("MCP get_record {}: {}", id, text));
+        assert_eq!(body["id"], json!(id), "{}", text);
+    }
+    // a plain id and a `+` are taken as typed
+    assert_eq!(keelson_core::path_decode("a+b"), "a+b");
+    assert_eq!(keelson_core::path_decode("bad%zz%4"), "bad%zz%4");
+    assert_eq!(keelson_core::path_decode("cat_adobe_cc%3AMYR"), "cat_adobe_cc:MYR");
+}
+
+#[test]
+fn replacing_with_the_same_files_stores_nothing_twice() {
+    let w = workspace();
+    write_sources(&w);
+    w.import(&sample(), Options::default()).unwrap();
+    let before = w.call("GET", &format!("Quotation/{}", Q2), json!(null)).unwrap();
+    let (rows, stored) = (w.count("SELECT COUNT(*) FROM _files"), w.stored_files());
+    // the same export again: every file is the one already kept
+    w.import(&sample(), Options { replace: true, ..Default::default() }).unwrap();
+    assert_eq!((w.count("SELECT COUNT(*) FROM _files"), w.stored_files()), (rows, stored));
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 0);
+    let after = w.call("GET", &format!("Quotation/{}", Q2), json!(null)).unwrap();
+    assert_eq!(after["attachments"], before["attachments"], "the same file ids");
+    let q1 = w.call("GET", &format!("Quotation/{}", Q1), json!(null)).unwrap();
+    assert!(files::download(&w.app, &root(), q1["pdf"]["id"].as_str().unwrap()).is_ok());
+    // a file whose content changed is stored anew and the old one let go
+    std::fs::write(w.dir.join("source/q/a.txt"), b"changed").unwrap();
+    w.import(&sample(), Options { replace: true, ..Default::default() }).unwrap();
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files"), rows + 1);
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 1);
+}

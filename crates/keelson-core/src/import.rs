@@ -231,19 +231,37 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
                             continue;
                         }
                     };
-                    let fid = new_id();
-                    if !opts.dry_run {
-                        if let Some(s) = store {
-                            s.put(&fid, &bytes).map_err(|e| Abort::Errors(vec![at(format!("{}: could not store file `{}`: {}", field, spec.path, e))]))?;
-                            stored.push(fid.clone());
-                        }
-                    }
                     let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
-                    db.execute(
-                        "INSERT INTO _files (id, name, mime, size, sha256, uploaded_by, created_at, entity, record_id, field) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        params![fid, spec.name, spec.mime, bytes.len(), sha, actor, it.created, it.ent, it.id, field],
-                    )
-                    .map_err(sql)?;
+                    // a replaced record that brings back the very file it had (same field, name and
+                    // content) keeps it, so importing the same export twice stores nothing twice
+                    let kept: Option<String> = if existing.is_some() && !opts.dry_run {
+                        db.query_row(
+                            "SELECT id FROM _files WHERE entity = ?1 AND record_id = ?2 AND field = ?3 AND name = ?4 AND sha256 = ?5 AND detached_at IS NOT NULL ORDER BY created_at DESC, id LIMIT 1",
+                            params![it.ent, it.id, field, spec.name, sha],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let fid = if let Some(fid) = kept {
+                        db.execute("UPDATE _files SET detached_at = NULL, mime = ?1 WHERE id = ?2", params![spec.mime, fid]).map_err(sql)?;
+                        fid
+                    } else {
+                        let fid = new_id();
+                        if !opts.dry_run {
+                            if let Some(s) = store {
+                                s.put(&fid, &bytes).map_err(|e| Abort::Errors(vec![at(format!("{}: could not store file `{}`: {}", field, spec.path, e))]))?;
+                                stored.push(fid.clone());
+                            }
+                        }
+                        db.execute(
+                            "INSERT INTO _files (id, name, mime, size, sha256, uploaded_by, created_at, entity, record_id, field) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![fid, spec.name, spec.mime, bytes.len(), sha, actor, it.created, it.ent, it.id, field],
+                        )
+                        .map_err(sql)?;
+                        fid
+                    };
                     metas.push(json!({"id": fid, "name": spec.name, "mime": spec.mime, "size": bytes.len()}));
                     report.files += 1;
                 }

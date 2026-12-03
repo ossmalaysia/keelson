@@ -501,7 +501,8 @@ impl Server {
                 }
                 Ok(actor) if req.method == "GET" && documents::is_html(&req.path, &req.query) => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
-                    let p: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+                    let segs: Vec<String> = req.path.trim_matches('/').split('/').map(crate::path_decode).collect();
+                    let p: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
                     match documents::serve(&self.app.db, &self.app.contract, self.app.files.as_deref(), &actor, p[3], p[4], p[5], &req.query, false) {
                         Ok(documents::Served::Html { body, file_id, filename, .. }) => {
                             headers.extend(documents::headers(&filename));

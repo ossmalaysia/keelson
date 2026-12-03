@@ -175,6 +175,8 @@ entities:
       notes: { column: tags, join: "\n" }                 # a list -> one text
       pdf: { file: pdf_key, name: pdf_name, content_type: application/pdf }
       sent_at: sent_at
+    documents:                # issued in the old system: kept as final, not drafts
+      quotation: { final_when: "status != 'DRAFT'", field: pdf }
   Ticket:
     from: tickets
     skip: true                # mapped, but left out of this run
@@ -194,6 +196,7 @@ Per entity:
 | `drop` | source columns deliberately not carried, so they are not reported as forgotten |
 | `uses` | with `sql:`: tables the query reads that its text does not name (through a view or a function), so they are not reported as unread: `uses: [tax_registrations]` |
 | `skip` | `true` (or a reason): leave the entity out of this run |
+| `documents` | documents the old system already issued, kept as final ([below](#documents-already-issued)) |
 
 Per field, the plain form `field: column` copies the column. The long form
 takes exactly one source:
@@ -247,6 +250,35 @@ is never looked up.
   held in memory during the import.
 - Verify compares every file by name, size and SHA-256, wherever its bytes
   came from.
+
+#### Documents already issued
+
+```yaml
+    documents:
+      quotation: { final_when: "status != 'DRAFT'", field: legacy_pdf }   # the archived PDF a file field holds
+      note: { final_when: "status == 'ISSUED'", file: note_path }          # a column with a path under --files-dir
+      invoice: { final_when: "status != 'DRAFT'" }                         # no archive: drawn at import
+```
+
+A record imported past a document's `freeze_on` move is marked as issued, so
+its document is final (no DRAFT banner) and served as the copy the old
+system issued. Per document of the entity (one with a `freeze_on`):
+
+| key | |
+|---|---|
+| `final_when` | an expression on the record as the map makes it (its stored fields, after value maps: `status != 'DRAFT'`). Default: every record |
+| `field` | a `file` field of the record (the map must fill it) holding the issued PDF |
+| `file` | instead: a column holding the PDF's path under `--files-dir` |
+
+Neither, or a record whose field or column is empty: the document is drawn
+from the record at import and kept (with a warning naming the record when a
+file was expected). It is the JSON Lines `documents` key
+([import.md](import.md#documents-already-issued)) with the same checks; the
+map's part is checked before any row is read (the document is kept, the
+expression parses and names stored fields, the field is a file field the
+map fills, the column exists). An `--also` merge line may add `documents`
+the map does not give (`"override": ["documents"]` to replace one it does).
+The import reports `documents` (kept versions added, per entity).
 
 ### How values are converted
 
@@ -340,7 +372,10 @@ Per entity of the map:
   field, with numbers compared exactly as decimals, plus `created_at`,
   `updated_at` and `version` where the map sets them. A file field is
   compared by name, size and SHA-256 checksum against the file in
-  `--files-dir`;
+  `--files-dir`. A document the source gives as issued (`documents:`) must
+  have an imported kept version, holding the source's file (by SHA-256) when
+  there is one; an imported kept version the source does not give is a
+  difference too;
 - what a custom step gave (`--also`), so nothing escapes unseen. A record of
   its own for an entity the map reads is looked up among the source rows the
   map's `where:` leaves out; when it has one, every field the map defines is
@@ -435,8 +470,14 @@ keelson import <out>/records.jsonl --files-dir <out>/files --db new.db
 
 Each line keeps the record's id, `created_at`, `updated_at`, version and
 stored fields; a file field becomes `{"file": "<file id>/<name>", "name": ...,
-"content_type": ...}`. Computed values are left out (Keelson works them out
-again), and so are values of fields the contract no longer has (named in a
+"content_type": ...}`. Every kept version of the record's documents goes
+under `documents` (oldest first), its HTML and PDF written to
+`files/documents/<entity>/<id>/<document>-v<n>.html|.pdf` exactly as kept
+(never drawn again), with its date, issuer, file name and data, so the
+import back holds the same versions with the same checksums; the report
+counts them (`documents`). Versions brought back this way are listed as
+`imported`. Computed values are left out (Keelson works them out again),
+and so are values of fields the contract no longer has (named in a
 warning). The folder must not hold an export already.
 
 What an export does not carry: people and their accounts, API keys, the

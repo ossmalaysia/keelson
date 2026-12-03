@@ -484,7 +484,7 @@ fn the_contract_refuses_automations_that_cannot_run() {
         (one(deal, "update: { set: { stage: \"'Won'\" } }"), "use a `move:` action"),
         (one(deal, "move: fly"), "`fly` is not a move of Deal"),
         (one(deal, "update: { record: name, set: { note: \"'x'\" } }"), "must be a `part_of` field of Deal"),
-        (one(deal, "delete: true"), "exactly one of update, move, create or notify"),
+        (one(deal, "delete: true"), "exactly one of update, move, create, notify or for_each"),
     ];
     for (yaml, want) in cases {
         let got = errors(&yaml);

@@ -148,6 +148,7 @@ fn compare(args: &Args, p: &Prepared, src: &mut Source) -> Result<Value, Stop> {
                     compare_files(db, &read, &at, f, &it.files, st.data.get(f), &mut diffs);
                 }
             }
+            compare_documents(db, &read, &at, ent, it, &mut diffs);
         }
         // records a custom step gave (--also), and fields merge lines gave: checked against the source where the map says how
         let custom = match custom_step(p, src, ent, &stored, &mut diffs) {
@@ -247,6 +248,51 @@ fn compare_files(db: &keelson_core::db::Db, read: &dyn Fn(&str) -> Result<Vec<u8
         if kept.as_deref() != Some(sha.as_str()) || meta["size"].as_u64() != Some(bytes.len() as u64) {
             diffs.push(format!("{}.{}: the file `{}` in Keelson is not the source's (size or checksum differ)", at, f, spec.path));
         }
+    }
+}
+
+/// Documents already issued in the source (`documents`): Keelson keeps an
+/// imported version of each, holding the source's file (by SHA-256) when one
+/// was given, and keeps no imported version the source does not give.
+fn compare_documents(db: &keelson_core::db::Db, read: &dyn Fn(&str) -> Result<Vec<u8>, String>, at: &str, ent: &str, it: &Item, diffs: &mut Vec<String>) {
+    let mut kept: Vec<(String, String)> = vec![];
+    if let Ok(mut st) = db.prepare("SELECT doc, sha256 FROM _documents WHERE entity = ?1 AND record_id = ?2 AND origin = 'import'") {
+        if let Ok(rows) = st.query_map(params![ent, it.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            kept.extend(rows.flatten());
+        }
+    }
+    for d in &it.docs {
+        let mine: Vec<&String> = kept.iter().filter(|(n, _)| *n == d.doc).map(|(_, s)| s).collect();
+        if mine.is_empty() {
+            diffs.push(format!("{}: document {}: issued in the source, but Keelson keeps no imported version", at, d.doc));
+            continue;
+        }
+        let path = match &d.from {
+            import::DocFrom::Render => continue,
+            import::DocFrom::File(p) => p.clone(),
+            import::DocFrom::Field(f) => match it.files.iter().find(|(n, _, _)| n == f).and_then(|(_, s, _)| s.first()) {
+                Some(spec) => spec.path.clone(),
+                None => continue,
+            },
+            import::DocFrom::Parts { html, pdf } => match html.clone().or_else(|| pdf.clone()) {
+                Some(p) => p,
+                None => continue,
+            },
+        };
+        match read(&path) {
+            Ok(bytes) => {
+                let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
+                if !mine.contains(&&sha) {
+                    diffs.push(format!("{}: document {}: the kept version is not the source's file `{}` (checksum differs)", at, d.doc, path));
+                }
+            }
+            Err(e) => diffs.push(format!("{}: document {}: cannot read source file `{}`: {}", at, d.doc, path, e)),
+        }
+    }
+    let mut extra: Vec<&String> = kept.iter().map(|(n, _)| n).filter(|n| !it.docs.iter().any(|d| &d.doc == *n)).collect();
+    extra.dedup();
+    for n in extra {
+        diffs.push(format!("{}: document {}: Keelson keeps an imported version, but the source does not give it as issued", at, n));
     }
 }
 

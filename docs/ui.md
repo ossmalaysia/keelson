@@ -64,7 +64,7 @@ At 768 px wide or less the menu leaves the page and becomes a drawer. A top bar 
 
 ## Addresses, search and records
 
-- Every screen has an address, so a link can be shared and Back works: `#/Customer` (a list; `?q=`, `sort=`, `offset=` and `field=value` filters are kept in it), `#/Customer/<id>` (one record on its own page), `#/Customer/new`, and `#/Notifications`, `#/Settings` and the other pages. `hashchange` is the one way a screen opens (`route()`).
+- Every screen has an address, so a link can be shared and Back works: `#/Customer` (a list; `?q=`, `sort=`, `offset=` and `field=value` filters are kept in it), `#/Customer/<id>` (one record on its own page), `#/Customer/new`, `#/Approvals` (the approval inbox, `GET /api/v1/inbox`), and `#/Notifications`, `#/Settings` and the other pages. `hashchange` is the one way a screen opens (`route()`).
 - The menu is `/meta`'s `menu` tree: groups inside groups, each folding (remembered in `keelson.fold`); the order is the engine's, never worked out here.
 - Search and go to: `/` or Ctrl/Cmd+K (or the search box at the top of the menu, and the magnifier on phones) opens a box that matches menu entries by name and records anywhere through `GET /api/v1/search`.
 - Lists: choices show as chips, numbers line up on the right, dates are written the reader's way (a datetime at midnight as a date; when a record was made or changed as "5 minutes ago"), and a row of filters offers each column that is a choice, yes/no, a person or a link to a short list (the list endpoint's own `?field=value`). An empty list says so and offers New; an empty search offers to clear it.

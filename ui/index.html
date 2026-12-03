@@ -136,6 +136,33 @@ kbd{font:var(--fs-sm) var(--mono);border:1px solid var(--border);border-radius:v
 pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px;overflow:auto;max-width:860px;white-space:pre-wrap;word-break:break-word}
 .row{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;max-width:860px;margin:var(--s-2) 0}.row input{flex:1;min-width:150px}.row select{max-width:230px}
 
+.inbox{display:flex;flex-direction:column;gap:var(--s-3);max-width:860px}
+.ib{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:var(--s-3) var(--s-4);box-shadow:var(--shadow)}
+.ibh{display:flex;align-items:center;gap:var(--s-2)}.ibh a{flex:1;min-width:0;font-weight:600;font-size:var(--fs-lg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ibs{display:flex;flex-wrap:wrap;gap:var(--s-1) var(--s-3);color:var(--muted);font-size:var(--fs-sm);margin-top:var(--s-1)}.ibs span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.ib .acts{margin-top:var(--s-2)}
+/* Phone list: compact cards (name, one line, amount and chip), filter button and sheet */
+.rcs{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);overflow:hidden}
+.rc{display:flex;align-items:center;gap:var(--s-3);min-height:60px;padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--border);color:var(--fg);text-decoration:none}
+.rc:last-child{border-bottom:0}.rc:active{background:var(--hover)}
+.rm{flex:1;min-width:0;display:flex;flex-direction:column}
+.rt,.rs{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rt{font-weight:600;font-size:var(--fs-lg)}.rs{color:var(--muted);font-size:var(--fs-sm)}
+.rr{flex:none;max-width:48%;display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.ra{font-variant-numeric:tabular-nums;white-space:nowrap}.rr .chip{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.srow{display:flex;gap:var(--s-2);margin:0 0 var(--s-3)}.srow input{flex:1;min-width:0}
+.fbtn{display:inline-flex;align-items:center;justify-content:center;gap:var(--s-2);flex:none}.fbtn .cnt{background:var(--accent);margin-left:0}
+#dl.sh{align-items:flex-end}#dl form.sheet{width:100%;height:auto;max-height:85vh;max-height:85dvh;border-radius:var(--r-md) var(--r-md) 0 0;padding-bottom:0}
+/* Record: heading row, read view, moves, More menu */
+.hd{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);margin:var(--s-1) 0 var(--s-3)}form.page .hd h2{margin:0;flex:1;min-width:0;overflow-wrap:anywhere}
+.rnote{margin:0 0 var(--s-3);color:var(--muted)}
+.rv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 var(--s-5);margin-bottom:var(--s-3)}
+.rw{display:flex;gap:var(--s-3);align-items:baseline;padding:var(--s-2) 0;border-bottom:1px solid var(--border);min-width:0}
+.rl{flex:0 0 38%;min-width:0;color:var(--muted);font-size:var(--fs-sm)}.rd{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.acts.mp{position:relative}.mob{display:none}
+.pop{position:absolute;right:0;bottom:calc(100% + var(--s-1));min-width:200px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);box-shadow:var(--shadow);padding:var(--s-1);display:flex;flex-direction:column;z-index:5}
+.pop button{border:0;background:none;text-align:left}
+.who{flex:none;margin:calc(-1*var(--s-1)) var(--s-4) var(--s-2);line-height:1.5;font-size:var(--fs-sm);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
 /* Menu: sidebar, items, section labels, footer */
 #side{width:var(--side-w);background:var(--surface);border-right:1px solid var(--border);padding:var(--s-3) 0;overflow-x:hidden;overflow-y:auto;flex:none;display:flex;flex-direction:column}
 #side h1{display:flex;align-items:center;gap:var(--s-2);font-size:var(--fs-lg);margin:0 var(--s-3) var(--s-3) var(--s-4)}
@@ -161,7 +188,7 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
 @media (min-width:769px){
  html.rail #side{width:var(--rail-w)}
  html.rail #side h1{flex-direction:column;margin:0 0 var(--s-2);gap:var(--s-2)}
- html.rail #side h1 span,html.rail .nv span,html.rail .sec,html.rail .srch span,html.rail .srch kbd,html.rail #foot{display:none}
+ html.rail #side h1 span,html.rail .nv span,html.rail .sec,html.rail .who,html.rail .srch span,html.rail .srch kbd,html.rail #foot{display:none}
  html.rail .cbtn{transform:rotate(180deg)}
  html.rail .nv{justify-content:center;padding:var(--s-2) 0}html.rail .nv i{display:flex}
  html.rail .grp{border-top:1px solid var(--border);margin-top:var(--s-2);padding-top:var(--s-2)}
@@ -172,6 +199,12 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
 
 /* Phones: drawer menu, top bar, full-width content, full-screen dialog */
 @media (max-width:768px){
+ .dsk{display:none!important}.mob{display:inline-flex}
+ .rv{grid-template-columns:1fr}.rw{min-height:var(--tap);padding:var(--s-1) 0;align-items:center}.rd a{display:inline-block;padding:12px 0;line-height:20px}
+ .crumbs a{display:inline-flex;align-items:center;min-height:var(--tap)}
+ form.page>.acts>button{flex:1 1 auto}form.page>.acts.nomob{display:none}.pop{left:auto;right:0;width:min(260px,100%)}
+ body form.page>.acts{margin:0 calc(-1*var(--s-3));padding-left:var(--s-3);padding-right:var(--s-3)}
+ .sec{margin-top:0;margin-bottom:0}#side h1{margin-bottom:var(--s-2)}.who{margin-bottom:var(--s-1)}#side{padding-top:var(--s-2)}.ver{display:flex;align-items:center;min-height:var(--tap)}
  body{flex-direction:column}
  #top{display:flex;align-items:center;gap:var(--s-3);flex:none;height:48px;padding:0 var(--s-3);background:var(--surface);border-bottom:1px solid var(--border);font-weight:600}
  #top button{width:var(--tap);padding:0;font-size:var(--fs-xl);line-height:1}
@@ -203,6 +236,7 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
  .sec{min-height:var(--tap);display:flex;align-items:center}.seg button{min-height:var(--tap)}#pal li{min-height:var(--tap);align-items:center}.note{min-height:var(--tap)}a.go{display:inline-flex;align-items:center;min-height:var(--tap);padding:0 var(--s-2)}
  #pal{padding-top:0}#pal .pane{width:100%;height:100%;border:0;border-radius:0}#pal ul{max-height:none}
  form.page{padding-bottom:0}.fl{grid-template-columns:1fr}.srch{display:none}
+ .ib{padding:var(--s-3)}.ib .acts button{flex:1 1 40%}
 }
 </style></head><body>
 <header id="top"><button id="burger" type="button" title="Menu" aria-label="Menu">&#9776;</button><span id="ttl">Keelson</span><button id="find" type="button" title="Search" aria-label="Search"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M10 2a8 8 0 0 1 6.32 12.9l5.39 5.4-1.42 1.4-5.39-5.38A8 8 0 1 1 10 2zm0 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"/></svg></button><button id="bell" type="button" title="Notifications" aria-label="Notifications"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1z"/></svg><b class="cnt" hidden></b></button></header>
@@ -215,6 +249,7 @@ const root=document.documentElement;let fold={};try{fold=JSON.parse(ls.get('keel
 function theme(k){if(k==='light'||k==='dark')root.dataset.theme=k;else delete root.dataset.theme;ls.set('keelson.theme',k)}
 const closeMenu=()=>document.body.classList.remove('open');
 const tw=t=>{const w=$('div',{className:'table-wrap'});w.append(t);return w};
+const mq=matchMedia('(max-width:768px)'),isPhone=()=>mq.matches;
 const A='/api/v1';let meta,cur,rows=[],sort=null,filt='',refs={},refMore={},labs={},me={scope:'use'};
 const can=s=>({use:1,build:2,owner:3}[me.scope]||0)>=({use:1,build:2,owner:3}[s]);
 const ROLE={use:'Staff',build:'Builder',owner:'Admin'};
@@ -247,7 +282,7 @@ async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Cont
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),dl=document.getElementById('dl'),si=document.getElementById('si'),offBar=document.getElementById('off'),ttl=document.getElementById('ttl');
 document.getElementById('burger').onclick=()=>document.body.classList.toggle('open');document.getElementById('bk').onclick=closeMenu;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Notifications:()=>notificationsPage()};
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Notifications:()=>notificationsPage(),Approvals:()=>approvalsPage()};
 function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',textContent:'«'});ttl.textContent=t;
  const lab=()=>b.title=root.classList.contains('rail')?'Expand menu':'Collapse menu';lab();
  b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
@@ -256,38 +291,44 @@ function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',te
 function foot(v){const d=$('div',{id:'foot'}),s=$('div',{className:'seg',title:'Theme'});let c=ls.get('keelson.theme');if(c!=='light'&&c!=='dark')c='system';
  for(const[k,l]of[['system','System'],['light','Light'],['dark','Dark']]){const b=$('button',{type:'button',className:c===k?'on':''},l);b.onclick=()=>{theme(k);for(const x of s.children)x.className=x===b?'on':''};s.append(b)}
  d.append(s);if(v)d.append($('a',{className:'ver',href:'https://keelson.ossmalaysia.com/releases',target:'_blank',rel:'noopener',title:'Release notes'},'Keelson v'+v));return d}
-function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'));
+function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'),$('div',{className:'who',title:'Signed in'},me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):'')));
  // each item shows initials in the collapsed rail; the title is its tooltip
  // every item is a link to its address (#/Name), so it opens in a new tab too
  const item=(n,p,fn,t)=>{t=t||n;const a=$('a',{className:'nv'+(n===cur&&!fn?' on':''),title:t,href:fn?'#':'#/'+n}),w=t.split(/[\s_-]+/);a.append($('i',0,(w.length>1?w[0][0]+w[1][0]:t[0]).toUpperCase()),$('span',0,t));
   if(n===cur&&!fn)a.setAttribute('aria-current','page');a.onclick=e=>{closeMenu();if(fn){e.preventDefault();fn()}};p.append(a);return a};
  // a group folds (remembered in keelson.fold); groups can sit inside groups
- const grp=(k,label,fill,p)=>{const g=$('div',{className:'grp'+(fold[k]?' shut':'')}),l=$('button',{type:'button',className:'sec',title:'Fold or unfold'},label),b=$('div',{className:'gi'});
-  l.setAttribute('aria-expanded',String(!fold[k]));l.onclick=()=>{fold[k]=g.classList.toggle('shut')?1:0;l.setAttribute('aria-expanded',String(!fold[k]));ls.set('keelson.fold',JSON.stringify(fold))};
+ // On a phone only the group holding the open page is unfolded, unless the person unfolded others.
+ const grp=(k,label,fill,p,has)=>{const fk=(isPhone()?'p:':'')+k,shut=has?0:fk in fold?fold[fk]:isPhone()?1:0,g=$('div',{className:'grp'+(shut?' shut':'')}),l=$('button',{type:'button',className:'sec',title:'Fold or unfold'},label),b=$('div',{className:'gi'});
+  l.setAttribute('aria-expanded',String(!shut));l.onclick=()=>{fold[fk]=g.classList.toggle('shut')?1:0;l.setAttribute('aria-expanded',String(!fold[fk]));ls.set('keelson.fold',JSON.stringify(fold))};
   fill(b);g.append(l,b);(p||side).append(g)};
+ const holds=it=>it.some(x=>x.entity?x.entity===cur:x.items&&holds(x.items));
  const sb=$('button',{type:'button',className:'srch',title:'Search and go to (/ or Ctrl+K)'});sb.append($('span',0,'Search…'),$('kbd',0,'/'));sb.onclick=()=>{closeMenu();palette()};side.append(sb);
+ const ab=item('Approvals',side,null,'Approvals');ab.id='nva';ab.hidden=!inbox.can;paintInbox();
  const nb=item('Notifications',side,null,'Notifications');nb.id='nvn';paintCount();
  // the menu as /meta gives it (`menu`: a tree, already in order); an older server: entities by `order`
  const tree=meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)}));
- const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p)}};
+ const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p,holds(x.items))}};
  walk(tree,side);
- grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')});
- grp('acct',me.actor+' · '+(ROLE[me.scope]||me.scope)+((me.roles||[]).length?' · '+me.roles.join(', '):''),b=>{item('Settings',b);if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+ grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Assets','Connect','Audit'].includes(cur));
+ grp('acct','Account',b=>{item('Settings',b);if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
   item('Sign out',b,async()=>{if(!leaveOk())return;dirty=false;
    // this device stops getting this person's notifications: the next person here must not see them
    try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
-   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})});
+   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})},null,cur==='Settings');
  side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
 // Filters are the list endpoint's own `?field=value` (exact match); `filters` holds the ones picked.
-const PS=100;let off=0,total=0,ftimer,filters={};
-async function load(){const q=new URLSearchParams({limit:PS,offset:off});if(cur!=='Audit')q.set('labels','1');if(filt.trim())q.set('q',filt.trim());
+// A page is the entity's `page_size` (contract), else 25 (20 on a phone); `?limit=` in the address wins.
+let off=0,total=0,ftimer,filters={},lim=0;
+const ps=()=>lim||(meta&&meta.entities[cur]&&meta.entities[cur].page_size)||(isPhone()?20:25);
+// `more`: the next page, added after the ones shown (a phone's "Load more")
+async function load(more){const q=new URLSearchParams({limit:ps(),offset:more?off+rows.length:off});if(cur!=='Audit')q.set('labels','1');if(filt.trim())q.set('q',filt.trim());
  if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);if(cur!=='Audit')for(const[k,v]of Object.entries(filters))q.set(k,v);
- const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=j.items||[];total=j.total!=null?j.total:rows.length;
+ const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=more?rows.concat(j.items||[]):j.items||[];total=j.total!=null?j.total:rows.length;
  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}
 // The address says what is open, so a link can be shared and Back works:
 // #/Entity (a list; ?q=, sort=, offset= and field=value filters), #/Entity/<id>, #/Entity/new, #/Notifications ...
-function listHash(){const q=new URLSearchParams();if(filt.trim())q.set('q',filt.trim());if(sort)q.set('sort',(sort.d<0?'-':'')+sort.c);if(off)q.set('offset',off);for(const[k,v]of Object.entries(filters))q.set(k,v);const s=q.toString();return'#/'+cur+(s?'?'+s:'')}
+function listHash(){const q=new URLSearchParams();if(filt.trim())q.set('q',filt.trim());if(sort)q.set('sort',(sort.d<0?'-':'')+sort.c);if(off)q.set('offset',off);if(lim)q.set('limit',lim);for(const[k,v]of Object.entries(filters))q.set(k,v);const s=q.toString();return'#/'+cur+(s?'?'+s:'')}
 let listState={};
 function keepHash(){const h=listHash();listState[cur]=h;if(location.hash!==h){history.replaceState(null,'',h);lastHash=h}}
 function go(h){closeMenu();if(location.hash===h)route();else location.hash=h}
@@ -302,14 +343,14 @@ async function route(){if(!meta)return;lastHash=location.hash;ov.className='';co
  if(id)return openRecord(n,id==='new'?null:id);
  await show(n,q)}
 function firstEntity(){const f=x=>{for(const i of x){if(i.entity)return i.entity;const r=i.items&&f(i.items);if(r)return r}};return meta.menu?f(meta.menu):(menuEntities()[0]||[])[0]||Object.keys(meta.entities)[0]}
-async function show(n,q){q=q||new URLSearchParams();cur=n;filt=q.get('q')||'';off=Number(q.get('offset'))||0;const s=q.get('sort');sort=s?{c:s.replace(/^-/,''),d:s.startsWith('-')?-1:1}:null;
- filters={};for(const[k,v]of q)if(!['q','sort','offset'].includes(k))filters[k]=v;
+async function show(n,q){q=q||new URLSearchParams();cur=n;filt=q.get('q')||'';off=isPhone()?0:Number(q.get('offset'))||0;lim=Math.min(1000,Math.max(0,Math.floor(Number(q.get('limit')))||0));const s=q.get('sort');sort=s?{c:s.replace(/^-/,''),d:s.startsWith('-')?-1:1}:null;
+ filters={};for(const[k,v]of q)if(!['q','sort','offset','limit'].includes(k))filters[k]=v;
  nav();ttl.textContent=PAGES[n]||n==='Audit'?n:etitle(n);document.title=ttl.textContent+' \u00b7 '+((meta.app&&(meta.app.title||meta.app.name))||'Keelson');main.replaceChildren($('p',{className:'mut'},'Loading…'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{await load()}catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
 // One record on its own page (its address is #/Entity/<id>); `null`: a new one.
-async function openRecord(n,id){if(cur!==n){cur=n;sort=null;filt='';off=0;filters={}}nav();ttl.textContent=etitle(n);main.replaceChildren($('p',{className:'mut'},'Loading…'));
+async function openRecord(n,id){if(cur!==n){cur=n;sort=null;filt='';off=0;lim=0;filters={}}nav();ttl.textContent=etitle(n);main.replaceChildren($('p',{className:'mut'},'Loading…'));
  let rec=null;if(id)try{rec=await api('GET','/records/'+n+'/'+encodeURIComponent(id)+'?labels=1');for(const[e,m]of Object.entries(rec._labels||{}))labs[e]=Object.assign(labs[e]||{},m);delete rec._labels}
   catch(e){main.replaceChildren(crumbs(n),$('p',{className:'er'},e.message));return}
  await form(rec,n)}
@@ -358,26 +399,70 @@ async function filterChoices(){const e=meta.entities[cur],lc=e.lifecycle,out=[];
  return out}
 async function refList(E){if(refs[E])return;try{const j=await api('GET','/records/'+E+'?labels=1&limit=200');refs[E]=j.items||[];refMore[E]=j.next_offset!=null;for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}catch(e){refs[E]=[]}}
 async function relist(){try{await load()}catch(x){}render()}
-async function render(){const bar=$('div',{className:'bar'}),aud=cur==='Audit',e=meta.entities[cur];bar.append($('h2',0,aud?cur:etitle(cur)));keepHash();
+// One list row as a phone card: its name, one line under it, an amount and a chip. `card` in /meta
+// (title, subtitle, amount, badge) chooses them; otherwise the name (`label`), the next list columns,
+// the first worked-out (else stored) money column and the stage (else the first choice column).
+// `line`: a header's line, whose "quantity x price" pair becomes its line.
+function cardSpec(ent,line){const d=meta.entities[ent],c=d.card||{},l=d.list&&d.list.length?d.list:Object.keys(d.fields),ty=k=>{const f=fdef(ent,k);return f&&f.type};
+ const lbl=d.label||'',used=new Set((lbl.match(/\{(\w+)/g)||[]).map(x=>x.slice(1)));
+ const amount=c.amount||l.find(k=>ty(k)==='money'&&(d.computed||{})[k])||l.find(k=>ty(k)==='money')||null,lf=d.lifecycle&&d.lifecycle.field;
+ const badge=c.badge||(lf&&l.includes(lf)?lf:l.find(k=>ty(k)==='enum'))||null;
+ let title=c.title||null;if(!title&&!lbl)title=l.find(k=>ty(k)!=='file')||null;
+ let pair=null;if(line)for(let i=0;i+1<l.length;i++)if(ty(l[i])==='number'&&ty(l[i+1])==='money'&&l[i+1]!==amount){pair=[l[i],l[i+1]];break}
+ for(const k of[amount,badge,title,...(pair||[])])if(k)used.add(k);if(amount&&ty('currency'))used.add('currency');
+ const sub=c.subtitle&&c.subtitle.length?c.subtitle:pair?[]:l.filter(k=>!used.has(k)&&k!=='id'&&ty(k)!=='file');
+ return{ent,title,sub,fixed:!!(c.subtitle&&c.subtitle.length),pair,amount,badge}}
+function cardOf(sp,x){const e=sp.ent,f=(k)=>fmt(k,x[k],e);
+ const t=sp.title?f(sp.title):(labs[e]||{})[x.id]||'',vs=[];
+ if(sp.pair)vs.push(f(sp.pair[0])+' \u00d7 '+f(sp.pair[1]));
+ else for(const k of sp.sub){const v=f(k);if(v!==''){vs.push(v);if(!sp.fixed&&vs.length>=2)break}}
+ let a='';if(sp.amount&&x[sp.amount]!=null){a=f(sp.amount);const f2=fdef(e,sp.amount);if(f2&&f2.type==='money'&&typeof x.currency==='string'&&x.currency&&fdef(e,'currency'))a=x.currency+' '+a}
+ return{t:t||String(x.id),s:vs.join(' \u00b7 '),a,b:sp.badge&&x[sp.badge]!=null?f(sp.badge):''}}
+function cardEl(sp,x,href){const c=cardOf(sp,x),a=$(href?'a':'div',{className:'rc'}),m=$('span',{className:'rm'}),r=$('span',{className:'rr'});if(href)a.href=href;
+ m.append($('span',{className:'rt',title:c.t},c.t));if(c.s)m.append($('span',{className:'rs'},c.s));if(c.a)r.append($('b',{className:'ra'},c.a));if(c.b)r.append($('span',{className:'chip'},c.b));
+ a.append(m);if(r.children.length)a.append(r);return a}
+// Filters and sorting on a phone: one sheet from the "Filter" button (each choice applies at once).
+function filterSheet(choices){const fm=$('form',{className:'sheet'}),close=()=>{dl.onclick=null;dl.className='';dl.replaceChildren()};fm.append($('h3',0,'Filter'));
+ for(const[k,opts]of choices){const w=$('div',{className:'f'}),sl=pick(true,opts,filters[k]||'');sl.options[0].textContent='All';sl.id='sf_'+k;
+  sl.onchange=()=>{if(sl.value)filters[k]=sl.value;else delete filters[k];off=0;relist()};w.append($('label',{htmlFor:sl.id},ftitle(cur,k)),sl);fm.append(w)}
+ const so=$('select',{id:'sf_sort'});so.append($('option',{value:''},'Newest first'));
+ for(const c of cols()){const f=fdef(cur,c);if(f&&f.type==='file')continue;so.append($('option',{value:c},colName(c)+' (A to Z)'),$('option',{value:'-'+c},colName(c)+' (Z to A)'))}
+ so.value=sort?(sort.d<0?'-':'')+sort.c:'';so.onchange=()=>{sort=so.value?{c:so.value.replace(/^-/,''),d:so.value[0]==='-'?-1:1}:null;off=0;relist()};
+ const sw=$('div',{className:'f'});sw.append($('label',{htmlFor:'sf_sort'},'Sort by'),so);fm.append(sw);
+ const a=$('div',{className:'acts'}),cl=$('button',{type:'button'},'Clear all'),dn=$('button',{type:'button',className:'p'},'Done');
+ cl.onclick=()=>{filters={};sort=null;off=0;close();relist()};dn.onclick=close;a.append(cl,dn);fm.append(a);
+ dl.onclick=e=>{if(e.target===dl)close()};dl.replaceChildren(fm);dl.className='on sh'}
+async function render(){const bar=$('div',{className:'bar'}),aud=cur==='Audit',e=meta.entities[cur],phone=isPhone();bar.append($('h2',0,aud?cur:etitle(cur)));keepHash();
  const er=$('p',{className:'er',role:'alert'}),re=async()=>{er.textContent='';keepHash();try{await load()}catch(x){er.textContent=x.message}body()};
  const fi=$('input',{type:'search',placeholder:'Search '+(aud?'the log':etitle(cur).toLowerCase())+'…',value:filt});fi.setAttribute('aria-label','Search this list');
- fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};bar.append(fi);
+ fi.oninput=()=>{filt=fi.value;clearTimeout(ftimer);ftimer=setTimeout(()=>{off=0;re()},300)};if(!phone)bar.append(fi);
  const canNew=!aud&&(!e.can||e.can.create);if(canNew){const b=$('a',{className:'btn p',href:'#/'+cur+'/new'},'New');bar.append(b)}
- // filters
- const fb=$('div',{className:'filters'});if(!aud)for(const[k,opts]of await filterChoices()){const s=pick(true,opts,filters[k]||'');s.options[0].textContent=ftitle(cur,k)+': all';s.setAttribute('aria-label','Filter by '+ftitle(cur,k));if(filters[k])s.className='on';
+ // filters: beside the list; on a phone behind one "Filter" button (the search box stays in view)
+ const fb=$('div',{className:'filters'}),choices=aud?[]:await filterChoices(),srow=$('div',{className:'srow'});
+ if(phone){srow.append(fi);if(!aud){const n=Object.keys(filters).length,fbt=$('button',{type:'button',className:'fbtn'},'Filter');if(n)fbt.append($('b',{className:'cnt'},String(n)));
+  fbt.setAttribute('aria-label','Filter'+(n?', '+n+' active':''));fbt.onclick=()=>filterSheet(choices);srow.append(fbt)}}
+ else for(const[k,opts]of choices){const s=pick(true,opts,filters[k]||'');s.options[0].textContent=ftitle(cur,k)+': all';s.setAttribute('aria-label','Filter by '+ftitle(cur,k));if(filters[k])s.className='on';
   s.onchange=()=>{if(s.value)filters[k]=s.value;else delete filters[k];off=0;relist()};fb.append(s)}
- if(Object.keys(filters).length||filt){const c=$('button',{type:'button',className:'sm'},'Clear');c.onclick=()=>{filters={};filt='';off=0;relist()};fb.append(c)}
- const t=$('table',{className:aud?'cards':'clk cards'}),th=$('thead'),tr=$('tr');
+ if(!phone&&(Object.keys(filters).length||filt)){const c=$('button',{type:'button',className:'sm'},'Clear');c.onclick=()=>{filters={};filt='';off=0;relist()};fb.append(c)}
+ const t=$('table',{className:aud?'cards':'clk cards'}),th=$('thead'),tr=$('tr'),sp=phone&&!aud&&cardSpec(cur),rc=$('div',{className:'rcs'});
  for(const c of cols()){const h=$('th',0,colName(c));const f=!aud&&fdef(cur,c);if(f&&(f.type==='number'||f.type==='money'))h.className='num';
   if(sort&&sort.c===c){h.setAttribute('aria-sort',sort.d>0?'ascending':'descending');h.append(sort.d>0?' ▲':' ▼')}
   if(!aud&&(!f||f.type!=='file')){h.tabIndex=0;h.title='Sort';h.onclick=()=>{sort=sort&&sort.c===c?{c,d:-sort.d}:{c,d:1};off=0;re().then(render)};h.onkeydown=x=>{if(x.key==='Enter')h.onclick()}}tr.append(h)}
  th.append(tr);const tb=$('tbody');t.append(th,tb);const pg=$('div',{className:'acts pg'}),wr=$('div',{className:'table-wrap tall'});wr.append(t);
- main.replaceChildren(bar);if(fb.children.length)main.append(fb);main.append(er,wr,pg);
- function body(){tb.replaceChildren();const r=rows;
-  const pv=$('button',{type:'button',disabled:off===0},'Previous'),nx=$('button',{type:'button',disabled:off+r.length>=total},'Next');
-  pv.onclick=()=>{off=Math.max(0,off-PS);re()};nx.onclick=()=>{off+=PS;re()};
-  pg.replaceChildren($('span',{className:'mut'},total?(off+1)+'–'+(off+r.length)+' of '+total.toLocaleString():''),$('span',{className:'sp'}),pv,nx);
+ main.replaceChildren(bar);if(phone)main.append(srow);if(fb.children.length)main.append(fb);main.append(er,sp?rc:wr,pg);
+ function body(){tb.replaceChildren();rc.replaceChildren();const r=rows;
+  if(phone){const lm=$('button',{type:'button'},'Load more');lm.hidden=r.length>=total;
+   lm.onclick=async()=>{lm.disabled=true;er.textContent='';try{await load(true)}catch(x){er.textContent=x.message}body()};
+   pg.replaceChildren($('span',{className:'mut'},total?'Showing '+r.length+' of '+total.toLocaleString():''),$('span',{className:'sp'}),lm)}
+  else{const pv=$('button',{type:'button',disabled:off===0},'Previous'),nx=$('button',{type:'button',disabled:off+r.length>=total},'Next');
+  pv.onclick=()=>{off=Math.max(0,off-ps());re()};nx.onclick=()=>{off+=ps();re()};
+  pg.replaceChildren($('span',{className:'mut'},total?(off+1)+'–'+(off+r.length)+' of '+total.toLocaleString():''),$('span',{className:'sp'}),pv,nx)}
   pg.hidden=!r.length;
+  if(sp){for(const x of r)rc.append(cardEl(sp,x,'#/'+cur+'/'+encodeURIComponent(x.id)));
+   if(!r.length){const em=$('div',{className:'empty',style:'padding:var(--s-5) var(--s-3);text-align:center'});
+    if(filt||Object.keys(filters).length){em.append($('p',{className:'mut'},'Nothing matches.'));const c=$('button',{type:'button'},'Clear search and filters');c.onclick=()=>{filters={};filt='';off=0;relist()};em.append(c)}
+    else{em.append($('p',{className:'mut'},'No '+etitle(cur).toLowerCase()+' yet.'));if(canNew)em.append($('a',{className:'btn p',href:'#/'+cur+'/new'},'New '+etitle(cur).toLowerCase()))}
+    rc.append(em)}return}
   // a row opens its record's page; Enter does the same from the keyboard
   for(const x of r){const tr=$('tr');for(const c of cols())tr.append(cell(c,x[c]));if(!aud){tr.tabIndex=0;tr.onclick=ev=>{if(ev.target.closest('a'))return;go('#/'+cur+'/'+encodeURIComponent(x.id))};tr.onkeydown=ev=>{if(ev.key==='Enter')tr.onclick(ev)}}tb.append(tr)}
   if(!r.length){const tr=$('tr'),td=$('td',{colSpan:cols().length,className:'empty'});
@@ -554,11 +639,21 @@ function readValue(f,i,rec){if(f.type==='bool'){return i.checked}if(i.value===''
  if(f.type==='number'||f.type==='money'){return Number(i.value)}
  if(f.type==='datetime'){const d=new Date(i.value);return Number.isNaN(d.getTime())?i.value:d.toISOString()}
  return i.value}
+// One value in a record's read view: a choice as a chip, a link to another record, a file, a web address ...
+function readVal(ent,k,f,v){const s=fmt(k,v,ent);
+ if(f.type==='file'){const d=$('span');[].concat(v).forEach((x,n)=>{if(n)d.append(', ');d.append(fileLink(x))});return d}
+ if(f.type==='enum')return $('span',{className:'chip'},s);
+ if(f.type==='ref'&&meta.entities[f.entity])return $('a',{href:'#/'+f.entity+'/'+encodeURIComponent(v)},s);
+ const href={url:/^https?:\/\//.test(s)?s:'',email:'mailto:'+s,phone:'tel:'+s.replace(/[^+\d]/g,'')}[f.type];
+ if(href&&s){const a=$('a',{href,rel:'noopener'},s);if(f.type==='url')a.target='_blank';return a}
+ const sp=$('span',0,s);if(/date/.test(f.type)&&v)sp.title=new Date(v).toLocaleString();return sp}
 // `ent`: the entity (the open list's by default); `fixed`: values the form keeps (a line's link to its header);
 // `back`: what to open after a save or delete (the header, for one of its lines)
-async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle,cando=E.can||{create:true,update:true,delete:true};
+// An existing record opens as a read view (label and value rows) with an Edit button; `opts.edit` opens
+// the form, `opts.ro` (a header's line when its header is locked) the read view over the page.
+async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=opts||{};const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle,cando=E.can||{create:true,update:true,delete:true};
  // a record opens on its own page; a header's line (`back`) opens over its header
- const modal=!!back;dirty=false;
+ const modal=!!back,view=!!rec&&(modal?!!opts.ro:!opts.edit);dirty=false;
  const done=()=>{dirty=false;if(modal){ov.className='';back()}else go(listState[ent]||'#/'+ent)};
  if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
  for(const[k,f]of Object.entries(fields))if(f.type==='ref'&&!(k in fixed))await refList(f.entity);
@@ -569,19 +664,18 @@ async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const E=met
  const seen=new Set(),moves=rec&&lc&&!fin?(lc.transitions||[]).filter(t=>(t.from||[]).includes(st)&&t.allowed!==false&&!seen.has(t.to)&&seen.add(t.to)):[];
  const name=rec?((labs[ent]||{})[rec.id]||String(rec.id)):'New '+etitle(ent).toLowerCase();
  const fm=$('form',{className:modal?((E.parts||[]).length?'wide':''):'page'}),inp={},errs={},fl={},wrap={};fm.noValidate=true;
- if(modal)fm.append($('h3',0,(rec?'Edit ':'New ')+etitle(ent)));
- else{fm.append(crumbs(ent,rec?name:'New'));const h=$('h2',0,name);if(rec&&lc&&st!=null)h.append(' ',$('span',{className:'chip'},String(st)));fm.append(h)}
+ const canEdit=!!rec&&cando.update&&!fin&&!held;
+ if(modal)fm.append($('h3',0,(view?'':rec?'Edit ':'New ')+etitle(ent)));
+ else{fm.append(crumbs(ent,rec?name:'New'));const h=$('h2',0,name),hd=$('div',{className:'hd'});if(rec&&lc&&st!=null)h.append(' ',$('span',{className:'chip'},String(st)));hd.append(h);
+  if(view&&canEdit){const eb=$('button',{type:'button'},'Edit');eb.onclick=()=>{dirty=false;form(rec,ent,fixed,back,{edit:true})};hd.append(eb)}fm.append(hd)}
  // `form` in the contract: the fields shown, in that order; a move's `inputs` are asked for when the move is made
  const fv=E.form,mvin=new Set(((lc&&lc.transitions)||[]).flatMap(t=>t.inputs||[])),onlyIn=k=>fv&&!fv.includes(k)&&mvin.has(k),shown=k=>!fv||fv.includes(k)||mvin.has(k)||k in fixed;
  const order=(o,isc)=>{const ks=Object.keys(o).filter(k=>isc?(!fv||fv.includes(k)):shown(k));return fv?ks.sort((a,b)=>(fv.indexOf(a)<0?1e9:fv.indexOf(a))-(fv.indexOf(b)<0?1e9:fv.indexOf(b))):ks};
  const g=$('div',{className:'er',role:'alert'});
  // the stage: where the record is, and a button for each move this person may make
- if(rec&&lc&&(moves.length||fin||held)){const sb=$('div',{className:'stage'});
-  if(fin||held)sb.append($('span',{className:'mut'},fin?'This '+etitle(ent).toLowerCase()+' is '+st+' and can no longer be changed.':'This '+etitle(ent).toLowerCase()+' is '+st+(moves.length?': only these moves can be made.':' and cannot be changed by you.')));
-  else sb.append($('span',{className:'mut'},'Move to:'));
-  for(const t of moves){const b=$('button',{type:'button',className:'mv',title:(t.title||t.name||'')+' → '+t.to},(t.title||t.name||'Move')+' → '+t.to);b.onclick=()=>move(t);sb.append(b)}fm.append(sb)}
- const grid=$('div',{className:'fl'});fm.append(grid);
- for(const k of order(fields,false)){const f=fields[k];const w=$('div',{className:'f'});wrap[k]=w;if(onlyIn(k))w.hidden=true;const id='f_'+k;const l=$('label',{htmlFor:id},(f.title||f.label||k)+(f.required?' *':''));let i,pre;
+ if(rec&&lc&&(fin||held)&&!modal)fm.append($('p',{className:'rnote'},fin?'This '+etitle(ent).toLowerCase()+' is '+st+' and can no longer be changed.':'This '+etitle(ent).toLowerCase()+' is '+st+(moves.length?': only these moves can be made.':' and cannot be changed by you.')));
+ const grid=$('div',{className:'fl'});if(!view)fm.append(grid);
+ if(!view)for(const k of order(fields,false)){const f=fields[k];const w=$('div',{className:'f'});wrap[k]=w;if(onlyIn(k))w.hidden=true;const id='f_'+k;const l=$('label',{htmlFor:id},(f.title||f.label||k)+(f.required?' *':''));let i,pre;
   const v=k in fixed?fixed[k]:rec?rec[k]:lc&&k===lc.field?lc.initial:(f.default!=null?f.default:undefined);
   // a line's link to its header is kept, shown by the header's name; no list of every header is read
   if(k in fixed&&f.type==='ref'){i=$('input',{type:'text',value:lab(f.entity,v)});pre=''}else({i,pre}=fieldInput(k,f,v,rec,lc,fl));i.id=id;
@@ -591,18 +685,35 @@ async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const E=met
   if(k in fixed||f.computed||f.readonly||f.read_only||f.numbering||filled.has(k)||(rec&&!cando.update)||fin||held||(lc&&k===lc.field))i.disabled=true;
   if(pre&&pre.tagName==='INPUT'&&i.disabled)pre.hidden=true;
   if(f.type==='ref'&&v&&!(k in fixed)&&meta.entities[f.entity]){const a=$('a',{className:'go',href:'#/'+f.entity+'/'+encodeURIComponent(v),title:'Open '+lab(f.entity,v)},'Open');l.append(' ',a)}
-  inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);grid.append(w)}
- // computed values: worked out by Keelson on every save, shown read-only
- const comp=E.computed||{},cg=$('div',{className:'fl'});for(const k of order(comp,true)){const c=comp[k];const w=$('div',{className:'f'}),v=rec?rec[k]:null;
-  const s=v==null?(rec?'':'Worked out when you save'):typeof v==='number'?(c.type==='money'?money(v):v.toLocaleString(undefined,{maximumFractionDigits:2})):fmt(k,v,ent);
-  const o=$('output',{className:'ro',title:c.expr||(c.rollup?'Total of '+c.rollup.entity:'')},s||'—');w.append($('label',0,(c.title||c.label||k)),o);cg.append(w)}
- if(cg.children.length){fm.append($('h4',{className:'sub'},'Worked out'),cg)}
- const acts=$('div',{className:'acts'});
- const sv=$('button',{className:'p',type:'submit'},rec?'Save':'Create'),ca=$('button',{type:'button'},modal?'Back':rec?'Close':'Cancel');ca.onclick=()=>{if(leaveOk())done()};
- if(rec?cando.update&&!fin&&!held:cando.create)acts.append(sv);if(rec&&cando.delete&&!fin&&!held){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=async()=>{if(!confirm('Delete '+name+'? This cannot be undone.'))return;
-  try{await api('DELETE','/records/'+ent+'/'+rec.id);done()}catch(e){g.textContent=e.message}};acts.append(d)}
- const xb=$('div');if(rec&&!modal){const x=$('button',{type:'button'},'Explain');x.title='How each worked-out value and rule came out';x.onclick=()=>explain(rec,xb,ent);acts.append(x)}
- if(rec&&!modal&&Object.keys(E.documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb,ent);acts.append(d)}
+  inp[k]=[i,f];errs[k]=$('div',{className:'er'});w.append(l,pre||'',i,errs[k]);if(!i.disabled)grid.append(w)}
+ // the read view: what is filled in, as label and value rows (the name and stage are the heading's); worked-out values after
+ const comp=E.computed||{};
+ if(view){const lblk=new Set(((E.label||'').match(/\{(\w+)/g)||[]).map(x=>x.slice(1))),rows=(defs,ks)=>{const rv=$('div',{className:'rv'});
+   for(const k of ks){const d=defs[k],v=rec[k];if(lblk.has(k)||k in fixed||(lc&&k===lc.field&&defs===fields)||v==null||v===''||(Array.isArray(v)&&!v.length))continue;
+    const r=$('div',{className:'rw'});r.append($('div',{className:'rl'},d.title||d.label||k),$('div',{className:'rd'}));r.lastChild.append(readVal(ent,k,d,v));rv.append(r)}return rv},
+   rf=rows(fields,order(fields,false)),rc2=rows(comp,order(comp,true));
+  if(rf.children.length)fm.append(rf);if(rc2.children.length)fm.append($('h4',{className:'sub'},'Worked out'),rc2);
+  if(!rf.children.length&&!rc2.children.length)fm.append($('p',{className:'rnote'},'Nothing filled in yet.'))}
+ const acts=$('div',{className:'acts mp'});
+ const sv=$('button',{className:'p',type:'submit'},rec?'Save':'Create'),ca=$('button',{type:'button',className:view&&!modal?'dsk':''},modal?'Back':view?'Close':'Cancel');
+ ca.onclick=()=>{if(!leaveOk())return;if(rec&&!view&&!modal){dirty=false;openRecord(ent,rec.id)}else done()};
+ const xb=$('div'),delOK=!!rec&&cando.delete&&!fin&&!held,delFn=async()=>{if(!confirm('Delete '+name+'? This cannot be undone.'))return;
+  try{await api('DELETE','/records/'+ent+'/'+rec.id);done()}catch(e){g.textContent=e.message}};
+ // moves: just the move's name; the main one (the first that is not a way out) is primary, the others secondary
+ if(rec&&(view||modal)&&moves.length){const main=moves.find(t=>!/^(decline|reject|withdraw|cancel|delete|discard|void|abandon|lose|lost|remove)/i.test(t.title||t.name||''))||moves[0];
+  for(const t of[main,...moves.filter(x=>x!==main)]){const b=$('button',{type:'button',className:t===main?'p mv':'mv',title:(t.title||t.name||'')+' → '+t.to},t.title||t.name||'Move');b.onclick=()=>move(t);acts.append(b)}}
+ if(!view&&(rec?canEdit:cando.create))acts.append(sv);
+ if(delOK&&!view){const d=$('button',{type:'button',className:'d'},'Delete');d.onclick=delFn;acts.append(d)}
+ if(view&&!modal&&rec&&Object.keys(E.documents||{}).length){const d=$('button',{type:'button'},'Documents');d.onclick=()=>documents(rec,xb,ent);acts.append(d)}
+ // Explain (and Delete) sit in a "More" menu on a phone
+ if(view&&!modal&&rec){const x=$('button',{type:'button',className:'dsk'},'Explain');x.title='How each worked-out value and rule came out';x.onclick=()=>explain(rec,xb,ent);acts.append(x);
+  if(delOK){const d=$('button',{type:'button',className:'d dsk'},'Delete');d.onclick=delFn;acts.append(d)}
+  const items=[['Explain',()=>explain(rec,xb,ent)]];if(delOK)items.push(['Delete',delFn,'d']);
+  const mb=$('button',{type:'button',className:'mob'},'More'),pop=$('div',{className:'pop'});pop.hidden=true;mb.setAttribute('aria-haspopup','true');mb.setAttribute('aria-expanded','false');
+  const shut=()=>{pop.hidden=true;mb.setAttribute('aria-expanded','false')};
+  for(const[l,fn,c]of items){const b=$('button',{type:'button',className:c||''},l);b.onclick=()=>{shut();fn()};pop.append(b)}
+  mb.onclick=e=>{e.stopPropagation();pop.hidden=!pop.hidden;mb.setAttribute('aria-expanded',String(!pop.hidden))};fm.addEventListener('click',shut);acts.append(mb,pop)}
+ if(![...acts.children].some(b=>b.tagName==='BUTTON'&&!b.classList.contains('dsk')))acts.classList.add('nomob');
  acts.append($('span',{className:'sp'}),ca);fm.append(g,acts,xb);
  // its lines (entities whose `part_of` link points here, from /meta `parts`), edited from this form
  if(rec)for(const pt of E.parts||[])if(meta.entities[pt.entity])fm.insertBefore(await linesBox(ent,rec,pt,fin||held),g);
@@ -625,19 +736,21 @@ async function form(rec,ent,fixed,back){ent=ent||cur;fixed=fixed||{};const E=met
  async function move(t){g.textContent='';const ins=(t.inputs||[]).filter(k=>fields[k]);let extra={},msg='',prev={};
   if(!ins.length&&!confirm((t.title||t.name)+': move '+name+' to '+t.to+'?'))return;
   // a move that asks for fields: the server's answer (a guard's message) is shown in the same dialog
-  for(;;){if(ins.length){extra=await askInputs(t,ins,msg,prev);if(!extra)return;prev=extra}
+  for(;;){if(ins.length){extra=await askInputs(ent,t,ins,msg,prev,rec);if(!extra)return;prev=extra}
    const b=held?{}:await collect();if(!b)return;delete b[lc.field];Object.assign(b,extra,{[lc.field]:t.to});if(rec.version!=null)b.version=rec.version;
-   try{await api('PATCH','/records/'+ent+'/'+rec.id,b);dirty=false;if(modal)done();else{await openRecord(ent,rec.id);flash((t.title||t.name)+': done')}return}
+   try{await api('PATCH','/records/'+ent+'/'+rec.id,b);dirty=false;pollInbox();if(modal)done();else{await openRecord(ent,rec.id);flash((t.title||t.name)+': done')}return}
    catch(er){if(!ins.length){fail(er);return}msg=er.message}}}
- async function askInputs(t,ins,msg,prev){return new Promise(res=>{const d=$('form'),ii={};d.append($('h3',0,(t.title||t.name)+' → '+t.to));if(msg)d.append($('p',{className:'er',role:'alert'},msg));
-  for(const k of ins){const f=fields[k],w=$('div',{className:'f'}),id='m_'+k;const{i,pre}=fieldInput(k,f,k in prev?prev[k]:rec[k],rec,lc,{});i.id=id;w.append($('label',{htmlFor:id},(f.title||k)+' *'),pre||'',i);ii[k]=[i,f];d.append(w)}
-  const a=$('div',{className:'acts'}),okb=$('button',{type:'submit',className:'p'},t.title||'Move'),no=$('button',{type:'button'},'Cancel');a.append(okb,$('span',{className:'sp'}),no);d.append(a);
-  const close=v=>{dl.className='';dl.replaceChildren();res(v)};no.onclick=()=>close(null);
-  d.onsubmit=e=>{e.preventDefault();const o={};for(const[k,[i,f]]of Object.entries(ii))o[k]=readValue(f,i,rec);close(o)};
-  dl.replaceChildren(d);dl.className='on';const first=d.querySelector('input,select,textarea');if(first)first.focus()})}
  fm.addEventListener('input',()=>{dirty=true});fm.addEventListener('change',()=>{dirty=true});
  if(modal){ov.replaceChildren(fm);ov.className='on';const f1=fm.querySelector('input:not([disabled]),select:not([disabled])');if(f1)f1.focus()}
- else{main.replaceChildren(fm);ttl.textContent=name;document.title=name+' · '+etitle(ent)}}
+ else{main.replaceChildren(fm);ttl.textContent=rec?etitle(ent):name;document.title=name+' · '+etitle(ent)}}
+// The fields a move asks for (its `inputs`), in a dialog; the server's answer (a guard's message) is shown in it.
+// Resolves to { field: value } or null when cancelled. Used by a record's moves and by the approval inbox.
+function askInputs(ent,t,ins,msg,prev,rec){const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle;rec=rec||{};return new Promise(res=>{const d=$('form'),ii={};d.append($('h3',0,t.title||t.name));if(msg)d.append($('p',{className:'er',role:'alert'},msg));
+ for(const k of ins){const f=fields[k],w=$('div',{className:'f'}),id='m_'+k;const{i,pre}=fieldInput(k,f,k in prev?prev[k]:rec[k],rec,lc,{});i.id=id;w.append($('label',{htmlFor:id},(f.title||k)+' *'),pre||'',i);ii[k]=[i,f];d.append(w)}
+ const a=$('div',{className:'acts'}),okb=$('button',{type:'submit',className:'p'},t.title||'Move'),no=$('button',{type:'button'},'Cancel');a.append(okb,$('span',{className:'sp'}),no);d.append(a);
+ const close=v=>{dl.className='';dl.replaceChildren();res(v)};no.onclick=()=>close(null);
+ d.onsubmit=e=>{e.preventDefault();const o={};for(const[k,[i,f]]of Object.entries(ii))o[k]=readValue(f,i,rec);close(o)};
+ dl.replaceChildren(d);dl.className='on';const first=d.querySelector('input,select,textarea');if(first)first.focus()})}
 function flash(m){const s=$('div',{className:'flash',role:'status'},m);document.body.append(s);setTimeout(()=>s.remove(),2500)}
 // The lines of a header on its page: one page of them (GET /records/{Line}?{via}={id}&labels=1), each
 // opened over the page and saved through the same record endpoints; locks and roles are the server's.
@@ -647,12 +760,14 @@ async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],
  const cs=(d.list&&d.list.length?d.list:Object.keys(d.fields)).filter(c=>c!==pt.via);
  let j={items:[]};try{j=await api('GET','/records/'+L+'?'+new URLSearchParams({[pt.via]:rec.id,labels:'1',limit:'200'}))}catch(e){er.textContent=e.message}
  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
- const t=$('table',{className:'clk cards'}),hr=$('tr');for(const c of cs)hr.append($('th',0,ftitle(L,c)));const th=$('thead');th.append(hr);const tb=$('tbody');t.append(th,tb);
+ const lcs=$('div',{className:'rcs'}),t=$('table',{className:'clk cards'}),hr=$('tr');for(const c of cs)hr.append($('th',0,ftitle(L,c)));const th=$('thead');th.append(hr);const tb=$('tbody');t.append(th,tb);
  const show1=(c,v)=>{const f=d.fields[c]||(d.computed||{})[c];if(f&&f.type==='money'&&typeof v==='number')return money(v);if(v==null)return'';if(f&&f.type==='ref')return lab(f.entity,v);if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ');if(typeof v==='number')return v.toLocaleString(undefined,{maximumFractionDigits:2});if(typeof v==='boolean')return v?'Yes':'No';return typeof v==='object'?JSON.stringify(v):String(v)};
- for(const x of j.items||[]){const tr=$('tr');tr.tabIndex=0;for(const c of cs){const f=fdef(L,c),td=$('td',0,show1(c,x[c]));td.dataset.l=ftitle(L,c);if(f&&(f.type==='number'||f.type==='money'))td.className='num';tr.append(td)}
-  tr.onclick=()=>{if(leaveOk()){dirty=false;form(x,L,{[pt.via]:rec.id},reopen)}};tr.onkeydown=e=>{if(e.key==='Enter')tr.onclick()};tb.append(tr)}
- if(!(j.items||[]).length){const tr=$('tr');tr.append($('td',{colSpan:cs.length,className:'mut'},'No lines yet'));tb.append(tr)}
- const wr=$('div',{className:'table-wrap'});wr.append(t);box.append(wr);
+ const open1=x=>()=>{if(leaveOk()){dirty=false;form(x,L,{[pt.via]:rec.id},reopen,{ro:locked})}},sp=cardSpec(L,true),phone=isPhone();
+ if(phone)for(const x of j.items||[]){const c=cardEl(sp,x,'');c.tabIndex=0;c.setAttribute('role','button');c.style.cursor='pointer';c.onclick=open1(x);c.onkeydown=e=>{if(e.key==='Enter')c.onclick()};lcs.append(c)}
+ else for(const x of j.items||[]){const tr=$('tr');tr.tabIndex=0;for(const c of cs){const f=fdef(L,c),td=$('td',0,show1(c,x[c]));td.dataset.l=ftitle(L,c);if(f&&(f.type==='number'||f.type==='money'))td.className='num';tr.append(td)}
+  tr.onclick=open1(x);tr.onkeydown=e=>{if(e.key==='Enter')tr.onclick()};tb.append(tr)}
+ if(!(j.items||[]).length){const tr=$('tr');tr.append($('td',{colSpan:cs.length,className:'mut'},'No lines yet'));tb.append(tr);lcs.append($('p',{className:'mut',style:'padding:var(--s-3);margin:0'},'No lines yet'))}
+ const wr=$('div',{className:'table-wrap'});wr.append(t);box.append(phone?lcs:wr);
  if(j.next_offset!=null)box.append($('p',{className:'mut'},'Showing the first '+(j.items||[]).length+' of '+j.total+'; open '+etitle(L)+' for the rest.'));
  if(!locked&&(!d.can||d.can.create)){const a=$('button',{type:'button'},'Add '+etitle(L).toLowerCase());a.onclick=()=>{if(leaveOk()){dirty=false;form(null,L,{[pt.via]:rec.id},reopen)}};box.append(a)}
  box.append(er);return box}
@@ -673,7 +788,7 @@ async function start(){try{const st=await(await fetch(A+'/auth/state')).json();i
 let unread=0;
 function paintCount(){const t=unread>99?'99+':String(unread);for(const el of[document.querySelector('#bell .cnt'),document.querySelector('#nvn .cnt')||(()=>{const n=document.getElementById('nvn');if(!n)return null;const b=$('b',{className:'cnt'});n.append(b);return b})()])if(el){el.textContent=t;el.hidden=!unread}
  document.getElementById('bell').title=unread?unread+' unread notifications':'Notifications'}
-async function poll(){if(!meta||document.hidden)return;try{const j=await api('GET','/notifications?unread=1&limit=1');if(j.unread!==unread){unread=j.unread;paintCount()}}catch(e){}}
+async function poll(){if(!meta||document.hidden)return;pollInbox();try{const j=await api('GET','/notifications?unread=1&limit=1');if(j.unread!==unread){unread=j.unread;paintCount()}}catch(e){}}
 setInterval(poll,60000);document.addEventListener('visibilitychange',poll);
 document.getElementById('bell').onclick=()=>go('#/Notifications');document.getElementById('find').onclick=()=>palette();
 // a link inside the app: '#/Entity/id' opens that record
@@ -704,6 +819,31 @@ async function notificationsPage(){const j=await api('GET','/notifications?limit
   a.onclick=async e=>{e.preventDefault();if(!n.read_at)try{await api('POST','/notifications/'+encodeURIComponent(n.id)+'/read')}catch(x){}poll();openUrl(n.url)};list.append(a)}
  if(!j.items.length)list.append($('p',{className:'mut',style:'padding:var(--s-3)'},'Nothing yet. The app’s automations tell you here when something needs you.'));
  main.replaceChildren(bar,list,await pushBox())}
+// The approval inbox (GET /inbox): records waiting for a decision this person may make. The menu entry
+// shows how many and is hidden when their roles allow no decision; a decision is an ordinary record update.
+let inbox={n:0,can:false};
+function paintInbox(){const a=document.getElementById('nva');if(!a)return;a.hidden=!inbox.can;let c=a.querySelector('.cnt');if(!c){c=$('b',{className:'cnt'});a.append(c)}c.textContent=inbox.n>99?'99+':String(inbox.n);c.hidden=!inbox.n;a.title=inbox.n?inbox.n+' waiting for your approval':'Approvals'}
+async function pollInbox(){if(!meta||meta.setup)return;try{const j=await api('GET','/inbox?limit=1');const was=inbox.can;inbox={n:j.count,can:j.can_approve};if(was!==inbox.can)nav();else paintInbox()}catch(e){}}
+async function approvalsPage(){const j=await api('GET','/inbox?limit=200');inbox={n:j.count,can:j.can_approve};paintInbox();for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
+ const bar=$('div',{className:'bar'}),er=$('p',{className:'er',role:'alert'});bar.append($('h2',0,'Approvals'));if(j.count)bar.append($('span',{className:'chip'},j.count+' waiting'));
+ const list=$('div',{className:'inbox'});
+ for(const it of j.items){const E=meta.entities[it.entity];if(!E)continue;const c=$('div',{className:'ib'}),h=$('div',{className:'ibh'});
+  const name=it.label||etitle(it.entity)+' '+it.id;const a=$('a',{href:'#/'+it.entity+'/'+encodeURIComponent(it.id),title:'Open '+name},name);
+  h.append(a,$('span',{className:'chip'},String(it.state)));c.append(h);
+  const sub=$('div',{className:'ibs'});sub.append($('span',0,etitle(it.entity)),$('span',0,'waiting since '+ago(it.waiting_since)));
+  for(const[k,v]of Object.entries(it.summary||{})){const s=fmt(k,v,it.entity);if(s)sub.append($('span',{title:ftitle(it.entity,k)},s))}c.append(sub);
+  const acts=$('div',{className:'acts'});let first=true;
+  for(const d of it.decisions){const b=$('button',{type:'button',className:first&&!d.inputs.length?'p':''},d.title+(d.inputs.length?'\u2026':''));first=false;b.onclick=()=>decide(it,d,b);acts.append(b)}
+  c.append(acts);list.append(c)}
+ if(!j.items.length)list.append($('p',{className:'mut'},inbox.can?'Nothing is waiting for your approval.':'Your roles do not approve anything in this app.'));
+ if(j.truncated&&j.items.length<j.count)list.append($('p',{className:'mut'},'Showing the newest '+j.items.length+' of '+j.count+'.'));
+ main.replaceChildren(bar,er,list);
+ async function decide(it,d,btn){er.textContent='';const ins=d.inputs.map(x=>x.field).filter(k=>(meta.entities[it.entity].fields||{})[k]);let extra={},msg='',prev={};
+  if(!ins.length&&!confirm(d.title+': '+(it.label||it.id)+'?'))return;
+  for(;;){if(ins.length){extra=await askInputs(it.entity,d,ins,msg,prev,{});if(!extra)return;prev=extra}
+   const b=Object.assign({},extra,{[d.field]:d.to});if(it.version!=null)b.version=it.version;btn.disabled=true;
+   try{await api('PATCH','/records/'+it.entity+'/'+encodeURIComponent(it.id),b);flash(d.title+': done');await approvalsPage();return}
+   catch(x){btn.disabled=false;if(!ins.length){er.textContent=x.message;return}msg=x.message}}}}
 // Search and go to (/ or Ctrl/Cmd+K): menu entries by name, then records anywhere by name and
 // searchable fields (GET /search: only what this person may read).
 function palette(){let pal=document.getElementById('pal');if(!pal){pal=$('div',{id:'pal'});pal.onclick=e=>{if(e.target===pal)close()};document.body.append(pal)}
@@ -716,7 +856,7 @@ function palette(){let pal=document.getElementById('pal');if(!pal){pal=$('div',{
   inp.setAttribute('aria-activedescendant',items.length?'pr'+sel:'');const c=ul.children[sel];if(c)c.scrollIntoView({block:'nearest'})}
  function pickIt(){const x=items[sel];if(!x)return;close();if(leaveOk()){dirty=false;go(x.h)}}
  const menu=[];const walk=(a,p)=>{for(const x of a){if(x.entity)menu.push({t:x.title,k:p||'List',h:'#/'+x.entity});else walk(x.items||[],(p?p+' / ':'')+x.title)}};walk(meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)})),'');
- for(const p of['Notifications','Settings','Assets','Connect'].concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p,k:'Page',h:'#/'+p});
+ for(const p of(inbox.can?['Approvals']:[]).concat(['Notifications','Settings','Assets','Connect']).concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p,k:'Page',h:'#/'+p});
  async function find(){const q=inp.value.trim().toLowerCase(),my=++seq;items=menu.filter(m=>!q||m.t.toLowerCase().includes(q)).slice(0,q?8:12);sel=0;draw();
   if(q.length<2)return;clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/search?'+new URLSearchParams({q,limit:'20'}));if(my!==seq)return;
    for(const r of j.items){const v=r.match&&r.match.value;items.push({t:r.label||v||r.id,k:etitle(r.entity)+(r.label&&v&&!r.label.includes(v)?' · '+ftitle(r.entity,r.match.field)+': '+v:''),h:'#/'+r.entity+'/'+encodeURIComponent(r.id)})}
@@ -726,6 +866,7 @@ function palette(){let pal=document.getElementById('pal');if(!pal){pal=$('div',{
 document.addEventListener('keydown',e=>{if(!meta||si.className==='on')return;const t=e.target,typing=t&&(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)||t.isContentEditable);
  if((e.key==='k'||e.key==='K')&&(e.ctrlKey||e.metaKey)){e.preventDefault();palette()}else if(e.key==='/'&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();palette()}
  else if(e.key==='Escape'&&dl.className!=='on'&&ov.className==='on'&&!locked&&leaveOk()){dirty=false;ov.className=''}});
+mq.addEventListener('change',()=>{if(meta&&cur&&!dirty&&!PAGES[cur]){dl.onclick=null;dl.className='';route()}});
 let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;if(meta)nav()});
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
 start();

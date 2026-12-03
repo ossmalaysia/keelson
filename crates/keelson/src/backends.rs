@@ -254,13 +254,29 @@ impl Postgres {
             .iter()
             .map(|p| -> Box<dyn postgres::types::ToSql + Sync> {
                 match p {
-                    Param::Null => Box::new(None::<String>),
+                    Param::Null => Box::new(AnyNull),
                     Param::Int(i) => Box::new(*i),
                     Param::Text(s) => Box::new(s.clone()),
                 }
             })
             .collect()
     }
+}
+
+/// SQL NULL for a column of any type: a text null (`None::<String>`) is
+/// refused for a `BIGINT` or `INTEGER` column (a document kept with no PDF
+/// has no `pdf_size`).
+#[derive(Debug)]
+struct AnyNull;
+
+impl postgres::types::ToSql for AnyNull {
+    fn to_sql(&self, _: &postgres::types::Type, _: &mut postgres::types::private::BytesMut) -> Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(postgres::types::IsNull::Yes)
+    }
+    fn accepts(_: &postgres::types::Type) -> bool {
+        true
+    }
+    postgres::types::to_sql_checked!();
 }
 
 impl Backend for Postgres {

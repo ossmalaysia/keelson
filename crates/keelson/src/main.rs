@@ -29,9 +29,13 @@ mod locked_tests;
 #[cfg(test)]
 mod lookup_tests;
 #[cfg(test)]
+mod access_links_tests;
+#[cfg(test)]
 mod parts_tests;
 #[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod pwa_tests;
 #[cfg(test)]
@@ -44,6 +48,10 @@ mod import_tests;
 mod remote_access_tests;
 #[cfg(test)]
 mod migrate_tests;
+#[cfg(test)]
+mod kept_import_tests;
+#[cfg(test)]
+mod for_each_tests;
 #[cfg(test)]
 mod guides_tests;
 #[cfg(test)]

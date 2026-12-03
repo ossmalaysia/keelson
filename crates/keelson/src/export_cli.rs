@@ -63,7 +63,7 @@ pub fn main(rest: &[String]) -> i32 {
                 for w in report["warnings"].as_array().into_iter().flatten() {
                     eprintln!("warning: {}", w.as_str().unwrap_or(""));
                 }
-                println!("exported {} records, {} files to {}", report["records"], report["files"], out);
+                println!("exported {} records, {} files ({} kept document versions) to {}", report["records"], report["files"], report["documents"], out);
                 println!("import it with: keelson import {} --files-dir {}", report["records_file"].as_str().unwrap_or(""), report["files_dir"].as_str().unwrap_or(""));
             }
             0
@@ -128,7 +128,7 @@ pub fn run(app: &App, only: Option<&[String]>, out: &Path) -> Result<Value, Stri
 fn write_all(app: &App, names: &[String], ents: &Map<String, Value>, partial: &Path, files_dir: &Path) -> Result<Value, String> {
     let mut w = std::io::BufWriter::new(std::fs::File::create(partial).map_err(|e| format!("cannot write {}: {}", partial.display(), e))?);
     let mut counts = Map::new();
-    let (mut n_records, mut n_files) = (0usize, 0usize);
+    let (mut n_records, mut n_files, mut n_documents) = (0usize, 0usize, 0usize);
     let mut warnings: Vec<String> = vec![];
     for ent in names {
         let edef = &ents[ent];
@@ -175,7 +175,35 @@ fn write_all(app: &App, names: &[String], ents: &Map<String, Value>, partial: &P
                     out_data.insert(k, v);
                 }
             }
-            let line = json!({"entity": ent, "id": id, "created_at": created, "updated_at": updated, "version": version, "data": out_data});
+            let mut line = json!({"entity": ent, "id": id, "created_at": created, "updated_at": updated, "version": version, "data": out_data});
+            // kept versions of its documents, byte for byte (never drawn again)
+            let kept = keelson_core::documents::export(&app.db, app.files.as_deref(), &app.contract, ent, &id)?;
+            if !kept.is_empty() {
+                let mut docs = Map::new();
+                for k in kept {
+                    let base = format!("documents/{}/{}/{}-v{}", path_name(ent), path_name(&id), path_name(&k.doc), k.version);
+                    let mut write = |bytes: &[u8], ext: &str| -> Result<String, String> {
+                        let rel = format!("{}.{}", base, ext);
+                        let dest = files_dir.join(&rel);
+                        std::fs::create_dir_all(dest.parent().unwrap_or(files_dir)).map_err(|e| e.to_string())?;
+                        std::fs::write(&dest, bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+                        n_files += 1;
+                        Ok(rel)
+                    };
+                    let mut v = json!({"version": k.version, "kept_at": k.kept_at, "kept_by": k.kept_by, "filename": k.filename, "data": k.data, "hidden": k.hidden, "assets": k.assets});
+                    if let Some(h) = &k.html {
+                        v["html"] = json!(write(h, "html")?);
+                    }
+                    if let Some(p) = &k.pdf {
+                        v["pdf"] = json!(write(p, "pdf")?);
+                    }
+                    n_documents += 1;
+                    if let Some(list) = docs.entry(k.doc.clone()).or_insert_with(|| json!([])).as_array_mut() {
+                        list.push(v);
+                    }
+                }
+                line["documents"] = Value::Object(docs);
+            }
             writeln!(w, "{}", line).map_err(|e| e.to_string())?;
             n += 1;
         }
@@ -190,6 +218,7 @@ fn write_all(app: &App, names: &[String], ents: &Map<String, Value>, partial: &P
         "ok": true,
         "records": n_records,
         "files": n_files,
+        "documents": n_documents,
         "entities": counts,
         "files_dir": files_dir.to_string_lossy(),
         "warnings": warnings,

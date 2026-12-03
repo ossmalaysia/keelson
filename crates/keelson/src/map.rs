@@ -34,6 +34,20 @@ pub struct EntityMap {
     /// Tables a `sql:` reads, as the map says (on top of the ones its text names).
     pub uses: Vec<String>,
     pub skip: bool,
+    /// Documents already issued in the old system, kept as final.
+    pub documents: Vec<(String, DocMap)>,
+}
+
+/// `documents: { quotation: { final_when: "status != 'DRAFT'", field: legacy_pdf } }`:
+/// which records' document was already issued, and where its issued copy is.
+#[derive(Debug, Clone, Default)]
+pub struct DocMap {
+    /// An expression on the record as the map makes it; none: every record.
+    pub final_when: Option<String>,
+    /// A `file` field of the record holding the issued PDF.
+    pub field: Option<String>,
+    /// A column holding the issued PDF's path under --files-dir.
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -551,7 +565,27 @@ pub fn parse(text: &str) -> Result<MapFile, Vec<String>> {
                     errs.push(format!("{}: must be a mapping with `from:` or `sql:`", at));
                     continue;
                 };
-                keys_only(o, &["from", "sql", "where", "id", "id_prefix", "created_at", "updated_at", "version", "fields", "drop", "uses", "skip"], &at, &mut errs);
+                keys_only(o, &["from", "sql", "where", "id", "id_prefix", "created_at", "updated_at", "version", "fields", "drop", "uses", "skip", "documents"], &at, &mut errs);
+                let mut documents = vec![];
+                match o.get("documents") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(d)) => {
+                        for (dname, dv) in d {
+                            let dat = format!("{}.documents.{}", at, dname);
+                            let Some(dm) = dv.as_object() else {
+                                errs.push(format!("{}: must be a mapping such as {{ final_when: \"status != 'DRAFT'\", field: legacy_pdf }}", dat));
+                                continue;
+                            };
+                            keys_only(dm, &["final_when", "field", "file"], &dat, &mut errs);
+                            let doc = DocMap { final_when: opt_text(dm, "final_when", &dat, &mut errs), field: opt_text(dm, "field", &dat, &mut errs), file: opt_text(dm, "file", &dat, &mut errs) };
+                            if doc.field.is_some() && doc.file.is_some() {
+                                errs.push(format!("{}: give `field` (a file field of the record) or `file` (a column with a path), not both", dat));
+                            }
+                            documents.push((dname.clone(), doc));
+                        }
+                    }
+                    Some(other) => errs.push(format!("{}.documents: must be a mapping of document: {{ final_when, field | file }}, not {}", at, other)),
+                }
                 let from = match (opt_text(o, "from", &at, &mut errs), opt_text(o, "sql", &at, &mut errs)) {
                     (Some(t), None) => Some(From::Table(t)),
                     (None, Some(q)) => Some(From::Sql(q)),
@@ -594,6 +628,7 @@ pub fn parse(text: &str) -> Result<MapFile, Vec<String>> {
                     drop: text_list(o.get("drop"), &format!("{}.drop", at), &mut errs),
                     uses: text_list(o.get("uses"), &format!("{}.uses", at), &mut errs),
                     skip,
+                    documents,
                 });
             }
         }
@@ -841,6 +876,41 @@ pub fn check(m: &MapFile, contract: &Value, src: &mut Source, also_entities: &Ha
                 };
                 if !ok {
                     errs.push(format!("{}.{}: `as: {}` does not fit a {} field", at, fat, c, ty));
+                }
+            }
+        }
+        // documents already issued: a document that is kept, a final_when on the record, a file field or a path column
+        for (dname, dm) in &em.documents {
+            let dat = format!("{}.documents.{}", at, dname);
+            match edef.pointer(&format!("/documents/{}", dname)) {
+                None => errs.push(format!("{}: {} has no document `{}`", dat, em.entity, dname)),
+                Some(d) if d.get("freeze_on").is_none() => errs.push(format!("{}: `{}` has no `freeze_on`, so it is never kept", dat, dname)),
+                _ => {}
+            }
+            if let Some(src) = &dm.final_when {
+                match keelson_expr::parse(src) {
+                    Err(e) => errs.push(format!("{}.final_when: `{}` does not parse: {}", dat, src, e.0)),
+                    Ok(ast) => {
+                        for p in keelson_expr::paths(&ast) {
+                            let f = p[0].as_str();
+                            if !matches!(f, "null" | "true" | "false" | "id") && edef.pointer(&format!("/fields/{}", f)).is_none() {
+                                errs.push(format!("{}.final_when: `{}` is not a stored field of {} (final_when reads the record as the map makes it)", dat, f, em.entity));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(f) = &dm.field {
+                if field_type(edef, f) != "file" || edef.pointer(&format!("/fields/{}", f)).is_none() {
+                    errs.push(format!("{}.field: `{}` is not a file field of {}", dat, f, em.entity));
+                } else if !em.fields.iter().any(|(n, _)| n == f) {
+                    errs.push(format!("{}.field: the map does not fill {}.{}", dat, em.entity, f));
+                }
+            }
+            if let Some(c) = &dm.file {
+                need(c, &format!("documents.{}.file", dname), &mut errs);
+                if files_dir.is_none() {
+                    errs.push(format!("{}.file: files are read from --files-dir; give it", dat));
                 }
             }
         }
@@ -1284,7 +1354,49 @@ pub fn make(m: &MapFile, contract: &Value, src: &mut Source, plan: &Plan, extra_
                     Err(e) => made.errors.push(format!("{}: {}: {}", at, fname, e)),
                 }
             }
+            // documents already issued in the old system: kept as final
+            let mut docs = JMap::new();
+            for (dname, dm) in &em.documents {
+                let fin = match &dm.final_when {
+                    None => Ok(true),
+                    Some(src) => {
+                        let rec = Value::Object(data.clone());
+                        match keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &keelson_engine::bindings(edef, &rec))) {
+                            Ok(Value::Bool(b)) => Ok(b),
+                            Ok(Value::Null) => Ok(false),
+                            Ok(other) => Err(format!("documents.{}.final_when must give true or false, and gave {}", dname, other)),
+                            Err(e) => Err(format!("documents.{}.final_when: {}", dname, e.0)),
+                        }
+                    }
+                };
+                match fin {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let mut d = json!({"final": true});
+                        if let Some(f) = &dm.field {
+                            if data.get(f).map(|v| !v.is_null()).unwrap_or(false) {
+                                d["field"] = json!(f);
+                            } else {
+                                made.warnings.push(format!("{}: document {} is final but {} holds no file; it is drawn from the record at import and kept", at, dname, f));
+                            }
+                        }
+                        if let Some(c) = &dm.file {
+                            match get(c).text().map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty()) {
+                                Some(p) => {
+                                    d["file"] = json!(p);
+                                }
+                                None => made.warnings.push(format!("{}: document {} is final but `{}` is empty; it is drawn from the record at import and kept", at, dname, c)),
+                            }
+                        }
+                        docs.insert(dname.clone(), d);
+                    }
+                    Err(e) => made.errors.push(format!("{}: {}", at, e)),
+                }
+            }
             line.insert("data".into(), Value::Object(data));
+            if !docs.is_empty() {
+                line.insert("documents".into(), Value::Object(docs));
+            }
             made.records.push(Record { at, line: Value::Object(line) });
         }
     }

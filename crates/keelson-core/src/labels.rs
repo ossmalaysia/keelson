@@ -176,10 +176,9 @@ pub fn for_items(db: &Connection, contract: &Value, actor: &Actor, ent: &str, ed
         }
         let known = out.entry(target.clone()).or_default();
         let ids: Vec<String> = ids.into_iter().filter(|i| !known.contains_key(i)).collect();
-        for r in read_ids(db, &target, &ids) {
-            if !access::can(contract, tdef, actor, "read", &r) {
-                continue;
-            }
+        // a record is named only if this person may read it, links its access rules read included
+        let links = access::Links::new(db, contract);
+        for r in access::readable(&links, tdef, actor, read_ids(db, &target, &ids)) {
             if let (Some(id), Some(l)) = (r.get("id").and_then(|i| i.as_str()), of(&t, &r)) {
                 known.insert(id.to_string(), json!(l));
             }

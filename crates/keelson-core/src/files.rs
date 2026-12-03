@@ -244,7 +244,7 @@ pub fn download(app: &App, actor: &Actor, id: &str) -> Result<(FileRow, Option<V
             return Err(missing());
         }
         let rec = get_one(&app.db, &ent, &rid).map_err(|_| missing())?;
-        if !access::can(&app.contract, edef, actor, "read", &rec) {
+        if !access::can(&app.db, &app.contract, edef, actor, "read", &rec) {
             return Err(missing());
         }
     }

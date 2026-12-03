@@ -141,6 +141,24 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
                     "match": {"type": "object", "properties": {"field": {"type": "string"}, "value": {"type": "string"}}}}}},
                 "truncated": {"type": "boolean"}}})), "400": err.clone()}},
     }));
+    let input = json!({"type": "object", "properties": {"field": {"type": "string"}, "title": {"type": "string"}, "type": {"type": "string"}, "values": {"type": ["array", "null"]}}});
+    let decision = json!({"type": "object", "properties": {
+        "move": {"type": ["string", "null"]}, "title": {"type": "string"}, "field": {"type": "string"}, "to": {"type": "string"},
+        "inputs": {"type": "array", "items": input}, "needs_input": {"type": "boolean"}}});
+    paths.insert("/api/v1/inbox".into(), json!({
+        "get": {"operationId": "inbox", "tags": ["approvals"],
+            "description": "The caller's approval inbox: every record, of every entity, in a state an approval move (`approval: true` on a transition) leaves, on which the caller may make at least one such move right now (read and update access, the move's roles, guard, invariants and locks, checked as the save would). A guard that reads the move's inputs is not evaluated; that decision has needs_input: true. Newest waiting first (waiting_since: the record's last change). Bounded: only entities with approval moves the caller's roles allow, at most 200 records read per entity; truncated is true when more may exist. Make a decision with PATCH /api/v1/records/{Entity}/{id}: { <field>: <to>, ...inputs, version }.",
+            "parameters": [
+                {"name": "limit", "in": "query", "required": false, "description": "default 50, at most 200", "schema": {"type": "integer"}},
+                {"name": "entity", "in": "query", "required": false, "description": "only this entity (repeatable)", "schema": {"type": "string"}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "entity": {"type": "string"}, "id": {"type": "string"}, "version": {"type": "integer"}, "label": {"type": ["string", "null"]},
+                    "state": {"type": "string"}, "waiting_since": {"type": "string"}, "summary": {"type": "object"},
+                    "decisions": {"type": "array", "items": decision}}}},
+                "count": {"type": "integer"}, "truncated": {"type": "boolean"}, "can_approve": {"type": "boolean"},
+                "_labels": {"type": "object", "description": "{ Entity: { id: name } }"}}})), "400": err.clone(), "404": err.clone()}},
+    }));
     let obj = json!({"type": "object"});
     paths.insert("/api/v1/notifications".into(), json!({
         "get": {"operationId": "listNotifications", "tags": ["notifications"], "description": "The caller's own notifications (from automations' notify actions), newest first, with the unread count.",

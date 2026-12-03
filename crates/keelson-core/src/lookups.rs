@@ -11,9 +11,10 @@
 //!
 //! An expression reads a field of the record a `ref` field points at with
 //! `ref.field`, and can follow up to `MAX_HOPS` links (`customer.region.code`).
-//! Computed fields, invariants, guards and a rollup's `where` may use lookups;
-//! access `where` rules may not (they would decide who sees a record from a
-//! record the person may not be able to see).
+//! Computed fields, invariants, guards and a rollup's `where` may use lookups.
+//! Access `where` rules may read stored fields through links too, but they
+//! load linked records themselves (`access::Links`, as stored, no computed
+//! values), never through a `Loader`.
 //!
 //! The engine has no I/O, so before rules run the host loads each linked record
 //! (its own rollups and computed values too, down to `MAX_DEPTH`) and puts

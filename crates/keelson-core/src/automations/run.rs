@@ -11,7 +11,7 @@
 //! - Server and database errors are retried after 1 minute, 10 minutes and an
 //!   hour; a refusal by the rules fails the run at once. Failing again with
 //!   the same error adds to the run's error count instead of adding a row.
-use super::{actor, def_hash, entity_of, get, next_due, set_chain, Chain, MAX_WRITES};
+use super::{actor, def_hash, entity_of, get, next_due, set_chain, started, Chain, MAX_WRITES};
 use crate::auth::Actor;
 use crate::lookups::Loader;
 use crate::{get_one, handle, params, unix_millis, work_out, ApiErr, App};
@@ -175,11 +175,12 @@ fn run_one(app: &App, mut run: Run) -> End {
     };
     // a run part way through continues only the definition it started with:
     // its step counts actions of that list, not of a new one
-    if run.step > 0 && run.def_hash.as_deref() != Some(def_hash(def).as_str()) {
+    let begun = started(&app.db, &run.id, run.step);
+    if begun && run.def_hash.as_deref() != Some(def_hash(def).as_str()) {
         return end(app, &run, "cancelled", Some(format!("the automation was changed after this run had made {} of its actions", run.step)));
     }
     let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
-    if run.step == 0 {
+    if !begun {
         // not started: it runs the definition as it is now, and is held to it
         let h = def_hash(def);
         let _ = app.db.execute("UPDATE _automation_runs SET def_hash = ?2 WHERE id = ?1 AND step = 0", params![run.id, h]);
@@ -199,6 +200,16 @@ fn run_one(app: &App, mut run: Run) -> End {
         }
         // each action sees the record as the actions before it left it
         let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
+        // the linked records, each on its own
+        if let Some(fe) = action.get("for_each") {
+            match for_each(app, &run, &who, i as i64, def, &rec, fe) {
+                Ok(()) => {
+                    run.step = i as i64 + 1;
+                    continue;
+                }
+                Err(end) => return end,
+            }
+        }
         // a notification writes no record: it is queued for the people it names (push.rs)
         if action.get("notify").is_some() {
             if let Err(e) = execute_notify(app, &run, i as i64, def, edef, &rec, action) {
@@ -359,9 +370,190 @@ fn execute_notify(app: &App, run: &Run, step: i64, def: &Value, edef: &Value, re
     }
 }
 
-/// How many writes the runs of one root event have made.
+/// How many writes the runs of one root event have made: their steps, and
+/// the actions made on each linked record of a `for_each`.
 fn writes(app: &App, root: &str) -> i64 {
-    app.db.query_row("SELECT COALESCE(SUM(step), 0) FROM _automation_runs WHERE root = ?1", params![root], |r| r.get(0)).unwrap_or(0)
+    let steps: i64 = app.db.query_row("SELECT COALESCE(SUM(step), 0) FROM _automation_runs WHERE root = ?1", params![root], |r| r.get(0)).unwrap_or(0);
+    let children: i64 = app.db.query_row("SELECT COALESCE(SUM(writes), 0) FROM _automation_children WHERE root = ?1", params![root], |r| r.get(0)).unwrap_or(0);
+    steps + children
+}
+
+/// The records of `ent` whose ref `via` points at `id`, oldest first.
+fn linked(app: &App, ent: &str, via: &str, id: &str) -> Result<Vec<Value>, ApiErr> {
+    let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} = ?1 ORDER BY created_at, id", ent, app.db.data_field(via));
+    let mut st = app.db.prepare(&sql).map_err(crate::dberr)?;
+    let rows = st
+        .query_map(params![id], |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?)))
+        .map_err(crate::dberr)?;
+    Ok(rows.flatten().collect())
+}
+
+/// The conditions that decide whether a linked record's notification is
+/// sent, as expressions on that record: the `for_each`'s `where`, and the
+/// automation's own (`if`, a date, a schedule's `where`) read through the
+/// link back (`deal.amount` for `amount`).
+fn child_conditions(def: &Value, via: &str, cond: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = cond.map(String::from).into_iter().collect();
+    for src in crate::push::conditions(def) {
+        let Ok(ast) = keelson_expr::parse(&src) else {
+            out.push(src);
+            continue;
+        };
+        for p in keelson_expr::paths(&ast).iter().filter(|p| !matches!(p[0].as_str(), "null" | "true" | "false")) {
+            out.push(format!("{}.{}", via, p.join(".")));
+        }
+    }
+    out
+}
+
+/// A `for_each` action: its actions on each record of `entity` linked to the
+/// record that fired through `via` (and `where` holds), as `run_as`. Each
+/// record's actions are made together, in one transaction with a row
+/// counting them (`_automation_children`), so a record done is never done
+/// again, by a resumed run or another runner. A refusal by the rules undoes
+/// that record's actions only: it is recorded and the others go on; at the
+/// end the run fails, naming them, and "Run again" retries just those (a
+/// record no longer reached is marked `skipped`). A server or database error
+/// stops the run for a retry as any action's does. Where a write cannot be
+/// undone (the Cloudflare Worker), the row counts each action as it is made,
+/// so a retry finishes that record from the next one.
+fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Value, fe: &Value) -> Result<(), End> {
+    let ent = fe.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+    let via = fe.get("via").and_then(|e| e.as_str()).unwrap_or("");
+    let cond = fe.get("where").and_then(|w| w.as_str());
+    let actions = fe.get("do").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let Some(cdef) = app.contract.pointer(&format!("/entities/{}", ent)) else {
+        return Err(fail(app, run, (422, "rule_error", format!("`{}` is not an entity", ent), None)));
+    };
+    let id = rec.get("id").and_then(|i| i.as_str()).unwrap_or("");
+    // what this step did before, per record: (status, actions made)
+    let before: std::collections::HashMap<String, (String, i64)> = {
+        let mut st = match app.db.prepare("SELECT record_id, status, writes FROM _automation_children WHERE run_id = ?1 AND step = ?2") {
+            Ok(s) => s,
+            Err(e) => return Err(fail(app, run, crate::dberr(e))),
+        };
+        let rows: Vec<(String, String, i64)> = st.query_map(params![run.id, step], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|r| r.flatten().collect()).unwrap_or_default();
+        rows.into_iter().map(|(i, s, w)| (i, (s, w))).collect()
+    };
+    let all = match linked(app, ent, via, id) {
+        Ok(a) => a,
+        Err(e) => return Err(fail(app, run, e)),
+    };
+    // the records the automation's role may read, not done yet in this run, where `where` holds; and
+    // one it began on a database that cannot undo (some of its actions made), to finish whatever it holds now
+    let mut todo: Vec<(String, i64)> = vec![];
+    for c in all {
+        let cid = c.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+        match before.get(&cid) {
+            Some((s, _)) if s == "done" => continue,
+            Some((_, w)) if *w > 0 => {
+                todo.push((cid, *w));
+                continue;
+            }
+            _ => {}
+        }
+        if !crate::access::can(&app.db, &app.contract, cdef, who, "read", &c) {
+            continue;
+        }
+        if let Some(src) = cond {
+            if !matches(app, ent, cdef, c.clone(), src) {
+                continue;
+            }
+        }
+        todo.push((cid, 0));
+    }
+    if todo.len() > super::MAX_CHILDREN {
+        let msg = format!("for_each: {} {} records match, and one for_each goes through at most {}; nothing was changed", todo.len(), ent, super::MAX_CHILDREN);
+        return Err(fail(app, run, (422, "too_many_records", msg, None)));
+    }
+    // a record refused before that this step no longer reaches (deleted, `where` no longer holds): not retried
+    for (cid, (s, _)) in &before {
+        if s != "done" && s != "skipped" && !todo.iter().any(|(t, _)| t == cid) {
+            let _ = app.db.execute(
+                "UPDATE _automation_children SET status = 'skipped', error = ?5, updated_at = ?6 WHERE run_id = ?1 AND step = ?2 AND entity = ?3 AND record_id = ?4 AND status <> 'done'",
+                params![run.id, step, ent, cid, "no longer reached: deleted, not readable, or `where` no longer holds", crate::now()],
+            );
+        }
+    }
+    let deciding = child_conditions(def, via, cond);
+    let mut refused: Vec<String> = vec![];
+    for (cid, made) in &todo {
+        if writes(app, &run.root) + actions.len() as i64 - made > MAX_WRITES {
+            let msg = format!("stopped: the automations started by one change may make at most {} writes", MAX_WRITES);
+            return Err(fail(app, run, (422, "too_many_writes", msg, None)));
+        }
+        set_chain(Some(Chain { root: run.root.clone(), depth: run.depth, fired_by: run.fired_by.clone() }));
+        crate::set_ctx(&who.name, &format!("automation run {}", run.id));
+        let done = app.db.transaction(|| -> Result<(), ApiErr> {
+            for (k, a) in actions.iter().enumerate().skip(*made as usize) {
+                // each action sees the record as the ones before it left it
+                let Some(c) = load(app, ent, cdef, cid) else { return Err((404, "not_found", "the record no longer exists".into(), None)) };
+                if a.get("notify").is_some() {
+                    crate::push::notify_deciding(app, &run.automation, &deciding, ent, cdef, &c, a)?;
+                } else {
+                    let req = request(app, ent, cdef, &c, a).map_err(|m| (422, "rule_error", m, None))?;
+                    handle(&app.db, &app.contract, who, req.method, &req.path, &req.body.to_string())?;
+                }
+                // with the action, as the run's step is: where a write cannot be undone (the
+                // Cloudflare Worker), a retry continues after the last action made, never repeats one
+                let status = if k + 1 == actions.len() { "done" } else { "running" };
+                let n = app
+                    .db
+                    .execute(
+                        "INSERT INTO _automation_children (run_id, step, entity, record_id, root, status, error, writes, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8) \
+                         ON CONFLICT (run_id, step, entity, record_id) DO UPDATE SET status = ?6, error = NULL, writes = ?7, updated_at = ?8 \
+                         WHERE _automation_children.status <> 'done' AND _automation_children.writes = ?9",
+                        params![run.id, step, ent, cid, run.root, status, k as i64 + 1, crate::now(), k as i64],
+                    )
+                    .map_err(crate::dberr)?;
+                if n != 1 {
+                    return Err((409, "run_moved_on", "another runner already made this step".into(), None));
+                }
+            }
+            Ok(())
+        });
+        set_chain(None);
+        let outcome = match done {
+            Ok(r) => r,
+            Err(e) => Err((503, "db_error", e.message, None)),
+        };
+        match outcome {
+            Ok(()) => {}
+            Err(e) if e.1 == "run_moved_on" => return Err(End::Finished),
+            Err(e) if e.1 == "fetch_needed" => return Err(End::Fetch),
+            Err(e) if transient(&e) => return Err(fail(app, run, e)),
+            Err(e) => {
+                // refused by the rules: this record's actions are undone; recorded, never forced
+                let msg = format!("{} ({})", e.2, e.1);
+                let n = app.db.execute(
+                    "INSERT INTO _automation_children (run_id, step, entity, record_id, root, status, error, writes, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'failed', ?6, 0, ?7) \
+                     ON CONFLICT (run_id, step, entity, record_id) DO UPDATE SET status = 'failed', error = ?6, updated_at = ?7 WHERE _automation_children.status <> 'done'",
+                    params![run.id, step, ent, cid, run.root, msg, crate::now()],
+                );
+                match n {
+                    // another runner finished this record meanwhile: it carries on with the run
+                    Ok(0) => return Err(End::Finished),
+                    Ok(_) => refused.push(format!("{} `{}`: {}", ent, cid, msg)),
+                    Err(e) => return Err(fail(app, run, crate::dberr(e))),
+                }
+            }
+        }
+    }
+    if !refused.is_empty() {
+        let shown: Vec<&str> = refused.iter().take(5).map(|s| s.as_str()).collect();
+        let more = if refused.len() > 5 { format!("; and {} more", refused.len() - 5) } else { String::new() };
+        let msg = format!("for_each: {} of {} {} records were refused: {}{}", refused.len(), todo.len(), ent, shown.join("; "), more);
+        return Err(fail(app, run, (422, "records_refused", msg, None)));
+    }
+    // all done: the run moves on past this action
+    let n = app
+        .db
+        .execute("UPDATE _automation_runs SET step = ?2, updated_at = ?3 WHERE id = ?1 AND step = ?4 AND status = 'queued'", params![run.id, step + 1, crate::now(), step]);
+    match n {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(End::Finished),
+        Err(e) => Err(fail(app, run, crate::dberr(e))),
+    }
 }
 
 fn end(app: &App, run: &Run, status: &str, note: Option<String>) -> End {

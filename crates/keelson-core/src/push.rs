@@ -367,6 +367,20 @@ fn reads(t: &str) -> Vec<String> {
 /// recipient's list and a push queued for each of their devices. Runs inside
 /// the automation run's step (see automations/run.rs).
 pub fn notify(app: &App, automation: &str, def: &Value, ent: &str, edef: &Value, rec: &Value, action: &Value) -> Result<usize, ApiErr> {
+    notify_deciding(app, automation, &conditions(def), ent, edef, rec, action)
+}
+
+/// What decides whether an automation's actions happen at all: its `if`, a
+/// date trigger's date and a schedule's `where`, as expressions on the record
+/// that fired.
+pub fn conditions(def: &Value) -> Vec<String> {
+    ["/if", "/when/date", "/for/where"].iter().filter_map(|p| def.pointer(p).and_then(|i| i.as_str()).map(String::from)).collect()
+}
+
+/// `notify`, where `deciding` are the expressions on `rec` (as `conditions`
+/// gives them) that decided it is sent: a person who may not read a value
+/// one of them reads is not told.
+pub fn notify_deciding(app: &App, automation: &str, deciding: &[String], ent: &str, edef: &Value, rec: &Value, action: &Value) -> Result<usize, ApiErr> {
     let n = action.get("notify").cloned().unwrap_or(Value::Null);
     let text = |k: &str| n.get(k).and_then(|v| v.as_str()).map(String::from);
     let title = text("title").unwrap_or_default();
@@ -384,17 +398,15 @@ pub fn notify(app: &App, automation: &str, def: &Value, ent: &str, edef: &Value,
             read.push(p.to_string());
         }
     }
-    for p in ["/if", "/when/date", "/for/where"] {
-        if let Some(src) = def.pointer(p).and_then(|i| i.as_str()) {
-            read.push(src.to_string());
-        }
-    }
+    read.extend(deciding.iter().cloned());
     let rid = rec.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
     let mut sent = 0;
+    // the records access rules read through links, read once for every recipient
+    let links = access::Links::new(&app.db, &app.contract);
     for user in recipients(app, ent, edef, rec, n.get("to").unwrap_or(&Value::Null)) {
         let Some(who) = crate::users::actor_for(&app.db, &user) else { continue };
         // never about a record, or a value, they could not read
-        if !access::can(&app.contract, edef, &who, "read", rec) {
+        if !access::can_with(&links, edef, &who, "read", rec) {
             continue;
         }
         // a value they may not see, on this record or read through a link (as explain checks)

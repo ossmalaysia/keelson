@@ -278,11 +278,13 @@ fn a_contract_with_a_wrong_lookup_is_refused() {
     assert!(refused("set: { unit_price: product.price }", "set: { unit_price: product.prize }").contains("`prize` is not a field of Product"));
     assert!(refused("{customer.code}-", "{customer.region.code}-").contains("the link `region` must be `required`"));
     assert!(refused("{customer.code}-", "{customer.credit_limit}-").contains("must be `required`"));
-    // access rules cannot follow a link
+    // an access rule may follow a link to a stored field, never to one with a `read` list
     let mut c: Value = serde_yaml::from_str(ACCESS).unwrap();
     c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "customer.name != ''"}]);
+    assert!(changes::parse_and_check(&serde_yaml::to_string(&c).unwrap()).is_ok());
+    c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "customer.credit_limit > 10"}]);
     let e = changes::parse_and_check(&serde_yaml::to_string(&c).unwrap()).unwrap_err().join("\n");
-    assert!(e.contains("`customer.name` reads through a link; an access rule can use only the record's own fields and `user`"), "{e}");
+    assert!(e.contains("`customer.credit_limit`: `credit_limit` of Customer has a `read` list"), "{e}");
     // a number or a copy that would show a hidden linked value is refused
     let mut c: Value = serde_yaml::from_str(ACCESS).unwrap();
     c["entities"]["Deal"]["fields"]["ref_no"] = json!({"type": "text", "numbering": {"pattern": "{customer.credit_limit}-{seq}"}});

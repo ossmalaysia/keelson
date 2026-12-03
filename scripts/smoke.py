@@ -649,6 +649,8 @@ st, hd, body = raw("GET", "/sw.js"); check("the service worker is served for the
 st, hd, body = raw("GET", "/manifest.webmanifest"); check("the app manifest", st == 200 and hd.get("content-type") == "application/manifest+json" and json.loads(body)["display"] == "standalone")
 c, r = http("GET", "/api/v1/search?q=sam%20de", session=sam); check("search finds a record by its name", c == 200 and [(x["entity"], x["label"]) for x in r["items"]] == [("Deal", "Sam deal")], str(r))
 c, r = http("GET", "/api/v1/search?q=sam%20de", session=siti); check("search never finds a record you may not read", c == 200 and r["items"] == [], str(r))
+c, r = http("GET", "/api/v1/inbox", session=sam); check("the approval inbox answers, empty without approval moves", c == 200 and r["count"] == 0 and r["can_approve"] is False, str(r))
+err, r = tool("my_pending_approvals", {}); check("MCP my_pending_approvals", not err and r["items"] == [], str(r))
 err, r = tool("search_records", {"q": co["name"]}); check("MCP search_records", not err and any(x["entity"] == "Company" and x["id"] == co["id"] for x in r["items"]), str(r))
 c, r = http("GET", "/api/v1/meta", session=sam); check("/meta gives entities and fields the titles people see", r["entities"]["Deal"]["title"] == "Deal" and r["entities"]["Company"]["fields"]["name"]["title"] == "Company name", str(r["entities"]["Deal"].get("title")))
 check("/meta describes the menu (shown, no group, by default)", r["entities"]["Deal"]["menu"] == {"show": True, "group": None, "path": [], "order": None} and any(x.get("entity") == "Deal" for x in r["menu"]), str(r["entities"]["Deal"].get("menu")))

@@ -148,6 +148,8 @@ entities:
       pdf: { file: pdf_path, content_type: application/pdf }   # path under --files-dir
       scan: { file: scan_path, content_type: { column: scan_mime } }   # the type from a column
       signed_copy: { file: { base64: signed_b64 }, name: signed_name, content_type: { column: signed_mime } }  # bytes in the row
+    documents:                                          # issued in the old app: final, served as its PDF
+      quotation: { final_when: "status != 'DRAFT'", field: pdf }
 verify:
   - { entity: QuotationLine, sum: unit_price }
   - { entity: Quotation, count: true, by: status }
@@ -171,6 +173,13 @@ Rules of thumb:
 - Text columns holding numbers with separators (`1,200.00`), dates in a local
   format (`05/01/2025`): convert them in `sql:` (`REPLACE(...)`, `to_date`),
   or in a custom step.
+- Documents the old app already issued (a quotation sent, an invoice
+  raised): add `documents:` to the entity, so each is kept as final (no
+  DRAFT banner) and served as the copy the customer got: `field:` a file
+  field holding the archived PDF, or `file:` a column with its path; with
+  neither, Keelson draws it once at import and keeps that. `final_when` is
+  an expression on the mapped record (`status != 'DRAFT'`). A later re-issue
+  in Keelson keeps version 2; `--verify` checks the kept files by checksum.
 - Run `keelson import --verify` after every change to the map.
 
 The full reference (every key, how each type is converted, CSV specifics) is

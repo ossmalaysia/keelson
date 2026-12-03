@@ -174,6 +174,9 @@ Loads records from another system, one JSON object per line:
 Ids, timestamps, versions, lifecycle states and numbers are kept as given; no
 rules or automations run. All or nothing, in one transaction. Afterwards each
 numbering series carries on after the highest imported number.
+A document already issued in the old system is kept as final (no DRAFT
+banner) with \"documents\": {\"quotation\": {\"final\": true, \"file\": \"<path>\"}}
+(the archived PDF), {\"field\": \"<file field>\"}, or {} to draw it at import.
 
   --files-dir   folder that file fields' {\"file\": \"<path>\"} are relative to
   --dry-run     check everything and print the counts; write nothing
@@ -219,8 +222,9 @@ Writes every record (or those of the entities listed) to <out>/records.jsonl
 in exactly the format `keelson import` reads, and their files to
 <out>/files. Import it again with:
   keelson import <out>/records.jsonl --files-dir <out>/files
-Ids, timestamps, versions, states and numbers are kept; computed values are
-left out. People, keys, the audit log and contract history are not exported.
+Ids, timestamps, versions, states, numbers and every kept version of a
+document (byte for byte) are kept; computed values are left out. People,
+keys, the audit log and contract history are not exported.
 Details: docs/migrate.md",
         "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
         _ => return None,

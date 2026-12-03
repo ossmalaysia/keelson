@@ -18,9 +18,13 @@
 //!   Date and schedule triggers come in a later version.
 //! - **Actions** (`do`, in order): `update: { set }` on the record,
 //!   `update: { record: <part_of field>, set }` on its parent, `move: <name>`
-//!   (with `record:` for the parent) and `create: { entity, data }`. Every
-//!   value is an expression worked out on the record that fired, as it is
-//!   when the action runs.
+//!   (with `record:` for the parent), `create: { entity, data }`, `notify`,
+//!   and `for_each: { entity, via, where, do }`: the same `update`, `move`
+//!   and `notify` on each record of `entity` whose ref `via` points at the
+//!   record that fired (and `where` holds), each record's step on its own,
+//!   refusals recorded per record (`_automation_children`). Every value is an
+//!   expression worked out on the record that fired (in a `for_each`, on the
+//!   linked record), as it is when the action runs.
 //! - **The queue.** A write that fires an automation adds a row to
 //!   `_automation_runs` as the last statement of its own transaction, keyed by
 //!   (automation, entity, id, record version): a retried request queues
@@ -48,7 +52,9 @@ CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, d
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_record ON _automation_runs (entity, record_id, automation);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_recent ON _automation_runs (automation, updated_at);
-CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT, armed_hash TEXT, armed_from BIGINT, last_slot BIGINT, scan_slot BIGINT, scan_cursor TEXT);";
+CREATE TABLE IF NOT EXISTS _automation_settings (name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at TEXT, updated_by TEXT, armed_hash TEXT, armed_from BIGINT, last_slot BIGINT, scan_slot BIGINT, scan_cursor TEXT);
+CREATE TABLE IF NOT EXISTS _automation_children (run_id TEXT NOT NULL, step INTEGER NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, root TEXT NOT NULL, status TEXT NOT NULL, error TEXT, writes INTEGER NOT NULL DEFAULT 0, updated_at TEXT, PRIMARY KEY (run_id, step, entity, record_id));
+CREATE INDEX IF NOT EXISTS kq_automation_children_root ON _automation_children (root);";
 
 /// Columns added since the first build of these tables, for databases that have it.
 pub const MIGRATIONS: [&str; 7] = [
@@ -68,6 +74,38 @@ pub const MAX_DEPTH: i64 = 5;
 
 /// The most writes all the runs started by one person's change may make.
 pub const MAX_WRITES: i64 = 100;
+
+/// The most linked records one `for_each` action goes through in a run.
+pub const MAX_CHILDREN: usize = 50;
+
+/// Has this run begun: made an action, or a step of a `for_each` for some of
+/// its records? From then on it continues only the definition it started with.
+pub fn started(db: &Connection, run_id: &str, step: i64) -> bool {
+    step > 0 || db.query_row("SELECT COUNT(*) FROM _automation_children WHERE run_id = ?1", params![run_id], |r| r.get::<_, i64>(0)).map(|n| n > 0).unwrap_or(false)
+}
+
+/// What the `for_each` actions of a run did, record by record: counts per
+/// status and each record (the error to admins only), or null for a run with
+/// none.
+pub fn children(db: &Connection, run_id: &str, all_data: bool) -> Value {
+    let Ok(mut st) = db.prepare("SELECT step, entity, record_id, status, error FROM _automation_children WHERE run_id = ?1 ORDER BY step, updated_at, record_id") else { return Value::Null };
+    let rows: Vec<(i64, String, String, String, Option<String>)> = st
+        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return Value::Null;
+    }
+    let count = |s: &str| rows.iter().filter(|r| r.3 == s).count();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|(step, ent, id, status, error)| {
+            json!({"step": step, "entity": ent, "record_id": id, "status": status,
+                "error": error.as_ref().map(|e| if all_data { e.clone() } else { "(the message is shown to admins only)".to_string() })})
+        })
+        .collect();
+    json!({"done": count("done"), "failed": count("failed"), "skipped": count("skipped"), "items": items})
+}
 
 /// Every automation in the contract, by name.
 pub fn all(contract: &Value) -> Vec<(&String, &Value)> {
@@ -500,7 +538,11 @@ pub fn runs(db: &Connection, actor: &Actor, query: &str) -> Result<Value, ApiErr
     let filter = "(?1 = '' OR status = ?1) AND (?2 = '' OR automation = ?2)";
     let total: i64 = db.query_row(&format!("SELECT COUNT(*) FROM _automation_runs WHERE {}", filter), params![status, automation], |r| r.get(0)).map_err(crate::dberr)?;
     let mut st = db.prepare(&format!("SELECT {} FROM _automation_runs WHERE {} ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4", RUN_COLS, filter)).map_err(crate::dberr)?;
-    let items: Vec<Value> = st.query_map(params![status, automation, limit, offset], |r| run_json(r, actor.all_data)).map_err(crate::dberr)?.filter_map(|x| x.ok()).collect();
+    let mut items: Vec<Value> = st.query_map(params![status, automation, limit, offset], |r| run_json(r, actor.all_data)).map_err(crate::dberr)?.filter_map(|x| x.ok()).collect();
+    for it in items.iter_mut() {
+        let id = it["id"].as_str().unwrap_or("").to_string();
+        it["children"] = children(db, &id, actor.all_data);
+    }
     let mut out = json!({"items": items, "total": total});
     if offset + (items_len(&out)) < total {
         out["next_offset"] = json!(offset + items_len(&out));
@@ -524,14 +566,15 @@ pub fn retry(db: &Connection, contract: &Value, actor: &Actor, id: &str) -> Resu
     }
     // part way through, it can continue only the definition it started with
     let live = get(contract, &automation).map(def_hash);
-    if step > 0 && live != hash {
+    if started(db, id, step) && live != hash {
         return Err((409, "automation_changed", format!("this run had made {} of its actions when the automation was changed or removed, so it cannot continue; the next change to the record fires the new version", step), None));
     }
     db.execute("UPDATE _automation_runs SET status = 'queued', attempts = 0, due_at = ?2, updated_at = ?3 WHERE id = ?1", params![id, crate::unix_millis() as i64, crate::now()])
         .map_err(crate::dberr)?;
     crate::audit(db, "_automation_run", id, "run again");
     mark_queued();
-    let row = db.query_row(&format!("SELECT {} FROM _automation_runs WHERE id = ?1", RUN_COLS), params![id], |r| run_json(r, actor.all_data)).map_err(crate::dberr)?;
+    let mut row = db.query_row(&format!("SELECT {} FROM _automation_runs WHERE id = ?1", RUN_COLS), params![id], |r| run_json(r, actor.all_data)).map_err(crate::dberr)?;
+    row["children"] = children(db, id, actor.all_data);
     Ok(row)
 }
 

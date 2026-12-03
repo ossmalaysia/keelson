@@ -2,9 +2,9 @@
 // It keeps the app shell only, so the installed app opens and can say it is
 // offline. Business data, sign-in, documents and files are never kept or
 // answered from here: those requests go straight to the server.
-const SHELL = 'keelson-shell-__VERSION__';
+const SHELL = 'keelson-shell-__VERSION__-swr1';
 const FILES = ['/', '/manifest.webmanifest', '/assets/icon.png?v=2', '/assets/icon-512.png', '/assets/icon-maskable-512.png'];
-const NETWORK_ONLY = ['/api/', '/mcp', '/oauth/', '/sw.js', '/app-icon.png'];
+const NETWORK_ONLY = ['/api/', '/mcp', '/oauth/', '/sw.js', '/app-icon.png', '/documents', '/files'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -17,12 +17,36 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const r = e.request, u = new URL(r.url);
   if (r.method !== 'GET' || u.origin !== location.origin || NETWORK_ONLY.some(p => u.pathname.startsWith(p))) return;
-  if (r.mode === 'navigate' || u.pathname === '/manifest.webmanifest') {
-    // the page from the server, so an update shows at once; the kept copy only offline
-    e.respondWith(fetch(r).then(res => {
-      if (res.ok && (u.pathname === '/' || u.pathname === '/manifest.webmanifest')) { const c = res.clone(); caches.open(SHELL).then(x => x.put(u.pathname, c)) }
+  if (r.mode === 'navigate' && u.pathname === '/') {
+    const cached = caches.open(SHELL).then(c => c.match('/'));
+    const fresh = cached.then(async old => {
+      // Cache Storage does not perform HTTP revalidation itself. Send its
+      // validator explicitly; the browser may also merge an HTTP-cache 304.
+      const headers = new Headers(r.headers);
+      if (old && old.headers.get('ETag')) headers.set('If-None-Match', old.headers.get('ETag'));
+      const res = await fetch(new Request(r, { headers, cache: 'no-cache' }));
+      if (res.status === 304 && old) return old;
+      if (res.ok) {
+        const changed = old && (old.headers.get('ETag') && res.headers.get('ETag')
+          ? old.headers.get('ETag') !== res.headers.get('ETag')
+          : await old.clone().text() !== await res.clone().text());
+        await (await caches.open(SHELL)).put('/', res.clone());
+        if (changed) {
+          const clients = await self.clients.matchAll({ type: 'window' });
+          clients.forEach(c => c.postMessage({ type: 'update-available' }));
+        }
+      }
       return res;
-    }).catch(() => caches.match(u.pathname === '/manifest.webmanifest' ? u.pathname : '/')));
+    });
+    e.waitUntil(fresh.then(() => {}, () => {}));
+    e.respondWith(cached.then(old => old || fresh));
+    return;
+  }
+  if (u.pathname === '/manifest.webmanifest') {
+    e.respondWith(fetch(r).then(async res => {
+      if (res.ok) await (await caches.open(SHELL)).put(u.pathname, res.clone());
+      return res;
+    }).catch(() => caches.match(u.pathname)));
     return;
   }
   if (FILES.includes(u.pathname + u.search)) e.respondWith(caches.match(r).then(m => m || fetch(r)));

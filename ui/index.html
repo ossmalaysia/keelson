@@ -197,6 +197,7 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
  html.rail .gi .grp .nv{padding-left:0}
 }
 
+.remote{overflow-wrap:anywhere}.remote label{display:block;min-width:0}.remote input,.remote select{max-width:100%}
 /* Phones: drawer menu, top bar, full-width content, full-screen dialog */
 @media (max-width:768px){
  .dsk{display:none!important}.mob{display:inline-flex}
@@ -221,6 +222,7 @@ pre{font:var(--fs-sm)/1.5 var(--mono);background:var(--surface-2);border:1px sol
  :is(#ov,#si,#dl) form{width:100%;height:100%;max-height:none;border:0;border-radius:0;padding-bottom:0}
  :is(#ov,#si,#dl) form>.acts,form.page>.acts{position:sticky;bottom:0;background:var(--surface);margin:0 calc(-1*var(--s-4));padding:var(--s-2) var(--s-4) calc(var(--s-2) + env(safe-area-inset-bottom));border-top:1px solid var(--border);z-index:2}
  .row select{max-width:none}
+ .remote .row>*{flex:1 1 100%;width:100%;min-width:0}.remote input,.remote select,.remote button{width:100%}
  /* a list becomes a stack of cards: each row a card, each cell "Column  value" */
  table.cards thead{display:none}
  table.cards,table.cards tbody{display:block}
@@ -272,6 +274,8 @@ function setupAdmin(needCode){return new Promise(res=>{side.replaceChildren(head
 let locked=false,signing=null;
 // No connection: say so, rather than show what may be out of date (nothing is kept offline).
 function offline(on){offBar.hidden=!on}addEventListener('online',()=>offline(false));addEventListener('offline',()=>offline(true));
+// meta holds the last response for this page/session. Default fetch caching
+// revalidates /meta using its ETag; never persist it in localStorage or Cache Storage.
 async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined})}
  catch(x){offline(true);throw new Error('You’re offline: this was not '+(m==='GET'?'loaded':'saved')+'. Try again when the connection is back.')}offline(false);
  if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});const who=await signing;
@@ -282,7 +286,7 @@ async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Cont
 const main=document.getElementById('main'),side=document.getElementById('side'),ov=document.getElementById('ov'),dl=document.getElementById('dl'),si=document.getElementById('si'),offBar=document.getElementById('off'),ttl=document.getElementById('ttl');
 document.getElementById('burger').onclick=()=>document.body.classList.toggle('open');document.getElementById('bk').onclick=closeMenu;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Notifications:()=>notificationsPage(),Approvals:()=>approvalsPage()};
+const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Remote:()=>remotePage(),Notifications:()=>notificationsPage(),Approvals:()=>approvalsPage()};
 function head(t){const h=$('h1'),b=$('button',{type:'button',className:'cbtn',textContent:'«'});ttl.textContent=t;
  const lab=()=>b.title=root.classList.contains('rail')?'Expand menu':'Collapse menu';lab();
  b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
@@ -310,11 +314,11 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
  const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p,holds(x.items))}};
  walk(tree,side);
  grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Assets','Connect','Audit'].includes(cur));
- grp('acct','Account',b=>{item('Settings',b);if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+ grp('acct','Account',b=>{item('Settings',b);if(can('owner'))item('Remote',b,null,'Remote access');if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
   item('Sign out',b,async()=>{if(!leaveOk())return;dirty=false;
    // this device stops getting this person's notifications: the next person here must not see them
    try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
-   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})},null,cur==='Settings');
+   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})},null,cur==='Settings'||cur==='Remote');
  side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
 // Filters are the list endpoint's own `?field=value` (exact match); `filters` holds the ones picked.
@@ -345,7 +349,7 @@ async function route(){if(!meta)return;lastHash=location.hash;ov.className='';co
 function firstEntity(){const f=x=>{for(const i of x){if(i.entity)return i.entity;const r=i.items&&f(i.items);if(r)return r}};return meta.menu?f(meta.menu):(menuEntities()[0]||[])[0]||Object.keys(meta.entities)[0]}
 async function show(n,q){q=q||new URLSearchParams();cur=n;filt=q.get('q')||'';off=isPhone()?0:Number(q.get('offset'))||0;lim=Math.min(1000,Math.max(0,Math.floor(Number(q.get('limit')))||0));const s=q.get('sort');sort=s?{c:s.replace(/^-/,''),d:s.startsWith('-')?-1:1}:null;
  filters={};for(const[k,v]of q)if(!['q','sort','offset','limit'].includes(k))filters[k]=v;
- nav();ttl.textContent=PAGES[n]||n==='Audit'?n:etitle(n);document.title=ttl.textContent+' \u00b7 '+((meta.app&&(meta.app.title||meta.app.name))||'Keelson');main.replaceChildren($('p',{className:'mut'},'Loading…'));
+ nav();ttl.textContent=n==='Remote'?'Remote access':PAGES[n]||n==='Audit'?n:etitle(n);document.title=ttl.textContent+' \u00b7 '+((meta.app&&(meta.app.title||meta.app.name))||'Keelson');main.replaceChildren($('p',{className:'mut'},'Loading…'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  try{await load()}catch(e){main.replaceChildren($('p',{className:'er'},e.message));return}
  render()}
@@ -498,6 +502,47 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
    try{await api('POST','/versions/'+v.version+'/rollback',{});meta=await api('GET','/meta');show('Contract')}catch(e){er.textContent=e.message}};td.append(b)}
   tr.append(td);tb.append(tr)}
  main.append(wr)}
+// Each render owns its polls: a detached page cannot update a later visit.
+async function remotePage(){const page=$('div',{className:'remote'}),bar=$('div',{className:'bar'}),er=$('p',{className:'er'});
+ bar.append($('h2',0,'Remote access'));page.append(bar,er,$('p',{className:'mut'},'Reach this app from phones and other places through a Cloudflare Tunnel. Nothing is reachable from outside unless you turn it on.'));main.replaceChildren(page);
+ const active=()=>cur==='Remote'&&page.isConnected,link=(u,t)=>$('a',{href:u,target:'_blank',rel:'noopener'},t||u);
+ const box=t=>{const b=$('div',{className:'box'});b.append($('h3',0,t));page.append(b);return b};
+ const field=(t,i)=>{const l=$('label');l.append(t,i);return l};
+ const refresh=()=>{if(active())return remotePage()};
+ const run=async(b,f)=>{if(!active()||b.disabled)return;b.disabled=true;er.textContent='';try{await f()}catch(e){if(active())er.textContent=e.message}finally{b.disabled=false}};
+ const s=await api('GET','/remote-access');if(!active())return;
+ const status=box('Status'),paint=v=>{status.replaceChildren($('h3',0,'Status'),$('p',0,({off:'Off: only this computer (and your network, if allowed) can reach Keelson',quick:'Temporary link',named:'Your domain'})[v.mode]||v.mode));
+  if(v.public_url){const p=$('p'),m=$('p');p.append(link(v.public_url));m.append(link(v.public_url+'/mcp'));status.append(p,m)}
+  const state=v.healthy?'Connected':v.running&&!v.connected?'Connecting...':v.mode!=='off'&&!v.running?'Not running':'';
+  if(state)status.append($('p',0,state));
+  status.append($('p',{className:'mut'},(v.last_restart?'Last restart: '+when(v.last_restart)+' · ':'')+'Restarts: '+(v.restarts||0)));
+  for(const k of ['problem','last_error'])if(v[k])status.append($('p',{className:'er'},v[k]));
+  if(v.source&& !['settings','none'].includes(v.source))status.append($('p',{className:'mut'},'Set by '+v.source+' when the server started.'))};paint(s);
+ if(!s.can_change){page.append($('p',{className:'mut'},s.change_note||'Changes can only be made on the computer running Keelson.'));return}
+ if(s.mode==='quick'&&!s.public_url){const until=Date.now()+30000;const poll=async()=>{if(!active()||Date.now()>until)return;try{const v=await api('GET','/remote-access');if(!active())return;
+   if(v.mode!=='quick'||!v.can_change){await refresh();return}paint(v);if(!v.public_url&&Date.now()<until)setTimeout(poll,2000)
+  }catch(e){if(active())er.textContent=e.message}};setTimeout(poll,2000)}
+ const quick=box('Temporary link'),qb=$('button',0,'Use a temporary link');quick.append($('p',{className:'mut'},'A random https://...trycloudflare.com address. It changes every time the tunnel restarts. For trying things out.'),qb);
+ qb.onclick=()=>run(qb,async()=>{await api('POST','/remote-access/quick',{});await refresh()});
+ const domain=box('Your domain'),flow=$('div');domain.append(flow);let login={state:'idle'},loginTimer;
+ const drawLogin=()=>{flow.replaceChildren();if(login.state==='approved'){
+   const zone=$('select'),address=$('input',{value:'crm'}),suffix=$('span'),name=$('input',{value:'keelson'}),row=$('div',{className:'row'}),create=$('button',{className:'p'},'Create and connect');
+   for(const z of login.zones||[])zone.append($('option',{value:z.name},z.name));
+   const update=()=>suffix.textContent=zone.value?'.'+zone.value:'';zone.onchange=update;update();
+   row.append(field('Domain',zone),field('Address',address),suffix,field('Tunnel name',name),create);flow.append(row);create.disabled=!zone.value;
+   create.onclick=()=>run(create,async()=>{const a=address.value.trim();await api('POST','/remote-access/named',{hostname:(a?a+'.':'')+zone.value,tunnel_name:name.value.trim()});await refresh()});return}
+  if(login.error)flow.append($('p',{className:'er'},login.error));
+  if(login.approval_url){const p=$('p'),strong=$('strong');strong.append(link(login.approval_url,'Open Cloudflare to approve'));p.append(strong);flow.append(p,$('p',{className:'mut'},'Sign in and choose your domain there, then come back.'))}
+  if(login.state==='waiting'){if(!login.approval_url)flow.append($('p',{className:'mut'},login.note||'Starting the Cloudflare sign-in ...'));return}
+  const sign=$('button',{className:'p'},'Sign in to Cloudflare');flow.append(sign);sign.onclick=()=>run(sign,async()=>{login=await api('POST','/remote-access/login',{});if(active()){drawLogin();pollLogin()}})};
+ const pollLogin=()=>{clearTimeout(loginTimer);if(login.state!=='waiting'||!active())return;loginTimer=setTimeout(async()=>{if(!active())return;try{login=await api('GET','/remote-access/login');if(active()){drawLogin();pollLogin()}}catch(e){if(active()){login={state:'failed',error:e.message};drawLogin()}}},2000)};
+ const advanced=$('details',{className:'box'}),token=$('input',{type:'password',autocomplete:'new-password'}),hostname=$('input'),tb=$('button',0,'Use this token'),tr=$('div',{className:'row'});
+ advanced.append($('summary',0,'Advanced: use a tunnel token'),$('p',{className:'mut'},'From a tunnel made in the Cloudflare dashboard (the long string after --token). Point its route at http://127.0.0.1:'+s.port+'.'));
+ tr.append(field('Tunnel token',token),field('Address (optional)',hostname),tb);advanced.append(tr);page.append(advanced);
+ tb.onclick=()=>{const body={token:token.value,hostname:hostname.value.trim()||undefined};token.value='';return run(tb,async()=>{try{await api('POST','/remote-access/token',body);await refresh()}finally{token.value='';body.token=''}})};
+ if(s.mode!=='off'){const off=box('Turn off'),b=$('button',{className:'d'},'Turn off');off.append(b);b.onclick=()=>{if(confirm('Turn off remote access? People outside this computer lose access at once. The tunnel and DNS record stay in Cloudflare.'))return run(b,async()=>{await api('POST','/remote-access/off',{});await refresh()})}};
+ flow.append($('p',{className:'mut'},'Loading…'));try{login=await api('GET','/remote-access/login');if(active()){drawLogin();pollLogin()}}catch(e){if(active()){er.textContent=e.message;drawLogin()}}
+}
 async function settingsPage(){const bar=$('div',{className:'bar'});bar.append($('h2',0,'Settings'));const er=$('p',{className:'er'});main.replaceChildren(bar,er);
  const run=async(f)=>{er.textContent='';try{await f();show('Settings')}catch(e){er.textContent=e.message;window.scrollTo(0,0)}};
  const sel=(opts,v)=>{const s=$('select');for(const[k,l]of opts)s.append($('option',{value:k},l));s.value=v;return s};
@@ -793,7 +838,10 @@ setInterval(poll,60000);document.addEventListener('visibilitychange',poll);
 document.getElementById('bell').onclick=()=>go('#/Notifications');document.getElementById('find').onclick=()=>palette();
 // a link inside the app: '#/Entity/id' opens that record
 function openUrl(u){const m=/^\/?(#\/.*)$/.exec(u||'');if(leaveOk()){dirty=false;go(m?m[1]:'#/Notifications')}}
-if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
+function showUpdate(){if(document.getElementById('update-bar'))return;
+ const bar=$('div',{id:'update-bar',role:'status',style:'position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:1000;background:var(--surface);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:8px 12px;display:flex;gap:12px;align-items:center;max-width:95vw'},'A new version is available — ');
+ const reload=$('button',{type:'button'},'Reload');reload.onclick=()=>{if(leaveOk())location.reload()};bar.append(reload);document.body.append(bar)}
+if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='update-available')showUpdate();if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
 const keyBytes=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');const b=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(b,c=>c.charCodeAt(0))};
 async function pushBox(){const d=$('div',{className:'box'});d.append($('h3',0,'On this device'));const p=$('p',{className:'mut'}),acts=$('div',{className:'acts'}),er=$('p',{className:'er'});d.append(p,acts,er);
  const ios=/iP(hone|ad|od)/.test(navigator.userAgent),standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
@@ -856,7 +904,7 @@ function palette(){let pal=document.getElementById('pal');if(!pal){pal=$('div',{
   inp.setAttribute('aria-activedescendant',items.length?'pr'+sel:'');const c=ul.children[sel];if(c)c.scrollIntoView({block:'nearest'})}
  function pickIt(){const x=items[sel];if(!x)return;close();if(leaveOk()){dirty=false;go(x.h)}}
  const menu=[];const walk=(a,p)=>{for(const x of a){if(x.entity)menu.push({t:x.title,k:p||'List',h:'#/'+x.entity});else walk(x.items||[],(p?p+' / ':'')+x.title)}};walk(meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)})),'');
- for(const p of(inbox.can?['Approvals']:[]).concat(['Notifications','Settings','Assets','Connect']).concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p,k:'Page',h:'#/'+p});
+ for(const p of(inbox.can?['Approvals']:[]).concat(['Notifications','Settings','Assets','Connect'],can('owner')?['Remote']:[]).concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p==='Remote'?'Remote access':p,k:'Page',h:'#/'+p});
  async function find(){const q=inp.value.trim().toLowerCase(),my=++seq;items=menu.filter(m=>!q||m.t.toLowerCase().includes(q)).slice(0,q?8:12);sel=0;draw();
   if(q.length<2)return;clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/search?'+new URLSearchParams({q,limit:'20'}));if(my!==seq)return;
    for(const r of j.items){const v=r.match&&r.match.value;items.push({t:r.label||v||r.id,k:etitle(r.entity)+(r.label&&v&&!r.label.includes(v)?' · '+ftitle(r.entity,r.match.field)+': '+v:''),h:'#/'+r.entity+'/'+encodeURIComponent(r.id)})}

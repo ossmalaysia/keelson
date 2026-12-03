@@ -39,6 +39,8 @@ mod inbox_tests;
 #[cfg(test)]
 mod pwa_tests;
 #[cfg(test)]
+mod caching_tests;
+#[cfg(test)]
 mod push_tests;
 #[cfg(test)]
 mod test_support;
@@ -46,6 +48,8 @@ mod test_support;
 mod import_tests;
 #[cfg(test)]
 mod remote_access_tests;
+#[cfg(test)]
+mod remote_setup_tests;
 #[cfg(test)]
 mod migrate_tests;
 #[cfg(test)]
@@ -71,6 +75,8 @@ mod service;
 mod skills_cli;
 mod source;
 mod source_cli;
+mod remote_access;
+mod remote_access_cli;
 mod tunnel;
 mod update;
 
@@ -176,6 +182,9 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     let workers = if dev { 1 } else { worker_count() };
     let mut core = keelson_core::http::Server::new(app, public_url, dev, postgres || workers > 1);
     core.trust_proxy = remote.trust_proxy;
+    // remote access: the saved settings (or --tunnel / KEELSON_TUNNEL), one manager for every thread
+    let remote_mgr = remote_access::Manager::new(remote_access::Paths::for_server(contract_path, db_path), port, dev, host, remote, std::sync::Arc::new(remote_access::Ureq));
+    core.remote_access = Some(remote_mgr.clone());
     if host == "0.0.0.0" {
         println!("keelson: other devices on this network can connect at http://<this computer's IP>:{}", port);
     }
@@ -232,7 +241,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
         // one setup code and one brute-force brake for the whole server
-        let (setup_code, setup_code_file, throttle, trust_proxy) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), core.trust_proxy);
+        let (setup_code, setup_code_file, throttle, mgr) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone());
         // threads open their connections one at a time (PostgreSQL can trip
         // over simultaneous CREATE TABLE IF NOT EXISTS)
         let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
@@ -250,8 +259,10 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             worker.setup_code = setup_code;
             worker.setup_code_file = setup_code_file;
             worker.app.throttle = throttle;
-            worker.trust_proxy = trust_proxy;
+            worker.remote_access = Some(mgr.clone());
             while let Ok(req) = server.recv() {
+                // a tunnel turned on in Settings names the client in its headers from now on
+                worker.trust_proxy = mgr.trust_proxy();
                 answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
             }
         });
@@ -261,11 +272,15 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         println!("keelson: answering on {} threads (set KEELSON_WORKERS to change)", workers);
     }
     // the tunnel starts only once the server is listening and its threads are up
-    if let (Some(exe), Some(mode)) = (cloudflared, remote.tunnel.clone()) {
-        if users::count(&core.app.db) == 0 {
-            println!("keelson: tunnel on and no admin account yet: create it on this machine before sharing the address");
-        }
-        tunnel::start(exe, mode, port);
+    let _ = cloudflared;
+    remote_mgr.start();
+    let ra = remote_mgr.status_value();
+    if ra["source"] == "settings" {
+        println!("keelson: remote access: {} tunnel from the saved settings ({}); change it in Settings > Remote access on this machine, or with `keelson remote-access`",
+            ra["mode"].as_str().unwrap_or("off"), remote_mgr.paths.settings().display());
+    }
+    if ra["mode"] != "off" && !dev && users::count(&core.app.db) == 0 {
+        println!("keelson: tunnel on and no admin account yet: create it on this machine before sharing the address");
     }
     // dev mode has no runner thread: it works through due runs (retries, runs
     // left from before a restart) when idle for a tick, or a tick has passed
@@ -300,6 +315,7 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
                 }
             }
         }
+        core.trust_proxy = remote_mgr.trust_proxy();
         answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
     }
     tunnel::stop();
@@ -401,7 +417,9 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
         peer_ip: req.remote_addr().map(|a| a.ip().to_canonical().to_string()),
     };
-    let reads_only = matches!(request.method.as_str(), "GET" | "HEAD");
+    // remote-access setup talks to Cloudflare for many seconds and writes no records:
+    // it does not hold up other writes (it keeps one change at a time itself)
+    let reads_only = matches!(request.method.as_str(), "GET" | "HEAD") || request.path.starts_with("/api/v1/remote-access/");
     let _writing = write_lock.filter(|_| !reads_only).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
     let out = core.handle(&request);
     drop(_writing);
@@ -447,6 +465,8 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
     // a local tool on the server machine is trusted with the data, but still cannot approve
     let actor = Actor { key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
+    // remote access: the status only, from the files the server keeps
+    keelson_core::remote_access::set_host(Some(std::sync::Arc::new(remote_access::FromFiles(remote_access::Paths::for_server(contract_path, db_path)))));
     // runs left due from before (retries, or a server that was stopped)
     run_all_due(&app);
     let stdin = std::io::stdin();
@@ -951,6 +971,7 @@ fn main() {
         Some("asset") => asset_cli::main(rest),
         Some("key") => key_cmd(rest),
         Some("user") => user_cmd(rest),
+        Some("remote-access") => remote_access_cli::main(rest),
         _ => {
             eprintln!("{}", help::OVERVIEW);
             2

@@ -106,6 +106,14 @@ acting, other records, or time passing.
     - `keelson ci init --github | --gitlab | --local`: writes a ready pipeline
       (validate, test, plan, deploy) or a local script and pre-push hook.
 
+16. **HTTPS with automatic certificates for private addresses.** An optional
+    HTTPS listener (e.g. on a VPN or office address) with Let's Encrypt
+    certificates obtained through a DNS provider (ACME DNS-01), for apps that are
+    reached on a private network under their own domain. Built and tested but
+    parked (branch `parked/https-certificates`) until a deployment needs it:
+    behind a Cloudflare Tunnel, Cloudflare already provides HTTPS. Before merging:
+    finish the security reviews and a real run against Let's Encrypt staging.
+
 ## Recently done
 
 What each release added is in the [release notes](https://keelson.ossmalaysia.com/releases)

@@ -27,6 +27,7 @@ pub mod parts;
 pub mod pdf;
 pub mod push;
 pub mod pwa;
+pub mod remote_access;
 pub mod search;
 pub mod users;
 
@@ -1669,6 +1670,10 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
+        // ---- remote access: the status, read only on this surface (MCP, batch). Changes are
+        // answered by http.rs, only for an admin's UI session on this machine (remote_access.rs).
+        ("GET", ["remote-access"]) => Ok((200, remote_access::status(actor, false).map_err(|(c, code, m)| (c, code, m, None))?)),
+        (_, ["remote-access", ..]) => Err((403, "local_only", remote_access::LOCAL_ONLY.to_string(), None)),
         // ---- notifications: the person's own list, and their browsers for Web Push (push.rs)
         ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),

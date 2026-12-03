@@ -1,0 +1,69 @@
+roles:
+  boss: {title: Boss}
+  own: {title: Own}
+  linked: {title: Linked}
+  either: {title: Either}
+  wide: {title: Wide}
+  folded: {title: Folded}
+  dated: {title: Dated}
+  deep: {title: Deep}
+entities:
+  Manager:
+    fields:
+      login: {type: text}
+  Person:
+    fields:
+      name: {type: text}
+      login: {type: text}
+      manager: {type: ref, entity: Manager}
+  Account:
+    label: name
+    fields:
+      name: {type: text}
+      owner: {type: ref, entity: Person}
+      region: {type: enum, values: [North, South]}
+  Deal:
+    label: title
+    fields:
+      title: {type: text, searchable: true, index: true}
+      code: {type: text, unique: true}
+      stage: {type: enum, values: [Open, Won, Lost], index: true}
+      amount: {type: money, index: true}
+      due: {type: date, index: true}
+      at: {type: datetime, index: true}
+      flag: {type: bool}
+      owner: {type: text}
+      account: {type: ref, entity: Account}
+      secret: {type: money, read: [boss]}
+      notes: {type: text}
+      file: {type: file}
+    computed:
+      weighted: {type: money, expr: "amount * 2"}
+      rate: {type: number, expr: "if(coalesce(secret, 0) > 100, 10, 5)"}
+      lines: {type: number, rollup: {entity: Line, via: deal, op: count}}
+      line_total: {type: money, rollup: {entity: Line, via: deal, op: sum, field: net}}
+      part_count: {type: number, rollup: {entity: Line, via: deal, op: sum, field: parts}}
+      weighted_secret: {type: money, expr: "secret * 2"}
+      account_region: {type: text, expr: "account.region"}
+    access:
+      - {roles: [boss], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+      - {roles: [deep], allow: [read], where: "account.owner.manager.login == user.name"}
+      - {roles: [linked], allow: [read], where: "account.owner.login == user.name"}
+      - {roles: [either], allow: [read], where: "owner == user.name || account.region == 'North'"}
+      - {roles: [wide], allow: [read], where: "amount > 100 || owner == user.name"}
+      - {roles: [folded], allow: [read], where: "'boss' in user.roles || owner == user.name"}
+      - {roles: [dated], allow: [read], where: "today() >= '2026-01-01' && owner == user.name"}
+  Line:
+    fields:
+      deal: {type: ref, entity: Deal}
+      qty: {type: number}
+      price: {type: money}
+    computed:
+      amount: {type: money, expr: "qty * price"}
+      net: {type: money, expr: "amount + amount * coalesce(deal.rate, 0) / 100"}
+      parts: {type: number, rollup: {entity: Part, via: line, op: count}}
+  Part:
+    fields:
+      line: {type: ref, entity: Line}
+      name: {type: text}

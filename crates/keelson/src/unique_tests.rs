@@ -83,7 +83,7 @@ fn the_contract_is_checked_and_an_index_serves_the_check() {
 
     let (db, c) = open(CONTRACT);
     let names: Vec<String> = {
-        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'Slot' AND name LIKE 'kx_%' ORDER BY name").unwrap();
+        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'Slot' AND name LIKE 'kx_%' AND name NOT LIKE '%~%' ORDER BY name").unwrap();
         st.query_map(params![], |r| r.get::<_, String>(0)).unwrap().flatten().collect()
     };
     assert_eq!(names, vec!["kx_Slot_booked_by+day+hour", "kx_Slot_room+day+hour"]);

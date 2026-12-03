@@ -202,6 +202,9 @@ impl Backend for Sqlite {
     }
     // IMMEDIATE takes the write lock up front, so the checks inside a
     // transaction cannot be overtaken by another writer.
+    fn begin_read(&self) -> Result<(), DbErr> {
+        self.0.execute_batch("BEGIN DEFERRED").or_else(fail)
+    }
     fn begin(&self) -> Result<(), DbErr> {
         self.0.execute_batch("BEGIN IMMEDIATE").or_else(fail)
     }
@@ -290,6 +293,12 @@ impl Backend for Postgres {
     }
     fn execute_batch(&self, sql: &str) -> Result<(), DbErr> {
         self.with(|c| c.batch_execute(&to_postgres(sql)))
+    }
+    fn begin_read(&self) -> Result<(), DbErr> {
+        self.with(|c| c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"))?;
+        self.in_tx.set(true);
+        self.tx_failed.set(false);
+        Ok(())
     }
     fn begin(&self) -> Result<(), DbErr> {
         self.with(|c| c.batch_execute("BEGIN"))?;
@@ -399,7 +408,7 @@ mod tests {
     }
 
     fn index_names(db: &Db, table: &str) -> Vec<String> {
-        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND name LIKE 'kx_%' ORDER BY name").unwrap();
+        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND name LIKE 'kx_%' AND name NOT LIKE '%~%' ORDER BY name").unwrap();
         st.query_map(params![table], |r| r.get::<_, String>(0)).unwrap().flatten().collect()
     }
 

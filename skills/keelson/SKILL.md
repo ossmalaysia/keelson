@@ -187,7 +187,7 @@ entities:
 ```
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
-- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add a database index for a field people often filter on).
+- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on).
 - **Names people see** (optional): `title: Quotation line` on an entity
   is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
   gives every entity a `title` (its own, or its name in words:
@@ -1620,3 +1620,5 @@ let one cache `/api/` responses (they are per person and change).
 - Do not put the API key in client-side code or `NEXT_PUBLIC_*` variables.
 - Do not edit the production `contract.yaml` or database directly.
 - Do not try to approve your own proposal: the server refuses it by design.
+
+Lists and single-record GETs accept `fields=title,amount` as output projection. Metadata (`id`, `version`, `created_at`, `updated_at`) always remains; unknown or hidden names and an empty selection are errors. Repeated `fields` parameters are unioned. Projection never changes filtering, search, sorting or counts. `fields`, like `labels`, is reserved and cannot filter a same-named field. Labels are built before projection and follow only requested ref fields. Only the requested computed dependency closure is evaluated.

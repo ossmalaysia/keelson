@@ -1,6 +1,13 @@
 //! The native Keelson program: command line, socket loop, service mode and the
 //! SQLite and PostgreSQL drivers. Everything else lives in `keelson-core`.
 #[cfg(test)]
+#[path = "../../../scripts/list-bench/bridge.rs"]
+mod list_bench_bridge;
+#[cfg(test)]
+mod list_tests;
+#[cfg(test)]
+mod list_diff_tests;
+#[cfg(test)]
 mod approvals_tests;
 #[cfg(test)]
 mod assets_tests;

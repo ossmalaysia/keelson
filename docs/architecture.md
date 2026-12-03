@@ -251,11 +251,12 @@ request. See [the skill](../skills/keelson/SKILL.md).
 - Requests run on a pool of threads, but only one write runs at a time; the Cloudflare Worker still answers one request at a time.
 - With PostgreSQL, each request re-checks the live contract version and uses
   one connection without pooling; fine for a small team, not tuned.
-- Lists are worked out in memory after access rules: `?field=value`, `?q=` (search), `?sort=`, `?limit=`/`?offset=` with `next_offset` and `total`. The server still reads every record of the entity, so paging makes replies smaller, not the server faster.
+- Lists filter, count and page in SQL when every clause and access rule has an exact translation. Searches (`q`), computed sorts/filters, number-, list- or object-like filter values, unindexed sorts, mixed stored JSON kinds, and access rules outside equality/AND/OR over stored fields and up to three links use the permanent in-memory reference pipeline, narrowed only by safe SQL predicates. Deep offsets still cost the database the rows it skips.
+- Search preserves Unicode lowercase matching over every visible value, including ids and timestamps. PostgreSQL search narrowing uses a sequential `ILIKE` over stored JSON; there is no trigram index. Narrowing assumes all data was written by Keelson's compact JSON serializer; direct database writes from other software are outside this guarantee.
+- SQLite keeps separate base count and creation-order indexes: `(created_at, updated_at)` covers counts; `(created_at)` preserves rowid ties without a temporary sort. Indexed text/date/datetime/enum/number/money columns get ascending, descending and JSON-kind guard indexes.
 - File attachments are stored in a `files/` folder (program, container) or an R2 bucket bound as `FILES` (Cloudflare Worker); a Worker without the binding answers 501. Uploads are capped by `KEELSON_MAX_UPLOAD_MB` (default 10 MB). A file removed from a record, or left unattached after an upload, is kept on disk and is not cleaned up yet.
-- A rollup loads the child records on every read of the parent (one query per
-  parent per rollup); fine for small data, slow for long lists.
-- Lookups (`customer.credit_limit`, `lookups.rs`) read each linked record once
+- List rollups read children in chunks of 100 parents per child entity and link. Rollups over the same children share their worked values.
+- Lookups (`customer.credit_limit`, `lookups.rs`) prefetch linked records in chunks and read each record once
   per operation (a read, a write, or a whole list), with its own totals and
   computed values; a linked record's own lookups are worked out three levels
   deep and are null beyond.
@@ -268,3 +269,5 @@ request. See [the skill](../skills/keelson/SKILL.md).
   `501 batch_not_supported` there.
 - PDFs are drawn for layout documents only (a free HTML template is printed by the browser), with no text shaping (scripts that join letters, such as Tamil or Arabic, show unjoined letters). A font asset is read whole for every PDF that uses it, and on the Cloudflare Worker every write first reads all current assets from R2, so a large CJK font makes writes slower there. On the Cloudflare Worker, assets and images a document embeds are read from R2 into memory first (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
 - No structured logging or metrics; Windows service mode has no log file.
+
+Lists and single-record GETs accept `fields=title,amount` as output projection. Metadata (`id`, `version`, `created_at`, `updated_at`) always remains; unknown or hidden names and an empty selection are errors. Repeated `fields` parameters are unioned. Projection never changes filtering, search, sorting or counts. `fields`, like `labels`, is reserved and cannot filter a same-named field. Labels are built before projection and follow only requested ref fields. Only the requested computed dependency closure is evaluated.

@@ -326,7 +326,7 @@ function nav(){side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.na
 let off=0,total=0,ftimer,filters={},lim=0;
 const ps=()=>lim||(meta&&meta.entities[cur]&&meta.entities[cur].page_size)||(isPhone()?20:25);
 // `more`: the next page, added after the ones shown (a phone's "Load more")
-async function load(more){const q=new URLSearchParams({limit:ps(),offset:more?off+rows.length:off});if(cur!=='Audit')q.set('labels','1');if(filt.trim())q.set('q',filt.trim());
+async function load(more){const q=new URLSearchParams({limit:ps(),offset:more?off+rows.length:off});if(cur!=='Audit'){q.set('labels','1');q.set('fields',listFields(cur).join(',')||'id')}if(filt.trim())q.set('q',filt.trim());
  if(sort&&cur!=='Audit')q.set('sort',(sort.d<0?'-':'')+sort.c);if(cur!=='Audit')for(const[k,v]of Object.entries(filters))q.set(k,v);
  const j=await api('GET',(cur==='Audit'?'/audit':'/records/'+cur)+'?'+q);rows=more?rows.concat(j.items||[]):j.items||[];total=j.total!=null?j.total:rows.length;
  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}
@@ -398,10 +398,15 @@ async function filterChoices(){const e=meta.entities[cur],lc=e.lifecycle,out=[];
  for(const k of ks){const f=(e.fields||{})[k];if(!f)continue;
   if(f.type==='enum')out.push([k,(f.values||[]).map(v=>[v,v])]);
   else if(f.type==='bool')out.push([k,[['true','Yes'],['false','No']]]);
-  else if(f.type==='user'){if(!people)try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(x){people=[]}if(people.length)out.push([k,people.map(p=>[p,p])])}
-  else if(f.type==='ref'){await refList(f.entity);if(!refMore[f.entity]&&(refs[f.entity]||[]).length)out.push([k,refs[f.entity].map(r=>[r.id,lab(f.entity,r.id)]).sort((a,b)=>a[1].localeCompare(b[1]))])}}
+  else if(f.type==='user')out.push([k,filters[k]?[[filters[k],filters[k]]]:[],async()=>{await peopleList();return people.map(p=>[p,p])}]);
+  else if(f.type==='ref')out.push([k,filters[k]?[[filters[k],lab(f.entity,filters[k])]]:[],async()=>{await refList(f.entity);const opts=refs[f.entity].map(r=>[r.id,lab(f.entity,r.id)]).sort((a,b)=>a[1].localeCompare(b[1]));if(refMore[f.entity])opts.push(['','First 200 shown',true]);return opts}])}
  return out}
-async function refList(E){if(refs[E])return;try{const j=await api('GET','/records/'+E+'?labels=1&limit=200');refs[E]=j.items||[];refMore[E]=j.next_offset!=null;for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}catch(e){refs[E]=[]}}
+const refLoads={};
+async function refList(E){if(refs[E])return;if(refLoads[E])return refLoads[E];refLoads[E]=(async()=>{const j=await api('GET','/records/'+E+'?labels=1&limit=200&fields=id');refs[E]=j.items||[];refMore[E]=j.next_offset!=null;for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)})();try{await refLoads[E]}finally{delete refLoads[E]}}
+let peopleLoad;
+async function peopleList(){if(people)return;if(!peopleLoad)peopleLoad=api('GET','/people').then(j=>{people=j.items.map(p=>p.name)}).finally(()=>{peopleLoad=null});await peopleLoad}
+function lazyOptions(select,loadOpts){if(!loadOpts)return;let loaded=false,pending=false;const load=async()=>{if(loaded||pending)return;pending=true;try{const opts=await loadOpts(),keep=select.value,first=select.options[0].textContent;select.replaceChildren($('option',{value:''},first));if(keep&&!opts.some(o=>o[0]===keep))select.append($('option',{value:keep},keep));for(const[v,label,disabled]of opts)select.append($('option',{value:v,disabled:!!disabled},label));select.value=keep;loaded=true}catch(e){select.title=e.message}finally{pending=false}};select.addEventListener('focus',load);select.addEventListener('pointerdown',load)}
+function listFields(ent,columns,line){const d=meta.entities[ent],names=new Set(columns||(ent===cur?cols():d.list||Object.keys(d.fields)));if(isPhone()){const c=cardSpec(ent,line);for(const n of[c.title,...c.sub,c.amount,c.badge,...(c.pair||[]),...(c.amount?['currency']:[])])if(n)names.add(n)}return [...names].filter(n=>n!=='id'&&((d.fields||{})[n]||(d.computed||{})[n]))}
 async function relist(){try{await load()}catch(x){}render()}
 // One list row as a phone card: its name, one line under it, an amount and a chip. `card` in /meta
 // (title, subtitle, amount, badge) chooses them; otherwise the name (`label`), the next list columns,
@@ -427,7 +432,7 @@ function cardEl(sp,x,href){const c=cardOf(sp,x),a=$(href?'a':'div',{className:'r
  a.append(m);if(r.children.length)a.append(r);return a}
 // Filters and sorting on a phone: one sheet from the "Filter" button (each choice applies at once).
 function filterSheet(choices){const fm=$('form',{className:'sheet'}),close=()=>{dl.onclick=null;dl.className='';dl.replaceChildren()};fm.append($('h3',0,'Filter'));
- for(const[k,opts]of choices){const w=$('div',{className:'f'}),sl=pick(true,opts,filters[k]||'');sl.options[0].textContent='All';sl.id='sf_'+k;
+ for(const[k,opts,loadOpts]of choices){const w=$('div',{className:'f'}),sl=pick(true,opts,filters[k]||'');sl.options[0].textContent='All';sl.id='sf_'+k;lazyOptions(sl,loadOpts);
   sl.onchange=()=>{if(sl.value)filters[k]=sl.value;else delete filters[k];off=0;relist()};w.append($('label',{htmlFor:sl.id},ftitle(cur,k)),sl);fm.append(w)}
  const so=$('select',{id:'sf_sort'});so.append($('option',{value:''},'Newest first'));
  for(const c of cols()){const f=fdef(cur,c);if(f&&f.type==='file')continue;so.append($('option',{value:c},colName(c)+' (A to Z)'),$('option',{value:'-'+c},colName(c)+' (Z to A)'))}
@@ -445,7 +450,7 @@ async function render(){const bar=$('div',{className:'bar'}),aud=cur==='Audit',e
  const fb=$('div',{className:'filters'}),choices=aud?[]:await filterChoices(),srow=$('div',{className:'srow'});
  if(phone){srow.append(fi);if(!aud){const n=Object.keys(filters).length,fbt=$('button',{type:'button',className:'fbtn'},'Filter');if(n)fbt.append($('b',{className:'cnt'},String(n)));
   fbt.setAttribute('aria-label','Filter'+(n?', '+n+' active':''));fbt.onclick=()=>filterSheet(choices);srow.append(fbt)}}
- else for(const[k,opts]of choices){const s=pick(true,opts,filters[k]||'');s.options[0].textContent=ftitle(cur,k)+': all';s.setAttribute('aria-label','Filter by '+ftitle(cur,k));if(filters[k])s.className='on';
+ else for(const[k,opts,loadOpts]of choices){const s=pick(true,opts,filters[k]||'');s.options[0].textContent=ftitle(cur,k)+': all';s.setAttribute('aria-label','Filter by '+ftitle(cur,k));if(filters[k])s.className='on';lazyOptions(s,loadOpts);
   s.onchange=()=>{if(s.value)filters[k]=s.value;else delete filters[k];off=0;relist()};fb.append(s)}
  if(!phone&&(Object.keys(filters).length||filt)){const c=$('button',{type:'button',className:'sm'},'Clear');c.onclick=()=>{filters={};filt='';off=0;relist()};fb.append(c)}
  const t=$('table',{className:aud?'cards':'clk cards'}),th=$('thead'),tr=$('tr'),sp=phone&&!aud&&cardSpec(cur),rc=$('div',{className:'rcs'});
@@ -663,8 +668,9 @@ function fileInput(k,f,v,fl){const i=$('input',{type:'file',multiple:!!f.multipl
  return{i,pre:ls}}
 // A ref picker: the first 200 records by name; with more, a search box asks the server for others (?q=)
 function refInput(E,val){const opts=(refs[E]||[]).map(r=>[r.id,lab(E,r.id)]);if(val&&!opts.some(o=>o[0]===val))opts.unshift([val,lab(E,val)]);const i=pick(true,opts,val);
- if(!refMore[E])return{i};const q=$('input',{type:'search',placeholder:'Search '+etitle(E)+'...'});let tm;
- q.oninput=()=>{clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/records/'+E+'?'+new URLSearchParams({q:q.value,limit:'50',labels:'1'}));
+ const q=$('input',{type:'search',placeholder:'Search '+etitle(E)+'...',hidden:!refMore[E]});let tm;
+ const loadOpts=async()=>{await refList(E);q.hidden=!refMore[E];return refs[E].map(r=>[r.id,lab(E,r.id)])};lazyOptions(i,loadOpts);i.addEventListener('focus',()=>{q.hidden=!refMore[E]});
+ q.oninput=()=>{clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/records/'+E+'?'+new URLSearchParams({q:q.value,limit:'50',labels:'1',fields:'id'}));
   for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);const keep=i.value,seen=new Set();i.replaceChildren($('option',{value:''},''));
   if(keep){i.append($('option',{value:keep},lab(E,keep)));seen.add(keep)}for(const r of j.items||[])if(!seen.has(r.id))i.append($('option',{value:r.id},lab(E,r.id)));i.value=keep}catch(e){}},300)};
  return{i,pre:q}}
@@ -672,7 +678,7 @@ function fieldInput(k,f,v,rec,lc,fl){const val=v==null?'':v;
  switch(f.type){
   case'enum':return{i:pick(!f.required||!f.default,stageValues(f,k,v,rec,lc).map(o=>[o,o]),val)};
   case'ref':return refInput(f.entity,val);
-  case'user':return{i:pick(true,(people||[]).map(n=>[n,n]),v==null?(f.default==='current_user'&&!rec?me.actor:''):v)};
+  case'user':{const chosen=v==null||(!rec&&v==='current_user')?(f.default==='current_user'&&!rec?me.actor:''):v;const opts=people?people.map(n=>[n,n]):[];if(chosen&&!opts.some(o=>o[0]===chosen))opts.unshift([chosen,chosen]);const i=pick(true,opts,chosen);lazyOptions(i,async()=>{await peopleList();return people.map(n=>[n,n])});return{i}};
   case'bool':return{i:$('input',{type:'checkbox',checked:!!v})};
   case'file':return fileInput(k,f,v,fl);
   case'date':return{i:$('input',{type:'date',value:v||''})};
@@ -700,8 +706,6 @@ async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=o
  // a record opens on its own page; a header's line (`back`) opens over its header
  const modal=!!back,view=!!rec&&(modal?!!opts.ro:!opts.edit);dirty=false;
  const done=()=>{dirty=false;if(modal){ov.className='';back()}else go(listState[ent]||'#/'+ent)};
- if(Object.values(fields).some(f=>f.type==='user')&&!people){try{people=(await api('GET','/people')).items.map(p=>p.name)}catch(e){people=[]}}
- for(const[k,f]of Object.entries(fields))if(f.type==='ref'&&!(k in fixed))await refList(f.entity);
  const filled=new Set(((lc&&lc.transitions)||[]).flatMap(t=>Object.keys(t.set||{})));
  // a locked record: final (lock_terminal) takes nothing; in a lock_states stage only its moves
  const st=rec&&lc?rec[lc.field]:lc&&lc.initial,fin=!!(rec&&lc&&lc.lock_terminal&&(lc.terminal||[]).includes(st)),held=!fin&&!!(rec&&lc&&(lc.lock_states||[]).includes(st));
@@ -803,11 +807,11 @@ async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],
  const reopen=async()=>{ov.className='';await openRecord(ent,rec.id)};
  const h=$('h3',0,etitle(L));box.append(h);
  const cs=(d.list&&d.list.length?d.list:Object.keys(d.fields)).filter(c=>c!==pt.via);
- let j={items:[]};try{j=await api('GET','/records/'+L+'?'+new URLSearchParams({[pt.via]:rec.id,labels:'1',limit:'200'}))}catch(e){er.textContent=e.message}
+ let j={items:[]};try{j=await api('GET','/records/'+L+'?'+new URLSearchParams({[pt.via]:rec.id,labels:'1',limit:'200',fields:listFields(L,cs,true).join(',')||'id'}))}catch(e){er.textContent=e.message}
  for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
  const lcs=$('div',{className:'rcs'}),t=$('table',{className:'clk cards'}),hr=$('tr');for(const c of cs)hr.append($('th',0,ftitle(L,c)));const th=$('thead');th.append(hr);const tb=$('tbody');t.append(th,tb);
  const show1=(c,v)=>{const f=d.fields[c]||(d.computed||{})[c];if(f&&f.type==='money'&&typeof v==='number')return money(v);if(v==null)return'';if(f&&f.type==='ref')return lab(f.entity,v);if(f&&f.type==='file')return[].concat(v).map(x=>x.name).join(', ');if(typeof v==='number')return v.toLocaleString(undefined,{maximumFractionDigits:2});if(typeof v==='boolean')return v?'Yes':'No';return typeof v==='object'?JSON.stringify(v):String(v)};
- const open1=x=>()=>{if(leaveOk()){dirty=false;form(x,L,{[pt.via]:rec.id},reopen,{ro:locked})}},sp=cardSpec(L,true),phone=isPhone();
+ const open1=x=>async()=>{if(leaveOk()){try{const full=await api('GET','/records/'+L+'/'+encodeURIComponent(x.id)+'?labels=1');for(const[e,m]of Object.entries(full._labels||{}))labs[e]=Object.assign(labs[e]||{},m);dirty=false;form(full,L,{[pt.via]:rec.id},reopen,{ro:locked})}catch(e){er.textContent=e.message}}},sp=cardSpec(L,true),phone=isPhone();
  if(phone)for(const x of j.items||[]){const c=cardEl(sp,x,'');c.tabIndex=0;c.setAttribute('role','button');c.style.cursor='pointer';c.onclick=open1(x);c.onkeydown=e=>{if(e.key==='Enter')c.onclick()};lcs.append(c)}
  else for(const x of j.items||[]){const tr=$('tr');tr.tabIndex=0;for(const c of cs){const f=fdef(L,c),td=$('td',0,show1(c,x[c]));td.dataset.l=ftitle(L,c);if(f&&(f.type==='number'||f.type==='money'))td.className='num';tr.append(td)}
   tr.onclick=open1(x);tr.onkeydown=e=>{if(e.key==='Enter')tr.onclick()};tb.append(tr)}

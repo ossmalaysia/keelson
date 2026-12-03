@@ -1,0 +1,56 @@
+app: { name: listbench, title: List benchmark }
+roles:
+  rep: { title: Sales rep }
+  wide: { title: Sales rep, wide }
+entities:
+  Person:
+    label: name
+    fields:
+      name: { type: text, required: true, searchable: true }
+      login: { type: text, index: true }
+  Account:
+    label: name
+    fields:
+      name: { type: text, required: true, searchable: true }
+      owner: { type: ref, entity: Person }
+    access:
+      - { roles: [rep, wide], allow: [read] }
+  Order:
+    label: number
+    list: [number, account, status, total, currency, issued_at]
+    fields:
+      number: { type: text, required: true, unique: true }
+      account: { type: ref, entity: Account, required: true }
+      status: { type: enum, values: [Draft, Sent, Won, Lost], default: Draft, index: true }
+      currency: { type: enum, values: [MYR, SGD, USD], default: MYR }
+      amount_hint: { type: money, index: true }
+      issued_at: { type: datetime, index: true }
+      notes: { type: text }
+      terms: { type: text }
+      snapshot: { type: text }
+      tax_rate: { type: number, default: 8 }
+    computed:
+      line_count: { type: number, rollup: { entity: OrderLine, via: order, op: count } }
+      subtotal: { type: money, rollup: { entity: OrderLine, via: order, op: sum, field: amount } }
+      taxed: { type: money, rollup: { entity: OrderLine, via: order, op: sum, field: amount, where: "taxable == true" } }
+      tax: { type: money, rollup: { entity: OrderLine, via: order, op: sum, field: tax } }
+      effective_rate: { type: number, expr: "if(currency == 'MYR', coalesce(tax_rate, 0), 0)" }
+      total: { type: money, expr: "round(coalesce(subtotal, 0) + coalesce(tax, 0), 2)" }
+      account_name: { type: text, expr: "account.name" }
+    access:
+      - { roles: [rep], allow: [read], where: "account.owner.login == user.name" }
+      - { roles: [wide], allow: [read], where: "account.owner.login == user.name || amount_hint > 9000" }
+  OrderLine:
+    fields:
+      order: { type: ref, entity: Order, required: true }
+      description: { type: text }
+      quantity: { type: number }
+      unit_price: { type: money }
+      taxable: { type: bool, default: true }
+    computed:
+      amount: { type: money, expr: "round(quantity * unit_price, 2)" }
+      # the shape that is slow today: a line reads its parent's computed value,
+      # and the parent rolls the lines up
+      tax: { type: money, expr: "if(taxable, round(amount * coalesce(order.effective_rate, 0) / 100, 2), 0)" }
+    access:
+      - { roles: [rep, wide], allow: [read], where: "order.account.owner.login == user.name" }

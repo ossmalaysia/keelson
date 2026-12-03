@@ -5,6 +5,83 @@ How fast the API is, measured the same way each time with
 numbers before it. Add a new section for each new measurement, newest first;
 keep the old ones.
 
+## 2026-12-02: lists page in SQL, project fields and batch totals
+
+Measured on Apple M4 Pro (12 cores, 64 GB), macOS 26.5.1 arm64, release
+builds, SQLite, with `scripts/list-bench.py`. The deterministic seed-42
+fixture contains 50 people, 2,000 accounts, 100,000 orders (about 3 KB of
+stored text each) and 300,000 lines. JSONL was loaded with `keelson import`;
+both versions received copies of that same database. The baseline is
+`b9e73eeb94632c302b7a0c0590153f69aef114e2`.
+
+**These are authenticated HTTP-handler timings, not socket latency.** The
+sandbox forbids even loopback sockets, so the ignored test bridge calls the
+real HTTP handler, including authentication and response serialization,
+inside each release executable. It excludes the listener/thread pool and
+network. Other correctness tests ran during parts of the measurement; the
+host was not isolated. PostgreSQL was not available and was not measured.
+
+Each scenario has 20 warm-up requests followed by 200 measured requests
+(5 for S7, S8 and S11), capped at 120 seconds including warm-up. The
+10-client runs distribute those requests among clients. The baseline
+omits `fields`, which its API did not support. S13 measures an order plus
+three line POSTs together. S12-fields includes labels in both versions.
+The scenario definitions are in [the implementation plan](plans/list-performance.md#e-benchmark).
+
+All times below are milliseconds; bytes are mean response bytes. The sample
+column is before / after. A dash means the scenario reached its deadline
+during warm-up and produced no measured sample, **not** a zero latency.
+Partial baseline sample counts also indicate a scenario deadline.
+
+| Scenario | Before p50 / p95 | After p50 / p95 | Bytes before / after | Samples before / after |
+|---|---:|---:|---:|---:|
+| S1 | 840.82 / 880.12 | 8.30 / 8.63 | 86566 / 6888 | 117 / 200 |
+| S2 | 843.48 / 881.35 | 8.97 / 9.69 | 86566 / 86566 | 119 / 200 |
+| S3 | 1093.78 / 1139.76 | 8.28 / 8.79 | 86522 / 6911 | 87 / 200 |
+| S4 | 1036.65 / 1064.83 | 65.18 / 70.70 | 86504 / 6777 | 95 / 200 |
+| S5 | 270.24 / 319.15 | 80.36 / 82.45 | 86527 / 6915 | 200 / 200 |
+| S6 | 0.29 / 0.69 | 0.29 / 0.29 | 744 / 744 | 200 / 200 |
+| S7 | — / — | — / — | — / — | 0 / 0 |
+| S8 | — / — | — / — | — / — | 0 / 0 |
+| S9 | 1212.99 / 1227.83 | 194.55 / 200.54 | 86361 / 6725 | 78 / 200 |
+| S10 | 1217.07 / 1233.39 | 198.08 / 203.89 | 86304 / 6800 | 78 / 200 |
+| S11 | 1226.30 / 1254.46 | 1079.46 / 1081.95 | 84349 / 6364 | 5 / 5 |
+| S12 | 0.32 / 0.33 | 0.31 / 0.35 | 3436 / 3436 | 200 / 200 |
+| S12-fields | 0.33 / 0.34 | 0.29 / 0.32 | 3514 / 310 | 200 / 200 |
+| S13 | 1.43 / 1.54 | 1.60 / 2.62 | 1006 / 1006 | 200 / 200 |
+| S14 | 0.68 / 0.71 | 0.73 / 0.77 | 2448 / 2448 | 200 / 200 |
+| S1-c10 | 3810.77 / 4225.65 | 15.83 / 21.78 | 85579 / 6890 | 200 / 200 |
+| S9-c10 | 4271.92 / 4853.42 | 1169.88 / 1208.03 | 86361 / 6725 | 200 / 200 |
+
+There were no HTTP error responses. S7 and S8 reached the 120-second cap
+before completing warm-up in both versions. Baseline S1, S2, S3, S4, S9 and
+S10 also reached the cap, retaining the measured samples shown above.
+[Raw results](list-performance-sqlite.json) include p99, bytes, returned-row
+counts, completed samples and timeouts for every scenario.
+
+**Targets and limits.** S1 and S3 meet the 10 / 25 ms target; S6 and both
+single-record variants meet their targets. S1 is about 8% of S2's response
+size, below the 30% target. S4 (deep offset), S5 (filter plus sort), S9 and
+S10 (linked access) miss their latency targets. Deep paging still visits
+skipped index entries and checks timestamp metadata; there is no compound
+status-plus-sort index, and linked-rule counts remain expensive on this
+dataset. This implementation adds neither optimizer hints nor extra
+compound-filter indexes beyond the plan's sort family. Query planning and
+count optimization remain follow-up work.
+
+S13's median is about 12% slower, but its p95 is about 71% slower, missing
+the 25% write-regression target at the tail. Additional expression indexes
+and host variability are plausible contributors; this run does not isolate
+their individual effects. S14's median and p95 regress by about 8%, within
+the target. S7, S8 and S11 remain deliberately on the in-memory path and
+have no latency target.
+
+SQLite additionally uses a separate `(created_at)` index for default
+ordering: the specified `(created_at, updated_at)` covering count index
+requires a temporary sort for rowid ties. See the [implementation record](plans/list-performance-results.md)
+for the file-by-commit allocation, verification and deviations, including
+how to run the benchmark over normal HTTP or PostgreSQL outside this sandbox.
+
 ## 2026-11-30: requests answered by several threads
 
 **Change.** The program answers requests on several threads

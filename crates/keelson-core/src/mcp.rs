@@ -21,11 +21,12 @@ fn tools(actor: &Actor) -> Vec<Value> {
     let scope = actor.scope;
     let ent = json!({"type": "string", "description": "Entity name, e.g. Deal. See describe_app."});
     let id = json!({"type": "string", "description": "Record id"});
+    let fields = json!({"type":"array","items":{"type":"string"},"description":"Only these fields (and id, version, created_at, updated_at); unknown or hidden names are an error"});
     let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record. date fields take YYYY-MM-DD; datetime fields take ISO 8601 with a time zone (2026-11-29T09:30:00+08:00) and come back in UTC."});
     let mut t = vec![
         tool("describe_app", "Describe this app: entities, fields with types, computed fields, invariants and lifecycle states/transitions. Call this first.", json!({}), &[], true, false),
         tool("list_records", "List records of an entity. Optional exact-match filter on field values, a limit (default 50, max 500) and an offset. When more records follow, the result has next_offset: call again with offset=next_offset to read the rest. With labels=true the result also has _labels: {Entity: {id: name}} for the records returned and the records their ref fields point at, so you can say \"Happy Client\" instead of an id.",
-            json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}, "labels": {"type": "boolean", "description": "Also return the names (labels) of these records and of the records they link to"}}), &["entity"], true, false),
+            json!({"entity": ent, "fields": fields, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}, "labels": {"type": "boolean", "description": "Also return the names (labels) of these records and of the records they link to"}}), &["entity"], true, false),
         tool("search_records", "Find records anywhere in the app by name or by a searchable field (a customer name, a quotation number, an email) when you do not know the entity or the id. Returns {items: [{entity, id, label, match: {field, value}}], truncated}: only records you may read, in menu order, names starting with the text first. Then use get_record with the entity and id.",
             json!({"q": {"type": "string", "description": "Text to look for, ignoring case"}, "limit": {"type": "integer", "description": "At most this many in all (default 20, max 50)"}, "per_entity": {"type": "integer", "description": "At most this many from one entity (default 5, max 20)"}, "entities": {"type": "array", "items": {"type": "string"}, "description": "Only these entities (any readable entity with a name or searchable field, even one left out of the search)"}}), &["q"], true, false),
         tool("my_pending_approvals", "Records waiting for an approval decision you may make right now (every entity; your roles, access and the moves' guards are checked), newest waiting first. Each item has entity, id, label, state, waiting_since, a summary of its list columns and decisions: [{move, title, field, to, inputs, needs_input}]. Make a decision with update_record, setting `field` to `to` and filling the move's inputs, e.g. {\"status\": \"APPROVED\"} or {\"status\": \"DRAFT\", \"reject_reason\": \"...\"}. needs_input=true: the move's guard reads its inputs, so it is only known once they are filled. Ask the person before deciding for them.",
@@ -34,7 +35,7 @@ fn tools(actor: &Actor) -> Vec<Value> {
             json!({"unread": {"type": "boolean", "description": "Only unread ones"}, "limit": {"type": "integer", "description": "Default 50, max 200"}}), &[], true, false),
         tool("mark_notifications_read", "Mark one of your notifications read (id), or all of them (all=true).",
             json!({"id": {"type": "string"}, "all": {"type": "boolean"}}), &[], false, false),
-        tool("get_record","Get one record by id. With labels=true the result also has _labels: {Entity: {id: name}} for it and the records its ref fields point at.", json!({"entity": ent, "id": id, "labels": {"type": "boolean", "description": "Also return the names (labels) of this record and of the records it links to"}}), &["entity", "id"], true, false),
+        tool("get_record","Get one record by id. With labels=true the result also has _labels: {Entity: {id: name}} for it and the records its ref fields point at.", json!({"entity": ent, "id": id, "fields": fields, "labels": {"type": "boolean", "description": "Also return the names (labels) of this record and of the records it links to"}}), &["entity", "id"], true, false),
         tool("create_record", "Create a record. The engine applies defaults, validation, lifecycle and invariants; errors explain what to fix.",
             json!({"entity": ent, "data": data}), &["entity", "data"], false, false),
         tool("update_record", "Update fields of a record (partial). Lifecycle transitions, guards and who may make each move are enforced, e.g. a Deal cannot skip stages; describe_app marks each move `allowed` for you.",
@@ -89,10 +90,42 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             Ok(crate::path_encode(&v))
         }
     };
+    let enc = |v: &str| v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let selected = a.get("fields").map(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default());
+    let edef = app.contract.get("entities").and_then(|e| e.get(s("entity")));
+    let fields = if matches!(name, "list_records" | "get_record") {
+        edef.map(|e| crate::listing::check_fields(&app.contract, e, actor, selected.clone())).transpose().map_err(|(_, code, message, field)| json!({"code":code,"message":message,"field":field}).to_string())?.flatten()
+    } else { None };
+    if name == "list_records" {
+        if let Some(e) = edef {
+            let hidden = crate::access::hidden(&app.contract, e, actor);
+            if let Some(k) = a.get("filter").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k).find(|k| hidden.contains(*k)) {
+                return Err(json!({"code":"unknown_filter","message":format!("cannot filter on `{k}`: it is not a field"),"field":k}).to_string());
+            }
+        }
+    }
+    let mut query = vec![];
+    if a.get("labels").and_then(Value::as_bool) == Some(true) { query.push("labels=1".to_string()); }
+    if let Some(names) = &selected { query.push(format!("fields={}", enc(&names.join(",")))); }
+    let pushed = name == "list_records" && edef.is_some_and(|e| {
+        let hidden = crate::access::hidden(&app.contract, e, actor);
+        a.get("filter").and_then(Value::as_object).into_iter().flatten().all(|(k, v)| {
+            let Some(v) = v.as_str().filter(|v| !v.is_empty()) else { return false };
+            crate::declared(e, k) && !hidden.contains(k) && !crate::is_file_field(e, k)
+                && !matches!(k.as_str(), "version" | "fields" | "labels" | "q" | "sort" | "limit" | "offset")
+                && crate::listing::classify_filter(v) == crate::listing::FilterClass::Plain
+                && (e["fields"][k]["type"] != "datetime" || keelson_expr::normalize_datetime(v).is_none_or(|n| n == v))
+        })
+    });
+    if pushed {
+        query.push(format!("limit={}", a.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1,500)));
+        query.push(format!("offset={}", a.get("offset").and_then(Value::as_u64).unwrap_or(0)));
+        for (k,v) in a.get("filter").and_then(Value::as_object).into_iter().flatten() { query.push(format!("{}={}",enc(k),enc(v.as_str().unwrap()))); }
+    }
     let body = |k: &str| a.get(k).cloned().unwrap_or(json!({})).to_string();
     let (method, path, body) = match name {
         "describe_app" => ("GET", "/api/v1/meta".to_string(), String::new()),
-        "list_records" => ("GET", format!("/api/v1/records/{}", seg("entity")?), String::new()),
+        "list_records" => ("GET", format!("/api/v1/records/{}{}", seg("entity")?, if pushed { format!("?{}",query.join("&")) } else { String::new() }), String::new()),
         "list_notifications" => {
             let mut q = vec![];
             if a.get("unread").and_then(|v| v.as_bool()) == Some(true) {
@@ -132,8 +165,7 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             ("GET", format!("/api/v1/search?{}", q.join("&")), String::new())
         }
         "get_record" => {
-            let q = if a.get("labels").and_then(|l| l.as_bool()) == Some(true) { "?labels=1" } else { "" };
-            ("GET", format!("/api/v1/records/{}/{}{}", seg("entity")?, seg("id")?, q), String::new())
+            ("GET", format!("/api/v1/records/{}/{}?{}", seg("entity")?, seg("id")?, query.join("&")), String::new())
         }
         "create_record" => ("POST", format!("/api/v1/records/{}", seg("entity")?), body("data")),
         "update_record" => ("PATCH", format!("/api/v1/records/{}/{}", seg("entity")?, seg("id")?), body("data")),
@@ -188,7 +220,8 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         Ok((_, v)) => v,
         Err((_, code, msg, field)) => return Err(json!({"code": code, "message": msg, "field": field}).to_string()),
     };
-    if name == "list_records" {
+    if name == "list_records" && pushed { out["returned"] = json!(out["items"].as_array().map_or(0, Vec::len)); }
+    if name == "list_records" && !pushed {
         let mut items = out["items"].as_array().cloned().unwrap_or_default();
         if let Some(f) = a.get("filter").and_then(|f| f.as_object()) {
             items.retain(|r| f.iter().all(|(k, v)| r.get(k) == Some(v)));
@@ -206,9 +239,12 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
         if a.get("labels").and_then(|l| l.as_bool()) == Some(true) {
             let ent = s("entity");
             if let Some(edef) = app.contract.get("entities").and_then(|e| e.get(&ent)) {
-                out["_labels"] = crate::labels::for_items(&app.db, &app.contract, actor, &ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+                out["_labels"] = crate::labels::for_items(&app.db, &app.contract, actor, &ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), fields.as_ref());
             }
         }
+    }
+    if name == "list_records" && !pushed {
+        for r in out["items"].as_array_mut().unwrap() { crate::listing::project(r, fields.as_ref()); }
     }
     Ok(out)
 }

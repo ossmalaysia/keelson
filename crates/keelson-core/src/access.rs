@@ -1432,3 +1432,64 @@ entities:
         assert!(s["note"].as_str().unwrap().contains("never shown"));
     }
 }
+
+/// Only proven-equivalent predicates are eligible for SQL paging.
+#[derive(Debug)]
+pub enum AccessSql { All, Pred(String, Vec<crate::db::Param>), Untranslatable }
+
+pub fn read_sql(db: &Db, contract: &Value, edef: &Value, actor: &Actor) -> AccessSql {
+    if actor.all_data { return AccessSql::All; }
+    let mine = effective(contract, &actor.roles);
+    let Plan::Rules { conditions, .. } = plan_for(contract, edef, &mine, "read") else { return AccessSql::All };
+    let mut binds = vec![];
+    let mut clauses = vec![];
+    for (e, _) in conditions {
+        let Some(sql) = translate_read(db, contract, edef, actor, &mine, &e, &mut binds) else { return AccessSql::Untranslatable };
+        clauses.push(format!("({sql})"));
+    }
+    AccessSql::Pred(if clauses.is_empty() { "1 = 0".into() } else { clauses.join(" OR ") }, binds)
+}
+
+fn translate_read(db: &Db, contract: &Value, edef: &Value, actor: &Actor, mine: &BTreeSet<String>, e: &Expr, binds: &mut Vec<crate::db::Param>) -> Option<String> {
+    if let Kind::Bin(op, l, r) = &e.kind {
+        if op == "&&" || op == "||" {
+            let l = translate_read(db, contract, edef, actor, mine, l, binds)?;
+            let r = translate_read(db, contract, edef, actor, mine, r, binds)?;
+            return Some(format!("({l} {} {r})", if op == "&&" { "AND" } else { "OR" }));
+        }
+    }
+    if keelson_expr::paths(e).iter().all(|p| p.first().is_some_and(|p| p == "user")) {
+        let mut b = keelson_engine::bindings(edef, &json!({}));
+        if let Some(o) = b.as_object_mut() { o.remove(LINKS_KEY); o.insert("user".into(), user_value(actor, mine)); }
+        return match keelson_expr::eval(e, &b) { Ok(Value::Bool(true)) => Some("1 = 1".into()), Ok(Value::Bool(false) | Value::Null) => Some("1 = 0".into()), _ => None };
+    }
+    let Kind::Bin(op, l, r) = &e.kind else { return None };
+    if op != "==" { return None; }
+    let text = |e: &Expr| match &e.kind {
+        Kind::Lit(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Kind::Path(p) if p == &["user", "name"] && !actor.name.is_empty() => Some(actor.name.clone()),
+        _ => None,
+    };
+    let (p, value) = match (&l.kind, text(r), &r.kind, text(l)) {
+        (Kind::Path(p), Some(v), _, _) if p.first().is_some_and(|f| f != "user") => (p, v),
+        (_, _, Kind::Path(p), Some(v)) if p.first().is_some_and(|f| f != "user") => (p, v),
+        _ => return None,
+    };
+    if p.len() > crate::lookups::MAX_HOPS + 1 { return None; }
+    fn path_sql(db: &Db, contract: &Value, edef: &Value, p: &[String], mark: &str) -> Option<String> {
+        let f = p.first()?;
+        if p.len() == 1 && matches!(f.as_str(), "id" | "created_at" | "updated_at") { return Some(format!("\"{f}\" = {mark}")); }
+        edef.get("fields")?.get(f)?;
+        let kind = if db.is_postgres() { "string" } else { "text" };
+        let guard = format!("{} = '{kind}'", db.data_kind(f));
+        let field = db.data_field(f);
+        if p.len() == 1 { return Some(format!("({guard} AND {field} = {mark})")); }
+        let target = crate::lookups::ref_target(edef, f)?;
+        let tdef = contract.get("entities")?.get(target)?;
+        let next = path_sql(db, contract, tdef, &p[1..], mark)?;
+        Some(format!("({guard} AND {field} IN (SELECT id FROM \"{target}\" WHERE {next}))"))
+    }
+    let sql = path_sql(db, contract, edef, p, &format!("?{}", binds.len()+1))?;
+    binds.push(crate::db::Param::Text(value));
+    Some(sql)
+}

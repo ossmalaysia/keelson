@@ -18,6 +18,7 @@ pub mod http;
 pub mod import;
 pub mod inbox;
 pub mod labels;
+pub mod listing;
 pub mod lookups;
 pub mod mcp;
 pub mod numbering;
@@ -330,7 +331,13 @@ pub fn ensure_indexes(db: &Connection, contract: &Value) {
                 eprintln!("keelson: could not create index on {}.{}: {}", ent, cols.join("+"), e);
             }
         }
-        let want: Vec<String> = want.into_iter().map(|(n, _)| fit(n)).collect();
+        let mut want: Vec<String> = want.into_iter().map(|(n, _)| fit(n)).collect();
+        for (name, expr) in db.list_indexes(ent, edef) {
+            if let Err(e) = db.execute(&format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON \"{ent}\" ({expr})"), params![]) {
+                eprintln!("keelson: could not create index {name}: {e}");
+            }
+            want.push(name);
+        }
         let existing_sql = if db.is_postgres() {
             "SELECT indexname FROM pg_indexes WHERE tablename = ?1"
         } else {
@@ -712,7 +719,7 @@ pub fn apply_rollups(db: &Connection, contract: &Value, ent: &str, edef: &Value,
 /// the children read through links are read once. `link_depth` is how many
 /// links away from the record being worked on this one is.
 pub fn rollups_with(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, link_depth: usize) {
-    rollups_at(loader, ent, edef, id, rec, 0, link_depth);
+    rollups_at(loader, ent, edef, id, rec, 0, link_depth, None);
 }
 
 /// Everything a record's rules need, worked out fresh: rollups, the records it
@@ -729,10 +736,11 @@ pub fn work_out(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&s
 /// children (or a `where` on them) never reads a child's stale stored total.
 const ROLLUP_DEPTH: usize = 8;
 
-fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize, link_depth: usize) {
+fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize, link_depth: usize, only: Option<&std::collections::BTreeSet<String>>) {
     let contract = loader.contract;
     let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
     for (name, cdef) in computed {
+        if only.is_some_and(|s| !s.contains(name)) { continue; }
         let Some(r) = cdef.get("rollup") else { continue };
         let child = r.get("entity").and_then(|e| e.as_str()).unwrap_or("");
         let via = r.get("via").and_then(|e| e.as_str()).unwrap_or("");
@@ -749,15 +757,22 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
             // `where` picks the children that count, e.g. only approved leave
             let filter_src = r.get("where").and_then(|w| w.as_str());
             let filter = filter_src.map(keelson_expr::parse);
+            // All rollups over this child group share one worked child, including
+            // the union of lookup paths used by their independent filters.
+            let filters: Vec<&str> = computed.iter().filter(|(n, d)| only.is_none_or(|s| s.contains(*n)) && d.pointer("/rollup/entity").and_then(Value::as_str) == Some(child) && d.pointer("/rollup/via").and_then(Value::as_str) == Some(via)).filter_map(|(_, d)| d.pointer("/rollup/where").and_then(Value::as_str)).collect();
             for (cid, mut c) in loader.children(child, via, id) {
-                if depth < ROLLUP_DEPTH {
-                    rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth);
+                let key = (child.to_string(), cid.clone(), depth, link_depth, filters.join("\n"));
+                let cached = loader.worked.borrow().get(&key).cloned();
+                if let Some(worked) = cached { c = worked; } else {
+                    if depth < ROLLUP_DEPTH {
+                        rollups_at(loader, child, &cdef_child, Some(&cid), &mut c, depth + 1, link_depth, None);
+                    }
+                    if link_depth < lookups::MAX_DEPTH {
+                        loader.attach_for_all(child, &cdef_child, &mut c, link_depth, &filters);
+                    }
+                    child_computed.apply(&cdef_child, &mut c);
+                    loader.worked.borrow_mut().insert(key, c.clone());
                 }
-                if link_depth < lookups::MAX_DEPTH {
-                    // the links its `where` reads too, worked out as far as it reads them
-                    loader.attach_for(child, &cdef_child, &mut c, link_depth, filter_src);
-                }
-                child_computed.apply(&cdef_child, &mut c);
                 let counts = match &filter {
                     None => true,
                     Some(Ok(e)) => keelson_expr::eval(e, &keelson_engine::bindings(&cdef_child, &c)) == Ok(Value::Bool(true)),
@@ -1494,89 +1509,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
     if parts.len() == 4 {
         match method {
             "GET" => {
-                // `labels=1` (unless the entity has a field called `labels`): name the
-                // records listed and the records they point at (see labels.rs)
-                let (query, want_labels) = labels_flag(edef, query);
-                let query = query.as_str();
-                // Exact-match filters on text-like fields run in the database,
-                // where the contract's indexes serve them; `apply_query` then
-                // applies every filter again in memory, after access rules.
-                let mut wheres: Vec<String> = vec![];
-                let mut binds: Vec<String> = vec![];
-                for pair in query.split('&').filter(|p| !p.is_empty()) {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    let (k, v) = (pct(k), pct(v));
-                    let ty = edef.get("fields").and_then(|f| f.get(&k)).and_then(|f| f.get("type")).and_then(|t| t.as_str()).unwrap_or("");
-                    if !v.is_empty() && !hide.contains(&k) && TEXT_LIKE.contains(&ty) {
-                        binds.push(filter_value(edef, &k, v));
-                        wheres.push(format!("{} = ?{}", db.data_field(&k), binds.len()));
-                    }
-                }
-                let sql = format!(
-                    "SELECT id, version, created_at, updated_at, data FROM \"{}\"{} ORDER BY created_at, {}",
-                    ent,
-                    if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) },
-                    if db.is_postgres() { "id" } else { "rowid" }
-                );
-                let mut st = db.prepare(&sql).map_err(dberr)?;
-                let bind_params: Vec<crate::db::Param> = binds.iter().map(|b| crate::db::ToParam::to_param(b)).collect();
-                let items: Vec<Value> = st
-                    .query_map(bind_params, |r| {
-                        Ok(record(
-                            &r.get::<_, String>(0)?,
-                            r.get(1)?,
-                            &r.get::<_, String>(2)?,
-                            &r.get::<_, String>(3)?,
-                            &r.get::<_, String>(4)?,
-                        ))
-                    })
-                    .map_err(dberr)?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                if let Some(k) = query.split('&').filter_map(|p| p.split('=').next()).map(pct).find(|k| hide.contains(k)) {
-                    return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
-                }
-                // Computed values and rollups are worked out only for the page
-                // returned, unless the list is searched, sorted or filtered on
-                // something that needs them first. Hidden fields are removed
-                // before any search or sort either way.
-                let computed = keelson_engine::Computed::compile(edef);
-                let all_first = needs_computed(edef, query);
-                // one loader for the whole list: a record many rows link to is read once
-                let loader = lookups::Loader::new(db, contract);
-                let finish = |rec: Value| -> Value {
-                    let mut rec = rec;
-                    let id = rec.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
-                    rollups_with(&loader, ent, edef, id.as_deref(), &mut rec, 0);
-                    loader.attach(ent, edef, &mut rec, 0);
-                    computed.apply(edef, &mut rec);
-                    let mut r = visible(edef, rec);
-                    access::strip(&mut r, &hide);
-                    r
-                };
-                // what access rules read through links is read for all rows at once
-                let items: Vec<Value> = access::readable(&access::Links::new(db, contract), edef, actor, items)
-                    .into_iter()
-                    .map(|r| {
-                        if all_first {
-                            finish(r)
-                        } else {
-                            let mut v = visible(edef, r);
-                            access::strip(&mut v, &hide);
-                            v
-                        }
-                    })
-                    .collect();
-                let (items, next_offset, total) = query_page(edef, query, items)?;
-                let items: Vec<Value> = if all_first { items } else { items.into_iter().map(&finish).collect() };
-                let mut out = json!({ "items": items, "total": total });
-                if let Some(n) = next_offset {
-                    out["next_offset"] = json!(n);
-                }
-                if want_labels {
-                    out["_labels"] = labels::for_items(db, contract, actor, ent, edef, out["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
-                }
-                Ok((200, out))
+                listing::list(db, contract, actor, ent, edef, query).map(|out| (200, out))
             }
             "POST" => {
                 let mut input = parse_body(body)?;
@@ -1602,12 +1535,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         }
         match method {
             "GET" => {
-                let mut r = shown(cur);
-                if labels_flag(edef, query).1 {
-                    let names = labels::for_items(db, contract, actor, ent, edef, std::slice::from_ref(&r));
-                    r["_labels"] = names;
-                }
-                Ok((200, r))
+                listing::get_one_shown(db, contract, actor, ent, edef, cur, query).map(|r| (200, r))
             }
             "PATCH" | "PUT" => {
                 if !access::can(db, contract, edef, actor, "update", &cur) {

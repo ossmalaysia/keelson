@@ -29,5 +29,6 @@ libc = "0.2"
 windows-service = "0.7"
 
 [dev-dependencies]
+keelson-core = { path = "../keelson-core", features = ["test-hooks"] }
 # reads the PDFs Keelson writes back, to check them
 lopdf = { version = "0.38", default-features = false }

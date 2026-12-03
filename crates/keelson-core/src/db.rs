@@ -168,6 +168,7 @@ pub trait Backend {
     fn execute(&self, sql: &str, params: &[Param]) -> Result<usize, DbErr>;
     fn execute_batch(&self, sql: &str) -> Result<(), DbErr>;
     fn query(&self, sql: &str, params: &[Param]) -> Result<Vec<Row>, DbErr>;
+    fn begin_read(&self) -> Result<(), DbErr> { Ok(()) }
     /// Start a transaction. Backends that cannot run one through this
     /// interface leave the default, which does nothing: the statements then
     /// run one by one, as they did before transactions existed.
@@ -317,6 +318,25 @@ impl Db {
     /// inside a running transaction joins it. On the Cloudflare Worker backend
     /// this is a no-op: a Durable Object's SQLite does not accept `BEGIN` and
     /// `COMMIT` as SQL, so there `f` simply runs.
+    pub fn read_snapshot<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<Result<T, E>, DbErr> {
+        if self.in_tx.get() {
+            return Ok(f());
+        }
+        self.backend.begin_read()?;
+        self.in_tx.set(true);
+        let r = f();
+        self.in_tx.set(false);
+        if r.is_ok() {
+            if let Err(e) = self.backend.commit() {
+                let _ = self.backend.rollback();
+                return Err(e);
+            }
+        } else {
+            let _ = self.backend.rollback();
+        }
+        Ok(r)
+    }
+
     pub fn transaction<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<Result<T, E>, DbErr> {
         if self.in_tx.get() {
             return Ok(f());
@@ -334,5 +354,97 @@ impl Db {
             let _ = self.backend.rollback();
         }
         Ok(r)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKind { Text, Number }
+
+pub fn sortable_fields(edef: &serde_json::Value) -> Vec<(String, SortKind)> {
+    crate::indexed_fields(edef).into_iter().filter_map(|f| {
+        let kind = match edef["fields"][&f]["type"].as_str()? {
+            "text" | "email" | "phone" | "url" | "enum" | "date" | "datetime" => SortKind::Text,
+            "number" | "money" => SortKind::Number,
+            _ => return None,
+        };
+        Some((f, kind))
+    }).collect()
+}
+
+impl Db {
+    pub fn data_kind(&self, field: &str) -> String {
+        let f: String = field.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if self.is_postgres() { format!("jsonb_typeof(data::jsonb -> '{f}')") }
+        else { format!("json_type(data, '$.\"{f}\"')") }
+    }
+
+    pub fn sort_key(&self, field: &str, kind: SortKind) -> String {
+        let e = self.data_field(field);
+        match (self.is_postgres(), kind) {
+            (false, SortKind::Text) => e,
+            (true, SortKind::Text) => format!("{e} COLLATE \"C\""),
+            (false, SortKind::Number) => format!("(CASE WHEN {} IN ('integer', 'real') THEN CAST({e} AS REAL) END)", self.data_kind(field)),
+            (true, SortKind::Number) => format!("(CASE WHEN {} = 'number' THEN {e}::float8 END)", self.data_kind(field)),
+        }
+    }
+
+    pub fn offkind(&self, field: &str, kind: SortKind) -> String {
+        let allowed = match (self.is_postgres(), kind) {
+            (false, SortKind::Text) => "'text', 'null'",
+            (true, SortKind::Text) => "'string', 'null'",
+            (false, SortKind::Number) => "'integer', 'real', 'null'",
+            (true, SortKind::Number) => "'number', 'null'",
+        };
+        format!("(CASE WHEN {} NOT IN ({allowed}) THEN 1 END)", self.data_kind(field))
+    }
+
+    pub fn order_tail(&self) -> &'static str { if self.is_postgres() { "created_at, id" } else { "created_at, rowid" } }
+
+    pub fn sort_index_name(&self, ent: &str, field: &str, suffix: &str) -> String {
+        let mut name = format!("kx_{ent}_{field}~{suffix}");
+        if self.is_postgres() && name.len() > 63 {
+            let hash = field.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+            name = format!("kx_{ent}_{hash:016x}~{suffix}");
+            name.truncate(63);
+        }
+        name
+    }
+
+    pub fn list_indexes(&self, ent: &str, edef: &serde_json::Value) -> Vec<(String, String)> {
+        let mut out = vec![(self.sort_index_name(ent, "", "base"), if self.is_postgres() { "created_at, id" } else { "created_at, updated_at" }.into())];
+        // The count index has updated_at between created_at and rowid;
+        // it cannot serve the reference tie order without a temporary sort.
+        if !self.is_postgres() { out.push((self.sort_index_name(ent, "", "order"), "created_at".into())); }
+        for (f, kind) in sortable_fields(edef) {
+            let key = self.sort_key(&f, kind);
+            let tail = if self.is_postgres() { "created_at, id" } else { "created_at" };
+            out.push((self.sort_index_name(ent, &f, "a"), format!("{key}, {tail}")));
+            out.push((self.sort_index_name(ent, &f, "d"), format!("{key} DESC, {tail}")));
+            out.push((self.sort_index_name(ent, &f, "k"), self.offkind(&f, kind)));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod list_index_names_tests {
+    use super::*;
+    struct NamesOnly;
+    impl Backend for NamesOnly {
+        fn dialect(&self) -> Dialect { Dialect::Postgres }
+        fn execute(&self, _: &str, _: &[Param]) -> Result<usize, DbErr> { fail("names only") }
+        fn execute_batch(&self, _: &str) -> Result<(), DbErr> { fail("names only") }
+        fn query(&self, _: &str, _: &[Param]) -> Result<Vec<Row>, DbErr> { fail("names only") }
+    }
+    // T6 does not need a PostgreSQL connection.
+    #[test]
+    fn long_index_names_fit_postgres() {
+        let db = Db::new(Box::new(NamesOnly));
+        let names: Vec<String> = ["a", "d", "k"].iter().map(|s| db.sort_index_name(&"E".repeat(40), &"f".repeat(40), s)).collect();
+        assert!(names.iter().all(|n| n.len() <= 63));
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[0], names[2]);
+        assert_ne!(names[1], names[2]);
+        assert_eq!(db.sort_index_name("E", "f", "a"), "kx_E_f~a");
     }
 }

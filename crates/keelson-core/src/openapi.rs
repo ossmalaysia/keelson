@@ -109,15 +109,16 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         let ok = |schema: Value| json!({"description": "OK", "content": {"application/json": {"schema": schema}}});
         let id = json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
         // record names (labels.rs): `?labels=1` adds `_labels: { Entity: { id: name } }`
+        let fields_param = json!({"name":"fields", "in":"query", "required":false, "description":"Comma-separated readable fields to return; id, version, created_at and updated_at are always included. Unknown, hidden or empty names are an error.", "schema":{"type":"string"}});
         let labels_param = json!({"name": "labels", "in": "query", "required": false, "description": "1: also return _labels, the names of these records and of the records their ref fields point at", "schema": {"type": "string", "enum": ["1"]}});
         let labels_map = json!({"type": "object", "description": "{ Entity: { id: name } }", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}});
         paths.insert(format!("/api/v1/records/{}", name), json!({
-            "get": {"operationId": format!("list{}", name), "tags": [name], "parameters": [labels_param.clone()], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}, "_labels": labels_map}}))}},
+            "get": {"operationId": format!("list{}", name), "tags": [name], "parameters": [labels_param.clone(), fields_param.clone()], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}, "_labels": labels_map}}))}},
             "post": {"operationId": format!("create{}", name), "tags": [name], "requestBody": inp, "responses": {"201": ok(rec.clone()), "422": err}},
         }));
         paths.insert(format!("/api/v1/records/{}/{{id}}", name), json!({
             "parameters": id,
-            "get": {"operationId": format!("get{}", name), "tags": [name], "parameters": [labels_param], "description": "With labels=1 the record also has _labels: { Entity: { id: name } }.", "responses": {"200": ok(rec.clone()), "404": err}},
+            "get": {"operationId": format!("get{}", name), "tags": [name], "parameters": [labels_param, fields_param], "description": "With labels=1 the record also has _labels: { Entity: { id: name } }.", "responses": {"200": ok(rec.clone()), "404": err}},
             "patch": {"operationId": format!("update{}", name), "tags": [name], "description": "Partial update. Lifecycle transitions, guards and invariants are enforced.",
                 "requestBody": inp, "responses": {"200": ok(rec.clone()), "404": err, "409": err, "422": err}},
             "delete": {"operationId": format!("delete{}", name), "tags": [name], "responses": {"200": {"description": "Deleted"}, "404": err}},

@@ -60,7 +60,7 @@ fn the_manifest_and_service_worker_are_public_and_say_nothing_else() {
     assert_eq!(header(&sw, "Cache-Control"), Some("no-store"), "a new version is picked up at once");
     let js = String::from_utf8(sw.body).unwrap();
     assert!(js.contains("NETWORK_ONLY") && js.contains("'/api/'") && js.contains("'/mcp'") && js.contains("'/oauth/'"));
-    // the page is never cached by the browser itself, and data still needs sign-in
+    // the HTTP cache must revalidate the page, and data still needs sign-in
     assert_eq!(header(&anon(&mut t, "/"), "Cache-Control"), Some("no-cache"));
     assert_eq!(anon(&mut t, "/api/v1/records/Item").status, 401);
     assert_eq!(anon(&mut t, "/app-icon.png").status, 404);

@@ -11,8 +11,8 @@
 //! - `GET /sw.js`: the service worker, scope `/`. It keeps only the app
 //!   shell (the page, its icons and the manifest), named by a version made of
 //!   the engine's version and a hash of the page, so a new build replaces it.
-//!   Pages are fetched from the network first and the kept copy is used only
-//!   offline. It never answers for `/api/`, `/mcp`, `/oauth/`, documents or
+//!   Root navigations use the kept copy immediately and revalidate in the
+//!   background, notifying the page when an update is available. It never answers for `/api/`, `/mcp`, `/oauth/`, documents or
 //!   files: business data and sign-in always go to the server. It also shows
 //!   Web Push notifications (see push.rs) and opens their link on a click.
 use serde_json::{json, Value};

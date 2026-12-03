@@ -81,3 +81,31 @@ At 768 px wide or less the menu leaves the page and becomes a drawer. A top bar 
 - Keep it one file, with no framework, build step or external resource.
 - Reuse the component classes before adding a new one.
 - Before you finish, look at it in light and dark, with the menu full and collapsed, and at 375 px wide. There must be no sideways scroll on the page itself, only inside tables.
+
+## HTTP caching
+
+The HTML (`/` and `/index.html`) and `/manifest.webmanifest` carry strong
+ETags computed from the exact response bytes and `Cache-Control: no-cache`:
+browsers may store them but must revalidate before reuse. App icons also carry
+ETags and use `public, max-age=86400`. `/sw.js` always uses `no-store`.
+Matching `If-None-Match` validators (including lists and weak tags) return an
+empty 304 with the same security and cache headers.
+
+The service worker caches only the app shell. Root navigations return its
+cached page immediately and revalidate in the background. Changed HTML updates
+the shell cache and shows “A new version is available — Reload”; reloading
+still checks for unsaved edits. Cache names include the engine version and page
+hash; activation removes obsolete shell caches. Other navigations, API, MCP,
+OAuth, documents and files are never served by the worker.
+
+`GET /api/v1/meta` uses `Cache-Control: private, no-cache` and
+`Vary: Cookie, Authorization`. Its ETag hashes the serialized response and the
+authenticated identity, scope and roles, so contract versions, visible labels,
+menus and permissions participate in validation. Authentication and metadata
+calculation run before a 304 is considered. Never share this cache between users.
+The built-in page keeps its latest meta in memory for the current session and
+uses default fetch caching, allowing the browser to revalidate on each load.
+Custom front-ends can do the same, or retain the body and ETag per authenticated
+session, send `If-None-Match`, and reuse that body on 304. Clear retained metadata
+when the session changes. Every other `/api/v1/*` response (including errors)
+uses `no-store`; data is not available offline.

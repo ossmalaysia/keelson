@@ -1015,6 +1015,18 @@ A misspelt field, an unknown function or a wrong number of arguments to
 
 ## REST API
 
+HTTP caching: `GET /api/v1/meta` returns a strong ETag with
+`Cache-Control: private, no-cache` and `Vary: Cookie, Authorization`. Default
+browser fetch caching revalidates automatically. Custom clients may keep its
+body and ETag per authenticated session, send `If-None-Match`, and reuse that
+body on an empty 304. The validator includes the response bytes and caller
+identity, scope and roles; contract and display changes invalidate it. Clear
+retained metadata on session changes and never share it between users. Other
+`/api/v1/*` responses use `no-store`. HTML and the manifest use ETags with
+`no-cache`; app icons use ETags with a one-day public cache; `/sw.js` uses
+`no-store`. The built-in worker caches only the shell, revalidates root
+navigations in the background, and offers Reload when new HTML is available.
+
 | Call | Purpose |
 |---|---|
 | `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists. Add `?labels=1` for `_labels: { Entity: { id: name } }`: the names of the records listed and of every record their `ref` fields point at (only the ids on the page are read; show these instead of ids). Like `q`, `sort`, `limit` and `offset`, `labels` is never a filter on a field. MCP `list_records` takes `labels: true` |
@@ -1474,6 +1486,49 @@ the same network, run the front-end on `0.0.0.0` and give people
 network only, and that Windows Firewall may ask to allow it. Away from the
 office it needs a public https address (see the Keelson deployment docs);
 that puts the app on the internet, so ask the person first.
+
+### Remote access
+
+Settings > Remote access manages a Cloudflare Tunnel without restarting Keelson:
+use a temporary link, sign in and approve a domain to create a named tunnel, or supply
+an existing tunnel token. An existing DNS record is left unchanged and refused unless
+it is the exact proxied CNAME for a tunnel this server made. Turning off clears the
+saved token and sign-in but leaves the tunnel and DNS record in Cloudflare.
+
+REST endpoints (prefix `/api/v1`):
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /remote-access` | — | Admin status, including `can_change`, connection state, public URL and startup override. |
+| `POST /remote-access/login` | `{}` | Sign-in state and approval link, when ready. |
+| `GET /remote-access/login` | — | Sign-in state (`idle`, `waiting`, `approved`, `failed`) and domains. |
+| `POST /remote-access/named` | `{"hostname":"crm.example.com","tunnel_name":"keelson"}` | Status and `saved: true`; tunnel name is optional. |
+| `POST /remote-access/quick` | `{}` | Status and `saved: true`. |
+| `POST /remote-access/off` | `{}` | Status and `saved: true`. |
+| `POST /remote-access/token` | `{"token":"...","hostname":"crm.example.com"}` | Status and `saved: true`; hostname is optional. |
+
+Only status is readable remotely by admins. All other endpoints require an admin's
+UI session on a direct loopback connection to a local Host, without forwarding headers
+or bearer credentials, outside dev mode. MCP's `remote_access_status` takes no arguments
+and is read-only (`can_change: false`). Agents must not try to change remote access over
+MCP or with an API key or OAuth token. Instead, run the CLI on the server machine,
+**asking the person first**, since turning it on exposes the app:
+
+```sh
+keelson remote-access status [--json]
+keelson remote-access login
+keelson remote-access named --hostname crm.example.com [--name keelson] [--port 8080]
+keelson remote-access quick
+keelson remote-access off
+keelson remote-access token [--hostname crm.example.com]
+```
+
+Use `--db`, `--contract` or `KEELSON_DATA_DIR` to select the server's data folder.
+`token` reads `KEELSON_TUNNEL_TOKEN` or stdin, never a token argument. Saved changes
+are picked up within about 2 seconds. `--tunnel` / `KEELSON_TUNNEL` at server startup
+win over saved settings; remove the override and restart before changing settings.
+The settings, state and temporary sign-in files are mode `0600` on Unix; sign-in runs
+in an isolated folder, never the real `~/.cloudflared`. See `docs/remote-access.md`.
 
 ### The built-in screen as an installed app (PWA)
 

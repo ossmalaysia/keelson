@@ -17,7 +17,8 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str], read_only: bool
     })
 }
 
-fn tools(scope: Scope) -> Vec<Value> {
+fn tools(actor: &Actor) -> Vec<Value> {
+    let scope = actor.scope;
     let ent = json!({"type": "string", "description": "Entity name, e.g. Deal. See describe_app."});
     let id = json!({"type": "string", "description": "Record id"});
     let data = json!({"type": "object", "description": "Field values keyed by field name. ref fields take the id of the referenced record. date fields take YYYY-MM-DD; datetime fields take ISO 8601 with a time zone (2026-11-29T09:30:00+08:00) and come back in UTC."});
@@ -64,6 +65,9 @@ fn tools(scope: Scope) -> Vec<Value> {
         t.push(tool("list_automations", "List the contract's automations (what fires each, the role it acts as), whether each is paused, and how many runs it has in each status.", json!({}), &[], true, false));
         t.push(tool("list_automation_runs", "List automation runs, newest first: what fired them, the step reached, for failures the error and how many times it happened, and for a for_each the linked records it changed or that were refused (children). Filter by status (queued, done, failed, cancelled, skipped) and automation.",
             json!({"status": {"type": "string", "enum": automations::STATUSES}, "automation": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}), &[], true, false));
+    }
+    if crate::remote_access::is_admin(actor) {
+        t.push(tool("remote_access_status", "How this server is reached from outside (read only): whether a Cloudflare tunnel is on (quick, named or off), its public address, whether cloudflared is connected, when it last restarted, and what set it up (the --tunnel flag, KEELSON_TUNNEL or the saved settings). Remote access cannot be changed over MCP: an admin changes it in Settings > Remote access, or with `keelson remote-access`, on the computer running Keelson.", json!({}), &[], true, false));
     }
     if scope >= Scope::Owner {
         t.push(tool("retry_automation_run", "Run a failed or cancelled automation run again, from the step it stopped at (an action it completed, or a linked record a for_each already changed, is not repeated). Fix the cause first.",
@@ -158,6 +162,7 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             ("GET", format!("/api/v1/documents/{}/{}/{}?{}", seg("entity")?, seg("id")?, seg("document")?, q.join("&")), String::new())
         }
         "list_assets" => ("GET", "/api/v1/assets".to_string(), String::new()),
+        "remote_access_status" => ("GET", "/api/v1/remote-access".to_string(), String::new()),
         "explain_record" => ("GET", format!("/api/v1/explain/{}/{}", seg("entity")?, seg("id")?), String::new()),
         "get_contract" => ("GET", "/api/v1/contract".to_string(), String::new()),
         "validate_change" => ("POST", "/api/v1/changes/validate".to_string(), json!({"contract": s("contract")}).to_string()),
@@ -231,10 +236,10 @@ pub fn handle(app: &mut App, actor: &Actor, msg: &Value) -> Option<Value> {
             }))
         }
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({ "tools": tools(actor.scope) })),
+        "tools/list" => ok(json!({ "tools": tools(actor) })),
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if !tools(actor.scope).iter().any(|t| t["name"] == name) {
+            if !tools(actor).iter().any(|t| t["name"] == name) {
                 return err(-32602, &format!("unknown tool `{}`", name));
             }
             let args = params.get("arguments").cloned().unwrap_or(json!({}));

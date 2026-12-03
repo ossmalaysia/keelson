@@ -7,6 +7,100 @@ unless you ask: a tunnel is never on by default, and never in `keelson dev`.
 For the Cloudflare side in depth (Access, connecting Claude, the security checklist) see
 [deploy-cloudflare.md](deploy-cloudflare.md).
 
+## Set it up from Keelson (Settings > Remote access)
+
+Install `cloudflared` on the server machine first (for example, `brew install cloudflared`
+on macOS). Start `keelson serve`, sign in as an admin at `http://localhost:8080` on that
+machine (use your server's port), and open **Settings > Remote access** in the Account menu.
+The status card shows the address, its `/mcp` endpoint, connection state, restarts and any problem.
+
+- **Temporary link:** press **Use a temporary link**. Keelson waits for a random
+  `https://...trycloudflare.com` address and shows it when ready. It changes whenever
+  the tunnel restarts; use it for trying things out.
+- **Your domain:** press **Sign in to Cloudflare**, then **Open Cloudflare to approve**.
+  Sign in and choose your domain there, then return to Keelson. Choose a domain, enter
+  the **Address** prefix (`crm` gives `crm.example.com`; empty uses the domain itself),
+  and a **Tunnel name** (default `keelson`). Press **Create and connect**. Keelson creates
+  a tunnel in your Cloudflare account, a proxied CNAME pointing the address to it, and
+  a route to `http://127.0.0.1:<port>`, then saves the tunnel token privately and connects.
+  An address with an existing DNS record is refused and left unchanged, except for the
+  exact proxied CNAME of a tunnel this server previously made, which it can reuse.
+  A tunnel name belonging to a tunnel this server did not make is also refused.
+- **Advanced: use a tunnel token:** paste the long string after `--token` from a tunnel
+  made in the Cloudflare dashboard, optionally enter its address, and press **Use this
+  token**. Configure that tunnel's route to `http://127.0.0.1:<port>` in the dashboard.
+  The token field clears on submit, including when the request fails.
+- **Turn off:** confirm to stop remote access immediately. The saved tunnel token and
+  sign-in are removed. The tunnel and DNS record stay in Cloudflare; remove those in
+  the dashboard if you no longer need them.
+
+Only an admin signed in to the built-in UI on the computer running Keelson can change
+these settings. The browser must connect directly through a loopback address such as
+`localhost` or `127.0.0.1`, with a local Host and a UI session cookie, without forwarding
+headers or a bearer credential. Changes through a tunnel, another proxy, another machine,
+an API key (even an admin key), an OAuth token or MCP are refused. Changes are also
+unavailable in dev mode. Admins can still read status through the tunnel and through
+MCP's read-only `remote_access_status` tool; the page explains why changes are unavailable.
+
+### Startup settings take precedence
+
+`--tunnel` and `KEELSON_TUNNEL` take precedence over saved settings, including when set
+to `off`. The screen says **Set by `<source>` when the server started.** and becomes
+read-only. Remove the startup option or environment variable and restart Keelson to
+manage remote access from the screen or CLI. Ordinary saved changes need no server restart.
+
+## Guided setup from the CLI
+
+Run these on the server machine, using the same data folder as `serve`. Every command
+accepts `--db <path>` and `--contract <path>`; `KEELSON_DATA_DIR` sets their default folder.
+The CLI needs permission to write that folder. Ask the person before exposing their app.
+
+| Command | What it does |
+|---|---|
+| `keelson remote-access status [--json]` | Shows the running server's status when fresh (under 15 seconds old), otherwise the saved settings. |
+| `keelson remote-access login` | Prints an approval link, waits up to 8 minutes, saves the sign-in and lists domains. |
+| `keelson remote-access named --hostname crm.example.com [--name keelson] [--port 8080]` | Signs in if needed, creates or reuses a tunnel made here, sets up the address and route, and saves settings. Use the server's port. |
+| `keelson remote-access quick` | Saves temporary-link mode. |
+| `keelson remote-access off` | Stops remote access and clears the saved token and sign-in; leaves Cloudflare resources in place. |
+| `keelson remote-access token [--hostname crm.example.com]` | Reads a tunnel token from `KEELSON_TUNNEL_TOKEN` or stdin, never a command-line argument. |
+
+A running server picks up saved settings within about 2 seconds; the CLI waits for its
+next state report. A stopped server uses them on its next start. Changes are refused
+when the running server reports a `--tunnel` or `KEELSON_TUNNEL` override.
+
+## Remote-access files
+
+These live in `remote-access/` beside the database (beside the contract when using
+PostgreSQL). Keelson creates this subfolder with mode `0700`. On Unix it must be
+owned by the running user, must not be group/world-writable, and must not be a
+symlink. The data folder must also belong to that user and be a real directory;
+group-writable folders (for example Ubuntu's `0775`) are allowed, world-writable
+folders are refused. Existing files in the old data-folder locations are moved
+once, under a lock. All remote-access files have mode `0600`.
+
+| File | Contents |
+|---|---|
+| `remote-access.json` | Saved mode, address, tunnel token and the tunnels this server made. A missing file means off. |
+| `remote-access-state.json` | The running server's status for CLI/MCP readers; no secrets. |
+| `remote-access-signin.json` | Temporary Cloudflare sign-in credentials. Usable here for one hour, removed on expiry, after creating a named tunnel or turning remote access off. |
+| `remote-access.lock` | Cross-process mutation lock. |
+| `remote-access-revision` | Revision that cancels stale setup work. |
+| `.migrated` | Completion marker for migration from the old locations. |
+| `remote-access-login/login-<random>/attempt.json` | Marker identifying a Keelson login attempt. |
+| `remote-access-login/login-<random>/attempt.lock` | Lock protecting a live login from cleanup. |
+| `remote-access-login/login-<random>/.cloudflared/cert.pem` | Temporary Cloudflare certificate, deleted with the attempt folder. |
+
+Each sign-in runs in its own `0700` folder under `remote-access-login/login-<random>`.
+That folder is removed afterwards. The server watcher (about every 2 seconds) and
+every CLI command remove expired sign-ins and sweep marked, unlocked leftover
+login folders, including those left by an interrupted CLI login. Active, locked
+attempts and unmarked folders are preserved. Temporary `.remote-<random>` files
+are used for atomic private writes.
+Deleting local credentials does not revoke them at Cloudflare: the Cloudflare API
+token stays valid at Cloudflare until you revoke it there.
+Guided sign-in never uses the real `~/.cloudflared` directory. Tokens are not returned
+in status, logged or placed on cloudflared's command line.
+
 ## Before anything: the admin account
 
 Create the admin on the server machine first (`keelson user add --name <you> --role owner`, or open

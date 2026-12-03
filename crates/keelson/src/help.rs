@@ -36,6 +36,8 @@ Move an existing app onto Keelson (read-only on the old system)
   keelson import --verify --from <source> --map map.yaml      compare source and Keelson: PASS/FAIL
   keelson export --out <folder>         every record as an import file (+ files): round-trips through import
   keelson asset put <name> <file>       upload a logo, stamp or font for documents (no server needed)
+  keelson remote-access status | quick | named --hostname <h> | token | off
+                                        reach this server from outside (Cloudflare Tunnel)
   keelson update [--check]
   keelson mcp                           MCP over stdio, for AI clients on this machine
   keelson skills install | print        the guides for AI coding tools (AGENTS.md, GEMINI.md, skills, rules)
@@ -74,7 +76,10 @@ Your front-end is a separate app that calls this server's API.
                     dashboard (point its route at http://127.0.0.1:<port>)
                     A tunnel implies --trust-proxy and is never on unless asked for.
   --cloudflared     where cloudflared is, if not on PATH
-See docs/remote-access.md.
+Without --tunnel / KEELSON_TUNNEL, the server follows the saved remote-access
+settings (Settings > Remote access on this machine, or `keelson remote-access`),
+starting, stopping or replacing cloudflared without a restart. With either, those
+settings are not used. See docs/remote-access.md.
 
 The first admin account: create it with  keelson user add --name <you> --role owner
 (no browser needed), or open http://localhost:8080 on this machine.
@@ -82,6 +87,38 @@ Environment instead of flags: KEELSON_DATA_DIR, KEELSON_HOST, KEELSON_PORT or PO
 KEELSON_PUBLIC_URL, KEELSON_DATABASE_URL, KEELSON_TRUST_PROXY=1, KEELSON_TUNNEL,
 KEELSON_CLOUDFLARED. Also KEELSON_WORKERS (request threads,
 default one per processor up to 8) and KEELSON_MAX_UPLOAD_MB (default 10).",
+        "remote-access" => "\
+keelson remote-access status [--json]
+keelson remote-access quick
+keelson remote-access login
+keelson remote-access named --hostname crm.example.com [--name keelson] [--port 8080]
+keelson remote-access token [--hostname crm.example.com]
+keelson remote-access off
+  (all take --db keelson.db / --contract, or KEELSON_DATA_DIR, to find the data folder,
+   and --cloudflared <path> / KEELSON_CLOUDFLARED for login and named)
+
+How this server is reached from outside, through a Cloudflare Tunnel run by
+`keelson serve`. Run it on the computer running Keelson: it changes the
+settings file in the data folder (remote-access/remote-access.json, readable by its owner
+only), which a running server picks up within seconds and a stopped one uses
+when it starts. The same as Settings > Remote access in the UI, which only an
+admin on this computer can change.
+
+  status   mode, address, whether cloudflared is connected, what set it up
+  quick    a temporary https://*.trycloudflare.com address (changes on restart)
+  login    sign in to Cloudflare: prints an approval link to open in a browser,
+           waits for it, then lists the domains you can use. cloudflared runs
+           in a folder of its own: your ~/.cloudflared is never touched.
+  named    your own address: makes a tunnel (default name keelson), points the
+           address at this server and adds its DNS record, then connects. Signs
+           in first if needed. An address that already has a DNS record this
+           server did not make is left unchanged and refused.
+  token    a tunnel made in the Cloudflare dashboard: the token is read from
+           KEELSON_TUNNEL_TOKEN or standard input, never the command line
+  off      stop the tunnel (the tunnel and DNS record stay in Cloudflare)
+
+A server started with --tunnel or KEELSON_TUNNEL ignores these settings; the
+command refuses changes while such a server runs. See docs/remote-access.md.",
         "user" => "\
 keelson user add --name <name> [--roles r1,r2] [--role use|build|owner] [--password <pw>] [--db keelson.db]
 keelson user list

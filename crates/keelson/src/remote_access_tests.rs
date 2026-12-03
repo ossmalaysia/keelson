@@ -269,7 +269,7 @@ fn tunnel_options() {
     assert_eq!(Remote::from_args(&args("--tunnel off"), |k| (k == "KEELSON_TUNNEL").then(|| "quick".to_string())).unwrap().tunnel, None);
 
     // never in dev mode; only where cloudflared can reach the server
-    let quick = Remote { trust_proxy: true, tunnel: Some(Mode::Quick), cloudflared: None };
+    let quick = Remote { trust_proxy: true, tunnel: Some(Mode::Quick), cloudflared: None, source: Some("--tunnel".into()) };
     assert!(tunnel::check(&quick, true, "127.0.0.1").unwrap_err().contains("dev mode"));
     assert!(tunnel::check(&quick, false, "192.0.2.4").is_err());
     assert!(tunnel::check(&quick, false, "127.0.0.1").is_ok());

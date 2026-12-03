@@ -4,6 +4,7 @@
 use crate::auth::{self, Actor, Scope};
 use crate::{access, asset, assets, documents, files, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, pct, route, set_ctx, users, App};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub struct Request {
     pub method: String,
@@ -101,6 +102,83 @@ pub fn add_security_headers(headers: &mut Vec<(String, String)>, secure: bool) {
     }
 }
 
+// If-None-Match uses weak comparison for GET (RFC 9110 §13.1.2).
+// Scan quoted tags: commas inside an opaque tag are not list separators.
+fn matches_etag(value: &str, etag: &str) -> bool {
+    if value.trim() == "*" { return true; }
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, c) in value.char_indices().chain(std::iter::once((value.len(), ','))) {
+        if c == '"' { quoted = !quoted; }
+        if c == ',' && !quoted {
+            let tag = value[start..i].trim();
+            if tag.strip_prefix("W/").unwrap_or(tag) == etag { return true; }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+fn revalidate(req: &Request, out: &mut Response) {
+    if req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("If-None-Match")
+        && out.headers.iter().any(|(h, tag)| h.eq_ignore_ascii_case("ETag") && matches_etag(v, tag))) {
+        out.status = 304;
+        out.body.clear();
+        out.serve_file = None;
+    }
+}
+
+impl Server {
+    /// `/api/v1/remote-access[/<action>]`: the status for admins anywhere;
+    /// the sign-in and every change only when `can_change`.
+    fn remote_access_route(&self, req: &Request, actor: &Actor, can_change: bool, text: &str) -> (u16, Value) {
+        use crate::remote_access as ra;
+        let fail = |(c, code, m): ra::Refusal| (c, json!({"error": {"code": code, "message": m, "field": null}}));
+        let action = req.path.strip_prefix("/api/v1/remote-access").unwrap_or("").trim_start_matches('/');
+        if action.is_empty() {
+            return match req.method.as_str() {
+                "GET" => ra::status(actor, can_change).map(|v| (200, v)).unwrap_or_else(fail),
+                _ => (405, json!({"error": {"code": "method_not_allowed", "message": "GET the status; changes are POSTed to /api/v1/remote-access/<login|named|quick|off|token>", "field": null}})),
+            };
+        }
+        if !ra::is_admin(actor) {
+            return fail((403, "forbidden", "remote access is managed by admins only".into()));
+        }
+        if !can_change {
+            return fail((403, "local_only", ra::LOCAL_ONLY.into()));
+        }
+        let Some(host) = self.remote_access.clone() else {
+            return fail((404, "not_available", "this server has no tunnel of its own: how it is reached is set where it is hosted".into()));
+        };
+        if let Some(src) = host.overridden_by() {
+            return fail((409, "set_at_start", format!("Remote access is set by {} when the server starts. Remove it there (and restart Keelson) to manage remote access here.", src)));
+        }
+        match (req.method.as_str(), action) {
+            ("GET", "login") => (200, host.login_state()),
+            ("POST", "login" | "named" | "quick" | "off" | "token") => {
+                let body = if text.trim().is_empty() { json!({}) } else {
+                    match serde_json::from_str::<Value>(text) {
+                        Ok(v) if v.is_object() => v,
+                        _ => return fail((400, "bad_request", "the body must be a JSON object".into())),
+                    }
+                };
+                let out = host.change(action, &body, &actor.name);
+                // the action only: a body may hold a tunnel token
+                let what = match action {
+                    "login" => "start Cloudflare sign-in".to_string(),
+                    "named" => format!("set up named tunnel for {}", body["hostname"].as_str().unwrap_or("").chars().take(253).collect::<String>()),
+                    "token" => "use a pasted tunnel token".to_string(),
+                    "quick" => "turn on a quick tunnel".to_string(),
+                    _ => "turn off".to_string(),
+                };
+                crate::audit(&self.app.db, "_remote_access", action, &format!("remote access: {}{}", what, if out.is_ok() { "" } else { " (refused)" }));
+                out.map(|v| (200, v)).unwrap_or_else(fail)
+            }
+            _ => fail((404, "not_found", "no such remote-access action (login, named, quick, off, token)".into())),
+        }
+    }
+}
+
 pub struct Response {
     pub status: u16,
     pub content_type: String,
@@ -125,13 +203,15 @@ pub struct Server {
     /// A tunnel connector or reverse proxy on this machine names the client
     /// in its headers (see `client_ip`). Off unless asked for.
     pub trust_proxy: bool,
+    /// Remote access (a tunnel run beside the server), when the host has it.
+    pub remote_access: Option<std::sync::Arc<dyn crate::remote_access::Host>>,
     loaded_version: i64,
 }
 
 impl Server {
     pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
         let loaded_version = changes::current_version(&app.db);
-        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, loaded_version }
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, loaded_version }
     }
 
     /// The server's public base URL: explicit --public-url, else what the proxy/tunnel reports.
@@ -147,9 +227,27 @@ impl Server {
     pub fn handle(&mut self, req: &Request) -> Response {
         let (ip, reliable) = client_ip(req, self.trust_proxy);
         crate::set_client_ip(ip, reliable);
+        crate::remote_access::set_host(self.remote_access.clone());
         let mut out = self.answer(req);
+        let meta = req.path == "/api/v1/meta";
+        if req.path.starts_with("/api/v1/") {
+            // Also covers errors and early authentication responses.
+            if meta && req.method == "GET" && out.status == 200 {
+                out.headers.push(("Cache-Control".into(), "private, no-cache".into()));
+                out.headers.push(("Vary".into(), "Cookie, Authorization".into()));
+                revalidate(req, &mut out);
+            } else if !out.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v.split(',').any(|d| d.trim() == "no-store")) {
+                out.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Cache-Control"));
+                out.headers.push(("Cache-Control".into(), "no-store".into()));
+            }
+        } else if req.method == "GET" && out.status == 200
+            && (matches!(req.path.as_str(), "/" | "/index.html" | "/manifest.webmanifest" | "/app-icon.png") || asset(&req.path).is_some()) {
+            out.headers.push(("ETag".into(), format!("\"{:x}\"", Sha256::digest(&out.body))));
+            revalidate(req, &mut out);
+        }
         // threads are reused: nothing after this request is done for its client
         crate::set_client_ip(None, false);
+        crate::remote_access::set_host(None);
         add_security_headers(&mut out.headers, self.base_url(req).starts_with("https://"));
         out
     }
@@ -218,7 +316,7 @@ impl Server {
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
             json_out(400, json!({"error": {"code": "bad_request", "message": "the request body must be UTF-8 text (JSON or a form)", "field": null}}))
         } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
-            // never kept by a browser cache: the service worker decides what is kept offline
+            // May be stored, but must be revalidated before reuse by the HTTP cache.
             headers.push(("Cache-Control".into(), "no-cache".into()));
             (200, "text/html; charset=utf-8", ui_page().into_bytes())
         } else if req.method == "GET" && req.path == "/manifest.webmanifest" {
@@ -234,7 +332,7 @@ impl Server {
             // the `logo` asset as the installed app's icon, only when it suits one (a square PNG)
             match logo_png(&self.app).filter(|b| crate::pwa::logo_icon_size(b).is_some()) {
                 Some(b) => {
-                    headers.push(("Cache-Control".into(), "public, max-age=3600".into()));
+                    headers.push(("Cache-Control".into(), "public, max-age=86400".into()));
                     (200, "image/png", b)
                 }
                 None => (404, "application/json", err_json("not_found", "this app has no square PNG logo; the manifest uses Keelson's icon").into_bytes()),
@@ -356,6 +454,17 @@ impl Server {
                         }
                     }
                 }
+                Ok(actor) if req.path == "/api/v1/remote-access" || req.path.starts_with("/api/v1/remote-access/") => {
+                    set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
+                    // Changes only from an admin's own UI session over a direct connection
+                    // from this machine (`local` already refuses anything relayed by a
+                    // tunnel or proxy, whatever its headers say), never with a bearer
+                    // credential (API key or OAuth token), never in dev mode.
+                    let can_change = local && bearer.is_none() && !actor.key && actor.scope == Scope::Owner && session_actor.is_some() && !self.dev;
+                    let (c, v) = self.remote_access_route(req, &actor, can_change, text);
+                    headers.push(("Cache-Control".into(), "no-store".into()));
+                    json_out(c, v)
+                }
                 Ok(actor) if req.method == "GET" && req.path == "/api/v1/openapi.json" => json_out(200, openapi::build(&access::contract_for(&self.app.contract, &actor), &base, changes::current_version(&self.app.db))),
                 Ok(actor) if is_asset_upload => {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
@@ -438,7 +547,18 @@ impl Server {
                     set_ctx(&actor.name, if bearer.is_some() { "api" } else { "ui" });
                     let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
                     match route(&mut self.app, &actor, &req.method, &target, text) {
-                        Ok((c, v)) => json_out(c, v),
+                        Ok((c, v)) => {
+                            let result = json_out(c, v);
+                            if req.method == "GET" && req.path == "/api/v1/meta" && c == 200 {
+                                // Hash the exact representation plus authenticated context: even
+                                // identical metadata must not validate another caller's cache.
+                                let mut hash = Sha256::new();
+                                hash.update(serde_json::to_vec(&json!([actor.name, actor.scope.as_str(), actor.roles, actor.all_data, actor.key])).unwrap());
+                                hash.update(&result.2);
+                                headers.push(("ETag".into(), format!("\"{:x}\"", hash.finalize())));
+                            }
+                            result
+                        }
                         Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                     }
                 }

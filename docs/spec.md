@@ -709,6 +709,16 @@ policies:
 
 Semantics: **default deny**. A principal may perform an action on a record if any policy for one of its roles allows the action **and** the record matches that policy's `where`. Field rules restrict read/write per field by role (v1: role-based only, not record-dependent).
 
+- **Links that must agree.** For access checks through links, an entity
+  invariant whose whole expression is `A == B` (either order), where each
+  side is 1 to 3 `ref` links ending on the same entity type, declares two
+  ways to reach the same record (for example `customer == deal.customer`).
+  The invariant is enforced on every save. Access leak checks compare both
+  ways as the same record, using the shorter path (lexical order breaks
+  ties); runtime access evaluation is unchanged. An optional link is written
+  `quotation == null || customer == quotation.customer` (the null test names
+  the link the longer way starts with).
+
 ### 8.4 Enforcement design
 
 | Check | Mechanism |

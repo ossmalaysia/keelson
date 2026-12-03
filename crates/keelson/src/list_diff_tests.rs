@@ -7,7 +7,8 @@ fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn compare(db: Db, c: Value, seed: u64) {
+/// `normal` records made through the API, then 40 stored raw with odd values and dates; `queries` random lists per actor.
+fn compare(db: Db, c: Value, seed: u64, normal: usize, queries: usize) {
     let mut r = rng(seed);
     let pool = ["", "Kelvin K", "İstanbul", "ÉCOLE", "straße", "ΣΑΣ", "50% off_", "a\"b", "back\\slash", "😀", "ABC", "abc", "5", "true", "null"];
     for i in 0..8 {
@@ -15,16 +16,16 @@ fn compare(db: Db, c: Value, seed: u64) {
         insert_raw(&db,"Person",&format!("p{i}"),Some("2026-01-01"),Some("2026-01-01"),&json!({"name":format!("Person {i}"),"login":if i%2==0 {"a"} else {"b"}}).to_string());
         insert_raw(&db,"Account",&format!("a{i}"),Some("2026-01-01"),Some("2026-01-01"),&json!({"name":format!("Account {i}"),"owner":format!("p{i}"),"region":if i%3==0 {"North"} else {"South"}}).to_string());
     }
-    for i in 0..440 {
+    for i in 0..normal + 40 {
         let mut data = json!({"title": r.pick(&pool), "code":format!("C{i}"),"stage":r.pick(&["Open","Won","Lost"]),"amount": r.below(1000), "secret": r.below(1000),"owner":r.pick(&["a","b"]),"account":format!("a{}",r.below(8)),"flag":r.chance(50),"due":"2026-01-01","at":"2026-11-29T01:30:00Z","notes":r.pick(&pool)});
-        let id = if i<400 {
+        let id = if i < normal {
             keelson_core::handle(&db,&c,&root(),"POST","/api/v1/records/Deal",&data.to_string()).unwrap().1["id"].as_str().unwrap().to_string()
         } else {
             data["title"] = r.pick(&[json!(5),json!(true),json!([1]),Value::Null]).clone();
             data["amount"] = r.pick(&[json!(""), json!(true), json!([1]), Value::Null]).clone();
             data["stage"] = json!([1]);
             let id = format!("d{i}");
-            insert_raw(&db, "Deal", &id, if i == 438 { None } else { Some(if i%2==0 {"2026-01-01"} else {"2025-01-01"}) }, if i == 439 { None } else { Some("2026-01-02") }, &data.to_string());
+            insert_raw(&db, "Deal", &id, if i == normal + 38 { None } else { Some(if i%2==0 {"2026-01-01"} else {"2025-01-01"}) }, if i == normal + 39 { None } else { Some("2026-01-02") }, &data.to_string());
             id
         };
         let line=format!("l{i}");
@@ -37,7 +38,7 @@ fn compare(db: Db, c: Value, seed: u64) {
     values.extend(["false", "-1.5", "1e3", " 5", "[1]", "{}", "Won", "2026-01-01", "2026-11-29T09:30:00+08:00"]);
     let mut needles = pool.to_vec();
     needles.extend(["k", "i", "%", "_", "   ", "2026", "123"]);
-    for _ in 0..300 {
+    for _ in 0..queries {
         let mut q = vec![];
         for _ in 0..r.below(4) {
             q.push(format!("{}={}", r.pick(&names), enc(r.pick(&values))));
@@ -45,7 +46,7 @@ fn compare(db: Db, c: Value, seed: u64) {
         if r.chance(60) { q.push(format!("sort={}{}", if r.chance(50) { "-" } else { "" }, r.pick(&names))); }
         for _ in 0..r.below(3) { q.push(format!("q={}", enc(r.pick(&needles)))); }
         if r.chance(80) { q.push(format!("limit={}", r.pick(&[0, 1, 3, 7, 1000]))); }
-        if r.chance(80) { q.push(format!("offset={}", r.pick(&[0, 1, 5, 399, 10000]))); }
+        if r.chance(80) { q.push(format!("offset={}", r.pick(&[0, 1, 5, 39, 399, 10000]))); }
         if r.chance(50) { q.push("labels=1".into()); }
         if r.chance(60) { let fields: Vec<&str> = (0..r.below(6)).map(|_| *r.pick(&names)).collect(); q.push(format!("fields={}", fields.join(","))); }
         let q = q.join("&");
@@ -55,14 +56,29 @@ fn compare(db: Db, c: Value, seed: u64) {
     }
 }
 
+// The everyday suite covers the cases once (every filter, sort, page and access shape, the odd
+// stored values) on a small set; the volume runs below are a separate, opt-in suite:
+//   cargo test -p keelson volume -- --ignored
 #[test]
 fn lists_equal_the_reference_on_sqlite() {
-    for seed in [1, 2, 3] { let (db, c) = open(include_str!("list_diff_contract.yaml")); compare(db, c, seed); }
+    let (db, c) = open(include_str!("list_diff_contract.yaml")); compare(db, c, 1, 40, 60);
 }
 
 #[test]
 fn lists_equal_the_reference_on_postgres() {
-    for seed in [1, 2, 3] { let Some((db, c)) = pg(include_str!("list_diff_contract.yaml")) else { return }; compare(db, c, seed); }
+    let Some((db, c)) = pg(include_str!("list_diff_contract.yaml")) else { return }; compare(db, c, 1, 40, 60);
+}
+
+#[test]
+#[ignore = "volume: cargo test -p keelson volume -- --ignored"]
+fn volume_lists_equal_the_reference_on_sqlite() {
+    for seed in [1, 2, 3] { let (db, c) = open(include_str!("list_diff_contract.yaml")); compare(db, c, seed, 400, 300); }
+}
+
+#[test]
+#[ignore = "volume: cargo test -p keelson volume -- --ignored"]
+fn volume_lists_equal_the_reference_on_postgres() {
+    for seed in [1, 2, 3] { let Some((db, c)) = pg(include_str!("list_diff_contract.yaml")) else { return }; compare(db, c, seed, 400, 300); }
 }
 
 

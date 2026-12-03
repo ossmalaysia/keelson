@@ -1,0 +1,264 @@
+{"entity": "Category", "id": "cat-001", "data": {"name": "Birch 001", "active": true}}
+{"entity": "Category", "id": "cat-002", "data": {"name": "Cedar 002", "active": true}}
+{"entity": "Category", "id": "cat-003", "data": {"name": "Delta 003", "active": true}}
+{"entity": "Category", "id": "cat-004", "data": {"name": "Ember 004", "active": true}}
+{"entity": "Category", "id": "cat-005", "data": {"name": "Falcon 005", "active": true}}
+{"entity": "Category", "id": "cat-006", "data": {"name": "Granite 006", "active": true}}
+{"entity": "Category", "id": "cat-007", "data": {"name": "Harbor 007", "active": false}}
+{"entity": "Category", "id": "cat-008", "data": {"name": "Iris 008", "active": true}}
+{"entity": "Category", "id": "cat-009", "data": {"name": "Juniper 009", "active": true}}
+{"entity": "Category", "id": "cat-010", "data": {"name": "Kestrel 010", "active": true}}
+{"entity": "Category", "id": "cat-011", "data": {"name": "Lumen 011", "active": true}}
+{"entity": "Category", "id": "cat-012", "data": {"name": "Maple 012", "active": true}}
+{"entity": "Category", "id": "cat-013", "data": {"name": "Nimbus 013", "active": true}}
+{"entity": "Category", "id": "cat-014", "data": {"name": "Onyx 014", "active": false}}
+{"entity": "Category", "id": "cat-015", "data": {"name": "Anchor 015", "active": true}}
+{"entity": "Category", "id": "cat-016", "data": {"name": "Birch 016", "active": true}}
+{"entity": "Category", "id": "cat-017", "data": {"name": "Cedar 017", "active": true}}
+{"entity": "Category", "id": "cat-018", "data": {"name": "Delta 018", "active": true}}
+{"entity": "Category", "id": "cat-019", "data": {"name": "Ember 019", "active": true}}
+{"entity": "Category", "id": "cat-020", "data": {"name": "Falcon 020", "active": true}}
+{"entity": "Category", "id": "cat-021", "data": {"name": "Granite 021", "active": false}}
+{"entity": "Category", "id": "cat-022", "data": {"name": "Harbor 022", "active": true}}
+{"entity": "Category", "id": "cat-023", "data": {"name": "Iris 023", "active": true}}
+{"entity": "Category", "id": "cat-024", "data": {"name": "Juniper 024", "active": true}}
+{"entity": "Category", "id": "cat-025", "data": {"name": "Kestrel 025", "active": true}}
+{"entity": "Category", "id": "cat-026", "data": {"name": "Lumen 026", "active": true}}
+{"entity": "Category", "id": "cat-027", "data": {"name": "Maple 027", "active": true}}
+{"entity": "Category", "id": "cat-028", "data": {"name": "Nimbus 028", "active": false}}
+{"entity": "Category", "id": "cat-029", "data": {"name": "Onyx 029", "active": true}}
+{"entity": "Category", "id": "cat-030", "data": {"name": "Anchor 030", "active": true}}
+{"entity": "Category", "id": "cat-031", "data": {"name": "Birch 031", "active": true}}
+{"entity": "Category", "id": "cat-032", "data": {"name": "Cedar 032", "active": true}}
+{"entity": "Category", "id": "cat-033", "data": {"name": "Delta 033", "active": true}}
+{"entity": "Category", "id": "cat-034", "data": {"name": "Ember 034", "active": true}}
+{"entity": "Category", "id": "cat-035", "data": {"name": "Falcon 035", "active": false}}
+{"entity": "Category", "id": "cat-036", "data": {"name": "Granite 036", "active": true}}
+{"entity": "Category", "id": "cat-037", "data": {"name": "Harbor 037", "active": true}}
+{"entity": "Category", "id": "cat-038", "data": {"name": "Iris 038", "active": true}}
+{"entity": "Category", "id": "cat-039", "data": {"name": "Juniper 039", "active": true}}
+{"entity": "Category", "id": "cat-040", "data": {"name": "Kestrel 040", "active": true}}
+{"entity": "Category", "id": "cat-041", "data": {"name": "Lumen 041", "active": true}}
+{"entity": "Category", "id": "cat-042", "data": {"name": "Maple 042", "active": false}}
+{"entity": "Category", "id": "cat-043", "data": {"name": "Nimbus 043", "active": true}}
+{"entity": "Category", "id": "cat-044", "data": {"name": "Onyx 044", "active": true}}
+{"entity": "Category", "id": "cat-045", "data": {"name": "Anchor 045", "active": true}}
+{"entity": "Category", "id": "cat-046", "data": {"name": "Birch 046", "active": true}}
+{"entity": "Category", "id": "cat-047", "data": {"name": "Cedar 047", "active": true}}
+{"entity": "Category", "id": "cat-048", "data": {"name": "Delta 048", "active": true}}
+{"entity": "Category", "id": "cat-049", "data": {"name": "Ember 049", "active": false}}
+{"entity": "Category", "id": "cat-050", "data": {"name": "Falcon 050", "active": true}}
+{"entity": "Category", "id": "cat-051", "data": {"name": "Granite 051", "active": true}}
+{"entity": "Category", "id": "cat-052", "data": {"name": "Harbor 052", "active": true}}
+{"entity": "Category", "id": "cat-053", "data": {"name": "Iris 053", "active": true}}
+{"entity": "Category", "id": "cat-054", "data": {"name": "Juniper 054", "active": true}}
+{"entity": "Category", "id": "cat-055", "data": {"name": "Kestrel 055", "active": true}}
+{"entity": "Category", "id": "cat-056", "data": {"name": "Lumen 056", "active": false}}
+{"entity": "Category", "id": "cat-057", "data": {"name": "Maple 057", "active": true}}
+{"entity": "Category", "id": "cat-058", "data": {"name": "Nimbus 058", "active": true}}
+{"entity": "Category", "id": "cat-059", "data": {"name": "Onyx 059", "active": true}}
+{"entity": "Category", "id": "cat-060", "data": {"name": "Anchor 060", "active": true}}
+{"entity": "Category", "id": "cat-061", "data": {"name": "Birch 061", "active": true}}
+{"entity": "Category", "id": "cat-062", "data": {"name": "Cedar 062", "active": true}}
+{"entity": "Category", "id": "cat-063", "data": {"name": "Delta 063", "active": false}}
+{"entity": "Category", "id": "cat-064", "data": {"name": "Ember 064", "active": true}}
+{"entity": "Category", "id": "cat-065", "data": {"name": "Falcon 065", "active": true}}
+{"entity": "Category", "id": "cat-066", "data": {"name": "Granite 066", "active": true}}
+{"entity": "Category", "id": "cat-067", "data": {"name": "Harbor 067", "active": true}}
+{"entity": "Category", "id": "cat-068", "data": {"name": "Iris 068", "active": true}}
+{"entity": "Category", "id": "cat-069", "data": {"name": "Juniper 069", "active": true}}
+{"entity": "Category", "id": "cat-070", "data": {"name": "Kestrel 070", "active": false}}
+{"entity": "Category", "id": "cat-071", "data": {"name": "Lumen 071", "active": true}}
+{"entity": "Category", "id": "cat-072", "data": {"name": "Maple 072", "active": true}}
+{"entity": "Category", "id": "cat-073", "data": {"name": "Nimbus 073", "active": true}}
+{"entity": "Category", "id": "cat-074", "data": {"name": "Onyx 074", "active": true}}
+{"entity": "Category", "id": "cat-075", "data": {"name": "Anchor 075", "active": true}}
+{"entity": "Category", "id": "cat-076", "data": {"name": "Birch 076", "active": true}}
+{"entity": "Category", "id": "cat-077", "data": {"name": "Cedar 077", "active": false}}
+{"entity": "Category", "id": "cat-078", "data": {"name": "Delta 078", "active": true}}
+{"entity": "Category", "id": "cat-079", "data": {"name": "Ember 079", "active": true}}
+{"entity": "Category", "id": "cat-080", "data": {"name": "Falcon 080", "active": true}}
+{"entity": "Category", "id": "cat-081", "data": {"name": "Granite 081", "active": true}}
+{"entity": "Category", "id": "cat-082", "data": {"name": "Harbor 082", "active": true}}
+{"entity": "Category", "id": "cat-083", "data": {"name": "Iris 083", "active": true}}
+{"entity": "Category", "id": "cat-084", "data": {"name": "Juniper 084", "active": false}}
+{"entity": "Category", "id": "cat-085", "data": {"name": "Kestrel 085", "active": true}}
+{"entity": "Category", "id": "cat-086", "data": {"name": "Lumen 086", "active": true}}
+{"entity": "Category", "id": "cat-087", "data": {"name": "Maple 087", "active": true}}
+{"entity": "Category", "id": "cat-088", "data": {"name": "Nimbus 088", "active": true}}
+{"entity": "Category", "id": "cat-089", "data": {"name": "Onyx 089", "active": true}}
+{"entity": "Category", "id": "cat-090", "data": {"name": "Anchor 090", "active": true}}
+{"entity": "Category", "id": "cat-091", "data": {"name": "Birch 091", "active": false}}
+{"entity": "Category", "id": "cat-092", "data": {"name": "Cedar 092", "active": true}}
+{"entity": "Category", "id": "cat-093", "data": {"name": "Delta 093", "active": true}}
+{"entity": "Category", "id": "cat-094", "data": {"name": "Ember 094", "active": true}}
+{"entity": "Category", "id": "cat-095", "data": {"name": "Falcon 095", "active": true}}
+{"entity": "Category", "id": "cat-096", "data": {"name": "Granite 096", "active": true}}
+{"entity": "Category", "id": "cat-097", "data": {"name": "Harbor 097", "active": true}}
+{"entity": "Category", "id": "cat-098", "data": {"name": "Iris 098", "active": false}}
+{"entity": "Category", "id": "cat-099", "data": {"name": "Juniper 099", "active": true}}
+{"entity": "Category", "id": "cat-100", "data": {"name": "Kestrel 100", "active": true}}
+{"entity": "Category", "id": "cat-101", "data": {"name": "Lumen 101", "active": true}}
+{"entity": "Category", "id": "cat-102", "data": {"name": "Maple 102", "active": true}}
+{"entity": "Category", "id": "cat-103", "data": {"name": "Nimbus 103", "active": true}}
+{"entity": "Category", "id": "cat-104", "data": {"name": "Onyx 104", "active": true}}
+{"entity": "Category", "id": "cat-105", "data": {"name": "Anchor 105", "active": false}}
+{"entity": "Category", "id": "cat-106", "data": {"name": "Birch 106", "active": true}}
+{"entity": "Category", "id": "cat-107", "data": {"name": "Cedar 107", "active": true}}
+{"entity": "Category", "id": "cat-108", "data": {"name": "Delta 108", "active": true}}
+{"entity": "Category", "id": "cat-109", "data": {"name": "Ember 109", "active": true}}
+{"entity": "Category", "id": "cat-110", "data": {"name": "Falcon 110", "active": true}}
+{"entity": "Category", "id": "cat-111", "data": {"name": "Granite 111", "active": true}}
+{"entity": "Category", "id": "cat-112", "data": {"name": "Harbor 112", "active": false}}
+{"entity": "Category", "id": "cat-113", "data": {"name": "Iris 113", "active": true}}
+{"entity": "Category", "id": "cat-114", "data": {"name": "Juniper 114", "active": true}}
+{"entity": "Category", "id": "cat-115", "data": {"name": "Kestrel 115", "active": true}}
+{"entity": "Category", "id": "cat-116", "data": {"name": "Lumen 116", "active": true}}
+{"entity": "Category", "id": "cat-117", "data": {"name": "Maple 117", "active": true}}
+{"entity": "Category", "id": "cat-118", "data": {"name": "Nimbus 118", "active": true}}
+{"entity": "Category", "id": "cat-119", "data": {"name": "Onyx 119", "active": false}}
+{"entity": "Category", "id": "cat-120", "data": {"name": "Anchor 120", "active": true}}
+{"entity": "Category", "id": "cat-121", "data": {"name": "Birch 121", "active": true}}
+{"entity": "Category", "id": "cat-122", "data": {"name": "Cedar 122", "active": true}}
+{"entity": "Category", "id": "cat-123", "data": {"name": "Delta 123", "active": true}}
+{"entity": "Category", "id": "cat-124", "data": {"name": "Ember 124", "active": true}}
+{"entity": "Category", "id": "cat-125", "data": {"name": "Falcon 125", "active": true}}
+{"entity": "Category", "id": "cat-126", "data": {"name": "Granite 126", "active": false}}
+{"entity": "Category", "id": "cat-127", "data": {"name": "Harbor 127", "active": true}}
+{"entity": "Category", "id": "cat-128", "data": {"name": "Iris 128", "active": true}}
+{"entity": "Category", "id": "cat-129", "data": {"name": "Juniper 129", "active": true}}
+{"entity": "Category", "id": "cat-130", "data": {"name": "Kestrel 130", "active": true}}
+{"entity": "Category", "id": "cat-131", "data": {"name": "Lumen 131", "active": true}}
+{"entity": "Category", "id": "cat-132", "data": {"name": "Maple 132", "active": true}}
+{"entity": "Category", "id": "cat-133", "data": {"name": "Nimbus 133", "active": false}}
+{"entity": "Category", "id": "cat-134", "data": {"name": "Onyx 134", "active": true}}
+{"entity": "Category", "id": "cat-135", "data": {"name": "Anchor 135", "active": true}}
+{"entity": "Category", "id": "cat-136", "data": {"name": "Birch 136", "active": true}}
+{"entity": "Category", "id": "cat-137", "data": {"name": "Cedar 137", "active": true}}
+{"entity": "Category", "id": "cat-138", "data": {"name": "Delta 138", "active": true}}
+{"entity": "Category", "id": "cat-139", "data": {"name": "Ember 139", "active": true}}
+{"entity": "Category", "id": "cat-140", "data": {"name": "Falcon 140", "active": false}}
+{"entity": "Category", "id": "cat-141", "data": {"name": "Granite 141", "active": true}}
+{"entity": "Category", "id": "cat-142", "data": {"name": "Harbor 142", "active": true}}
+{"entity": "Category", "id": "cat-143", "data": {"name": "Iris 143", "active": true}}
+{"entity": "Category", "id": "cat-144", "data": {"name": "Juniper 144", "active": true}}
+{"entity": "Category", "id": "cat-145", "data": {"name": "Kestrel 145", "active": true}}
+{"entity": "Category", "id": "cat-146", "data": {"name": "Lumen 146", "active": true}}
+{"entity": "Category", "id": "cat-147", "data": {"name": "Maple 147", "active": false}}
+{"entity": "Category", "id": "cat-148", "data": {"name": "Nimbus 148", "active": true}}
+{"entity": "Category", "id": "cat-149", "data": {"name": "Onyx 149", "active": true}}
+{"entity": "Category", "id": "cat-150", "data": {"name": "Anchor 150", "active": true}}
+{"entity": "Category", "id": "cat-151", "data": {"name": "Birch 151", "active": true}}
+{"entity": "Category", "id": "cat-152", "data": {"name": "Cedar 152", "active": true}}
+{"entity": "Category", "id": "cat-153", "data": {"name": "Delta 153", "active": true}}
+{"entity": "Category", "id": "cat-154", "data": {"name": "Ember 154", "active": false}}
+{"entity": "Category", "id": "cat-155", "data": {"name": "Falcon 155", "active": true}}
+{"entity": "Category", "id": "cat-156", "data": {"name": "Granite 156", "active": true}}
+{"entity": "Category", "id": "cat-157", "data": {"name": "Harbor 157", "active": true}}
+{"entity": "Category", "id": "cat-158", "data": {"name": "Iris 158", "active": true}}
+{"entity": "Category", "id": "cat-159", "data": {"name": "Juniper 159", "active": true}}
+{"entity": "Category", "id": "cat-160", "data": {"name": "Kestrel 160", "active": true}}
+{"entity": "Category", "id": "cat-161", "data": {"name": "Lumen 161", "active": false}}
+{"entity": "Category", "id": "cat-162", "data": {"name": "Maple 162", "active": true}}
+{"entity": "Category", "id": "cat-163", "data": {"name": "Nimbus 163", "active": true}}
+{"entity": "Category", "id": "cat-164", "data": {"name": "Onyx 164", "active": true}}
+{"entity": "Category", "id": "cat-165", "data": {"name": "Anchor 165", "active": true}}
+{"entity": "Category", "id": "cat-166", "data": {"name": "Birch 166", "active": true}}
+{"entity": "Category", "id": "cat-167", "data": {"name": "Cedar 167", "active": true}}
+{"entity": "Category", "id": "cat-168", "data": {"name": "Delta 168", "active": false}}
+{"entity": "Category", "id": "cat-169", "data": {"name": "Ember 169", "active": true}}
+{"entity": "Category", "id": "cat-170", "data": {"name": "Falcon 170", "active": true}}
+{"entity": "Category", "id": "cat-171", "data": {"name": "Granite 171", "active": true}}
+{"entity": "Category", "id": "cat-172", "data": {"name": "Harbor 172", "active": true}}
+{"entity": "Category", "id": "cat-173", "data": {"name": "Iris 173", "active": true}}
+{"entity": "Category", "id": "cat-174", "data": {"name": "Juniper 174", "active": true}}
+{"entity": "Category", "id": "cat-175", "data": {"name": "Kestrel 175", "active": false}}
+{"entity": "Category", "id": "cat-176", "data": {"name": "Lumen 176", "active": true}}
+{"entity": "Category", "id": "cat-177", "data": {"name": "Maple 177", "active": true}}
+{"entity": "Category", "id": "cat-178", "data": {"name": "Nimbus 178", "active": true}}
+{"entity": "Category", "id": "cat-179", "data": {"name": "Onyx 179", "active": true}}
+{"entity": "Category", "id": "cat-180", "data": {"name": "Anchor 180", "active": true}}
+{"entity": "Category", "id": "cat-181", "data": {"name": "Birch 181", "active": true}}
+{"entity": "Category", "id": "cat-182", "data": {"name": "Cedar 182", "active": false}}
+{"entity": "Category", "id": "cat-183", "data": {"name": "Delta 183", "active": true}}
+{"entity": "Category", "id": "cat-184", "data": {"name": "Ember 184", "active": true}}
+{"entity": "Category", "id": "cat-185", "data": {"name": "Falcon 185", "active": true}}
+{"entity": "Category", "id": "cat-186", "data": {"name": "Granite 186", "active": true}}
+{"entity": "Category", "id": "cat-187", "data": {"name": "Harbor 187", "active": true}}
+{"entity": "Category", "id": "cat-188", "data": {"name": "Iris 188", "active": true}}
+{"entity": "Category", "id": "cat-189", "data": {"name": "Juniper 189", "active": false}}
+{"entity": "Category", "id": "cat-190", "data": {"name": "Kestrel 190", "active": true}}
+{"entity": "Category", "id": "cat-191", "data": {"name": "Lumen 191", "active": true}}
+{"entity": "Category", "id": "cat-192", "data": {"name": "Maple 192", "active": true}}
+{"entity": "Category", "id": "cat-193", "data": {"name": "Nimbus 193", "active": true}}
+{"entity": "Category", "id": "cat-194", "data": {"name": "Onyx 194", "active": true}}
+{"entity": "Category", "id": "cat-195", "data": {"name": "Anchor 195", "active": true}}
+{"entity": "Category", "id": "cat-196", "data": {"name": "Birch 196", "active": false}}
+{"entity": "Category", "id": "cat-197", "data": {"name": "Cedar 197", "active": true}}
+{"entity": "Category", "id": "cat-198", "data": {"name": "Delta 198", "active": true}}
+{"entity": "Category", "id": "cat-199", "data": {"name": "Ember 199", "active": true}}
+{"entity": "Category", "id": "cat-200", "data": {"name": "Falcon 200", "active": true}}
+{"entity": "Category", "id": "cat-201", "data": {"name": "Granite 201", "active": true}}
+{"entity": "Category", "id": "cat-202", "data": {"name": "Harbor 202", "active": true}}
+{"entity": "Category", "id": "cat-203", "data": {"name": "Iris 203", "active": false}}
+{"entity": "Category", "id": "cat-204", "data": {"name": "Juniper 204", "active": true}}
+{"entity": "Category", "id": "cat-205", "data": {"name": "Kestrel 205", "active": true}}
+{"entity": "Category", "id": "cat-206", "data": {"name": "Lumen 206", "active": true}}
+{"entity": "Category", "id": "cat-207", "data": {"name": "Maple 207", "active": true}}
+{"entity": "Category", "id": "cat-208", "data": {"name": "Nimbus 208", "active": true}}
+{"entity": "Category", "id": "cat-209", "data": {"name": "Onyx 209", "active": true}}
+{"entity": "Category", "id": "cat-210", "data": {"name": "Anchor 210", "active": false}}
+{"entity": "Sample", "id": "s-01", "data": {"name": "Sample 01 with a deliberately very long name that will not fit on one line in any list", "kind": "Beta", "quantity": 3, "amount": 123.45, "due_on": "2026-02-02", "meets_at": "2026-12-02T09:30:00+08:00", "active": true, "owner": "owner", "category": "cat-001", "email": "sample01@example.com", "phone": "+60 12-345 0001", "website": "https://example.com/s01", "code": "S-0001", "notes": "This is a long note that runs over several lines so the read view, the list cell and the phone card show how they wrap or cut text. It has a second sentence, and a third one, so that it is clearly longer than any column.\nIt also has a line break, and then a final line.", "attachment": {"file": "note.pdf", "name": "note.pdf", "content_type": "application/pdf"}}, "created_at": "2026-11-02T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-02", "data": {"name": "Sample 02", "kind": "Gamma", "quantity": null, "amount": null, "due_on": null, "meets_at": null, "active": true, "owner": null, "category": null, "email": null, "phone": null, "website": null, "code": "S-0002"}, "created_at": "2026-11-03T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-03", "data": {"name": "Sample 03", "kind": "Delta", "quantity": 9, "amount": 370.35, "due_on": "2026-04-04", "meets_at": "2026-12-04T11:30:00+08:00", "active": false, "owner": "owner", "category": "cat-003", "email": "sample03@example.com", "phone": "+60 12-345 0003", "website": "https://example.com/s03", "code": "S-0003"}, "created_at": "2026-11-04T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-04", "data": {"name": "Sample 04", "kind": "Epsilon", "quantity": 12, "amount": 493.8, "due_on": "2026-05-05", "meets_at": "2026-12-05T12:30:00+08:00", "active": true, "owner": "owner", "category": "cat-004", "email": "sample04@example.com", "phone": "+60 12-345 0004", "website": "https://example.com/s04", "code": "S-0004"}, "created_at": "2026-11-05T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-05", "data": {"name": "Sample 05", "kind": "Alpha", "quantity": 15, "amount": 617.25, "due_on": "2026-06-06", "meets_at": "2026-12-06T13:30:00+08:00", "active": true, "owner": "owner", "category": "cat-005", "email": "sample05@example.com", "phone": "+60 12-345 0005", "website": "https://example.com/s05", "code": "S-0005"}, "created_at": "2026-11-06T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-06", "data": {"name": "Sample 06", "kind": "Beta", "quantity": 18, "amount": 740.7, "due_on": "2026-07-07", "meets_at": "2026-12-07T14:30:00+08:00", "active": false, "owner": "owner", "category": "cat-006", "email": "sample06@example.com", "phone": "+60 12-345 0006", "website": "https://example.com/s06", "code": "S-0006"}, "created_at": "2026-11-07T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-07", "data": {"name": "Sample 07", "kind": "Gamma", "quantity": 21, "amount": 864.15, "due_on": "2026-08-08", "meets_at": "2026-12-08T15:30:00+08:00", "active": true, "owner": "owner", "category": "cat-007", "email": "sample07@example.com", "phone": "+60 12-345 0007", "website": "https://example.com/s07", "code": "S-0007"}, "created_at": "2026-11-08T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-08", "data": {"name": "Sample 08", "kind": "Delta", "quantity": 24, "amount": 987.6, "due_on": "2026-09-09", "meets_at": "2026-12-09T16:30:00+08:00", "active": true, "owner": "owner", "category": "cat-008", "email": "sample08@example.com", "phone": "+60 12-345 0008", "website": "https://example.com/s08", "code": "S-0008"}, "created_at": "2026-11-09T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-09", "data": {"name": "Sample 09", "kind": "Epsilon", "quantity": 27, "amount": 1111.05, "due_on": "2026-10-10", "meets_at": "2026-12-10T08:30:00+08:00", "active": false, "owner": "owner", "category": "cat-009", "email": "sample09@example.com", "phone": "+60 12-345 0009", "website": "https://example.com/s09", "code": "S-0009"}, "created_at": "2026-11-10T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-10", "data": {"name": "Sample 10", "kind": "Alpha", "quantity": 30, "amount": 1234.5, "due_on": "2026-11-11", "meets_at": "2026-12-11T09:30:00+08:00", "active": true, "owner": "owner", "category": "cat-010", "email": "sample10@example.com", "phone": "+60 12-345 0010", "website": "https://example.com/s10", "code": "S-0010"}, "created_at": "2026-11-11T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-11", "data": {"name": "Sample 11", "kind": "Beta", "quantity": 33, "amount": 1357.95, "due_on": "2026-12-12", "meets_at": "2026-12-12T10:30:00+08:00", "active": true, "owner": "owner", "category": "cat-011", "email": "sample11@example.com", "phone": "+60 12-345 0011", "website": "https://example.com/s11", "code": "S-0011"}, "created_at": "2026-11-12T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-12", "data": {"name": "Sample 12", "kind": "Gamma", "quantity": 36, "amount": 1481.4, "due_on": "2026-01-13", "meets_at": "2026-12-13T11:30:00+08:00", "active": false, "owner": "owner", "category": "cat-012", "email": "sample12@example.com", "phone": "+60 12-345 0012", "website": "https://example.com/s12", "code": "S-0012"}, "created_at": "2026-11-13T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-13", "data": {"name": "Sample 13", "kind": "Delta", "quantity": 39, "amount": 1604.85, "due_on": "2026-02-14", "meets_at": "2026-12-14T12:30:00+08:00", "active": true, "owner": "owner", "category": "cat-013", "email": "sample13@example.com", "phone": "+60 12-345 0013", "website": "https://example.com/s13", "code": "S-0013"}, "created_at": "2026-11-14T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-14", "data": {"name": "Sample 14", "kind": "Epsilon", "quantity": 42, "amount": 1728.3, "due_on": "2026-03-15", "meets_at": "2026-12-15T13:30:00+08:00", "active": true, "owner": "owner", "category": "cat-014", "email": "sample14@example.com", "phone": "+60 12-345 0014", "website": "https://example.com/s14", "code": "S-0014"}, "created_at": "2026-11-15T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-15", "data": {"name": "Sample 15", "kind": "Alpha", "quantity": 45, "amount": 1851.75, "due_on": "2026-04-16", "meets_at": "2026-12-16T14:30:00+08:00", "active": false, "owner": "owner", "category": "cat-015", "email": "sample15@example.com", "phone": "+60 12-345 0015", "website": "https://example.com/s15", "code": "S-0015"}, "created_at": "2026-11-16T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-16", "data": {"name": "Sample 16", "kind": "Beta", "quantity": 48, "amount": 1975.2, "due_on": "2026-05-17", "meets_at": "2026-12-17T15:30:00+08:00", "active": true, "owner": "owner", "category": "cat-016", "email": "sample16@example.com", "phone": "+60 12-345 0016", "website": "https://example.com/s16", "code": "S-0016"}, "created_at": "2026-11-17T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-17", "data": {"name": "Sample 17", "kind": "Gamma", "quantity": 51, "amount": 2098.65, "due_on": "2026-06-18", "meets_at": "2026-12-18T16:30:00+08:00", "active": true, "owner": "owner", "category": "cat-017", "email": "sample17@example.com", "phone": "+60 12-345 0017", "website": "https://example.com/s17", "code": "S-0017"}, "created_at": "2026-11-18T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-18", "data": {"name": "Sample 18", "kind": "Delta", "quantity": 54, "amount": 2222.1, "due_on": "2026-07-19", "meets_at": "2026-12-19T08:30:00+08:00", "active": false, "owner": "owner", "category": "cat-018", "email": "sample18@example.com", "phone": "+60 12-345 0018", "website": "https://example.com/s18", "code": "S-0018"}, "created_at": "2026-11-19T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-19", "data": {"name": "Sample 19", "kind": "Epsilon", "quantity": 57, "amount": 2345.55, "due_on": "2026-08-20", "meets_at": "2026-12-20T09:30:00+08:00", "active": true, "owner": "owner", "category": "cat-019", "email": "sample19@example.com", "phone": "+60 12-345 0019", "website": "https://example.com/s19", "code": "S-0019"}, "created_at": "2026-11-20T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-20", "data": {"name": "Sample 20", "kind": "Alpha", "quantity": 60, "amount": 2469.0, "due_on": "2026-09-21", "meets_at": "2026-12-21T10:30:00+08:00", "active": true, "owner": "owner", "category": "cat-020", "email": "sample20@example.com", "phone": "+60 12-345 0020", "website": "https://example.com/s20", "code": "S-0020"}, "created_at": "2026-11-21T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-21", "data": {"name": "Sample 21", "kind": "Beta", "quantity": 63, "amount": 2592.45, "due_on": "2026-10-22", "meets_at": "2026-12-22T11:30:00+08:00", "active": false, "owner": "owner", "category": "cat-021", "email": "sample21@example.com", "phone": "+60 12-345 0021", "website": "https://example.com/s21", "code": "S-0021"}, "created_at": "2026-11-22T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-22", "data": {"name": "Sample 22", "kind": "Gamma", "quantity": 66, "amount": 2715.9, "due_on": "2026-11-23", "meets_at": "2026-12-23T12:30:00+08:00", "active": true, "owner": "owner", "category": "cat-022", "email": "sample22@example.com", "phone": "+60 12-345 0022", "website": "https://example.com/s22", "code": "S-0022"}, "created_at": "2026-11-23T09:00:00+08:00"}
+{"entity": "Sample", "id": "s-23", "data": {"name": "Sample 23", "kind": "Delta", "quantity": 69, "amount": 2839.35, "due_on": "2026-12-24", "meets_at": "2026-12-24T13:30:00+08:00", "active": true, "owner": "owner", "category": "cat-023", "email": "sample23@example.com", "phone": "+60 12-345 0023", "website": "https://example.com/s23", "code": "S-0023"}, "created_at": "2026-11-24T09:00:00+08:00"}
+{"entity": "Request", "id": "r-1", "data": {"subject": "Draft with lines", "status": "Draft", "requested_by": "owner", "number": "R-0001"}}
+{"entity": "Request", "id": "r-2", "data": {"subject": "Waiting for approval", "status": "Submitted", "requested_by": "owner", "number": "R-0002"}}
+{"entity": "Request", "id": "r-3", "data": {"subject": "Approved request", "status": "Approved", "requested_by": "owner", "approved_by": "owner", "approved_on": "2026-11-20", "number": "R-0003"}}
+{"entity": "Request", "id": "r-4", "data": {"subject": "Finished request", "status": "Done", "requested_by": "owner", "approved_by": "owner", "approved_on": "2026-11-10", "number": "R-0004"}}
+{"entity": "Request", "id": "r-5", "data": {"subject": "Rejected request", "status": "Rejected", "requested_by": "owner", "reject_reason": "Over budget", "number": "R-0005"}}
+{"entity": "Request", "id": "r-6", "data": {"subject": "Cancelled request", "status": "Cancelled", "requested_by": "owner", "number": "R-0006"}}
+{"entity": "Request", "id": "r-7", "data": {"subject": "Empty draft", "status": "Draft", "requested_by": "owner"}}
+{"entity": "Request", "id": "r-8", "data": {"subject": "Second one waiting", "status": "Submitted", "requested_by": "owner", "number": "R-0008"}}
+{"entity": "RequestLine", "id": "l-001", "data": {"request": "r-1", "item": "Item 1 of r-1", "qty": 1, "unit_price": 11.5}}
+{"entity": "RequestLine", "id": "l-002", "data": {"request": "r-1", "item": "Item 2 of r-1", "qty": 2, "unit_price": 23.0}}
+{"entity": "RequestLine", "id": "l-003", "data": {"request": "r-1", "item": "Item 3 of r-1", "qty": 3, "unit_price": 34.5}}
+{"entity": "RequestLine", "id": "l-004", "data": {"request": "r-1", "item": "Item 4 of r-1", "qty": 4, "unit_price": 46.0}}
+{"entity": "RequestLine", "id": "l-005", "data": {"request": "r-1", "item": "Item 5 of r-1", "qty": 5, "unit_price": 57.5}}
+{"entity": "RequestLine", "id": "l-006", "data": {"request": "r-2", "item": "Item 1 of r-2", "qty": 1, "unit_price": 16.5}}
+{"entity": "RequestLine", "id": "l-007", "data": {"request": "r-2", "item": "Item 2 of r-2", "qty": 2, "unit_price": 28.0}}
+{"entity": "RequestLine", "id": "l-008", "data": {"request": "r-2", "item": "Item 3 of r-2", "qty": 3, "unit_price": 39.5}}
+{"entity": "RequestLine", "id": "l-009", "data": {"request": "r-3", "item": "Item 1 of r-3", "qty": 1, "unit_price": 19.5}}
+{"entity": "RequestLine", "id": "l-010", "data": {"request": "r-3", "item": "Item 2 of r-3", "qty": 2, "unit_price": 31.0}}
+{"entity": "RequestLine", "id": "l-011", "data": {"request": "r-3", "item": "Item 3 of r-3", "qty": 3, "unit_price": 42.5}}
+{"entity": "RequestLine", "id": "l-012", "data": {"request": "r-4", "item": "Item 1 of r-4", "qty": 1, "unit_price": 22.5}}
+{"entity": "RequestLine", "id": "l-013", "data": {"request": "r-4", "item": "Item 2 of r-4", "qty": 2, "unit_price": 34.0}}
+{"entity": "RequestLine", "id": "l-014", "data": {"request": "r-4", "item": "Item 3 of r-4", "qty": 3, "unit_price": 45.5}}
+{"entity": "RequestLine", "id": "l-015", "data": {"request": "r-5", "item": "Item 1 of r-5", "qty": 1, "unit_price": 25.5}}
+{"entity": "RequestLine", "id": "l-016", "data": {"request": "r-5", "item": "Item 2 of r-5", "qty": 2, "unit_price": 37.0}}
+{"entity": "RequestLine", "id": "l-017", "data": {"request": "r-5", "item": "Item 3 of r-5", "qty": 3, "unit_price": 48.5}}
+{"entity": "RequestLine", "id": "l-018", "data": {"request": "r-6", "item": "Item 1 of r-6", "qty": 1, "unit_price": 28.5}}
+{"entity": "RequestLine", "id": "l-019", "data": {"request": "r-6", "item": "Item 2 of r-6", "qty": 2, "unit_price": 40.0}}
+{"entity": "RequestLine", "id": "l-020", "data": {"request": "r-6", "item": "Item 3 of r-6", "qty": 3, "unit_price": 51.5}}
+{"entity": "RequestLine", "id": "l-021", "data": {"request": "r-8", "item": "Item 1 of r-8", "qty": 1, "unit_price": 31.5}}
+{"entity": "RequestLine", "id": "l-022", "data": {"request": "r-8", "item": "Item 2 of r-8", "qty": 2, "unit_price": 43.0}}
+{"entity": "RequestLine", "id": "l-023", "data": {"request": "r-8", "item": "Item 3 of r-8", "qty": 3, "unit_price": 54.5}}

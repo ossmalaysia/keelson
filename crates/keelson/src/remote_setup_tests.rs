@@ -942,7 +942,7 @@ fn remote_cloudflare_client_pins_origin_and_disables_redirects() {
 fn remote_review_ui_and_docs() {
     let ui = include_str!("../../../ui/index.html");
     assert!(ui.contains("ttl.textContent=n==='Remote'?'Remote access':"));
-    assert!(ui.contains("token=$('input',{type:'password',autocomplete:'new-password'})"));
+    assert!(ui.contains("token=ui.input({type:'password',autocomplete:'new-password'})"));
     let docs = include_str!("../../../docs/remote-access.md");
     for s in ["remote-access/", "0700", "0775", "remote-access.lock", "remote-access-revision", "until you revoke it there"] { assert!(docs.contains(s), "{s}"); }
     assert!(!include_str!("../../../LEARNING.md").contains("Remote-access verification in this sandbox"));

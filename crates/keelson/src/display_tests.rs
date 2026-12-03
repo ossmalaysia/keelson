@@ -111,6 +111,28 @@ fn meta_gives_the_list_columns_each_person_may_read() {
 }
 
 #[test]
+fn meta_gives_the_page_size_and_the_phone_card() {
+    let with = APP.replace("    list: [number, customer, status, display_total, cost]\n", "    list: [number, customer, status, display_total, cost]\n    page_size: 40\n    card: { subtitle: [customer], amount: display_total, badge: status }\n");
+    let mut t = workspace(&with);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    let q = &meta(&mut t, &admin)["entities"]["Quotation"];
+    assert_eq!(q["page_size"], json!(40));
+    assert_eq!(q["card"], json!({"title": null, "subtitle": ["customer"], "amount": "display_total", "badge": "status"}));
+    let m = meta(&mut t, &sales);
+    assert_eq!(m["entities"]["Customer"]["page_size"], Value::Null, "none unless the contract says");
+    assert_eq!(m["entities"]["Customer"]["card"], Value::Null);
+    // a name this person may not read is left out of the card
+    let hidden = APP.replace("    list: [number, customer, status, display_total, cost]\n", "    card: { subtitle: [customer, cost], title: number }\n");
+    let mut t = workspace(&hidden);
+    let sales = t.sales.clone();
+    assert_eq!(meta(&mut t, &sales)["entities"]["Quotation"]["card"]["subtitle"], json!(["customer"]));
+    let bad = |extra: &str| check(&APP.replace("    list: [number, customer, status, display_total, cost]\n", &format!("    list: [number, customer, status, display_total, cost]\n{}", extra)));
+    assert!(bad("    page_size: 500\n").contains("Quotation.page_size: must be a whole number from 1 to 200"));
+    assert!(bad("    card: { amount: status }\n").contains("Quotation.card.amount: `status` must be a money or number"));
+    assert!(bad("    card: { badge: stat }\n").contains("`stat` is not a field of Quotation"));
+}
+
+#[test]
 fn a_header_names_its_lines_and_they_are_read_and_written_through_the_record_endpoints() {
     let mut t = workspace(APP);
     let (admin, sales, nobody) = (t.admin.clone(), t.sales.clone(), t.nobody.clone());

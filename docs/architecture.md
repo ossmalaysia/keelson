@@ -116,6 +116,9 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
 3. **Scope check** in `route()`, then **access rules** for the entity: a record
    the caller may not read is reported as not found; an action their roles do
    not allow is refused; fields they may not see or set are removed or refused.
+   A rule that reads through a link (`account.owner.login == user.name`) gets
+   the linked records from `access::Links`, read as stored and never returned;
+   a list loads them a link at a time for all its rows.
 4. **Field validation**: unknown fields, required, enum values, numeric types,
    defaults; optimistic concurrency if the client sent `version`.
 5. **Totals**: rollups over child records are recalculated from the children

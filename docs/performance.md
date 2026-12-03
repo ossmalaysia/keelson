@@ -149,7 +149,10 @@ Times are the median (p50) per request; throughput is requests per second.
   the cautious figure.
 
 **Not measured yet:** PostgreSQL, the Cloudflare Worker, and people with
-access rules (each rule adds a check per record).
+access rules (each rule adds a check per record). A rule that reads through
+links adds, per list, one query per link and per 100 distinct linked
+records (records read by id), not one per row; pinned by
+`access_links_tests::a_list_reads_linked_records_in_batches`.
 
 ## How to reproduce
 

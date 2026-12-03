@@ -20,8 +20,41 @@
 //!   everyone who can sign in.
 //! - Admins (and trusted local tools) see and do everything.
 //! - Every check fails closed: a rule that cannot be evaluated denies.
+//!
+//! **Rules that read through a link.** A `where` may read a stored field of a
+//! linked record, up to `lookups::MAX_HOPS` links away:
+//!
+//! ```yaml
+//! Job:
+//!   access:
+//!     - { roles: [tech], allow: [read, update],
+//!         where: "account.owner.login == user.name || account.backup.login == user.name" }
+//! ```
+//!
+//! - The linked records are read as stored, with the server's rights: the
+//!   person need not be able to read them, and none of their values is ever
+//!   returned. The rule's yes or no only decides access.
+//! - An empty link, or one pointing at no record, reads `null` at every field
+//!   (so `account.owner.login == user.name` is false, and the other half of an
+//!   `||` still decides).
+//! - Only stored fields, never computed values or totals, of a linked record;
+//!   never a field with a `read` list (the answer would tell something about
+//!   it); never back through an entity already on the path (no loops). The
+//!   contract check refuses anything else.
+//! - Every check takes a `Links`, which reads each linked record once per
+//!   operation; a list loads them a link at a time for all its rows (`IN`
+//!   queries by id, `prefetch`), never one query per row.
+//! - The walk that decides which values a person may see (`hidden`) treats a
+//!   lookup or a rollup over an entity they cannot read in full as visible
+//!   only when reading one record provably means they can read the other: the
+//!   linked entity's rule is the same condition seen from the other side
+//!   (`reaches`). Otherwise it stays hidden, as before.
 use crate::auth::Actor;
+use crate::db::Db;
+use keelson_expr::{Expr, Kind, LINKS_KEY};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::{BTreeSet, HashMap};
 
 pub const ACTIONS: [&str; 4] = ["read", "create", "update", "delete"];
@@ -92,22 +125,290 @@ fn user_value(actor: &Actor, mine: &BTreeSet<String>) -> Value {
     json!({"name": actor.name, "roles": mine.iter().collect::<Vec<_>>()})
 }
 
-/// May this person perform `action` on this record?
-pub fn can(contract: &Value, edef: &Value, actor: &Actor, action: &str, record: &Value) -> bool {
+/// May this person perform `action` on this record? Reads the records a rule
+/// follows a link to through a fresh `Links`; use `can_with` to share one.
+pub fn can(db: &Db, contract: &Value, edef: &Value, actor: &Actor, action: &str, record: &Value) -> bool {
+    can_with(&Links::new(db, contract), edef, actor, action, record)
+}
+
+/// `can`, reading linked records through `links` (kept for one operation).
+pub fn can_with(links: &Links, edef: &Value, actor: &Actor, action: &str, record: &Value) -> bool {
     if actor.all_data {
         return true;
     }
-    let mine = effective(contract, &actor.roles);
-    let Some(rules) = granting(edef, &mine, action) else { return true };
+    let mine = effective(links.contract, &actor.roles);
+    let plan = links.plan(edef, &mine, action);
+    let Plan::Rules { conditions, needed } = plan.as_ref() else { return true };
     let mut bindings = keelson_engine::bindings(edef, record);
     if let Some(o) = bindings.as_object_mut() {
+        // never linked records that a stored or posted record carries itself
+        o.remove(LINKS_KEY);
         o.insert("user".into(), user_value(actor, &mine));
     }
-    rules.iter().any(|rule| match rule.get("where") {
-        None => true,
-        // only an explicit `true` grants access; a `where` that is not text denies
-        Some(w) => w.as_str().and_then(|w| keelson_expr::parse(w).and_then(|e| keelson_expr::eval(&e, &bindings)).ok()) == Some(Value::Bool(true)),
-    })
+    let mut attached = false;
+    for (e, linked) in conditions {
+        if *linked && !attached {
+            // a linked record that could not be read: no condition that needs one grants
+            let Some(found) = links.for_record(record, needed) else { return false };
+            if let Some(o) = bindings.as_object_mut() {
+                o.insert(LINKS_KEY.into(), Value::Object(found));
+            }
+            attached = true;
+        }
+        // only an explicit `true` grants access
+        if keelson_expr::eval(e, &bindings).ok() == Some(Value::Bool(true)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How one entity's rules decide one action for one set of roles, worked
+/// out once per `Links`.
+enum Plan {
+    /// No access rules, or a rule with no condition: every record.
+    All,
+    /// The conditions that may grant (those reading only the record first,
+    /// each with whether it reads through a link), and the linked records
+    /// they read. A `where` that is not text or does not parse is left out:
+    /// it never grants.
+    Rules { conditions: Vec<(Expr, bool)>, needed: Vec<(Vec<String>, String)> },
+}
+
+fn plan_for(contract: &Value, edef: &Value, mine: &BTreeSet<String>, action: &str) -> Plan {
+    let Some(rules) = granting(edef, mine, action) else { return Plan::All };
+    if rules.iter().any(|r| r.get("where").is_none()) {
+        return Plan::All;
+    }
+    let wheres: Vec<&str> = rules.iter().filter_map(|r| r.get("where").and_then(|w| w.as_str())).collect();
+    let mut conditions: Vec<(Expr, bool)> = wheres
+        .iter()
+        .filter_map(|w| keelson_expr::parse(w).ok())
+        .map(|e| {
+            let linked = !link_paths(&e).is_empty();
+            (e, linked)
+        })
+        .collect();
+    conditions.sort_by_key(|(_, linked)| *linked);
+    Plan::Rules { conditions, needed: needs(contract, edef, wheres.into_iter()) }
+}
+
+/// The records of `items` this person may read, loading what their rules
+/// read through links for all of them at once.
+pub fn readable(links: &Links, edef: &Value, actor: &Actor, items: Vec<Value>) -> Vec<Value> {
+    links.prefetch(edef, actor, "read", &items);
+    items.into_iter().filter(|r| can_with(links, edef, actor, "read", r)).collect()
+}
+
+/// The paths of an expression that read through a link (`account.owner.login`);
+/// `user.name` is the person, not a link.
+fn link_paths(e: &Expr) -> Vec<Vec<String>> {
+    keelson_expr::paths(e).into_iter().filter(|p| p.len() > 1 && p[0] != "user").collect()
+}
+
+/// Does this access condition read through a link?
+pub fn reads_links(src: &str) -> bool {
+    keelson_expr::parse(src).map(|e| !link_paths(&e).is_empty()).unwrap_or(false)
+}
+
+/// The linked records some access rules read: each as the path that leads to
+/// it and its entity, shortest first. A path that cannot be followed is left
+/// out, so the rule reading it fails and denies.
+fn needs<'a>(contract: &Value, edef: &Value, wheres: impl Iterator<Item = &'a str>) -> Vec<(Vec<String>, String)> {
+    let mut out: Vec<(Vec<String>, String)> = vec![];
+    for w in wheres {
+        let Ok(e) = keelson_expr::parse(w) else { continue };
+        for p in link_paths(&e) {
+            let mut def = edef;
+            for k in 1..p.len().min(crate::lookups::MAX_HOPS + 1) {
+                let Some(target) = crate::lookups::ref_target(def, &p[k - 1]) else { break };
+                let Some(tdef) = contract.get("entities").and_then(|x| x.get(target)) else { break };
+                let pre = p[..k].to_vec();
+                if !out.iter().any(|(x, _)| *x == pre) {
+                    out.push((pre, target.to_string()));
+                }
+                def = tdef;
+            }
+        }
+    }
+    out.sort_by_key(|(p, _)| p.len());
+    out
+}
+
+/// Linked records that access rules read, for one operation: each read once,
+/// as stored, with the server's rights. Never kept across a write.
+pub struct Links<'a> {
+    db: Option<&'a Db>,
+    pub contract: &'a Value,
+    /// `None`: no such record.
+    cache: RefCell<HashMap<(String, String), Option<Value>>>,
+    /// Plans by entity definition (its address: the contract is borrowed for
+    /// as long as this lives), action and roles.
+    plans: RefCell<HashMap<(usize, String, String), Rc<Plan>>>,
+}
+
+/// How many ids one `IN (...)` query asks for.
+const CHUNK: usize = 100;
+
+impl<'a> Links<'a> {
+    pub fn new(db: &'a Db, contract: &'a Value) -> Links<'a> {
+        Links { db: Some(db), contract, cache: RefCell::new(HashMap::new()), plans: RefCell::new(HashMap::new()) }
+    }
+
+    /// Links that read no database: every linked record is missing unless
+    /// `know` gave it. For tests only: a missing record reads null, which a
+    /// `!=` rule takes as a yes.
+    #[cfg(test)]
+    pub fn none(contract: &'a Value) -> Links<'a> {
+        Links { db: None, contract, cache: RefCell::new(HashMap::new()), plans: RefCell::new(HashMap::new()) }
+    }
+
+    fn plan(&self, edef: &Value, mine: &BTreeSet<String>, action: &str) -> Rc<Plan> {
+        let key = (edef as *const Value as usize, action.to_string(), mine.iter().cloned().collect::<Vec<_>>().join(","));
+        if let Some(p) = self.plans.borrow().get(&key) {
+            return p.clone();
+        }
+        let p = Rc::new(plan_for(self.contract, edef, mine, action));
+        self.plans.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// Takes this record of `ent` as stored (tests only).
+    #[cfg(test)]
+    pub fn know(&self, ent: &str, rec: Value) {
+        if let Some(id) = rec.get("id").and_then(|i| i.as_str()).map(String::from) {
+            self.cache.borrow_mut().insert((ent.to_string(), id), Some(rec));
+        }
+    }
+
+    /// Reads, a link at a time and many ids per query, every linked record
+    /// that the rules giving `action` to this person read for `records`.
+    pub fn prefetch(&self, edef: &Value, actor: &Actor, action: &str, records: &[Value]) {
+        if actor.all_data || self.db.is_none() {
+            return;
+        }
+        let plan = self.plan(edef, &effective(self.contract, &actor.roles), action);
+        // every record, or no condition that reads through a link: nothing to read
+        let Plan::Rules { conditions, needed } = plan.as_ref() else { return };
+        if !conditions.iter().any(|(_, linked)| *linked) {
+            return;
+        }
+        // the ids found at each path, a link at a time
+        let mut at: HashMap<Vec<String>, BTreeSet<String>> = HashMap::new();
+        for (pre, target) in needed {
+            let seg = &pre[pre.len() - 1];
+            let mut ids = BTreeSet::new();
+            if pre.len() == 1 {
+                for r in records {
+                    if let Some(id) = r.get(seg).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        ids.insert(id.to_string());
+                    }
+                }
+            } else {
+                let parent = &pre[..pre.len() - 1];
+                let Some((_, pent)) = needed.iter().find(|(p, _)| p.as_slice() == parent) else { continue };
+                let cache = self.cache.borrow();
+                for pid in at.get(parent).into_iter().flatten() {
+                    if let Some(Some(rec)) = cache.get(&(pent.clone(), pid.clone())) {
+                        if let Some(id) = rec.get(seg).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+            self.load(target, &ids);
+            at.insert(pre.clone(), ids);
+        }
+    }
+
+    /// Reads the records of `ent` with these ids that are not read yet. A
+    /// read that fails leaves them unknown, so a check needing one denies
+    /// (never "no such record", which a `!=` rule would take as a yes).
+    fn load(&self, ent: &str, ids: &BTreeSet<String>) {
+        let Some(db) = self.db else { return };
+        let missing: Vec<String> = {
+            let cache = self.cache.borrow();
+            ids.iter().filter(|i| !cache.contains_key(&(ent.to_string(), (*i).clone()))).cloned().collect()
+        };
+        for chunk in missing.chunks(CHUNK) {
+            let Ok(found) = read_ids(db, ent, chunk) else { continue };
+            let mut cache = self.cache.borrow_mut();
+            for id in chunk {
+                cache.insert((ent.to_string(), id.clone()), None);
+            }
+            for r in found {
+                if let Some(id) = r.get("id").and_then(|i| i.as_str()).map(String::from) {
+                    cache.insert((ent.to_string(), id), Some(r));
+                }
+            }
+        }
+    }
+
+    /// Record `id` of `ent` as stored (`None`: no such record), read once;
+    /// `Err` when it could not be read.
+    fn get(&self, ent: &str, id: &str) -> Result<Option<Value>, ()> {
+        let key = (ent.to_string(), id.to_string());
+        let known = self.cache.borrow().contains_key(&key);
+        if !known {
+            self.load(ent, &[id.to_string()].into());
+        }
+        match self.cache.borrow().get(&key) {
+            Some(v) => Ok(v.clone()),
+            // without a database (tests), only what `know` gave exists
+            None if self.db.is_none() => Ok(None),
+            None => Err(()),
+        }
+    }
+
+    /// The linked records `needed` for one record, keyed by the path to each
+    /// (`keelson_expr::LINKS_KEY`). A missing one reads `null` at every field.
+    /// `None` when one could not be read.
+    fn for_record(&self, rec: &Value, needed: &[(Vec<String>, String)]) -> Option<Map<String, Value>> {
+        let mut out = Map::new();
+        for (pre, target) in needed {
+            let Some(tdef) = self.contract.get("entities").and_then(|e| e.get(target)) else { continue };
+            let owner = if pre.len() == 1 { Some(rec) } else { out.get(&pre[..pre.len() - 1].join(".")) };
+            let id = owner.and_then(|o| o.get(&pre[pre.len() - 1])).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+            let found = match id {
+                Some(id) => self.get(target, &id).ok()?,
+                None => None,
+            };
+            let v = match found {
+                Some(stored) => {
+                    let mut b = keelson_engine::bindings(tdef, &stored);
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove(LINKS_KEY);
+                    }
+                    b
+                }
+                None => nothing(tdef),
+            };
+            out.insert(pre.join("."), v);
+        }
+        Some(out)
+    }
+}
+
+/// Records of `ent` by id, as stored; an error if the database could not
+/// answer.
+fn read_ids(db: &Db, ent: &str, ids: &[String]) -> Result<Vec<Value>, crate::db::DbErr> {
+    let marks: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
+    let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE id IN ({})", ent, marks.join(", "));
+    let mut st = db.prepare(&sql)?;
+    let params: Vec<crate::db::Param> = ids.iter().map(crate::db::ToParam::to_param).collect();
+    st.query_map(params, |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?)))?.collect()
+}
+
+/// A linked record that is not there: `null` at every field.
+fn nothing(tdef: &Value) -> Value {
+    let mut o = Map::new();
+    o.insert("id".into(), Value::Null);
+    for part in ["fields", "computed"] {
+        for name in tdef.get(part).and_then(|f| f.as_object()).into_iter().flat_map(|f| f.keys()) {
+            o.insert(name.clone(), Value::Null);
+        }
+    }
+    Value::Object(o)
 }
 
 /// Could this person ever perform `action` on this entity (ignoring `where`)?
@@ -178,7 +479,7 @@ fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[Strin
             return true;
         }
         let Some(next) = crate::lookups::ref_target(def, seg).and_then(|t| contract.get("entities").and_then(|e| e.get(t))) else { return true };
-        if !reads_all(contract, next, actor) {
+        if !reaches(contract, def, seg, next, actor) {
             return true;
         }
         def = next;
@@ -206,16 +507,24 @@ pub fn copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, pa
 /// `blocked` is true, described for a message.
 fn leak_for(contract: &Value, edef: &Value, field: &str, blocked: impl Fn(&Actor) -> bool) -> Option<String> {
     let roles: Vec<String> = role_defs(contract).map(|r| r.keys().cloned().collect()).unwrap_or_default();
+    // Up to three roles: one to read the entity, one to read the field, and
+    // one whose rule on an entity further along the path is not met through
+    // the link (`reaches`). Dropping any other role keeps that rule failing
+    // and leaves fewer rules that could meet it, so a larger set adds nothing.
     let mut sets: Vec<Vec<String>> = vec![vec![]];
     for (i, a) in roles.iter().enumerate() {
         sets.push(vec![a.clone()]);
-        for b in &roles[i + 1..] {
+        for (j, b) in roles.iter().enumerate().skip(i + 1) {
             sets.push(vec![a.clone(), b.clone()]);
+            for c in &roles[j + 1..] {
+                sets.push(vec![a.clone(), b.clone(), c.clone()]);
+            }
         }
     }
     for set in sets {
         let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: set.clone(), all_data: false };
-        if !may_ever(contract, edef, &actor, "read") || hidden(contract, edef, &actor).contains(field) {
+        // reading the record, or the reply to creating or changing it
+        if !["read", "create", "update"].iter().any(|a| may_ever(contract, edef, &actor, a)) || hidden(contract, edef, &actor).contains(field) {
             continue;
         }
         if blocked(&actor) {
@@ -234,13 +543,108 @@ fn reads_all(contract: &Value, edef: &Value, actor: &Actor) -> bool {
     granting(edef, &effective(contract, &actor.roles), "read").map(|r| r.iter().any(|rule| rule.get("where").is_none())).unwrap_or(true)
 }
 
+/// The rules under which this person gets a record of the entity shown to
+/// them: reading it, and the reply to creating or changing it. `None`: no
+/// access rules.
+fn holding<'a>(edef: &'a Value, mine: &BTreeSet<String>) -> Option<Vec<&'a Value>> {
+    let mut out: Vec<&Value> = vec![];
+    for action in ["read", "create", "update"] {
+        for r in granting(edef, mine, action)? {
+            if !out.iter().any(|x| std::ptr::eq(*x, r)) {
+                out.push(r);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whenever this person can read a record of `from`, can they read the record
+/// its link `seg` points at (of `to`)? Yes when they can read every record of
+/// `to`, or when each condition that lets them read `from` is, seen through
+/// the link, a condition that lets them read `to` (see `implied`).
+fn reaches(contract: &Value, from: &Value, seg: &str, to: &Value, actor: &Actor) -> bool {
+    if reads_all(contract, to, actor) {
+        return true;
+    }
+    let mine = effective(contract, &actor.roles);
+    match (holding(from, &mine), granting(to, &mine, "read")) {
+        (Some(a), Some(b)) => implied(&a, None, &b, Some(seg)),
+        _ => false,
+    }
+}
+
+/// Whenever this person can read a record of `parent`, can they read every
+/// record of `child` whose link `via` points at it (what a rollup totals)?
+fn reaches_children(contract: &Value, parent: &Value, via: &str, child: &Value, actor: &Actor) -> bool {
+    if reads_all(contract, child, actor) {
+        return true;
+    }
+    let mine = effective(contract, &actor.roles);
+    match (holding(parent, &mine), granting(child, &mine, "read")) {
+        (Some(a), Some(b)) => implied(&a, Some(via), &b, None),
+        _ => false,
+    }
+}
+
+/// Does every rule of `have` (the rules that let someone read one record)
+/// grant only when one of `want` (the rules for the record at the other end
+/// of a link) grants too? Each `have` condition is split at its top-level
+/// `||`; every part must be, exactly, the whole condition of a `want` rule,
+/// after the link is put in front of the fields of one side (`rebase`). Then
+/// whenever `have` is true, the first part that is true (evaluation stops
+/// there) is that `want` rule, evaluated on the same values. Comparing whole
+/// conditions, never parts of `want`, keeps a `want` condition that could not
+/// be evaluated from counting. A rule with no condition in `have` is never
+/// implied here (the caller checks `reads_all`).
+fn implied(have: &[&Value], have_link: Option<&str>, want: &[&Value], want_link: Option<&str>) -> bool {
+    let shapes: Vec<String> = want.iter().filter_map(|r| r.get("where").and_then(|w| w.as_str())).filter_map(|w| keelson_expr::parse(w).ok()).map(|e| shape(&e, want_link)).collect();
+    !have.is_empty()
+        && have.iter().all(|r| {
+            let Some(Ok(e)) = r.get("where").and_then(|w| w.as_str()).map(keelson_expr::parse) else { return false };
+            shapes.contains(&shape(&e, have_link)) || disjuncts(&e).iter().all(|d| shapes.contains(&shape(d, have_link)))
+        })
+}
+
+/// The parts of `a || b || c`, or the expression itself.
+fn disjuncts(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        Kind::Bin(op, l, r) if op == "||" => {
+            let mut out = disjuncts(l);
+            out.extend(disjuncts(r));
+            out
+        }
+        _ => vec![e],
+    }
+}
+
+/// An expression's structure as text, ignoring spacing, with `link.` put in
+/// front of every field it reads (not `user`): `owner == user.name` through
+/// `account` is the shape of `account.owner == user.name`.
+fn shape(e: &Expr, link: Option<&str>) -> String {
+    let s = |x: &Expr| shape(x, link);
+    match &e.kind {
+        Kind::Lit(v) => v.to_string(),
+        Kind::Path(p) => match link {
+            Some(l) if p[0] != "user" => format!("{}.{}", l, p.join(".")),
+            _ => p.join("."),
+        },
+        Kind::List(items) => format!("[{}]", items.iter().map(s).collect::<Vec<_>>().join(",")),
+        Kind::Not(x) => format!("!({})", s(x)),
+        Kind::Neg(x) => format!("-({})", s(x)),
+        Kind::Bin(op, l, r) => format!("({} {} {})", s(l), op, s(r)),
+        Kind::In(x, l) => format!("({} in {})", s(x), s(l)),
+        Kind::Call(f, args) => format!("{}({})", f, args.iter().map(s).collect::<Vec<_>>().join(",")),
+    }
+}
+
 /// A rollup totals child records the server reads in full. It gives values
 /// away unless this person may read every child and the field it totals.
-fn rollup_reveals(contract: &Value, rollup: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> bool {
+fn rollup_reveals(contract: &Value, parent: &Value, rollup: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> bool {
     let child = rollup.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let Some(cdef) = contract.get("entities").and_then(|e| e.get(child)) else { return false };
+    let via = rollup.get("via").and_then(|v| v.as_str()).unwrap_or("");
     // rollups of rollups: past a sane depth, assume the worst
-    if depth > 8 || !reads_all(contract, cdef, actor) {
+    if depth > 8 || !reaches_children(contract, parent, via, cdef, actor) {
         return true;
     }
     let (hidden, blocked) = hidden_with_paths(contract, cdef, actor, depth + 1, memo);
@@ -288,7 +692,7 @@ fn hidden_with_paths_uncached(contract: &Value, edef: &Value, actor: &Actor, dep
     }
     for (name, cdef) in edef.get("computed").and_then(|f| f.as_object()).into_iter().flatten() {
         if let Some(r) = cdef.get("rollup") {
-            if rollup_reveals(contract, r, actor, depth, memo) {
+            if rollup_reveals(contract, edef, r, actor, depth, memo) {
                 out.insert(name.clone());
             }
         }
@@ -397,8 +801,12 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
                 }
             }
         }
+        // nor one that names fields of an entity they can never read
+        let names_unseen = |src: Option<&Value>| {
+            src.and_then(|s| s.as_str()).and_then(|s| keelson_expr::parse(s).ok()).map(|x| link_paths(&x).iter().any(|p| passes_unreadable(contract, &edef, actor, p))).unwrap_or(false)
+        };
         for rule in e.get_mut("access").and_then(|a| a.as_array_mut()).into_iter().flatten() {
-            if reveals(rule.get("where")) {
+            if reveals(rule.get("where")) || names_unseen(rule.get("where")) {
                 rule["where"] = json!("(a condition on a field you cannot see)");
             }
         }
@@ -409,6 +817,25 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
         });
     }
     c
+}
+
+/// Does `path` pass through an entity this person may never read, or a field
+/// of the way they may not read? (Its names are then not shown to them.)
+fn passes_unreadable(contract: &Value, edef: &Value, actor: &Actor, path: &[String]) -> bool {
+    let mut def = edef;
+    for seg in path {
+        let Some(f) = def.get("fields").and_then(|f| f.get(seg)) else { return true };
+        if field_blocked(contract, f, actor, "read") {
+            return true;
+        }
+        let Some(t) = crate::lookups::ref_target(def, seg) else { return false };
+        let Some(next) = contract.get("entities").and_then(|e| e.get(t)) else { return true };
+        if !may_ever(contract, next, actor, "read") {
+            return true;
+        }
+        def = next;
+    }
+    false
 }
 
 /// Contract checks for roles, access rules and field visibility.
@@ -486,12 +913,13 @@ pub fn check(contract: &Value) -> Vec<String> {
                         for c in calls.iter().filter(|c| !keelson_expr::FUNCTIONS.contains(&c.as_str())) {
                             errs.push(format!("{}.where: unknown function `{}`", at, c));
                         }
-                        // who may see a record cannot depend on another record they may not see
-                        for p in keelson_expr::paths(&ast).iter().filter(|p| p.len() > 1 && p[0] != "user") {
-                            errs.push(format!("{}.where: `{}` reads through a link; an access rule can use only the record's own fields and `user`", at, p.join(".")));
+                        for p in link_paths(&ast) {
+                            if let Some(e) = link_path_error(contract, ename, edef, &p) {
+                                errs.push(format!("{}.where: {}", at, e));
+                            }
                         }
                         for f in keelson_expr::references(&ast).0.iter().filter(|f| computed_reads_link(edef, f, 0)) {
-                            errs.push(format!("{}.where: `{}` is worked out through a link; an access rule can use only the record's own fields and `user`", at, f));
+                            errs.push(format!("{}.where: `{}` is worked out through a link; an access rule reads a linked record only directly (`link.field`), never through a computed field", at, f));
                         }
                     }
                     Some(Err(e)) => errs.push(format!("{}.where: does not parse: {}", at, e.0)),
@@ -501,6 +929,47 @@ pub fn check(contract: &Value) -> Vec<String> {
         }
     }
     errs
+}
+
+/// What is wrong with a path an access rule reads through a link, if anything:
+/// it must exist (at most `lookups::MAX_HOPS` links), end on a stored field
+/// that is not a file, pass no field with a `read` list (who sees a record
+/// would then tell something about a value some people may not see), and
+/// never come back to an entity already on the path.
+fn link_path_error(contract: &Value, ename: &str, edef: &Value, p: &[String]) -> Option<String> {
+    let shown = p.join(".");
+    // a first part that is not a field is reported with the other unknown names
+    edef.get("fields").and_then(|f| f.get(&p[0]))?;
+    let target = match crate::lookups::resolve(contract, edef, p) {
+        Ok(t) => t,
+        Err(e) => return Some(e),
+    };
+    if target.computed {
+        return Some(format!("`{}`: `{}` of {} is worked out; an access rule can read only a stored field through a link", shown, p[p.len() - 1], target.entity));
+    }
+    if target.def.get("type").and_then(|t| t.as_str()) == Some("file") {
+        return Some(format!("`{}`: `{}` of {} is a file; an access rule must compare a value", shown, p[p.len() - 1], target.entity));
+    }
+    let mut seen = vec![ename.to_string()];
+    let mut def = edef;
+    let mut name = ename.to_string();
+    for (i, seg) in p.iter().enumerate() {
+        let fdef = def.get("fields").and_then(|f| f.get(seg))?;
+        if fdef.get("read").is_some() {
+            return Some(format!("`{}`: `{}` of {} has a `read` list, so an access rule cannot depend on it (who sees a record would tell something about it)", shown, seg, name));
+        }
+        if i == p.len() - 1 {
+            break;
+        }
+        let t = crate::lookups::ref_target(def, seg)?;
+        if seen.iter().any(|s| s == t) {
+            return Some(format!("`{}` comes back to {}; an access rule cannot follow links in a loop", shown, t));
+        }
+        seen.push(t.to_string());
+        name = t.to_string();
+        def = contract.get("entities").and_then(|e| e.get(t))?;
+    }
+    None
 }
 
 /// Does computed field `name` read a value through a link, directly or
@@ -542,6 +1011,12 @@ pub fn summary(contract: &Value) -> Value {
                 actions.insert(action.to_string(), grant);
             }
             let mut e = Value::Object(actions);
+            // the linked records its conditions read, as `path: Entity`
+            let wheres: Vec<&str> = ACTIONS.iter().flat_map(|a| granting(edef, &mine, a).unwrap_or_default()).filter_map(|r| r.get("where").and_then(|w| w.as_str())).collect();
+            let through = needs(contract, edef, wheres.into_iter());
+            if !through.is_empty() {
+                e["reads_through_links"] = json!(through.iter().map(|(p, t)| (p.join("."), json!(t))).collect::<Map<String, Value>>());
+            }
             e["hidden_fields"] = json!(hidden(contract, edef, &actor));
             e["read_only_fields"] = json!(unwritable(contract, edef, &actor).difference(&hidden(contract, edef, &actor)).collect::<Vec<_>>());
             ents.insert(ename.clone(), e);
@@ -549,7 +1024,7 @@ pub fn summary(contract: &Value) -> Value {
         roles.insert(role.clone(), json!({"title": def.get("title"), "includes": mine, "entities": ents}));
     }
     json!({"roles": roles, "restricted_moves": crate::approvals::restricted_moves(contract),
-        "note": "Admins can see and do everything. An entity with no access rules is open to everyone who can sign in. A lifecycle move not listed under restricted_moves is open to anyone who may update the record."})
+        "note": "Admins can see and do everything. An entity with no access rules is open to everyone who can sign in. A lifecycle move not listed under restricted_moves is open to anyone who may update the record. A condition that reads through a link (`account.owner.login == user.name`; the records it reads are under reads_through_links) is checked against the linked records as stored, whether or not the person may read them; their values are never shown, and an empty link reads as null. A value looked up or totalled across such a link is shown only when reading one record means the person can read the other (the linked entity's condition is the same one seen from its side); otherwise it is in hidden_fields."})
 }
 
 #[cfg(test)]
@@ -617,25 +1092,25 @@ mod tests {
         let (sam, mei, fin) = (who("sam", &["sales"]), who("mei", &["manager"]), who("fin", &[]));
         let own = json!({"owner": "sam", "amount": 5});
         let other = json!({"owner": "siti", "amount": 5});
-        assert!(can(&c, deal(&c), &sam, "read", &own));
-        assert!(!can(&c, deal(&c), &sam, "read", &other));
-        assert!(!can(&c, deal(&c), &sam, "delete", &own), "sales has no delete rule");
-        assert!(can(&c, deal(&c), &mei, "delete", &other), "`all` covers every action");
-        assert!(!can(&c, deal(&c), &fin, "read", &own), "no role, no access");
-        assert!(can(&c, &c["entities"]["Note"], &fin, "delete", &json!({})), "no access rules: open");
+        assert!(can_with(&Links::none(&c), deal(&c), &sam, "read", &own));
+        assert!(!can_with(&Links::none(&c), deal(&c), &sam, "read", &other));
+        assert!(!can_with(&Links::none(&c), deal(&c), &sam, "delete", &own), "sales has no delete rule");
+        assert!(can_with(&Links::none(&c), deal(&c), &mei, "delete", &other), "`all` covers every action");
+        assert!(!can_with(&Links::none(&c), deal(&c), &fin, "read", &own), "no role, no access");
+        assert!(can_with(&Links::none(&c), &c["entities"]["Note"], &fin, "delete", &json!({})), "no access rules: open");
         let admin = Actor { all_data: true, ..who("root", &[]) };
-        assert!(can(&c, deal(&c), &admin, "delete", &other));
+        assert!(can_with(&Links::none(&c), deal(&c), &admin, "delete", &other));
     }
 
     #[test]
     fn a_where_that_cannot_be_evaluated_denies() {
         let mut c = contract();
         c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "owner =="}]);
-        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})));
+        assert!(!can_with(&Links::none(&c), deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})));
         c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": true}]);
-        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "a where that is not an expression denies");
+        assert!(!can_with(&Links::none(&c), deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "a where that is not an expression denies");
         c["entities"]["Deal"]["access"] = json!([{"roles": ["sales"], "allow": ["read"], "where": "owner"}]);
-        assert!(!can(&c, deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "only an explicit true grants");
+        assert!(!can_with(&Links::none(&c), deal(&c), &who("sam", &["sales"]), "read", &json!({"owner": "sam"})), "only an explicit true grants");
     }
 
     #[test]
@@ -821,5 +1296,139 @@ entities:
         let path = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(lookup_hidden(&c, &e["Split"], &clerk, &path(&["line", "quote", "total"])));
         assert!(!lookup_hidden(&c, &e["Split"], &clerk, &path(&["line", "quote", "company_rate"])));
+    }
+
+    /// People, accounts they own or back up, and jobs on those accounts.
+    fn linked() -> Value {
+        json!({
+            "roles": {"manager": {"title": "Manager"}, "clerk": {"title": "Clerk"}},
+            "entities": {
+                "Team": {"fields": {"code": {"type": "text"}}},
+                "Person": {"fields": {"name": {"type": "text"}, "login": {"type": "user"}, "salary": {"type": "money", "read": ["clerk"]}, "photo": {"type": "file"}, "boss": {"type": "ref", "entity": "Person"}, "team": {"type": "ref", "entity": "Team"}},
+                    "access": [{"roles": ["manager"], "allow": ["read"]}]},
+                "Account": {"fields": {"name": {"type": "text"}, "owner": {"type": "ref", "entity": "Person"}, "backup": {"type": "ref", "entity": "Person"}, "parent": {"type": "ref", "entity": "Account"}},
+                    "computed": {"label": {"type": "text", "expr": "name"}, "jobs": {"type": "number", "rollup": {"entity": "Job", "via": "account", "op": "count"}}},
+                    "access": [{"roles": ["manager"], "allow": ["read"], "where": "owner.login == user.name || backup.login == user.name"}]},
+                "Job": {"fields": {"account": {"type": "ref", "entity": "Account"}, "other": {"type": "ref", "entity": "Account"}, "title": {"type": "text"}},
+                    "computed": {"account_name": {"type": "text", "expr": "account.name"}, "other_name": {"type": "text", "expr": "other.name"}},
+                    "access": [{"roles": ["manager"], "allow": ["read", "create"], "where": "account.owner.login == user.name || account.backup.login == user.name"}]}
+            }
+        })
+    }
+
+    fn rule_errors(c: &Value, ent: &str, w: &str) -> String {
+        let mut c = c.clone();
+        c["entities"][ent]["access"] = json!([{"roles": ["manager"], "allow": ["read"], "where": w}]);
+        check(&c).join("\n")
+    }
+
+    #[test]
+    fn a_rule_reads_through_links_only_to_plain_stored_values() {
+        let c = linked();
+        assert_eq!(check(&c), Vec::<String>::new());
+        assert_eq!(rule_errors(&c, "Job", "account.owner.team.code == user.name"), "", "three links");
+        assert!(rule_errors(&c, "Job", "account.owner.boss.boss.login == user.name").contains("at most 3 links"));
+        assert!(rule_errors(&c, "Job", "account.nmae == ''").contains("`nmae` is not a field of Account"));
+        assert!(rule_errors(&c, "Job", "title.x == ''").contains("`title` is not a link"));
+        assert!(rule_errors(&c, "Job", "account.label == ''").contains("is worked out; an access rule can read only a stored field"));
+        assert!(rule_errors(&c, "Job", "account.jobs > 1").contains("is worked out"));
+        assert!(rule_errors(&c, "Job", "account.owner.photo != null").contains("is a file"));
+        assert!(rule_errors(&c, "Job", "account.owner.salary > 10").contains("`salary` of Person has a `read` list"));
+        assert!(rule_errors(&c, "Account", "parent.owner.login == user.name").contains("comes back to Account"));
+        assert!(rule_errors(&c, "Job", "account.parent.name == ''").contains("comes back to Account"));
+        assert!(rule_errors(&c, "Person", "boss.login == user.name").contains("comes back to Person"));
+        assert!(rule_errors(&c, "Job", "nope.x == ''").contains("`nope` is not a field of Job"));
+        // a computed field of the record itself that reads through a link stays refused
+        assert!(rule_errors(&c, "Job", "account_name == ''").contains("`account_name` is worked out through a link"));
+    }
+
+    fn rec(v: Value) -> Value {
+        v
+    }
+
+    #[test]
+    fn a_rule_through_links_reads_the_linked_records_as_stored_and_denies_on_doubt() {
+        let c = linked();
+        let job = &c["entities"]["Job"];
+        let links = Links::none(&c);
+        links.know("Person", rec(json!({"id": "p1", "name": "Ana", "login": "ana"})));
+        links.know("Person", rec(json!({"id": "p2", "name": "Ben", "login": "ben"})));
+        links.know("Account", rec(json!({"id": "a1", "owner": "p1", "backup": "p2"})));
+        links.know("Account", rec(json!({"id": "a2", "owner": "p2"})));
+        let (ana, ben, cid) = (who("ana", &["manager"]), who("ben", &["manager"]), who("cid", &["manager"]));
+        let on = |a: &str| json!({"id": "j", "account": a});
+        assert!(can_with(&links, job, &ana, "read", &on("a1")));
+        assert!(can_with(&links, job, &ben, "read", &on("a1")), "the backup");
+        assert!(!can_with(&links, job, &ana, "read", &on("a2")));
+        assert!(can_with(&links, job, &ben, "read", &on("a2")), "an empty backup does not stop the owner");
+        assert!(!can_with(&links, job, &cid, "read", &on("a1")));
+        assert!(!can_with(&links, job, &ana, "read", &on("")), "an empty link");
+        assert!(!can_with(&links, job, &ana, "read", &on("gone")), "a link to no record");
+        assert!(!can_with(&links, job, &ana, "read", &json!({"id": "j"})), "no link at all");
+        // a record never brings its own linked records
+        let forged = json!({"id": "j", "account": "a2", "$links": {"account": {"owner": "p1"}, "account.owner": {"login": "ana"}}});
+        assert!(!can_with(&links, job, &ana, "read", &forged));
+        // nobody without the role; an admin always
+        assert!(!can_with(&links, job, &who("ana", &["clerk"]), "read", &on("a1")));
+        assert!(can_with(&links, job, &Actor { all_data: true, ..who("root", &[]) }, "read", &on("a2")));
+        // `!=` against an empty link is true: the rule says so, so it grants
+        let mut c2 = c.clone();
+        c2["entities"]["Job"]["access"] = json!([{"roles": ["manager"], "allow": ["read"], "where": "account.backup.login != user.name"}]);
+        let l2 = Links::none(&c2);
+        l2.know("Account", rec(json!({"id": "a2", "owner": "p2"})));
+        assert!(can_with(&l2, &c2["entities"]["Job"], &ana, "read", &on("a2")));
+    }
+
+    #[test]
+    fn a_lookup_or_total_across_a_rule_link_shows_only_when_the_rules_match() {
+        let c = linked();
+        let m = who("ana", &["manager"]);
+        let p = |s: &str| s.split('.').map(String::from).collect::<Vec<_>>();
+        let job = &c["entities"]["Job"];
+        // reading a job means reading its account: the same condition seen from the job
+        assert!(!lookup_hidden(&c, job, &m, &p("account.name")));
+        assert!(!lookup_hidden(&c, job, &m, &p("account.owner.name")), "people are open to managers");
+        assert!(lookup_hidden(&c, job, &m, &p("other.name")), "the rule does not follow `other`");
+        assert!(lookup_hidden(&c, job, &m, &p("account.owner.salary")));
+        assert_eq!(hidden(&c, job, &m).into_iter().collect::<Vec<_>>(), ["other_name"]);
+        assert!(!hidden(&c, &c["entities"]["Account"], &m).contains("jobs"), "every job of a readable account is readable");
+        // the halves of the job's rule as two rules of the account: still the same
+        let mut c2 = c.clone();
+        c2["entities"]["Account"]["access"] = json!([
+            {"roles": ["manager"], "allow": ["read"], "where": "owner.login == user.name"},
+            {"roles": ["manager"], "allow": ["read"], "where": "backup.login == user.name"}]);
+        assert!(!lookup_hidden(&c2, &c2["entities"]["Job"], &m, &p("account.name")));
+        // ... but not the other way round: one account rule split over two job conditions is not shown to match
+        assert!(hidden(&c2, &c2["entities"]["Account"], &m).contains("jobs"));
+        // a looser job rule, or a stricter account rule, hides the lookup and the total
+        for (ent, w) in [("Job", "account.owner.login == user.name || title == 'x'"), ("Account", "owner.login == user.name")] {
+            let mut c3 = c.clone();
+            c3["entities"][ent]["access"] = json!([{"roles": ["manager"], "allow": ["read"], "where": w}]);
+            assert!(lookup_hidden(&c3, &c3["entities"]["Job"], &m, &p("account.name")), "{}", w);
+            assert!(hidden(&c3, &c3["entities"]["Account"], &m).contains("jobs"), "{}", w);
+        }
+        // a second role whose job rule is not met on the account hides it too
+        let mut c4 = c.clone();
+        c4["entities"]["Job"]["access"].as_array_mut().unwrap().push(json!({"roles": ["clerk"], "allow": ["read"], "where": "title == 'x'"}));
+        assert!(lookup_hidden(&c4, &c4["entities"]["Job"], &who("x", &["manager", "clerk"]), &p("account.name")));
+        assert!(!lookup_hidden(&c4, &c4["entities"]["Job"], &m, &p("account.name")));
+        assert!(lookup_leak(&c4, &c4["entities"]["Job"], "title", &p("account.name")).is_some());
+        assert!(lookup_leak(&c, job, "title", &p("account.name")).is_none());
+    }
+
+    #[test]
+    fn the_contract_and_the_summary_explain_rules_through_links() {
+        let c = linked();
+        let seen = contract_for(&c, &who("ana", &["manager"]));
+        assert_eq!(seen["entities"]["Job"]["access"][0]["where"], "account.owner.login == user.name || account.backup.login == user.name");
+        // someone who may never read the people does not see their field names in a rule
+        let mut c2 = c.clone();
+        c2["entities"]["Person"]["access"] = json!([{"roles": ["clerk"], "allow": ["read"]}]);
+        let seen = contract_for(&c2, &who("ana", &["manager"]));
+        assert_eq!(seen["entities"]["Job"]["access"][0]["where"], "(a condition on a field you cannot see)");
+        let s = summary(&c);
+        assert_eq!(s["roles"]["manager"]["entities"]["Job"]["reads_through_links"], json!({"account": "Account", "account.owner": "Person", "account.backup": "Person"}));
+        assert!(s["roles"]["clerk"]["entities"]["Job"].get("reads_through_links").is_none());
+        assert!(s["note"].as_str().unwrap().contains("never shown"));
     }
 }

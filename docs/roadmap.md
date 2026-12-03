@@ -15,10 +15,12 @@ acting, other records, or time passing.
 1. **Reading values through a link: access rules.** Lookups are done:
    `product.price` and `customer.credit_limit` in computed fields, rules,
    guards and a rollup's `where`, copying a linked value when a record moves
-   to a stage, and numbers such as `{customer.code}-{yyyy}-Q{seq:4}`. What
-   remains is letting an access rule follow a link (see item 7), and hiding a
-   lookup only from the records a person cannot read rather than from anyone
-   who cannot read all of them.
+   to a stage, and numbers such as `{customer.code}-{yyyy}-Q{seq:4}`. Access
+   rules follow links too (`account.owner.login == user.name`), and a lookup
+   or total across such a link stays visible when the two entities' rules
+   match. What remains is hiding a lookup only from the records a person
+   cannot read, rather than from anyone who cannot read all of them, when
+   the rules do not match.
 2. **Document numbers through a link.** Done with item 1.
 3. **Header and lines kept together.** Done: a line marked `part_of` its
    header re-checks the header's rules when it changes and is locked with it,
@@ -63,8 +65,10 @@ acting, other records, or time passing.
    certificates), appending a terms PDF, and the invoice and credit note
    rebuilt from Anchor Sprint's own.
 7. **Team-based access.** Rules such as "my team's deals" or "my manager
-   approves", based on teams or reporting lines, and access that follows a
-   link ("technicians see the customers of their own jobs").
+   approves", based on teams or reporting lines, and access that looks at
+   the records linking to this one ("technicians see the customers of their
+   own jobs"). Access that follows a link outward ("the jobs of accounts I
+   own or back up") is done.
 8. **Lists, reports and Excel.** Filter by range (dates from and to, amounts
    above a value), by several values, and totals by group for dashboards;
    filtering, sorting and paging done in the database so large tables stay

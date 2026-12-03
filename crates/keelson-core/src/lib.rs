@@ -16,6 +16,7 @@ pub mod files;
 pub mod guides;
 pub mod http;
 pub mod import;
+pub mod inbox;
 pub mod labels;
 pub mod lookups;
 pub mod mcp;
@@ -1248,7 +1249,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             validated = validate(edef, &input, None)?;
             plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
             data = rules(db, contract, ent, None, edef, None, validated, actor)?;
-            if !access::can(contract, edef, actor, "create", &Value::Object(data.clone())) {
+            if !access::can(db, contract, edef, actor, "create", &Value::Object(data.clone())) {
                 return Err(denied(&format!("create this {}", ent)));
             }
             id = new_id();
@@ -1272,7 +1273,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
             old_rec = Some(old);
             // the result must still be something this person is allowed to hold
-            if !access::can(contract, edef, actor, "update", &Value::Object(data.clone())) {
+            if !access::can(db, contract, edef, actor, "update", &Value::Object(data.clone())) {
                 return Err(denied(&format!("make this change to the {}", ent)));
             }
             id = rid.to_string();
@@ -1404,7 +1405,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 .and_then(|e| e.get(parts[3]))
                 .ok_or((404, "unknown_entity", format!("unknown entity `{}`", parts[3]), None))?;
             let rec = get_one(db, parts[3], parts[4])?;
-            if !access::can(contract, edef, actor, "read", &rec) {
+            if !access::can(db, contract, edef, actor, "read", &rec) {
                 return Err((404, "not_found", format!("{} `{}` not found", parts[3], parts[4]), None));
             }
             let mut rec = rec;
@@ -1519,9 +1520,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     access::strip(&mut r, &hide);
                     r
                 };
-                let items: Vec<Value> = items
+                // what access rules read through links is read for all rows at once
+                let items: Vec<Value> = access::readable(&access::Links::new(db, contract), edef, actor, items)
                     .into_iter()
-                    .filter(|r| access::can(contract, edef, actor, "read", r))
                     .map(|r| {
                         if all_first {
                             finish(r)
@@ -1562,7 +1563,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         let id = parts[4];
         let cur = get_one(db, ent, id)?;
         // a record you may not read does not exist, as far as you can tell
-        if !access::can(contract, edef, actor, "read", &cur) {
+        if !access::can(db, contract, edef, actor, "read", &cur) {
             return Err((404, "not_found", format!("{} `{}` not found", ent, id), None));
         }
         match method {
@@ -1575,7 +1576,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 Ok((200, r))
             }
             "PATCH" | "PUT" => {
-                if !access::can(contract, edef, actor, "update", &cur) {
+                if !access::can(db, contract, edef, actor, "update", &cur) {
                     return Err(denied(&format!("change this {}", ent)));
                 }
                 // final: nothing changes; in a `lock_states` state only a move (`write_record`)
@@ -1596,7 +1597,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 Ok((200, shown(write_record(db, contract, ent, edef, actor, input, Some((id, &cur)))?)))
             }
             "DELETE" => {
-                if !access::can(contract, edef, actor, "delete", &cur) {
+                if !access::can(db, contract, edef, actor, "delete", &cur) {
                     return Err(denied(&format!("delete this {}", ent)));
                 }
                 check_locked(ent, edef, &cur)?;
@@ -1677,6 +1678,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("DELETE", ["push", "subscriptions"]) => Ok((200, push::unsubscribe(&app.db, actor, &parse_body(body)?)?)),
         // ---- search across the app by record names and searchable fields (search.rs)
         ("GET", ["search"]) if !setup => Ok((200, search::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
+        // ---- the approval inbox: records waiting for a decision the caller may make (inbox.rs)
+        ("GET", ["inbox"]) if !setup => Ok((200, inbox::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         // ---- several record writes, all or nothing
         ("POST", ["batch"]) => parts::batch(&app.db, &app.contract, actor, body),
         // ---- admin: where each automatic number series stands

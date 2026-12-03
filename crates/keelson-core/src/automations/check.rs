@@ -43,7 +43,7 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     let actions = match d.get("do") {
         Some(Value::Array(a)) if !a.is_empty() => a,
         _ => {
-            errs.push(format!("{}.do: list at least one action (update, move, create or notify)", at));
+            errs.push(format!("{}.do: list at least one action (update, move, create, notify or for_each)", at));
             return errs;
         }
     };
@@ -206,18 +206,80 @@ struct Source<'a> {
 }
 
 fn check_action(src: &Source, at: &str, a: &Value) -> Vec<String> {
-    let Some(o) = a.as_object() else { return vec![format!("{}: an action is a map: update, move, create or notify", at)] };
-    let kinds: Vec<&str> = ["update", "move", "create", "notify"].into_iter().filter(|k| o.contains_key(*k)).collect();
-    let extra: Vec<&String> = o.keys().filter(|k| !["update", "move", "create", "notify", "record"].contains(&k.as_str())).collect();
+    let Some(o) = a.as_object() else { return vec![format!("{}: an action is a map: update, move, create, notify or for_each", at)] };
+    let kinds: Vec<&str> = ["update", "move", "create", "notify", "for_each"].into_iter().filter(|k| o.contains_key(*k)).collect();
+    let extra: Vec<&String> = o.keys().filter(|k| !["update", "move", "create", "notify", "for_each", "record"].contains(&k.as_str())).collect();
     if kinds.len() != 1 || !extra.is_empty() || (o.contains_key("record") && kinds != ["move"]) {
-        return vec![format!("{}: each action is exactly one of update, move, create or notify", at)];
+        return vec![format!("{}: each action is exactly one of update, move, create, notify or for_each", at)];
     }
     match kinds[0] {
         "update" => check_update(src, &format!("{}.update", at), &o["update"]),
         "move" => check_move(src, &format!("{}.move", at), &o["move"], o.get("record")),
         "notify" => crate::push::check_action(src.c, src.ename, src.edef, &format!("{}.notify", at), &o["notify"]),
+        "for_each" => check_for_each(src, &format!("{}.for_each", at), &o["for_each"]),
         _ => check_create(src, &format!("{}.create", at), &o["create"]),
     }
+}
+
+/// The records a `for_each` goes through, as a `Source` of their own (their
+/// actions are worked out on them): `entity` with a ref `via` pointing at the
+/// entity of the record that fired.
+fn for_each_source<'a>(src: &Source<'a>, at: &str, fe: &'a Value) -> Result<Source<'a>, String> {
+    let ename = fe.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+    let Some(edef) = entity(src.c, ename) else { return Err(format!("{}.entity: `{}` is not an entity", at, ename)) };
+    let via = fe.get("via").and_then(|v| v.as_str()).unwrap_or("");
+    let vdef = edef.pointer(&format!("/fields/{}", via));
+    let links = vdef.map(|d| d.get("type").and_then(|t| t.as_str()) == Some("ref") && d.get("entity").and_then(|e| e.as_str()) == Some(src.ename)).unwrap_or(false);
+    if !links {
+        return Err(format!("{}.via: `{}` must be a ref field of {} that points at {} (the record the automation runs on)", at, via, ename, src.ename));
+    }
+    Ok(Source { c: src.c, ename, edef })
+}
+
+/// `for_each: { entity, via, where, do }`: the linked records, and actions
+/// (update, move, notify) that change or tell about each of them.
+fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
+    let Some(o) = fe.as_object() else { return vec![format!("{}: give entity, via and do, e.g. {{ entity: Quotation, via: deal, where: \"status == 'DRAFT'\", do: [{{ move: withdraw }}] }}", at)] };
+    let mut errs: Vec<String> = o.keys().filter(|k| !["entity", "via", "where", "do"].contains(&k.as_str())).map(|k| format!("{}: `{}` is not part of a for_each (use entity, via, where and do)", at, k)).collect();
+    let child = match for_each_source(src, at, fe) {
+        Ok(s) => s,
+        Err(e) => {
+            errs.push(e);
+            return errs;
+        }
+    };
+    match o.get("where") {
+        None => {}
+        Some(Value::String(w)) => errs.extend(expr_errors(src.c, &format!("{}.where", at), child.ename, child.edef, w, &META)),
+        Some(_) => errs.push(format!("{}.where: must be an expression in quotes, on the {}, e.g. \"status == 'DRAFT'\"", at, child.ename)),
+    }
+    let actions = match o.get("do") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => {
+            errs.push(format!("{}.do: list at least one action (update, move or notify) for each {}", at, child.ename));
+            return errs;
+        }
+    };
+    for (i, a) in actions.iter().enumerate() {
+        let aat = format!("{}.do[{}]", at, i);
+        let kinds: Vec<&str> = a.as_object().map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+        match kinds.as_slice() {
+            ["update"] | ["move"] | ["notify"] => {
+                if a.pointer("/update/record").is_some() {
+                    errs.push(format!("{}.update.record: an action in a for_each changes the {} itself", aat, child.ename));
+                    continue;
+                }
+                errs.extend(check_action(&child, &aat, a));
+            }
+            ["for_each"] => errs.push(format!("{}: a for_each cannot hold another for_each", aat)),
+            _ => errs.push(format!("{}: each action of a for_each is exactly one of update, move or notify (on the {})", aat, child.ename)),
+        }
+    }
+    // `where` decides which records the actions reach: what they write tells its readers what it read
+    if let (Some(cond), true) = (o.get("where").and_then(|w| w.as_str()), errs.is_empty()) {
+        errs.extend(if_leaks(&child, &format!("{}.where", at), "where", cond, actions));
+    }
+    errs
 }
 
 /// `record:` names a `part_of` field of the record that fired; the action is
@@ -362,6 +424,11 @@ fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, same_record: bool) ->
 /// record that fired?). A new record shows itself to everyone who may read
 /// its entity (`id`); an update shows its fields; a move the lifecycle field.
 fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, String, bool)> {
+    // a for_each writes the linked records: never the record that fired
+    if let Some(fe) = a.get("for_each") {
+        let Ok(child) = for_each_source(src, "", fe) else { return vec![] };
+        return fe.get("do").and_then(|d| d.as_array()).into_iter().flatten().flat_map(|x| written(&child, x)).map(|(t, d, f, _)| (t, d, f, false)).collect();
+    }
     if let Some(c) = a.get("create") {
         let tname = c.get("entity").and_then(|e| e.as_str()).unwrap_or("");
         return entity(src.c, tname).map(|d| vec![(tname, d, "id".to_string(), false)]).unwrap_or_default();

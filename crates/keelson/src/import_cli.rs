@@ -152,6 +152,9 @@ fn print_report(r: &Report, opts: &Options) {
     for d in &r.dangling {
         println!("  dangling ref: {}", d);
     }
+    for (e, n) in &r.documents {
+        println!("  kept documents of {}: {}", e, n);
+    }
     let what = format!("{} records, {} files", r.records(), r.files);
     if opts.dry_run {
         println!("dry run: {} would be imported; nothing was written", what);

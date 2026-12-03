@@ -27,6 +27,8 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"entity": ent, "filter": {"type": "object", "description": "Exact-match field filter, e.g. {\"stage\": \"Proposal\"}"}, "limit": {"type": "integer"}, "offset": {"type": "integer", "description": "Records to skip; use next_offset from the previous call"}, "labels": {"type": "boolean", "description": "Also return the names (labels) of these records and of the records they link to"}}), &["entity"], true, false),
         tool("search_records", "Find records anywhere in the app by name or by a searchable field (a customer name, a quotation number, an email) when you do not know the entity or the id. Returns {items: [{entity, id, label, match: {field, value}}], truncated}: only records you may read, in menu order, names starting with the text first. Then use get_record with the entity and id.",
             json!({"q": {"type": "string", "description": "Text to look for, ignoring case"}, "limit": {"type": "integer", "description": "At most this many in all (default 20, max 50)"}, "per_entity": {"type": "integer", "description": "At most this many from one entity (default 5, max 20)"}, "entities": {"type": "array", "items": {"type": "string"}, "description": "Only these entities (any readable entity with a name or searchable field, even one left out of the search)"}}), &["q"], true, false),
+        tool("my_pending_approvals", "Records waiting for an approval decision you may make right now (every entity; your roles, access and the moves' guards are checked), newest waiting first. Each item has entity, id, label, state, waiting_since, a summary of its list columns and decisions: [{move, title, field, to, inputs, needs_input}]. Make a decision with update_record, setting `field` to `to` and filling the move's inputs, e.g. {\"status\": \"APPROVED\"} or {\"status\": \"DRAFT\", \"reject_reason\": \"...\"}. needs_input=true: the move's guard reads its inputs, so it is only known once they are filled. Ask the person before deciding for them.",
+            json!({"entity": {"type": "string", "description": "Only this entity"}, "limit": {"type": "integer", "description": "Default 50, max 200"}}), &[], true, false),
         tool("list_notifications", "Your own notifications (what the app's automations told you about), newest first, with how many are unread. Each has title, body, url (a link inside the app such as #/Quotation/<id>), entity and record_id.",
             json!({"unread": {"type": "boolean", "description": "Only unread ones"}, "limit": {"type": "integer", "description": "Default 50, max 200"}}), &[], true, false),
         tool("mark_notifications_read", "Mark one of your notifications read (id), or all of them (all=true).",
@@ -57,14 +59,14 @@ fn tools(scope: Scope) -> Vec<Value> {
             json!({"contract": contract}), &["contract"], true, false));
         t.push(tool("propose_change", "Submit a proposed contract as a change request for a human owner to approve in the Keelson UI. This does NOT apply it; nothing goes live without approval.",
             json!({"contract": contract, "summary": {"type": "string", "description": "One plain-language sentence on what changes and why."}}), &["contract", "summary"], false, false));
-        t.push(tool("check_access", "Who can do what: for each role in the contract, which entities it can read, create, update and delete (and under what condition), and which fields are hidden or read-only. Use it to answer questions like 'can sales see cost?' and to check a contract before proposing it.", json!({}), &[], true, false));
+        t.push(tool("check_access", "Who can do what: for each role in the contract, which entities it can read, create, update and delete (and under what condition), and which fields are hidden or read-only. A condition may read through links (`account.owner.login == user.name`); `reads_through_links` names the linked records it reads, which are checked as stored and never shown. Use it to answer questions like 'can sales see cost?' and to check a contract before proposing it.", json!({}), &[], true, false));
         t.push(tool("list_changes", "List change requests and their status (proposed, applied, rejected, stale).", json!({}), &[], true, false));
         t.push(tool("list_automations", "List the contract's automations (what fires each, the role it acts as), whether each is paused, and how many runs it has in each status.", json!({}), &[], true, false));
-        t.push(tool("list_automation_runs", "List automation runs, newest first: what fired them, the step reached, and for failures the error and how many times it happened. Filter by status (queued, done, failed, cancelled, skipped) and automation.",
+        t.push(tool("list_automation_runs", "List automation runs, newest first: what fired them, the step reached, for failures the error and how many times it happened, and for a for_each the linked records it changed or that were refused (children). Filter by status (queued, done, failed, cancelled, skipped) and automation.",
             json!({"status": {"type": "string", "enum": automations::STATUSES}, "automation": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}), &[], true, false));
     }
     if scope >= Scope::Owner {
-        t.push(tool("retry_automation_run", "Run a failed or cancelled automation run again, from the step it stopped at (an action it completed is not repeated). Fix the cause first.",
+        t.push(tool("retry_automation_run", "Run a failed or cancelled automation run again, from the step it stopped at (an action it completed, or a linked record a for_each already changed, is not repeated). Fix the cause first.",
             json!({"id": {"type": "string", "description": "Run id from list_automation_runs"}}), &["id"], false, false));
         t.push(tool("pause_automation", "Pause or resume an automation. While paused nothing new is queued for it and its queued runs wait.",
             json!({"name": {"type": "string"}, "paused": {"type": "boolean"}}), &["name", "paused"], false, false));
@@ -95,6 +97,16 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
                 q.push(format!("limit={}", n));
             }
             ("GET", format!("/api/v1/notifications?{}", q.join("&")), String::new())
+        }
+        "my_pending_approvals" => {
+            let mut q = vec![];
+            if let Some(n) = a.get("limit").and_then(|v| v.as_u64()) {
+                q.push(format!("limit={}", n));
+            }
+            if !s("entity").is_empty() {
+                q.push(format!("entity={}", seg("entity")?));
+            }
+            ("GET", format!("/api/v1/inbox?{}", q.join("&")), String::new())
         }
         "mark_notifications_read" => match (a.get("all").and_then(|v| v.as_bool()), s("id")) {
             (Some(true), _) => ("POST", "/api/v1/notifications/read-all".to_string(), String::new()),

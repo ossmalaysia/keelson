@@ -75,14 +75,19 @@ use std::sync::Arc;
 
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _documents (id TEXT PRIMARY KEY, entity TEXT NOT NULL, record_id TEXT NOT NULL, doc TEXT NOT NULL, version INTEGER NOT NULL, \
 file_id TEXT, html TEXT, sha256 TEXT NOT NULL, size BIGINT NOT NULL, contract_version INTEGER, assets TEXT, data TEXT, hidden TEXT, filename TEXT, rendered_at TEXT NOT NULL, rendered_by TEXT, \
-pdf_file_id TEXT, pdf TEXT, pdf_size BIGINT, UNIQUE (entity, record_id, doc, version));";
+pdf_file_id TEXT, pdf TEXT, pdf_size BIGINT, origin TEXT, UNIQUE (entity, record_id, doc, version));";
 
-/// Adds the PDF columns to a `_documents` table made before layouts.
+/// Adds the PDF columns to a `_documents` table made before layouts, and
+/// `origin` (`import` for a version brought in by `keelson import`) to one
+/// made before imports could keep documents.
 pub fn migrate(db: &Connection) {
     if db.query_row("SELECT COUNT(pdf_size) FROM _documents", params![], |r| r.get::<_, i64>(0)).is_err() {
         for col in ["pdf_file_id TEXT", "pdf TEXT", "pdf_size BIGINT"] {
             let _ = db.execute(&format!("ALTER TABLE _documents ADD COLUMN {}", col), params![]);
         }
+    }
+    if db.query_row("SELECT COUNT(origin) FROM _documents", params![], |r| r.get::<_, i64>(0)).is_err() {
+        let _ = db.execute("ALTER TABLE _documents ADD COLUMN origin TEXT", params![]);
     }
 }
 
@@ -795,9 +800,13 @@ fn data_object(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef:
         );
         if let Ok(mut st) = db.prepare(&sql) {
             if let Ok(rows) = st.query_map(params![id], |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
-                for l in rows.flatten() {
+                let rows: Vec<Value> = rows.flatten().collect();
+                // what the lines' access rules read through links, for all of them at once
+                let links = access::Links::new(db, contract);
+                links.prefetch(ldef, viewer, "read", &rows);
+                for l in rows {
                     // every document shows the viewer only the lines they may read
-                    if !access::can(contract, ldef, viewer, "read", &l) {
+                    if !access::can_with(&links, ldef, viewer, "read", &l) {
                         lines_left_out += 1;
                         continue;
                     }
@@ -1064,6 +1073,198 @@ pub fn forget(stored: &[String]) {
     }
 }
 
+// ---- kept versions brought in by an import, and taken out by an export
+
+/// A kept version for `keelson import` to add: the document as it was issued
+/// in the old system (`html` and/or `pdf`), or neither, to draw it now from
+/// the imported record. What is not given is worked out as a freeze would.
+#[derive(Debug, Clone, Default)]
+pub struct Import {
+    pub doc: String,
+    pub version: Option<i64>,
+    pub html: Option<Vec<u8>>,
+    pub pdf: Option<Vec<u8>>,
+    /// When it was issued (`rendered_at`); default: the record's `updated_at`.
+    pub kept_at: String,
+    /// Who issued it (`rendered_by`).
+    pub kept_by: String,
+    pub filename: Option<String>,
+    /// The data object it shows (`?format=json`), and what it left out
+    /// (`{record, lines}`, which decides who may open it). Default: worked
+    /// out from the record as imported, as for someone who may read it all.
+    pub data: Option<Value>,
+    pub hidden: Option<Value>,
+    pub assets: Option<Value>,
+}
+
+/// What `keep_import` did.
+#[derive(Debug, PartialEq)]
+pub enum Imported {
+    /// Kept as this version.
+    Added(i64),
+    /// This version already holds it (the same bytes; or, for one drawn at
+    /// import, any kept version): a re-run of the same import adds nothing.
+    Already(i64),
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// Keeps a version of document `k.doc` of a record an import has just
+/// written (inside the import's transaction, after every record of it is in,
+/// so the document sees its lines). It is kept exactly as a freeze keeps one,
+/// marked `origin = import`, with an audit row: once kept, the document is
+/// final (`doc.final`, no DRAFT banner) and the next `freeze_on` move keeps
+/// the version after it. With `dry_run` it is checked (and drawn) but nothing
+/// is stored. File ids put in the store are added to `stored`, for the caller
+/// to delete if the import is undone.
+#[allow(clippy::too_many_arguments)]
+pub fn keep_import(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, ent: &str, id: &str, k: Import, dry_run: bool, stored: &mut Vec<String>) -> Result<Imported, String> {
+    let edef = contract.pointer(&format!("/entities/{}", ent)).ok_or_else(|| format!("unknown entity `{}`", ent))?;
+    let docs = defs(edef);
+    let ddef = docs.get(&k.doc).ok_or_else(|| format!("{} has no document `{}`", ent, k.doc))?;
+    let rec = get_one(db, ent, id).map_err(|e| e.2)?;
+    let existing = frozen(db, ent, id, &k.doc, None);
+    let next = existing.iter().map(|f| f.version).max().unwrap_or(0) + 1;
+    let issuer = Actor { key: false, name: k.kept_by.clone(), scope: Scope::Owner, roles: vec![], all_data: true };
+    let given = k.html.is_some() || k.pdf.is_some();
+    if !given {
+        if let Some(f) = existing.last() {
+            return Ok(Imported::Already(f.version));
+        }
+    }
+    if let Some(p) = &k.pdf {
+        if !p.starts_with(b"%PDF-") {
+            return Err(format!("document `{}`: the file given as its PDF is not a PDF", k.doc));
+        }
+    }
+    let version = k.version.unwrap_or(next);
+    if version < 1 {
+        return Err(format!("document `{}`: version must be 1 or more", k.doc));
+    }
+    let d = data_object(db, contract, ent, edef, ddef, rec, &issuer, doc_meta(&k.doc, ddef, true, Some(version), Some(&k.kept_at)), false);
+    let data = k.data.clone().unwrap_or(d.data);
+    let hidden = match (&k.data, k.hidden.clone()) {
+        (Some(_), Some(h)) => h,
+        _ => d.hidden,
+    };
+    let (html, pdf, used) = if given {
+        (k.html.clone(), k.pdf.clone(), k.assets.clone().and_then(|a| a.as_object().cloned()).unwrap_or_default())
+    } else {
+        let (r, used) = render(db, store, &k.doc, ddef, &data, false, is_layout(ddef)).map_err(|e| e.2)?;
+        (Some(r.html.into_bytes()), r.pdf, used)
+    };
+    let main: &[u8] = html.as_deref().or(pdf.as_deref()).unwrap_or_default();
+    let sha = sha_hex(main);
+    if given {
+        if let Some(f) = existing.iter().find(|f| f.sha256 == sha) {
+            return Ok(Imported::Already(f.version));
+        }
+    }
+    if existing.iter().any(|f| f.version == version) {
+        return Err(format!("document `{}`: version {} is kept already, with other content", k.doc, version));
+    }
+    let filename = k.filename.clone().unwrap_or_else(|| filename(ddef, &k.doc, &data["record"]));
+    if dry_run {
+        return Ok(Imported::Added(version));
+    }
+    let mut keep = |bytes: &[u8]| -> Result<Option<String>, String> {
+        match store {
+            Some(s) => {
+                let fid = new_id();
+                s.put(&fid, bytes).map_err(|e| format!("could not keep document `{}`: {}", k.doc, e))?;
+                stored.push(fid.clone());
+                Ok(Some(fid))
+            }
+            None => Ok(None),
+        }
+    };
+    let (file_id, inline) = match &html {
+        Some(h) => match keep(h)? {
+            Some(f) => (Some(f), None),
+            None => (None, Some(String::from_utf8(h.clone()).map_err(|_| format!("document `{}`: the HTML is not UTF-8 text", k.doc))?)),
+        },
+        None => (None, None),
+    };
+    let (pdf_file_id, pdf_inline) = match &pdf {
+        Some(p) => match keep(p)? {
+            Some(f) => (Some(f), None),
+            None => (None, Some(crate::assets::base64(p))),
+        },
+        None => (None, None),
+    };
+    db.execute(
+        "INSERT INTO _documents (id, entity, record_id, doc, version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by, pdf_file_id, pdf, pdf_size, origin) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'import')",
+        params![
+            new_id(),
+            ent,
+            id,
+            k.doc,
+            version,
+            file_id,
+            inline,
+            sha,
+            main.len(),
+            crate::changes::current_version(db),
+            Value::Object(used).to_string(),
+            data.to_string(),
+            hidden.to_string(),
+            filename,
+            k.kept_at,
+            k.kept_by,
+            pdf_file_id,
+            pdf_inline,
+            pdf.as_ref().map(|p| p.len() as i64)
+        ],
+    )
+    .map_err(|e| format!("database: {}", e))?;
+    audit(db, ent, id, &format!("import document {} version {}", k.doc, version));
+    Ok(Imported::Added(version))
+}
+
+/// One kept version with its bytes, for `keelson export`.
+pub struct Export {
+    pub doc: String,
+    pub version: i64,
+    pub html: Option<Vec<u8>>,
+    pub pdf: Option<Vec<u8>>,
+    pub kept_at: String,
+    pub kept_by: String,
+    pub filename: String,
+    pub data: Value,
+    pub hidden: Value,
+    pub assets: Value,
+}
+
+/// Every kept version of every document of a record, oldest first, with
+/// their bytes (from the file store, or the row), for an export.
+pub fn export(db: &Connection, store: Option<&dyn FileStore>, contract: &Value, ent: &str, id: &str) -> Result<Vec<Export>, String> {
+    let Some(edef) = contract.pointer(&format!("/entities/{}", ent)) else { return Ok(vec![]) };
+    let mut out = vec![];
+    for name in defs(edef).keys() {
+        for f in frozen(db, ent, id, name, None) {
+            let read = |fid: &str| -> Result<Vec<u8>, String> {
+                let s = store.ok_or("this server has no file storage, so its kept documents cannot be read")?;
+                s.read(fid).map_err(|e| format!("{} `{}` document {} version {}: {}", ent, id, name, f.version, e))
+            };
+            let html = match (&f.html, &f.file_id) {
+                (Some(h), _) => Some(h.clone().into_bytes()),
+                (None, Some(fid)) => Some(read(fid)?),
+                _ => None,
+            };
+            let pdf = match (&f.pdf, &f.pdf_file_id) {
+                (Some(b), _) => Some(crate::assets::unbase64(b).ok_or_else(|| format!("{} `{}` document {} version {}: the kept PDF is damaged", ent, id, name, f.version))?),
+                (None, Some(fid)) => Some(read(fid)?),
+                _ => None,
+            };
+            out.push(Export { doc: name.clone(), version: f.version, html, pdf, kept_at: f.rendered_at, kept_by: f.rendered_by, filename: f.filename, data: f.data, hidden: f.hidden, assets: f.assets });
+        }
+    }
+    Ok(out)
+}
+
 // ---- reading documents
 
 /// One kept version of a document.
@@ -1083,9 +1284,19 @@ struct Frozen {
     pdf_file_id: Option<String>,
     pdf: Option<String>,
     pdf_size: Option<i64>,
+    /// `import`: brought in by `keelson import` (an archived file, or drawn then).
+    origin: Option<String>,
 }
 
 impl Frozen {
+    fn has_html(&self) -> bool {
+        self.html.is_some() || self.file_id.is_some()
+    }
+
+    fn has_pdf(&self) -> bool {
+        self.pdf.is_some() || self.pdf_file_id.is_some()
+    }
+
     /// What the list says of a kept version. To someone who may not open it,
     /// only that it exists, when and by whom: its file name can be made of
     /// values they may not read (`{customer_name}.html`), and its hash and
@@ -1094,13 +1305,15 @@ impl Frozen {
         if !opens {
             return json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "may_open": false});
         }
+        let formats: Vec<&str> = [("html", self.has_html()), ("pdf", self.has_pdf())].into_iter().filter(|(_, on)| *on).map(|(f, _)| f).collect();
         json!({"version": self.version, "rendered_at": self.rendered_at, "rendered_by": self.rendered_by, "sha256": self.sha256, "size": self.size,
-            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename, "may_open": true, "pdf_size": self.pdf_size})
+            "contract_version": self.contract_version, "assets": self.assets, "filename": self.filename, "may_open": true, "pdf_size": self.pdf_size,
+            "formats": formats, "imported": self.origin.as_deref() == Some("import")})
     }
 }
 
 fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>) -> Vec<Frozen> {
-    let mut sql = "SELECT version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by, pdf_file_id, pdf, pdf_size FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3".to_string();
+    let mut sql = "SELECT version, file_id, html, sha256, size, contract_version, assets, data, hidden, filename, rendered_at, rendered_by, pdf_file_id, pdf, pdf_size, origin FROM _documents WHERE entity = ?1 AND record_id = ?2 AND doc = ?3".to_string();
     if version.is_some() {
         sql.push_str(" AND version = ?4");
     }
@@ -1129,6 +1342,7 @@ fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>)
                 pdf_file_id: r.get(12)?,
                 pdf: r.get(13)?,
                 pdf_size: r.get(14)?,
+                origin: r.get(15)?,
             })
         }) {
             out.extend(rows.flatten());
@@ -1145,7 +1359,7 @@ fn not_found(what: String) -> ApiErr {
 fn readable<'a>(contract: &'a Value, db: &Connection, actor: &Actor, ent: &str, id: &str) -> Result<(&'a Value, Value), ApiErr> {
     let edef = contract.get("entities").and_then(|e| e.get(ent)).ok_or_else(|| (404, "unknown_entity", format!("unknown entity `{}`", ent), None))?;
     let rec = get_one(db, ent, id)?;
-    if !access::can(contract, edef, actor, "read", &rec) {
+    if !access::can(db, contract, edef, actor, "read", &rec) {
         return Err(not_found(format!("{} `{}` not found", ent, id)));
     }
     Ok((edef, rec))
@@ -1170,11 +1384,13 @@ fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &V
         return false;
     }
     if let Some((lent, ldef, _)) = line_entity(contract, ddef) {
+        // what the lines' access rules read through links, read once for all of them
+        let links = access::Links::new(db, contract);
         for l in f.data.get("lines").and_then(|l| l.as_array()).into_iter().flatten() {
             let lid = l.get("id").and_then(|i| i.as_str()).unwrap_or("");
             let readable = match get_one(db, lent, lid) {
-                Ok(cur) => access::can(contract, ldef, actor, "read", &cur),
-                Err((404, ..)) => access::can(contract, ldef, actor, "read", l),
+                Ok(cur) => access::can_with(&links, ldef, actor, "read", &cur),
+                Err((404, ..)) => access::can_with(&links, ldef, actor, "read", l),
                 Err(_) => false,
             };
             if !readable {
@@ -1232,14 +1448,6 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
     let q = query_params(query);
     let as_json = json_only || q.get("format").map(|f| f == "json").unwrap_or(false);
     let as_pdf = !as_json && q.get("format").map(|f| f == "pdf").unwrap_or(false);
-    if as_pdf && !is_layout(ddef) {
-        return Err((
-            415,
-            "pdf_not_available",
-            format!("`{}` is an HTML template, so Keelson does not make its PDF; open it and print it from the browser (Save as PDF), or describe it as a `layout`", doc),
-            None,
-        ));
-    }
     if let Some(f) = q.get("format").filter(|f| !["json", "pdf", "html"].contains(&f.as_str())) {
         return Err((400, "bad_request", format!("format `{}`: use html (the default), pdf or json", f), Some("format".to_string())));
     }
@@ -1252,6 +1460,15 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
     if version.is_some() && kept.is_none() {
         return Err(not_found(format!("{} `{}` has no version {} of `{}`", ent, id, version.unwrap_or(0), doc)));
     }
+    // a template has no PDF of Keelson's own; a kept version may still hold one (an archived file an import brought in)
+    if as_pdf && !is_layout(ddef) && !kept.as_ref().map(|f| f.has_pdf()).unwrap_or(false) {
+        return Err((
+            415,
+            "pdf_not_available",
+            format!("`{}` is an HTML template, so Keelson does not make its PDF; open it and print it from the browser (Save as PDF), or describe it as a `layout`", doc),
+            None,
+        ));
+    }
     if let Some(f) = kept {
         if !may_open(db, contract, ent, edef, ddef, actor, &f) {
             return Err((403, "not_allowed", format!("version {} of `{}` was made by someone who can see fields or lines you cannot", f.version, doc), None));
@@ -1259,7 +1476,8 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
         if as_json {
             return Ok(Served::Json(f.data));
         }
-        if as_pdf {
+        // a version kept only as a PDF (an archived file) is that PDF, whichever format is asked for
+        if as_pdf || !f.has_html() {
             let (body, file_id) = match (&f.pdf, &f.pdf_file_id) {
                 (Some(b64), _) => (Some(crate::assets::unbase64(b64).ok_or_else(|| (500, "server_error", "the kept PDF is damaged".to_string(), None))?), None),
                 (None, Some(fid)) => {

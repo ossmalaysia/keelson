@@ -33,6 +33,7 @@ One JSON object per line (JSON Lines). Empty lines are skipped.
 | `created_at`, `updated_at` | ISO 8601 with a time zone; stored in UTC with milliseconds. Default: now |
 | `version` | whole number, 1 or more. Default: 1 |
 | `data` | the record's fields |
+| `documents` | documents already issued in the old system, kept as final ([below](#documents-already-issued)) |
 
 ## What is kept, what is checked
 
@@ -83,6 +84,56 @@ downloads like any other. `name` defaults to the file's own name, and
 `content_type` to one guessed from its extension. A file outside the field's
 `accept` list is imported with a warning.
 
+## Documents already issued
+
+A record imported past its document's `freeze_on` move (a quotation already
+issued in the old system) never made that move in Keelson, so its document
+would be drawn from the record as it is now, with the DRAFT banner. Say that
+it was issued, and with what, under `documents`:
+
+```json
+{"entity":"Quotation","id":"q41","data":{"status":"ISSUED","legacy_pdf":{"file":"q/q41.pdf"}},"documents":{"quotation":{"final":true,"field":"legacy_pdf"}}}
+{"entity":"Quotation","id":"q42","data":{"status":"ISSUED"},"documents":{"quotation":{"final":true,"file":"q/q42.pdf"}}}
+{"entity":"Quotation","id":"q43","data":{"status":"ISSUED"},"documents":{"quotation":{"final":true}}}
+```
+
+Each entry is kept as a version of that document, exactly as Keelson keeps
+one when the move is made: the document is then final (`doc.final` true, no
+DRAFT banner), opening it serves the kept version, and the next `freeze_on`
+move (a re-issue) keeps version 2. Its source is one of:
+
+| key | |
+|---|---|
+| `file` | the issued copy: a PDF (by its bytes) or an `.html` file, under `--files-dir` |
+| `field` | the file a `file` field of the same line holds (`legacy_pdf` above); the bytes are copied, so the field and the document are independent afterwards |
+| none | the document is drawn from the record at import (after every record of the file is in, so it lists lines that come later in the file) and kept |
+
+A version kept from a PDF is that PDF, whether the document is opened as
+HTML or `?format=pdf` (a template document too, which otherwise has no PDF);
+`?format=json` gives the data object worked out from the imported record.
+The version is listed with `"imported": true` and its `formats`
+(`["pdf"]`, `["html", "pdf"]`).
+
+Optional: `kept_at` (when it was issued; default the record's `updated_at`),
+`kept_by` (who issued it; default the importing user), `filename`,
+`version` (default: the next one). `"final": false` keeps nothing. Several
+versions are a list, oldest first; that is how `keelson export` writes them,
+with `html`/`pdf` paths and the `data`, `hidden` and `assets` each version
+was kept with, so an export imports back byte for byte.
+
+Checked: the document exists and has a `freeze_on`; at most one source;
+`field` is a file field holding exactly one file on this line; paths stay in
+`--files-dir`; a file is a PDF or HTML. A document drawn at import must draw
+(an asset it shows must be uploaded first) or the import stops. Each kept
+version gets an audit entry, `import document <name> version <n>`. With
+`--replace`, a version already holding the same bytes (or, for one drawn at
+import, any kept version) is left as it is, so a re-run adds nothing; a
+`--dry-run` checks and draws each document but keeps nothing.
+
+Who may open a kept version follows the same rule as for one Keelson issued:
+it is kept as for someone who may read all of it, so a customer document
+opens for whoever may read every field its audience is shown.
+
 ## Options
 
 - `--dry-run`: do everything, then undo it: prints the counts, the numbering
@@ -91,8 +142,9 @@ downloads like any other. `name` defaults to the file's own name, and
   they did not exist, and records the contract version, as `keelson serve` does.
 - `--replace`: a record whose id already exists is replaced: its data,
   version and timestamps become the imported ones, and its old files are let
-  go. Without it an existing id is an error, so running the same file twice
-  fails instead of doubling up; with it a re-run is safe.
+  go (its kept documents stay). Without it an existing id is an error, so
+  running the same file twice fails instead of doubling up; with it a re-run
+  is safe.
 - `--lenient`: unknown fields are dropped and records of unknown entities
   skipped, each with a warning, instead of failing.
 - `--check-refs`: list `ref` values that point at no record. They are reported,

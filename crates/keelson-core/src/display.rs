@@ -13,6 +13,24 @@
 //!     list: [number, customer, status, total]   # the list's columns
 //! ```
 //!
+//! Two more options shape the lists on small screens and the page length:
+//!
+//! ```yaml
+//!   Quotation:
+//!     page_size: 25                   # records per page (1 to 200); default 25, 20 on a phone
+//!     card:                           # a record in a phone's list: one compact card
+//!       title: number                 # default: the record's name (`label`)
+//!       subtitle: [customer, deal]    # one or two fields, on one line under the title
+//!       amount: display_total         # a number or money value, on the right
+//!       badge: status                 # a short value shown as a chip (a choice, yes/no ...)
+//! ```
+//!
+//! Without `card`, a front-end takes the record's name for the title, the next
+//! one or two `list` columns for the subtitle, the first money column for the
+//! amount and the first choice column for the badge. `/meta` gives `page_size`
+//! (a number or `null`) and `card` (`{ title, subtitle: [..], amount, badge }`
+//! with only the names this person may read, or `null`).
+//!
 //! Menu groups can nest: `menu: { group: [Sales, Quotations] }` puts an
 //! entity under Quotations inside Sales (a plain `group: Sales` is one level;
 //! a `/` in a name is just a character). Siblings in the menu, entities and
@@ -114,6 +132,14 @@ pub fn check(contract: &Value) -> Vec<String> {
             }
             Some(_) => errs.push(format!("{}.menu: must be `false` (not in the menu), `true`, or {{ group, order }}", ename)),
         }
+        if let Some(n) = edef.get("page_size") {
+            if !n.as_u64().is_some_and(|n| (1..=MAX_PAGE_SIZE).contains(&n)) {
+                errs.push(format!("{}.page_size: must be a whole number from 1 to {} (records per page; default 25, 20 on a phone)", ename, MAX_PAGE_SIZE));
+            }
+        }
+        if let Some(c) = edef.get("card") {
+            card_check(ename, edef, c, &mut errs);
+        }
         if let Some(v) = edef.get("search") {
             if !v.is_boolean() {
                 errs.push(format!("{}.search: must be true (found by the search across the app) or false (left out of it)", ename));
@@ -182,6 +208,66 @@ pub fn check(contract: &Value) -> Vec<String> {
         Some(_) => errs.push("menu_groups: must be a map of group name to { title, order }".to_string()),
     }
     errs
+}
+
+/// The most records one page of a list may hold.
+pub const MAX_PAGE_SIZE: u64 = 200;
+
+const CARD_KEYS: [&str; 4] = ["title", "subtitle", "amount", "badge"];
+
+fn field_type<'a>(edef: &'a Value, n: &str) -> Option<&'a str> {
+    edef.get("fields").and_then(|f| f.get(n)).or_else(|| edef.get("computed").and_then(|f| f.get(n))).and_then(|f| f.get("type")).and_then(|t| t.as_str())
+}
+
+fn card_check(ename: &str, edef: &Value, c: &Value, errs: &mut Vec<String>) {
+    let Some(o) = c.as_object() else {
+        errs.push(format!("{}.card: must be {{ title, subtitle, amount, badge }}, each naming a field (e.g. {{ subtitle: [customer], amount: total, badge: status }})", ename));
+        return;
+    };
+    for k in o.keys() {
+        if !CARD_KEYS.contains(&k.as_str()) {
+            errs.push(format!("{}.card: unknown option `{}` (use title, subtitle, amount, badge)", ename, k));
+        }
+    }
+    for (k, v) in o {
+        let names: Vec<&Value> = match (k.as_str(), v) {
+            ("subtitle", Value::Array(a)) => {
+                if a.is_empty() || a.len() > 2 {
+                    errs.push(format!("{}.card.subtitle: one or two fields", ename));
+                }
+                a.iter().collect()
+            }
+            _ => vec![v],
+        };
+        for n in names {
+            match n.as_str() {
+                None => errs.push(format!("{}.card.{}: must be a field name", ename, k)),
+                Some(n) if !crate::declared(edef, n) => errs.push(format!("{}.card.{}: `{}` is not a field of {}", ename, k, n, ename)),
+                Some(n) => {
+                    let t = field_type(edef, n);
+                    if k == "amount" && !matches!(t, Some("money") | Some("number")) {
+                        errs.push(format!("{}.card.amount: `{}` must be a money or number value", ename, n));
+                    }
+                    if t == Some("file") {
+                        errs.push(format!("{}.card.{}: `{}` is a file, which a card cannot show", ename, k, n));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `card`, as `/meta` gives it: only names this person may read; `None` when there is no `card`.
+fn card_of(full: &Value, readable: &dyn Fn(&str) -> bool) -> Value {
+    let Some(o) = full.get("card").and_then(|c| c.as_object()) else { return Value::Null };
+    let one = |k: &str| o.get(k).and_then(|v| v.as_str()).filter(|n| readable(n)).map(|n| json!(n)).unwrap_or(Value::Null);
+    let sub: Vec<Value> = match o.get("subtitle") {
+        Some(Value::String(s)) => vec![json!(s)],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|x| json!(x)).collect(),
+        _ => vec![],
+    };
+    let sub: Vec<Value> = sub.into_iter().filter(|n| n.as_str().is_some_and(readable)).collect();
+    json!({"title": one("title"), "subtitle": sub, "amount": one("amount"), "badge": one("badge")})
 }
 
 /// Groups inside groups, at most this deep.
@@ -315,6 +401,9 @@ pub fn annotate(contract: &Value, meta: &mut Value) {
             cols.iter().filter_map(|c| c.as_str()).filter(|c| crate::META.contains(c) || crate::declared(e, c)).map(|c| json!(c)).collect::<Vec<_>>()
         });
         e["list"] = json!(list);
+        e["page_size"] = full.get("page_size").cloned().unwrap_or(Value::Null);
+        let card = card_of(&full, &|c| crate::META.contains(&c) || crate::declared(e, c));
+        e["card"] = card;
         // the form's fields, in order (a move's `inputs` are shown when the move is picked)
         let form = full.get("form").and_then(|l| l.as_array()).map(|cols| {
             cols.iter().filter_map(|c| c.as_str()).filter(|c| crate::declared(e, c)).map(|c| json!(c)).collect::<Vec<_>>()
@@ -369,6 +458,14 @@ mod tests {
         assert!(c(json!({"list": []})).contains("A.list: must be"));
         assert_eq!(c(json!({"form": ["name", "n"]})), "");
         assert!(c(json!({"form": ["nme"]})).contains("A.form: `nme` is not a field of A"));
+        assert_eq!(c(json!({"page_size": 50, "card": {"title": "name", "subtitle": ["name"], "amount": "n", "badge": "name"}})), "");
+        assert!(c(json!({"page_size": 0})).contains("A.page_size: must be a whole number from 1 to 200"));
+        assert!(c(json!({"page_size": "many"})).contains("A.page_size"));
+        assert!(c(json!({"card": {"amount": "name"}})).contains("card.amount: `name` must be a money or number"));
+        assert!(c(json!({"card": {"badge": "nme"}})).contains("card.badge: `nme` is not a field of A"));
+        assert!(c(json!({"card": {"subtitle": ["name", "n", "id"]}})).contains("card.subtitle: one or two"));
+        assert!(c(json!({"card": {"colour": "name"}})).contains("unknown option `colour`"));
+        assert!(c(json!({"card": "name"})).contains("A.card: must be"));
         let req = check(&json!({"entities": {"A": {"fields": {"name": {"type": "text", "required": true}, "note": {"type": "text"}}, "form": ["note"]}}})).join("\n");
         assert!(req.contains("A.form: `name` is required, so the form must show it"), "{}", req);
     }

@@ -530,6 +530,79 @@ entities:
   Read it before proposing a change to access rules, and tell the admin what
   each role gains or loses.
 
+#### Access through a link: "the accounts I own or back up, and their jobs"
+
+A `where` may read a stored field of a linked record, up to 3 links away,
+as lookups do. Write the linked entity's rule first, then the same
+condition, seen through the link, on each entity that hangs off it:
+
+```yaml
+roles:
+  manager: { title: Account manager }
+entities:
+  Person:                       # login holds the person's account name
+    fields: { name: { type: text, required: true }, login: { type: user } }
+    access: [{ roles: [manager], allow: [read] }]
+  Account:
+    fields:
+      name: { type: text, required: true }
+      code: { type: text, required: true }
+      owner: { type: ref, entity: Person }
+      backup: { type: ref, entity: Person }
+    access:
+      - { roles: [manager], allow: [read, update], where: "owner.login == user.name || backup.login == user.name" }
+  Job:
+    fields:
+      number: { type: text, numbering: { pattern: "{account.code}-{seq:4}" } }
+      account: { type: ref, entity: Account, required: true }
+    access:
+      - { roles: [manager], allow: [read, create, update], where: "account.owner.login == user.name || account.backup.login == user.name" }
+```
+
+- **The linked records are read with the server's rights and never shown.**
+  The person need not be able to read `Person`; the rule's yes or no only
+  decides access. Change an account's owner and its jobs follow at once.
+- **An empty link, or one to a deleted record, reads `null` at every field.**
+  `account.backup.login == user.name` is then false and the owner still
+  gets in. Careful with `!=`: `account.backup.login != user.name` is true
+  when there is no backup.
+- **Only plain stored values.** The contract is refused if a path does not
+  exist, follows more than 3 links, ends on a computed field, a total or a
+  file, passes a field with a `read` list (who sees a record would give the
+  value away), or comes back to an entity already on the path
+  (`parent.parent.owner`). A record's own computed field that reads through
+  a link cannot be used either.
+- **Lookups, totals, numbers and documents across the link.** A value read
+  through `account` (`account.name`, `{account.code}` in a number, a
+  document showing it) and a total of an account's jobs are shown to a
+  scoped person only when reading one record means they can read the other:
+  the job's condition is exactly the account's condition with `account.` in
+  front of each field (as one rule, or one rule per `||` part). Otherwise
+  they stay hidden, as for any entity the person cannot read in full; a
+  number or copy that would show them is refused when the contract loads.
+- **Everywhere.** The same check applies to lists, single records, search,
+  record names (`labels=1`), documents and their lines, files, notifications
+  (nobody is told about a record they cannot read), batches, MCP and
+  automations (their `run_as` role). A create or update must leave a record
+  the writer may still hold: a manager cannot put a job on someone else's
+  account. `/api/v1/access` lists, per role and entity, the records its
+  conditions read (`reads_through_links`).
+- **A looser `create` or `update` rule counts too.** The reply to a create
+  or update shows the record, so a lookup across the link is shown only
+  when every rule that lets the person read, create or change the record
+  matches the linked entity's rule.
+- **Automations.** An automation acts as its own name, so `user.name` in a
+  rule is never a person: give its `run_as` role a rule without a
+  condition. An automation `if` that reads through a link, or a value it
+  copies onto another record, is still refused when the contract loads if
+  someone who can read the field it writes cannot read every record of the
+  entity it reads from (a quotation moving its deal along tells the deal's
+  readers that a quotation exists). Leave that read out of the `if`, or
+  limit who can read the field it writes.
+- **Cost.** A list reads its rows, then the linked records a link at a time:
+  one query per 100 distinct ids per link (no index needed; records are
+  read by id), never one per row. A single record reads one record per link.
+
 #### Approvals: who may make a move
 
 ```yaml
@@ -603,6 +676,63 @@ entities:
   `roles`; a guard is only known when the move is tried). Show only the
   allowed moves. `/api/v1/access` lists `restricted_moves`.
 
+#### The approval inbox: what waits for me
+
+Mark the moves that are approval decisions with `approval`:
+
+```yaml
+      transitions:
+        - { name: submit, from: [Draft], to: Submitted }
+        - { name: approve, from: [Submitted], to: Approved, roles: [manager], approval: true }
+        - name: send_back
+          from: [Submitted, Approved]
+          to: Draft
+          roles: [manager]
+          inputs: [reject_reason]
+          guard: "trim(reject_reason) != ''"
+          approval: { title: Send back, from: [Submitted] }
+```
+
+- `approval: true`, or `approval: { title, from }`: `title` is what the
+  decision button says (default: the move's title); `from` narrows the
+  states in which the move is a decision someone is waiting for (default:
+  all of the move's `from`). A state is *waiting for approval* when an
+  approval move leaves it: above, `Submitted` is; `Approved` is not,
+  although `send_back` can also leave it. A terminal state cannot wait.
+- **`GET /api/v1/inbox`** (MCP `my_pending_approvals`) lists every record,
+  of every entity, in a waiting state on which the caller may make at least
+  one approval move right now, checked as the save would check it: read and
+  update access, the move's `roles`, its guard, invariants, locks and the
+  fields the caller may write. A guard that reads the move's `inputs` cannot
+  be known before they are filled: that decision says `needs_input: true`.
+  Newest waiting first. Each item: `entity`, `id`, `version`, `label`,
+  `state`, `waiting_since` (the record's last change: the time it arrived
+  when the waiting state is in `lock_states`), `summary` (the entity's
+  `list` columns the caller may read, less the stage and the label) and `decisions: [{ move, title, field,
+  to, inputs: [{ field, title, type, values }], needs_input }]`; plus
+  `count`, `truncated`, `can_approve` (false: the caller's roles allow no
+  decision anywhere; hide the inbox) and `_labels`. `?entity=` (repeatable)
+  and `?limit=` (default 50, at most 200). Bounded: only entities with
+  approval moves the caller's roles allow are read, at most 200 waiting
+  records each.
+- **A decision is an ordinary update**: `PATCH /api/v1/records/{Entity}/{id}`
+  with `{ <field>: <to>, <inputs…>, "version": <version> }` (MCP
+  `update_record`); every rule is checked again there. A move whose `set`
+  fills `current_user` needs a signed-in person, so an API key's inbox
+  leaves it out.
+- **Tell the approvers** with an automation on the move into the waiting
+  state; `url` may open the built-in screen's inbox (`#/Approvals`) instead
+  of the record:
+
+```yaml
+automations:
+  tell_approvers:
+    run_as: notifier
+    when: { entity: PurchaseRequest, moves: { to: Submitted } }
+    do:
+      - notify: { to: manager, title: "Approval needed: {title}", body: "{amount}", url: "#/Approvals" }
+```
+
 ### Automations: when this happens, do that
 
 ```yaml
@@ -645,6 +775,17 @@ automations:
     for: { entity: Job, where: "status == 'Open' && hours_between(opened_at, now()) > 24" }
     do:
       - move: escalate
+  lost_deal:                          # a lost deal withdraws its draft quotations
+    run_as: ops_bot
+    when: { entity: Deal, moves: { to: Lost } }
+    do:
+      - for_each:
+          entity: Quotation           # the records linked to the deal ...
+          via: deal                   # ... through this ref of Quotation
+          where: "status == 'Draft'"
+          do:
+            - move: withdraw
+            - update: { set: { note: "'Deal ' + deal.name + ' was lost'" } }
 ```
 
 **When to use one, and when not.** An automation runs a little after the
@@ -661,6 +802,7 @@ tool:
 | a change refused when something does not hold | an invariant or a guard |
 | a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
 | the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |
+| a lost deal withdraws its draft quotations; a closed project's open tasks cancelled | an automation with `for_each` |
 | a quotation expired after its date; a renewal task 30 days before; an overdue invoice flagged | an automation with a date trigger |
 | open jobs escalated every hour; a weekly reminder | an automation on a schedule (`every` + `for`) |
 
@@ -693,11 +835,33 @@ tool:
 - **`do`**, in order: `update: { set: {...} }` (this record), `update: {
   record: <part_of field>, set: {...} }` (the record it is part of),
   `move: <name>` (add `record: <part_of field>` for the parent's move),
-  `create: { entity, data: {...} }`. Every value is an expression in quotes,
+  `create: { entity, data: {...} }`, `notify` and `for_each` (both below).
+  Every value is an expression in quotes,
   worked out on the record that fired (lookups allowed): `"'Open'"`,
   `"amount * 0.1"`, `"id"` for a link back to it.
   `move:` makes exactly that move: the run fails if the record is not in
   one of its `from` states (already where it leads included).
+- **`for_each: { entity, via, where, do }`** reaches the records linked to
+  the one that fired: every record of `entity` whose ref field `via` points
+  at it (and, optionally, `where` holds on it), oldest first. Its `do` is
+  `update: { set }`, `move: <name>` and `notify`, on each linked record,
+  with every value worked out on that record (`deal.name` reads back
+  through the link). Each record's actions are made together as `run_as`,
+  through the normal rules: a record the role may not read is left alone;
+  a refusal (a guard, an access rule, a move not allowed from its state)
+  undoes that record's actions only, is recorded, and the others go on;
+  the run then fails naming the refused records, and "Run again" retries
+  only those (a record done is never done twice; one no longer reached,
+  deleted or no longer matching `where`, is `skipped`). On the Cloudflare
+  Worker, where a write cannot be undone, a record's actions before the
+  refusal stay made and "Run again" continues it from the next one. At most 50 records per
+  `for_each` (more: the run fails before changing any); each record's
+  actions count toward the 100 writes, and the writes fire other
+  automations in the same chain (5 deep). One `for_each` cannot hold
+  another, nor `create` or `record:`. Contract checks: `entity` exists,
+  `via` is a ref of it to the entity that fired, `where` parses on it, its
+  actions are valid for it, and neither `where` nor the automation's `if`
+  reads a value the people who can read what it writes could not.
 - **`notify: { to, title, body, url }`** tells people: `to` is a `user`
   field of the record (`owner`), a path through links ending at a `user`
   field (`owner.login` when people are kept as Staff records with their
@@ -743,7 +907,9 @@ tool:
   the role every new automation acts as: read it as an access change.
 - **Runs**: `GET /api/v1/automations` (each automation, paused or not, run
   counts), `GET /api/v1/automations/runs?status=failed` (build scope; the
-  error text is shown to admins only), `POST
+  error text is shown to admins only; a run with a `for_each` lists its
+  linked records under `children`, `{done, failed, skipped, items: [{step, entity,
+  record_id, status, error}]}`), `POST
   /api/v1/automations/runs/{id}/retry` ("Run again" from the step it
   stopped at, admins; refused once the automation's actions changed, since
   its step counts the old list), `PUT /api/v1/automations/{name}/paused` with
@@ -794,12 +960,15 @@ A misspelt field, an unknown function or a wrong number of arguments to
   path through a field that is not a `ref` is refused when the contract
   loads. Values are read fresh on every read and write, so a change to the
   customer shows at once; copy a value with a move's `set` to keep it fixed.
-  Access `where` rules cannot use lookups yet, directly or through a computed
-  field that uses one (refused when the contract loads).
+  Access `where` rules may read stored fields through links, but not
+  computed values or totals, nor a computed field of their own that uses a
+  lookup (see "Access through a link"). An empty link reads `null` there.
 - **A lookup never shows what the person cannot read.** A computed field that
   reads a linked value is hidden from anyone who cannot read that field, or
   cannot read every record of the linked entity (an entity whose `access`
-  gives them no `read`, or only `read` with a `where`), as with rollups.
+  gives them no `read`, or only `read` with a `where`), as with rollups,
+  unless that `where` is the record's own condition seen through the link
+  (see "Access through a link").
   Invariants and guards still use the real value for everyone, and their
   refusals never include it.
   Their yes/no answer still tells: someone who may not read
@@ -1049,6 +1218,15 @@ MCP `get_document_data` carry exactly the same data.
   template error), the move is refused with `422 render_failed`, the record
   stays where it was and no number is used. Deleting the record keeps its
   issued documents stored, but they can no longer be opened (404).
+- **Issued before Keelson.** Records imported already past the `freeze_on`
+  move (`keelson import`, docs/import.md) carry `documents` saying the
+  document was issued: the archived PDF (`file`, or `field: legacy_pdf`)
+  becomes kept version 1, or with no archive the document is drawn once at
+  import and kept. It is then final (`doc.final` true, no DRAFT banner), a
+  PDF-only version is served as that PDF (HTML or `format=pdf`, a template
+  too), and the list shows it with `"imported": true` and its `formats`. A
+  re-issue keeps version 2. `keelson export` carries every kept version
+  byte for byte.
 - **Who may issue a customer or supplier document.** Only someone who may
   read everything it would show the customer: a person who cannot see a
   field, a total or lookup, or a line of it gets `403 not_allowed` ("you
@@ -1352,14 +1530,21 @@ let one cache `/api/` responses (they are per person and change).
 - Saving several records in one step on the Cloudflare Worker (it works on
   the native program and container).
 - Rules that depend on a team or reporting line ("my team's records"); only
-  the person's own name and roles are available in `where`.
-- Access rules that follow a link to another record ("technicians see only
-  the customers of their own jobs"): `where` sees only the record's own
-  fields and `user`. Say so; a role can read all customers or none. (Rules,
-  computed fields and numbers can read through links; see Expressions.)
+  the person's own name and roles are available in `where`. A link to a
+  record naming the people works ("the accounts I own or back up", see
+  "Access through a link"); a list of members or a chain of managers does not.
+- Access rules that look at the records linking to this one ("technicians
+  see only the customers of their own jobs": a customer has no link to its
+  jobs). A rule follows links outward only (`account.owner.login`). Say so;
+  until then give the customer an owner field, or let the role read all
+  customers.
+- A lookup or total across an access-rule link shown record by record: it
+  is shown only when the two rules match (see "Access through a link"),
+  otherwise hidden from the whole role.
 - Automations that send email, call a webhook or another system, or change
-  a record other than the one that fired, the record it is `part_of`, or a
-  new one. Say so; until then a person makes that move, or the automation
+  a record other than the one that fired, the record it is `part_of`, the
+  records linked to it (`for_each`, one level, at most 50), or a new one.
+  Say so; until then a person makes that move, or the automation
   notifies them (`notify`) or
   creates a Task for them. Schedules in a named time zone with daylight
   saving (`app.timezone` is a fixed offset).

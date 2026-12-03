@@ -130,7 +130,7 @@ pub fn check_locks(db: &Connection, contract: &Value, actor: &Actor, ent: &str, 
         let (Some(pdef), Ok(prec)) = (entity(contract, &p.entity), get_one(db, &p.entity, &p.id)) else { continue };
         if crate::check_locked(&p.entity, pdef, &prec).is_err() {
             let field = pdef["lifecycle"]["field"].as_str().unwrap_or("");
-            let msg = if access::can(contract, pdef, actor, "read", &prec) && !access::hidden(contract, pdef, actor).contains(field) {
+            let msg = if access::can(db, contract, pdef, actor, "read", &prec) && !access::hidden(contract, pdef, actor).contains(field) {
                 format!("this {} is {} and its {} records can no longer be changed", p.entity, prec.get(field).and_then(|s| s.as_str()).unwrap_or("final"), ent)
             } else {
                 format!("the {} this {} belongs to can no longer be changed", p.entity, ent)
@@ -153,7 +153,7 @@ pub fn check_rules(loader: &lookups::Loader, actor: &Actor, ent: &str, parents: 
             continue;
         }
         let Ok(mut prec) = get_one(db, &p.entity, &p.id) else { continue };
-        let readable = access::can(contract, pdef, actor, "read", &prec);
+        let readable = access::can(db, contract, pdef, actor, "read", &prec);
         work_out(loader, &p.entity, pdef, Some(&p.id), &mut prec);
         let hide = access::hidden_paths(contract, pdef, actor);
         for inv in pdef.get("invariants").and_then(|i| i.as_array()).into_iter().flatten() {

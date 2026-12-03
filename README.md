@@ -374,7 +374,8 @@ Either way, create the admin account before you publish it.
 What we may build next is in the [roadmap](docs/roadmap.md).
 
 - Access rules based on teams or reporting lines ("my team's deals"). Rules
-  can use the person's own name and roles.
+  can use the person's own name and roles, and values read through links
+  ("jobs of the accounts I own").
 - Single sign-on, email password reset, two-factor sign-in.
 - Clean-up of files no longer attached to a record (they are kept).
 - A parent's rules are re-checked when one of its lines changes only when the

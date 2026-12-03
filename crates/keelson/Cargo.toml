@@ -11,6 +11,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
 keelson-core = { path = "../keelson-core" }
 keelson-expr = { path = "../keelson-expr" }
+keelson-engine = { path = "../keelson-engine" }
 ureq = { version = "2", features = ["json"] }
 ring = "0.17"
 sha2 = "0.10"
@@ -28,6 +29,5 @@ libc = "0.2"
 windows-service = "0.7"
 
 [dev-dependencies]
-keelson-engine = { path = "../keelson-engine" }
 # reads the PDFs Keelson writes back, to check them
 lopdf = { version = "0.38", default-features = false }

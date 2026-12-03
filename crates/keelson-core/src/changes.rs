@@ -47,6 +47,7 @@ pub fn parse_and_check(yaml: &str) -> Result<Value, Vec<String>> {
     let mut errs = crate::check_contract(&c);
     errs.extend(crate::access::check(&c));
     errs.extend(crate::approvals::check(&c));
+    errs.extend(crate::inbox::check(&c));
     errs.extend(crate::numbering::check(&c));
     errs.extend(crate::assets::check(&c));
     errs.extend(crate::documents::check(&c));
@@ -257,7 +258,7 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                     push("documents_changed", format!("Change the documents of {} (templates, audience or when they are issued)", name), &mut lines);
                 }
                 // how it is shown: its name for people, its records' names, the menu, list columns
-                for part in ["title", "label", "menu", "list", "form", "search"] {
+                for part in ["title", "label", "menu", "list", "form", "search", "card", "page_size"] {
                     if odef.get(part) != def.get(part) {
                         push("display_changed", format!("Change how {} is shown ({})", name, part), &mut lines);
                     }

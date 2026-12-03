@@ -73,7 +73,7 @@ fn read_also_line(mut i: Input, errors: &mut Vec<String>) -> Option<Result<Patch
                 }
             };
             for f in &overrides {
-                let sets = i.record.get("data").and_then(|d| d.get(f)).is_some() || (RECORD_KEYS.contains(&f.as_str()) && i.record.get(f).is_some());
+                let sets = i.record.get("data").and_then(|d| d.get(f)).is_some() || ((RECORD_KEYS.contains(&f.as_str()) || f == "documents") && i.record.get(f).is_some());
                 if !sets {
                     errors.push(format!("{}: `override` names `{}`, which the line does not set", i.at, f));
                 }
@@ -110,7 +110,12 @@ fn apply_patches(contract: &Value, made: &mut map::Made, patches: Vec<Patch>, er
         let rec = &mut made.records[n];
         // both sides as Keelson would store them, to tell a real conflict from a different spelling
         let Ok(Some(mine)) = import::check_record(contract, &rec.at, &rec.line, &Options::default(), &mut quiet) else { continue };
-        let theirs = match import::check_record(contract, &p.at, &p.record, &Options::default(), &mut quiet) {
+        // its `documents` are checked with the record they join (`field` may name a file the map fills)
+        let mut fields_only = p.record.clone();
+        if let Some(o) = fields_only.as_object_mut() {
+            o.remove("documents");
+        }
+        let theirs = match import::check_record(contract, &p.at, &fields_only, &Options::default(), &mut quiet) {
             Ok(Some(t)) => t,
             Ok(None) => continue,
             Err(e) => {
@@ -146,8 +151,27 @@ fn apply_patches(contract: &Value, made: &mut map::Made, patches: Vec<Patch>, er
                 _ => sets.push((false, k.clone(), given.clone())),
             }
         }
+        // documents the custom step marks as issued: each one the map does not already keep
+        let mut docs: Vec<(String, Value)> = vec![];
+        for (d, v) in p.record.get("documents").and_then(|d| d.as_object()).into_iter().flatten() {
+            match rec.line.get("documents").and_then(|m| m.get(d)) {
+                Some(m) if m == v => {}
+                Some(_) if !p.overrides.contains("documents") => errors.push(format!(
+                    "{}: merge: {} `{}`: the map already keeps document {}, differently; to replace it, list it: \"override\": [\"documents\"]",
+                    p.at, p.entity, p.id, d
+                )),
+                _ => docs.push((d.clone(), v.clone())),
+            }
+        }
         if errors.len() > before {
             continue;
+        }
+        for (d, v) in docs {
+            if !rec.line.get("documents").map(|m| m.is_object()).unwrap_or(false) {
+                rec.line["documents"] = json!({});
+            }
+            rec.line["documents"][&d] = v;
+            patched.entry(key.clone()).or_default().insert("documents".to_string());
         }
         let fields = patched.entry(key).or_default();
         for (top, k, v) in sets {
@@ -362,6 +386,7 @@ fn summary(r: &Report, made: &map::Made, n_also: usize, plan: &Plan, warnings: &
         "records": r.records(),
         "from_also": n_also,
         "files": r.files,
+        "documents": r.documents,
         "entities": ents,
         "sequences": seqs,
         "dangling_refs": r.dangling,
@@ -386,6 +411,9 @@ fn print_summary(v: &Value) {
     }
     for s in v["sequences"].as_array().into_iter().flatten() {
         println!("  numbering {}.{} {}: next is {}", s["entity"].as_str().unwrap_or(""), s["field"].as_str().unwrap_or(""), s["series"].as_str().unwrap_or(""), s["next"]);
+    }
+    for (e, n) in v["documents"].as_object().into_iter().flatten() {
+        println!("  kept documents of {}: {}", e, n);
     }
     for d in v["dangling_refs"].as_array().into_iter().flatten() {
         println!("  dangling ref: {}", d.as_str().unwrap_or(""));

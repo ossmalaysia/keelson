@@ -53,6 +53,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     /// `ref` values that point at no record (only with `check_refs`).
     pub dangling: Vec<String>,
+    /// Kept document versions added (`documents`), per entity.
+    pub documents: BTreeMap<String, usize>,
 }
 
 impl Report {
@@ -83,7 +85,42 @@ pub struct Item {
     pub data: Map<String, Value>,
     /// (field, files, multiple)
     pub files: Vec<(String, Vec<FileSpec>, bool)>,
+    /// Documents already issued in the old system, kept as final (`documents`).
+    pub docs: Vec<DocSpec>,
 }
+
+/// One kept version of a document to bring in with a record:
+/// `"documents": {"quotation": {"final": true, "file": "q/1.pdf"}}`.
+#[derive(Debug, Clone)]
+pub struct DocSpec {
+    pub doc: String,
+    pub from: DocFrom,
+    pub version: Option<i64>,
+    pub kept_at: Option<String>,
+    pub kept_by: Option<String>,
+    pub filename: Option<String>,
+    pub data: Option<Value>,
+    pub hidden: Option<Value>,
+    pub assets: Option<Value>,
+}
+
+/// Where a kept document's bytes come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DocFrom {
+    /// Nothing archived: drawn from the record at import, then kept.
+    Render,
+    /// A PDF (or HTML) file under the files folder.
+    File(String),
+    /// The file a `file` field of the same line holds.
+    Field(String),
+    /// What `keelson export` writes: the HTML and/or the PDF of the version.
+    Parts { html: Option<String>, pdf: Option<String> },
+}
+
+/// A kept document's HTML and PDF, either or both.
+type HtmlPdf = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+const DOC_KEYS: [&str; 12] = ["final", "file", "field", "html", "pdf", "version", "kept_at", "kept_by", "filename", "data", "hidden", "assets"];
 
 /// A record to import, as a JSON object in the import format, and where it
 /// came from (used in messages).
@@ -95,7 +132,7 @@ pub struct Input {
 /// At most this many errors are listed; the rest are counted.
 const MAX_ERRORS: usize = 100;
 
-const TOP_KEYS: [&str; 6] = ["entity", "id", "created_at", "updated_at", "version", "data"];
+const TOP_KEYS: [&str; 7] = ["entity", "id", "created_at", "updated_at", "version", "data", "documents"];
 
 /// Import `text` (JSON Lines) into the database. `read_file` gives the bytes
 /// of a file named in a `file` field (a path relative to the files folder;
@@ -133,6 +170,10 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
     }
     if !db.transactional() {
         return Err(vec!["this database cannot undo a failed import, so importing into it is not supported".to_string()]);
+    }
+    // what is worked out (a document drawn at import, `today()`) is in the app's time zone
+    if keelson_engine::clock().is_none() {
+        crate::set_clock(contract);
     }
     let mut report = Report::default();
     let mut items: Vec<Item> = vec![];
@@ -243,6 +284,11 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
                 errors.push(format!("{}: {} `{}`: {}", it.at, it.ent, it.id, e.2));
             }
         }
+        if !errors.is_empty() {
+            return Err(Abort::Errors(errors));
+        }
+        // documents already issued in the old system: kept now, with every record (and line) in
+        let errors = keep_documents(db, contract, store, read_file, &items, opts, &mut report, &mut stored);
         if !errors.is_empty() {
             return Err(Abort::Errors(errors));
         }
@@ -418,10 +464,229 @@ pub fn check_record(contract: &Value, at_: &str, raw: &Value, opts: &Options, wa
             }
         }
     }
+    let docs = match obj.get("documents") {
+        None | Some(Value::Null) => vec![],
+        Some(d) => doc_specs(&ent, edef, d, &file_specs, opts, &mut |m| warnings.push(at(m)), &mut |m| errs.push(at(m))),
+    };
     if !errs.is_empty() {
         return Err(errs);
     }
-    Ok(Some(Item { at: at_.to_string(), ent, id, created, updated, version, data, files: file_specs }))
+    Ok(Some(Item { at: at_.to_string(), ent, id, created, updated, version, data, files: file_specs, docs }))
+}
+
+/// The `documents` of a line: `{"<document>": {...}}` or, for several kept
+/// versions (what an export writes), `{"<document>": [{...}, ...]}`, oldest
+/// first. Each names at most one source: `file` (a PDF or HTML file under the
+/// files folder), `field` (the file a `file` field of this line holds), or
+/// `html` and/or `pdf` (an export's version); with none, the document is drawn
+/// from the record at import. `"final": false` keeps nothing.
+fn doc_specs(ent: &str, edef: &Value, v: &Value, files: &[(String, Vec<FileSpec>, bool)], opts: &Options, warn: &mut dyn FnMut(String), err: &mut dyn FnMut(String)) -> Vec<DocSpec> {
+    let mut out = vec![];
+    let Some(m) = v.as_object() else {
+        err(format!("`documents` must be an object such as {{\"quotation\": {{\"final\": true, \"file\": \"q/1.pdf\"}}}}, not {}", v));
+        return out;
+    };
+    let docs = crate::documents::defs(edef);
+    for (name, entry) in m {
+        let at = format!("documents.{}", name);
+        let Some(ddef) = docs.get(name) else {
+            let msg = format!("{}: {} has no document `{}`{}", at, ent, name, if docs.is_empty() { String::new() } else { format!(" (it has: {})", docs.keys().cloned().collect::<Vec<_>>().join(", ")) });
+            if opts.lenient {
+                warn(format!("{}; ignored", msg));
+            } else {
+                err(msg);
+            }
+            continue;
+        };
+        if ddef.get("freeze_on").is_none() {
+            err(format!("{}: `{}` has no `freeze_on`, so it is never kept; it is always drawn from the record as it is", at, name));
+            continue;
+        }
+        let list: Vec<&Value> = match entry {
+            Value::Array(a) => a.iter().collect(),
+            one => vec![one],
+        };
+        for (i, e) in list.into_iter().enumerate() {
+            let at = if matches!(entry, Value::Array(_)) { format!("{}[{}]", at, i) } else { at.clone() };
+            let Some(o) = e.as_object() else {
+                err(format!("{}: must be an object such as {{\"final\": true, \"file\": \"q/1.pdf\"}}, not {}", at, e));
+                continue;
+            };
+            for k in o.keys().filter(|k| !DOC_KEYS.contains(&k.as_str())) {
+                err(format!("{}: `{}` is not part of a kept document (use {})", at, k, DOC_KEYS.join(", ")));
+            }
+            match o.get("final") {
+                None | Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => continue,
+                Some(other) => {
+                    err(format!("{}.final: must be true or false, not {}", at, other));
+                    continue;
+                }
+            }
+            let text = |k: &str, err: &mut dyn FnMut(String)| -> Option<String> {
+                match o.get(k) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(other) => {
+                        err(format!("{}.{}: must be text, not {}", at, k, other));
+                        None
+                    }
+                }
+            };
+            let path = |k: &str, err: &mut dyn FnMut(String)| -> Option<String> {
+                let p = text(k, err)?;
+                if !safe_path(&p) {
+                    err(format!("{}.{}: `{}` must be a path inside the files folder: relative, with no `..`", at, k, p));
+                    return None;
+                }
+                Some(p)
+            };
+            let (file, field, html, pdf) = (path("file", err), text("field", err), path("html", err), path("pdf", err));
+            let from = match (file, field, html.is_some() || pdf.is_some()) {
+                (None, None, false) => DocFrom::Render,
+                (Some(f), None, false) => DocFrom::File(f),
+                (None, Some(f), false) => {
+                    let is_file = edef.pointer(&format!("/fields/{}/type", f)).and_then(|t| t.as_str()) == Some("file");
+                    if !is_file {
+                        err(format!("{}.field: `{}` is not a file field of {}", at, f, ent));
+                        continue;
+                    }
+                    match files.iter().find(|(n, _, _)| *n == f).map(|(_, s, _)| s.len()) {
+                        Some(1) => {}
+                        Some(n) if n > 1 => {
+                            err(format!("{}.field: {} holds {} files; name the one to keep with `file`", at, f, n));
+                            continue;
+                        }
+                        _ => {
+                            err(format!("{}.field: this line gives no file in {} (leave `field` out to draw the document from the record)", at, f));
+                            continue;
+                        }
+                    }
+                    DocFrom::Field(f)
+                }
+                (None, None, true) => DocFrom::Parts { html, pdf },
+                _ => {
+                    err(format!("{}: give one of `file`, `field`, or `html`/`pdf` (none: the document is drawn from the record)", at));
+                    continue;
+                }
+            };
+            let version = match o.get("version") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64().filter(|n| *n >= 1) {
+                    Some(n) => Some(n),
+                    None => {
+                        err(format!("{}.version: must be a whole number of 1 or more, not {}", at, v));
+                        None
+                    }
+                },
+            };
+            let kept_at = match text("kept_at", err) {
+                Some(s) => match timestamp(&s) {
+                    Some(t) => Some(t),
+                    None => {
+                        err(format!("{}.kept_at: must be a date and time with a time zone, such as 2026-03-01T09:30:00Z, not `{}`", at, s));
+                        None
+                    }
+                },
+                None => None,
+            };
+            let obj_of = |k: &str, err: &mut dyn FnMut(String)| -> Option<Value> {
+                match o.get(k) {
+                    None | Some(Value::Null) => None,
+                    Some(v @ Value::Object(_)) => Some(v.clone()),
+                    Some(other) => {
+                        err(format!("{}.{}: must be an object, not {}", at, k, other));
+                        None
+                    }
+                }
+            };
+            let (data, hidden, assets) = (obj_of("data", err), obj_of("hidden", err), obj_of("assets", err));
+            if hidden.is_some() && data.is_none() {
+                err(format!("{}.hidden: goes with `data` (what the kept copy shows and what it leaves out are kept together)", at));
+            }
+            out.push(DocSpec { doc: name.clone(), from, version, kept_at, kept_by: text("kept_by", err), filename: text("filename", err).map(|f| files::clean_name(&f)), data, hidden, assets });
+        }
+    }
+    out
+}
+
+/// A kept document's bytes from a file: a PDF (by its first bytes) or HTML
+/// (by its name), as (html, pdf).
+fn doc_bytes(path: &str, bytes: Vec<u8>) -> Result<HtmlPdf, String> {
+    if bytes.starts_with(b"%PDF-") {
+        return Ok((None, Some(bytes)));
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(format!("`{}` is not UTF-8 text", path));
+        }
+        return Ok((Some(bytes), None));
+    }
+    Err(format!("`{}` is neither a PDF nor an .html file", path))
+}
+
+/// Keeps the documents the import's records bring (`documents`), once every
+/// record is in, so a document drawn now sees its lines.
+#[allow(clippy::too_many_arguments)]
+fn keep_documents(db: &Connection, contract: &Value, store: Option<&dyn FileStore>, read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>, items: &[Item], opts: &Options, report: &mut Report, stored: &mut Vec<String>) -> Vec<String> {
+    let mut errors = vec![];
+    let (actor, _) = ctx();
+    for it in items {
+        for d in &it.docs {
+            let at = |m: String| format!("{}: {} `{}` document {}: {}", it.at, it.ent, it.id, d.doc, m);
+            let read = |p: &str| read_file(p).map_err(|e| format!("cannot read `{}`: {}", p, e));
+            let bytes = match &d.from {
+                DocFrom::Render => Ok((None, None)),
+                DocFrom::File(p) => read(p).and_then(|b| doc_bytes(p, b)),
+                DocFrom::Field(f) => match it.files.iter().find(|(n, _, _)| n == f).and_then(|(_, s, _)| s.first()) {
+                    Some(spec) => read(&spec.path).and_then(|b| doc_bytes(&spec.name, b)),
+                    None => Err(format!("{} holds no file", f)),
+                },
+                DocFrom::Parts { html, pdf } => (|| {
+                    let h = match html {
+                        Some(p) => Some(read(p)?),
+                        None => None,
+                    };
+                    if let Some(b) = &h {
+                        if std::str::from_utf8(b).is_err() {
+                            return Err(format!("`{}` is not UTF-8 text", html.as_deref().unwrap_or("")));
+                        }
+                    }
+                    let p = match pdf {
+                        Some(p) => Some(read(p)?),
+                        None => None,
+                    };
+                    Ok((h, p))
+                })(),
+            };
+            let (html, pdf) = match bytes {
+                Ok(b) => b,
+                Err(e) => {
+                    errors.push(at(e));
+                    continue;
+                }
+            };
+            let k = crate::documents::Import {
+                doc: d.doc.clone(),
+                version: d.version,
+                html,
+                pdf,
+                kept_at: d.kept_at.clone().unwrap_or_else(|| it.updated.clone()),
+                kept_by: d.kept_by.clone().unwrap_or_else(|| actor.clone()),
+                filename: d.filename.clone(),
+                data: d.data.clone(),
+                hidden: d.hidden.clone(),
+                assets: d.assets.clone(),
+            };
+            match crate::documents::keep_import(db, contract, store, &it.ent, &it.id, k, opts.dry_run, stored) {
+                Ok(crate::documents::Imported::Added(_)) => *report.documents.entry(it.ent.clone()).or_default() += 1,
+                Ok(crate::documents::Imported::Already(v)) => report.warnings.push(at(format!("version {} is kept already; nothing added", v))),
+                Err(e) => errors.push(at(e)),
+            }
+        }
+    }
+    errors
 }
 
 fn valid_id(s: &str) -> bool {

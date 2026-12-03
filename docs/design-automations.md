@@ -79,6 +79,7 @@ All values are expressions (the guard/invariant language, lookups allowed).
 | `update: {record: <ref>, set}` | update a linked record, only a `part_of` parent in v1 |
 | `move: name` | a lifecycle move on this record (or `record:` its `part_of` parent) |
 | `create: {entity, data}` | create a record |
+| `for_each: {entity, via, where, do}` | `update`, `move` or `notify` on each record of `entity` whose ref `via` points at this one (at most 50). Each record's actions are one transaction with a row in `_automation_children`, so none is made twice; a refusal undoes that record's actions, is recorded and the others go on; the run then fails naming them and "Run again" retries only those (one no longer reached is `skipped`). Without transactions (the Worker) the row counts each action as it is made, so a retry continues the record from the next one |
 
 ## How it runs
 

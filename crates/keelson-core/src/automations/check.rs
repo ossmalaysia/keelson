@@ -305,7 +305,7 @@ fn check_update(src: &Source, at: &str, u: &Value) -> Vec<String> {
         Ok(t) => t,
         Err(e) => return vec![e],
     };
-    let same = o.get("record").is_none();
+    let same = relation(o.get("record"));
     match o.get("set").and_then(|s| s.as_object()).filter(|s| !s.is_empty()) {
         Some(set) => values(src, &format!("{}.set", at), tname, tdef, set, same),
         None => vec![format!("{}.set: a map of field: value", at)],
@@ -326,7 +326,7 @@ fn check_create(src: &Source, at: &str, cr: &Value) -> Vec<String> {
     }
     match cr.get("data").map(|d| d.as_object()) {
         None => {}
-        Some(Some(data)) => errs.extend(values(src, &format!("{}.data", at), tname, tdef, data, false)),
+        Some(Some(data)) => errs.extend(values(src, &format!("{}.data", at), tname, tdef, data, Relation::Unrelated)),
         Some(None) => errs.push(format!("{}.data: a map of field: value", at)),
     }
     errs
@@ -352,10 +352,18 @@ fn check_move(src: &Source, at: &str, m: &Value, record: Option<&Value>) -> Vec<
     }
 }
 
+/// How the written record is linked to the record that fired.
+#[derive(Clone)]
+enum Relation { Same, Source(String), Destination(String), Unrelated }
+
+fn relation(record: Option<&Value>) -> Relation {
+    record.and_then(Value::as_str).map(|s| Relation::Source(s.to_string())).unwrap_or(Relation::Same)
+}
+
 /// The values an action stores in `tname`: real, writable fields, and
 /// expressions on the record that fired that do not copy a value to someone
 /// who could not read it where it came from.
-fn values(src: &Source, at: &str, tname: &str, tdef: &Value, set: &Map<String, Value>, same_record: bool) -> Vec<String> {
+fn values(src: &Source, at: &str, tname: &str, tdef: &Value, set: &Map<String, Value>, rel: Relation) -> Vec<String> {
     let mut errs = vec![];
     for (f, v) in set {
         let fat = format!("{}.{}", at, f);
@@ -372,7 +380,7 @@ fn values(src: &Source, at: &str, tname: &str, tdef: &Value, set: &Map<String, V
             errs.extend(found);
             continue;
         }
-        errs.extend(leaks(src, &fat, tname, tdef, f, expr, same_record));
+        errs.extend(leaks(src, &fat, tname, tdef, f, expr, rel.clone()));
     }
     errs
 }
@@ -393,8 +401,8 @@ fn field_error(tname: &str, tdef: &Value, f: &str) -> Option<String> {
     }
 }
 
-fn leaks(src: &Source, at: &str, tname: &str, tdef: &Value, f: &str, expr: &str, same_record: bool) -> Vec<String> {
-    leaked(src, tdef, f, expr, same_record)
+fn leaks(src: &Source, at: &str, tname: &str, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec<String> {
+    leaked(src, tdef, f, expr, rel)
         .into_iter()
         .map(|(p, role)| {
             format!(
@@ -408,11 +416,16 @@ fn leaks(src: &Source, at: &str, tname: &str, tdef: &Value, f: &str, expr: &str,
 /// Each value `expr` reads on the record that fired that some reader of `f`
 /// of `tdef` (the same record, or another) could not read there, with a role
 /// that shows it.
-fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, same_record: bool) -> Vec<(String, String)> {
+fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec<(String, String)> {
     let Ok(ast) = keelson_expr::parse(expr) else { return vec![] };
     let mut out = vec![];
     for p in keelson_expr::paths(&ast).iter().filter(|p| !META.contains(&p[0].as_str()) && !matches!(p[0].as_str(), "null" | "true" | "false")) {
-        let who = if same_record { access::lookup_leak(src.c, tdef, f, p) } else { access::copy_leak(src.c, tdef, f, src.edef, p) };
+        let who = match &rel {
+            Relation::Same => access::lookup_leak(src.c, tdef, f, p),
+            Relation::Source(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, true),
+            Relation::Destination(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, false),
+            Relation::Unrelated => access::copy_leak(src.c, tdef, f, src.edef, p),
+        };
         if let Some(role) = who {
             out.push((p.join("."), role));
         }
@@ -420,18 +433,24 @@ fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, same_record: bool) ->
     out
 }
 
-/// What an action lets people see: (entity, its definition, field, on the
-/// record that fired?). A new record shows itself to everyone who may read
+/// What an action lets people see: entity, definition, field and link to
+/// the record that fired. A new record shows itself to everyone who may read
 /// its entity (`id`); an update shows its fields; a move the lifecycle field.
-fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, String, bool)> {
+fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, String, Relation)> {
     // a for_each writes the linked records: never the record that fired
     if let Some(fe) = a.get("for_each") {
         let Ok(child) = for_each_source(src, "", fe) else { return vec![] };
-        return fe.get("do").and_then(|d| d.as_array()).into_iter().flatten().flat_map(|x| written(&child, x)).map(|(t, d, f, _)| (t, d, f, false)).collect();
+        return fe.get("do").and_then(|d| d.as_array()).into_iter().flatten().flat_map(|x| written(&child, x)).map(|(t, d, f, rel)| {
+            let rel = match rel {
+                Relation::Same => Relation::Destination(fe.get("via").and_then(Value::as_str).unwrap_or("").to_string()),
+                _ => Relation::Unrelated,
+            };
+            (t, d, f, rel)
+        }).collect();
     }
     if let Some(c) = a.get("create") {
         let tname = c.get("entity").and_then(|e| e.as_str()).unwrap_or("");
-        return entity(src.c, tname).map(|d| vec![(tname, d, "id".to_string(), false)]).unwrap_or_default();
+        return entity(src.c, tname).map(|d| vec![(tname, d, "id".to_string(), Relation::Unrelated)]).unwrap_or_default();
     }
     let (record, fields): (Option<&Value>, Vec<String>) = match (a.get("update"), a.get("move")) {
         (Some(u), _) => (u.get("record"), u.get("set").and_then(|s| s.as_object()).map(|s| s.keys().cloned().collect()).unwrap_or_default()),
@@ -440,7 +459,7 @@ fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, Strin
     };
     let Ok((tname, tdef)) = target(src, "", record) else { return vec![] };
     let fields = if a.get("move").is_some() { tdef.pointer("/lifecycle/field").and_then(|f| f.as_str()).map(|f| vec![f.to_string()]).unwrap_or_default() } else { fields };
-    fields.into_iter().map(|f| (tname, tdef, f, record.is_none())).collect()
+    fields.into_iter().map(|f| (tname, tdef, f, relation(record))).collect()
 }
 
 /// An `if` decides whether the actions happen at all, so what they write tells

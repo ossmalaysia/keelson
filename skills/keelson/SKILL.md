@@ -656,6 +656,18 @@ entities:
   front of each field (as one rule, or one rule per `||` part). Otherwise
   they stay hidden, as for any entity the person cannot read in full; a
   number or copy that would show them is refused when the contract loads.
+- **Links that must agree.** An invariant whose whole expression is `A == B`
+  (either order), with each side 1 to 3 `ref` links ending on the same
+  entity type, declares two ways to reach the same record, for example
+  `customer == deal.customer`. It is enforced on every save. The access
+  leak checks then treat both ways as the same record, using the shorter
+  path (lexical order breaks ties); runtime access rules stay unchanged.
+  When the link is optional, write `quotation == null || customer ==
+  quotation.customer`: it agrees whenever it is set (empty, it reads null on
+  both sides). The null test must name the link the longer way starts with.
+  Use this when a document shows a value read through a second link (an
+  invoice's quotation number): otherwise someone limited by the rule cannot
+  issue the document, since the kept copy would leave the value out.
 - **Everywhere.** The same check applies to lists, single records, search,
   record names (`labels=1`), documents and their lines, files, notifications
   (nobody is told about a record they cannot read), batches, MCP and
@@ -671,10 +683,12 @@ entities:
   rule is never a person: give its `run_as` role a rule without a
   condition. An automation `if` that reads through a link, or a value it
   copies onto another record, is still refused when the contract loads if
-  someone who can read the field it writes cannot read every record of the
-  entity it reads from (a quotation moving its deal along tells the deal's
-  readers that a quotation exists). Leave that read out of the `if`, or
-  limit who can read the field it writes.
+  someone who can read the field it writes cannot read the source record.
+  For a parent action or a `for_each` through a known link, matching rules
+  on the two sides prove that access, including links that must agree.
+  Copies between unrelated records still require access to every source
+  record. Otherwise leave that read out of the `if`, or limit who can read
+  the field it writes.
 - **Cost.** A list reads its rows, then the linked records a link at a time:
   one query per 100 distinct ids per link (no index needed; records are
   read by id), never one per row. A single record reads one record per link.

@@ -503,6 +503,15 @@ pub fn copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, pa
     leak_for(contract, edef, field, |actor| !reads_all(contract, source, actor) || lookup_hidden(contract, source, actor, path))
 }
 
+/// A copy along a known link, either on the source or on the destination.
+pub fn linked_copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, path: &[String], link: &str, on_source: bool) -> Option<String> {
+    leak_for(contract, edef, field, |actor| {
+        let readable = if on_source { reaches_children(contract, edef, link, source, actor) }
+            else { reaches(contract, edef, link, source, actor) };
+        !readable || lookup_hidden(contract, source, actor, path)
+    })
+}
+
 /// Some combination of roles that can read `field` of `edef` and for which
 /// `blocked` is true, described for a message.
 fn leak_for(contract: &Value, edef: &Value, field: &str, blocked: impl Fn(&Actor) -> bool) -> Option<String> {
@@ -568,7 +577,7 @@ fn reaches(contract: &Value, from: &Value, seg: &str, to: &Value, actor: &Actor)
     }
     let mine = effective(contract, &actor.roles);
     match (holding(from, &mine), granting(to, &mine, "read")) {
-        (Some(a), Some(b)) => implied(&a, None, &b, Some(seg)),
+        (Some(a), Some(b)) => implied(&a, None, &b, Some(seg), &agreements(contract, from)),
         _ => false,
     }
 }
@@ -581,7 +590,7 @@ fn reaches_children(contract: &Value, parent: &Value, via: &str, child: &Value, 
     }
     let mine = effective(contract, &actor.roles);
     match (holding(parent, &mine), granting(child, &mine, "read")) {
-        (Some(a), Some(b)) => implied(&a, Some(via), &b, None),
+        (Some(a), Some(b)) => implied(&a, Some(via), &b, None, &agreements(contract, child)),
         _ => false,
     }
 }
@@ -596,12 +605,12 @@ fn reaches_children(contract: &Value, parent: &Value, via: &str, child: &Value, 
 /// conditions, never parts of `want`, keeps a `want` condition that could not
 /// be evaluated from counting. A rule with no condition in `have` is never
 /// implied here (the caller checks `reads_all`).
-fn implied(have: &[&Value], have_link: Option<&str>, want: &[&Value], want_link: Option<&str>) -> bool {
-    let shapes: Vec<String> = want.iter().filter_map(|r| r.get("where").and_then(|w| w.as_str())).filter_map(|w| keelson_expr::parse(w).ok()).map(|e| shape(&e, want_link)).collect();
+fn implied(have: &[&Value], have_link: Option<&str>, want: &[&Value], want_link: Option<&str>, equal: &[(Vec<String>, Vec<String>)]) -> bool {
+    let shapes: Vec<String> = want.iter().filter_map(|r| r.get("where").and_then(|w| w.as_str())).filter_map(|w| keelson_expr::parse(w).ok()).map(|e| shape(&e, want_link, equal)).collect();
     !have.is_empty()
         && have.iter().all(|r| {
             let Some(Ok(e)) = r.get("where").and_then(|w| w.as_str()).map(keelson_expr::parse) else { return false };
-            shapes.contains(&shape(&e, have_link)) || disjuncts(&e).iter().all(|d| shapes.contains(&shape(d, have_link)))
+            shapes.contains(&shape(&e, have_link, equal)) || disjuncts(&e).iter().all(|d| shapes.contains(&shape(d, have_link, equal)))
         })
 }
 
@@ -617,16 +626,63 @@ fn disjuncts(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// Whole ref equalities enforced by the entity's invariants on save.
+fn agreements(contract: &Value, edef: &Value) -> Vec<(Vec<String>, Vec<String>)> {
+    let target = |p: &[String]| -> Option<String> {
+        if p.is_empty() || p.len() > 3 || p[0] == "user" { return None; }
+        let mut def = edef;
+        let mut name = "";
+        for seg in p {
+            name = crate::lookups::ref_target(def, seg)?;
+            def = contract.get("entities")?.get(name)?;
+        }
+        Some(name.to_string())
+    };
+    let mut out = vec![];
+    for inv in edef.get("invariants").and_then(Value::as_array).into_iter().flatten() {
+        let Some(Ok(e)) = inv.get("expr").and_then(Value::as_str).map(keelson_expr::parse) else { continue };
+        // `link == null || A == B`: an optional link agrees whenever it is set (empty, it reads null on both sides)
+        let (unset, kind) = match e.kind {
+            Kind::Bin(op, l, r) if op == "||" => match l.kind {
+                Kind::Bin(eq, x, y) if eq == "==" => match (x.kind, y.kind) {
+                    (Kind::Path(p), Kind::Lit(Value::Null)) | (Kind::Lit(Value::Null), Kind::Path(p)) if p.len() == 1 => (Some(p[0].clone()), r.kind),
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            k => (None, k),
+        };
+        let Kind::Bin(op, a, b) = kind else { continue };
+        if op != "==" { continue; }
+        let (Kind::Path(a), Kind::Path(b)) = (a.kind, b.kind) else { continue };
+        if target(&a).is_none() || target(&a) != target(&b) || a == b { continue; }
+        // the optional link must be where the longer way starts
+        if let Some(l) = &unset {
+            let longer = if (a.len(), &a) > (b.len(), &b) { &a } else { &b };
+            if longer.len() < 2 || &longer[0] != l { continue; }
+        }
+        out.push(if (a.len(), &a) > (b.len(), &b) { (a, b) } else { (b, a) });
+    }
+    out.sort();
+    out
+}
+
 /// An expression's structure as text, ignoring spacing, with `link.` put in
 /// front of every field it reads (not `user`): `owner == user.name` through
 /// `account` is the shape of `account.owner == user.name`.
-fn shape(e: &Expr, link: Option<&str>) -> String {
-    let s = |x: &Expr| shape(x, link);
+fn shape(e: &Expr, link: Option<&str>, equal: &[(Vec<String>, Vec<String>)]) -> String {
+    let s = |x: &Expr| shape(x, link, equal);
     match &e.kind {
         Kind::Lit(v) => v.to_string(),
-        Kind::Path(p) => match link {
-            Some(l) if p[0] != "user" => format!("{}.{}", l, p.join(".")),
-            _ => p.join("."),
+        Kind::Path(p) => {
+            if p[0] == "user" { return p.join("."); }
+            let mut p = p.clone();
+            if let Some(l) = link { p.insert(0, l.to_string()); }
+            // Each rewrite shortens the path or makes it lexically smaller.
+            while let Some((from, to)) = equal.iter().find(|(from, _)| p.starts_with(from)) {
+                p.splice(..from.len(), to.iter().cloned());
+            }
+            p.join(".")
         },
         Kind::List(items) => format!("[{}]", items.iter().map(s).collect::<Vec<_>>().join(",")),
         Kind::Not(x) => format!("!({})", s(x)),
@@ -1414,6 +1470,89 @@ entities:
         assert!(!lookup_hidden(&c4, &c4["entities"]["Job"], &m, &p("account.name")));
         assert!(lookup_leak(&c4, &c4["entities"]["Job"], "title", &p("account.name")).is_some());
         assert!(lookup_leak(&c, job, "title", &p("account.name")).is_none());
+    }
+
+    fn agreeing_links(expr: &str) -> Value {
+        let mut c = json!({
+            "keelson": 1, "app": {"name": "links", "title": "Links"},
+            "roles": {"sm": {"title": "Sales"}, "system": {"title": "System"}},
+            "entities": {
+                "Person": {"fields": {"login": {"type": "user"}}},
+                "Customer": {"fields": {"manager": {"type": "ref", "entity": "Person"}}},
+                "Deal": {"fields": {"customer": {"type": "ref", "entity": "Customer"}}},
+                "Quotation": {"fields": {
+                    "customer": {"type": "ref", "entity": "Customer"},
+                    "deal": {"type": "ref", "entity": "Deal", "part_of": true},
+                    "x": {"type": "number"}, "a": {"type": "text"}, "b": {"type": "text"}
+                }, "invariants": [{"id": "same_customer", "expr": expr, "message": "Customers must agree"}]}
+            }
+        });
+        for ent in ["Deal", "Quotation"] {
+            let e = &mut c["entities"][ent];
+            e["fields"]["status"] = json!({"type": "enum", "values": ["NEW", "QUOTING"], "default": "NEW"});
+            e["fields"]["note"] = json!({"type": "text"});
+            e["lifecycle"] = json!({"field": "status", "initial": "NEW", "transitions": [{"name": "start_quoting", "from": ["NEW"], "to": "QUOTING"}]});
+            e["access"] = json!([
+                {"roles": ["sm"], "allow": ["read"], "where": "customer.manager.login == user.name"},
+                {"roles": ["system"], "allow": ["all"]}
+            ]);
+        }
+        c
+    }
+
+    #[test]
+    fn access_agreeing_links_allow_automations_in_both_directions() {
+        for reverse in [false, true] {
+            for expr in ["customer == deal.customer", "deal.customer == customer", "deal == null || customer == deal.customer", "null == deal || deal.customer == customer"] {
+                let mut c = agreeing_links(expr);
+                c["automations"] = if reverse { json!({"quote": {
+                    "run_as": "system", "when": {"entity": "Deal", "created": true}, "if": "status == 'NEW'",
+                    "do": [{"for_each": {"entity": "Quotation", "via": "deal", "do": [{"move": "start_quoting"}]}}]
+                }}) } else { json!({"deal": {
+                    "run_as": "system", "when": {"entity": "Quotation", "created": true}, "if": "deal.status == 'NEW'",
+                    "do": [{"move": "start_quoting", "record": "deal"}]
+                }}) };
+                crate::changes::parse_and_check(&c.to_string()).unwrap();
+                // the optional form names the link the longer way starts with; another field or a non-null test proves nothing
+                for invalid in [None, Some("customer == deal.customer && x > 0"), Some("a == b"), Some("customer == null || customer == deal.customer"), Some("x == null || customer == deal.customer"), Some("deal != null || customer == deal.customer")] {
+                    let mut bad = c.clone();
+                    bad["entities"]["Quotation"]["invariants"] = invalid.map(|expr| json!([{"id": "same_customer", "expr": expr}])).unwrap_or(json!([]));
+                    let errs = crate::changes::parse_and_check(&bad.to_string()).unwrap_err().join("\n");
+                    assert!(errs.contains("so it would tell them"), "{reverse}: {errs}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn access_agreements_normalize_only_short_ref_chains() {
+        let p = |s: &str| s.split('.').map(String::from).collect::<Vec<_>>();
+        let mut c = agreeing_links("customer == deal.customer");
+        let q = &c["entities"]["Quotation"];
+        assert!(lookup_leak(&c, q, "note", &p("deal.status")).is_none());
+        assert!(linked_copy_leak(&c, &c["entities"]["Deal"], "note", q, &p("x"), "deal", true).is_none());
+        assert!(copy_leak(&c, &c["entities"]["Deal"], "note", q, &p("x")).is_some(), "unrelated copies still fail");
+        for expr in ["customer == deal", "a == b", "customer != deal.customer", "customer == deal.customer && x > 0", "customer == deal.next.next.customer"] {
+            c["entities"]["Deal"]["fields"]["next"] = json!({"type": "ref", "entity": "Deal"});
+            c["entities"]["Quotation"]["invariants"][0]["expr"] = json!(expr);
+            let q = &c["entities"]["Quotation"];
+            assert!(agreements(&c, q).is_empty(), "{expr}");
+            assert!(lookup_leak(&c, q, "note", &p("deal.status")).is_some(), "{expr}");
+            assert!(linked_copy_leak(&c, &c["entities"]["Deal"], "note", q, &p("x"), "deal", true).is_some(), "{expr}");
+        }
+        c["entities"]["Quotation"]["fields"]["alternate"] = json!({"type": "ref", "entity": "Customer"});
+        for expr in ["customer == alternate", "alternate == customer"] {
+            c["entities"]["Quotation"]["invariants"][0]["expr"] = json!(expr);
+            let equal = agreements(&c, &c["entities"]["Quotation"]);
+            assert_eq!(shape(&keelson_expr::parse("customer.manager.login").unwrap(), None, &equal), "alternate.manager.login");
+        }
+        c["entities"]["Quotation"]["invariants"][0]["expr"] = json!("customer == deal.next.customer");
+        assert_eq!(agreements(&c, &c["entities"]["Quotation"]).len(), 1, "three links count");
+        // Runtime access still evaluates the original paths.
+        let links = Links::none(&c);
+        links.know("Customer", json!({"id": "c", "manager": "p"}));
+        links.know("Person", json!({"id": "p", "login": "ana"}));
+        assert!(can_with(&links, &c["entities"]["Quotation"], &who("ana", &["sm"]), "read", &json!({"customer": "c"})));
     }
 
     #[test]

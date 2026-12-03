@@ -4,6 +4,8 @@
 #[path = "../../../scripts/list-bench/bridge.rs"]
 mod list_bench_bridge;
 #[cfg(test)]
+mod ui_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod list_diff_tests;

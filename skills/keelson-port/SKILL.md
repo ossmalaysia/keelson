@@ -204,12 +204,17 @@ Old apps often keep lists and small objects in one JSON column (`lines`,
    - an **array** of items → a child entity with `part_of: true` to the
      record, one record per item, with an id made from the parent's id and
      the position (`{parent}_l1`, `{parent}_l2`) so a rerun gives the same
-     ids. The map cannot yet turn one row into several records: write them
-     in a custom step (`--also lines.jsonl`, below);
+     ids. The map makes one record per source row, on purpose: the items
+     of an array are written by a custom step (`--also lines.jsonl`, below),
+     a short script that reads the source and prints the child records;
    - a key that is always empty, or the old app's copy of a value Keelson
      computes → not imported (add a `verify:` total for the second);
    - a list of plain words → one text field joined with `, `, or a child
      entity when people filter by them.
+   A value that needs more than `path:` and `map:` can give (joining a list
+   into text, a code in other letters, a value taken from the item that
+   matches another row) is filled by the same custom step as a merge line
+   (`"merge": true`), so the map still makes and verifies the record.
 3. **Fail loudly on anything unplanned.** The step that splits the column
    stops on a key it does not know, or a non-empty value it was told is
    always empty; nothing is dropped silently.

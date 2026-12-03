@@ -1,0 +1,155 @@
+# UI gallery: a generic "kitchen-sink" contract that makes the built-in screen
+# (ui/index.html) draw every component once or twice. It is the fixture for
+# the design system (docs/plans/ui-design-system.md): run it, screenshot it,
+# compare. Nothing here is about any one business.
+#
+#   keelson validate ui/fixtures/gallery.yaml
+#   keelson import --contract ui/fixtures/gallery.yaml --db <tmp>/g.db --files-dir ui/fixtures/files ui/fixtures/gallery.jsonl
+#   keelson user add --name owner --role owner --roles approver --contract ui/fixtures/gallery.yaml --db <tmp>/g.db
+#   keelson serve --contract ui/fixtures/gallery.yaml --db <tmp>/g.db --port 18470   (run from engine/)
+keelson: 1
+app:
+  name: gallery
+  title: UI Gallery
+  description: "Every renderer of the built-in screen, once"
+  timezone: "+08:00"
+roles:
+  approver: { title: Approver }
+  notifier: { title: Automations }
+# Assets: none is uploaded, so Build > Assets shows the "missing, required" badge,
+# a documents-only image and a font.
+assets:
+  logo: { kind: image, title: Logo, required: true }
+  stamp: { kind: image, title: Stamp, use: documents }
+  extra_font: { kind: font, title: Extra font }
+menu_groups:
+  Records: { title: Records, order: 10 }
+  Lookups: { title: Lookups, order: 90 }
+entities:
+  # Every field type, in list, card, read view and form.
+  Sample:
+    title: Sample
+    label: name
+    menu: { group: Records, order: 10 }
+    page_size: 10
+    list: [name, kind, amount, quantity, due_on, active, owner, category]
+    card: { title: name, subtitle: [category, due_on], amount: amount, badge: kind }
+    form: [name, kind, notes, email, phone, website, quantity, amount, due_on, meets_at, active, owner, category, attachment]
+    fields:
+      name: { type: text, required: true, searchable: true, max: 200 }
+      kind: { type: enum, values: [Alpha, Beta, Gamma, Delta, Epsilon], default: Alpha }
+      notes: { type: text, label: Long notes }
+      email: { type: email }
+      phone: { type: phone }
+      website: { type: url }
+      quantity: { type: number }
+      amount: { type: money }
+      due_on: { type: date, label: Due on }
+      meets_at: { type: datetime, label: Meets at }
+      active: { type: bool, default: true }
+      owner: { type: user }
+      category: { type: ref, entity: Category }
+      attachment: { type: file, accept: [pdf, image/*], max_mb: 5 }
+      code: { type: text, label: Code, numbering: { pattern: "S-{seq:4}" } }
+      restricted: { type: text, label: Approver-only field, write: [approver] }
+    computed:
+      total: { type: money, label: Amount with tax, expr: "coalesce(amount, 0) * 1.06" }
+      due_week: { type: date, label: Week after due, expr: "if(due_on == null, null, add_days(due_on, 7))" }
+      big: { type: bool, label: Large amount, expr: "coalesce(amount, 0) > 1000" }
+
+  # A lifecycle with every kind of stage: draft, waiting for approval (approval
+  # move + an inputs move), locked while waiting, terminal good and bad,
+  # header with lines, a document and a notify automation.
+  Request:
+    title: Request
+    label: "{number} {subject}"
+    menu: { group: [Records, Workflow], order: 20 }
+    list: [number, subject, status, requested_by, total, line_count]
+    card: { subtitle: [requested_by], amount: total, badge: status }
+    fields:
+      number: { type: text, label: Number, numbering: { pattern: "R-{seq:4}" } }
+      subject: { type: text, required: true, searchable: true }
+      status: { type: enum, values: [Draft, Submitted, Approved, Done, Rejected, Cancelled], default: Draft }
+      requested_by: { type: user, default: current_user }
+      approved_by: { type: user }
+      approved_on: { type: date }
+      reject_reason: { type: text, label: Reason }
+    computed:
+      total: { type: money, rollup: { entity: RequestLine, via: request, op: sum, field: line_total } }
+      line_count: { type: number, label: Lines, rollup: { entity: RequestLine, via: request, op: count } }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Submitted, Approved, Done, Rejected, Cancelled]
+      terminal: [Done, Rejected, Cancelled]
+      lock_terminal: true
+      lock_states: [Submitted]
+      transitions:
+        - { name: submit, from: [Draft], to: Submitted }
+        - name: approve
+          from: [Submitted]
+          to: Approved
+          roles: [approver]
+          approval: true
+          set: { approved_by: current_user, approved_on: today }
+        - name: reject
+          from: [Submitted]
+          to: Rejected
+          roles: [approver]
+          inputs: [reject_reason]
+          guard: "trim(coalesce(reject_reason, '')) != ''"
+          message: "Give a reason"
+          approval: { title: Reject }
+        - { name: complete, from: [Approved], to: Done }
+        - { name: cancel, from: [Draft, Approved], to: Cancelled }
+        - { name: reopen, title: Back to draft, from: [Approved], to: Draft }
+    documents:
+      summary:
+        title: Summary
+        lines: { entity: RequestLine, via: request }
+        layout:
+          - header: { title: REQUEST, text: ["**{number|or:DRAFT}**", "{subject}"] }
+          - table:
+              rows: lines
+              columns:
+                - { title: ITEM, value: item }
+                - { title: QTY, value: qty }
+                - { title: AMOUNT, value: line_total, money: true }
+              total: { label: TOTAL, sums: { line_total: total } }
+
+  RequestLine:
+    title: Request line
+    menu: false
+    list: [item, qty, unit_price, line_total]
+    fields:
+      request: { type: ref, entity: Request, required: true, part_of: true }
+      item: { type: text, required: true }
+      qty: { type: number, required: true, default: 1 }
+      unit_price: { type: money, required: true }
+    computed:
+      line_total: { type: money, expr: "qty * unit_price" }
+
+  # A lookup list with more than 200 records: the ref picker shows its search box.
+  Category:
+    title: Category
+    label: name
+    menu: { group: Lookups, order: 90 }
+    page_size: 25
+    list: [name, active]
+    fields:
+      name: { type: text, required: true, searchable: true }
+      active: { type: bool, default: true }
+
+  # An entity with no records: the empty state.
+  Empty:
+    title: Empty list
+    menu: { group: Lookups, order: 95 }
+    fields:
+      name: { type: text, required: true }
+
+automations:
+  tell_approvers:
+    run_as: notifier
+    when: { entity: Request, moves: { to: Submitted } }
+    do:
+      - notify: { to: requested_by, title: "Waiting for approval: {subject}", body: "{number}", url: "#/Approvals" }

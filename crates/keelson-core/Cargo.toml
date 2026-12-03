@@ -27,3 +27,6 @@ url = "2.5"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 js-sys = "0.3"
+
+[features]
+test-hooks = []

@@ -33,7 +33,7 @@ use crate::db::Db as Connection;
 use keelson_expr::{CLOCK_KEY, LINKS_KEY};
 use serde_json::{Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, BTreeSet};
 
 /// How many links one path may follow: `a.b.c.field` is three.
 pub const MAX_HOPS: usize = 3;
@@ -204,6 +204,7 @@ pub struct Loader<'a> {
     /// Lists of children as stored, by entity, `via` field and parent id.
     kids: RefCell<HashMap<(String, String, String), Children>>,
     needed: RefCell<HashMap<String, Needed>>,
+    pub(crate) worked: RefCell<HashMap<(String, String, usize, usize, String), Value>>,
     /// A write not stored yet, seen as if it were: (entity, id, the record's
     /// data, or `None` for a delete). Used to check a parent's rules against
     /// a change to one of its parts before that change is stored.
@@ -219,9 +220,13 @@ impl<'a> Loader<'a> {
             stored: RefCell::new(HashMap::new()),
             kids: RefCell::new(HashMap::new()),
             needed: RefCell::new(HashMap::new()),
+            worked: RefCell::new(HashMap::new()),
             pending: None,
         }
     }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn stored_len(&self) -> usize { self.stored.borrow().len() }
 
     /// A loader that sees the database as it would be after one more write:
     /// record `id` of `ent` holding `data`, or gone when `data` is `None`.
@@ -229,6 +234,71 @@ impl<'a> Loader<'a> {
         let mut l = Loader::new(db, contract);
         l.pending = Some((ent.to_string(), id.to_string(), data));
         l
+    }
+
+    /// Cache only the server's raw database record, never a caller's projection.
+    pub fn know_stored(&self, ent: &str, rec: &Value) {
+        if let Some(id) = rec.get("id").and_then(Value::as_str) {
+            self.stored.borrow_mut().insert((ent.into(), id.into()), Some(rec.clone()));
+        }
+    }
+
+    pub fn prefetch_children(&self, ent: &str, via: &str, parents: &[String]) {
+        let missing: BTreeSet<String> = parents.iter().filter(|p| !self.kids.borrow().contains_key(&(ent.into(), via.into(), (*p).clone()))).cloned().collect();
+        let missing: Vec<String> = missing.into_iter().collect();
+        for chunk in missing.chunks(100) {
+            let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id, data, {} FROM \"{}\" WHERE {} IN ({}) ORDER BY {}", self.db.data_field(via), ent, self.db.data_field(via), marks, if self.db.is_postgres() { "created_at, id" } else { "rowid" });
+            let mut grouped: HashMap<String, Children> = chunk.iter().map(|p| (p.clone(), vec![])).collect();
+            if let Ok(mut st) = self.db.prepare(&sql) {
+                let params = chunk.iter().map(crate::db::ToParam::to_param).collect::<Vec<_>>();
+                if let Ok(rows) = st.query_map(params, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                    for (id, data, parent) in rows.flatten() {
+                        if let (Some(kids), Ok(data)) = (grouped.get_mut(&parent), serde_json::from_str(&data)) { kids.push((id, data)); }
+                    }
+                }
+            }
+            for (parent, kids) in grouped { self.kids.borrow_mut().insert((ent.into(), via.into(), parent), kids); }
+        }
+    }
+
+    pub fn prefetch_rollups(&self, _ent: &str, edef: &Value, ids: &[String], only: Option<&BTreeSet<String>>, depth: usize) {
+        let mut groups = BTreeSet::new();
+        for (name, c) in edef.get("computed").and_then(Value::as_object).into_iter().flatten() {
+            if only.is_some_and(|s| !s.contains(name)) { continue; }
+            if let (Some(child), Some(via)) = (c.pointer("/rollup/entity").and_then(Value::as_str), c.pointer("/rollup/via").and_then(Value::as_str)) { groups.insert((child, via)); }
+        }
+        for (child, via) in groups {
+            let Some(cdef) = entity(self.contract, child) else { continue };
+            self.prefetch_children(child, via, ids);
+            let children: Vec<(String, Value)> = ids.iter().flat_map(|id| self.children(child, via, id)).collect();
+            if depth + 1 < crate::ROLLUP_DEPTH {
+                self.prefetch_rollups(child, cdef, &children.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), None, depth + 1);
+            }
+            self.prefetch_links(child, cdef, &children.into_iter().map(|(_, r)| r).collect::<Vec<_>>());
+        }
+    }
+
+    pub fn prefetch_links(&self, _ent: &str, edef: &Value, recs: &[Value]) {
+        let needed = prefixes(self.contract, edef, &paths(edef));
+        let mut owners: HashMap<Vec<String>, Vec<Value>> = HashMap::new();
+        owners.insert(vec![], recs.to_vec());
+        for (pre, target, _) in needed {
+            let ids: BTreeSet<String> = owners.get(&pre[..pre.len()-1]).into_iter().flatten().filter_map(|r| r.get(&pre[pre.len()-1]).and_then(Value::as_str)).filter(|s| !s.is_empty()).map(String::from).collect();
+            let missing: Vec<String> = ids.iter().filter(|id| !self.stored.borrow().contains_key(&(target.clone(), (*id).clone()))).cloned().collect();
+            for chunk in missing.chunks(100) {
+                let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{target}\" WHERE id IN ({marks})");
+                for id in chunk { self.stored.borrow_mut().insert((target.clone(), id.clone()), None); }
+                if let Ok(mut st) = self.db.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(chunk.iter().map(crate::db::ToParam::to_param).collect::<Vec<_>>(), |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
+                        for r in rows.flatten() { self.know_stored(&target, &r); }
+                    }
+                }
+            }
+            let rows = ids.iter().filter_map(|id| self.stored.borrow().get(&(target.clone(), id.clone())).cloned().flatten()).collect();
+            owners.insert(pre, rows);
+        }
     }
 
     /// The children of `ent` whose `via` is `parent`, as `(id, data)`, with the
@@ -239,7 +309,7 @@ impl<'a> Loader<'a> {
         let mut out = match cached {
             Some(v) => v,
             None => {
-                let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1", ent, self.db.data_field(via));
+                let sql = format!("SELECT id, data FROM \"{}\" WHERE {} = ?1 ORDER BY {}", ent, self.db.data_field(via), if self.db.is_postgres() { "created_at, id" } else { "rowid" });
                 let mut out: Vec<(String, Value)> = vec![];
                 if let Ok(mut st) = self.db.prepare(&sql) {
                     if let Ok(rows) = st.query_map(crate::params![parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
@@ -276,16 +346,17 @@ impl<'a> Loader<'a> {
     /// `attach`, plus the linked records a rollup's `where` (`filter`) reads
     /// on this record, which its own rules may not read at all.
     pub fn attach_for(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize, filter: Option<&str>) {
-        let key = match filter {
-            Some(f) => format!("{}\n{}", ent, f),
-            None => ent.to_string(),
-        };
+        self.attach_for_all(ent, edef, rec, depth, &filter.into_iter().collect::<Vec<_>>());
+    }
+
+    pub fn attach_for_all(&self, ent: &str, edef: &Value, rec: &mut Value, depth: usize, filters: &[&str]) {
+        let key = format!("{}\n{}", ent, filters.join("\n"));
         let cached = self.needed.borrow().get(&key).cloned();
         let needed = match cached {
             Some(n) => n,
             None => {
                 let mut exprs = expressions(edef);
-                exprs.extend(filter.map(|f| (f, false)));
+                exprs.extend(filters.iter().map(|f| (*f, false)));
                 let n = prefixes(self.contract, edef, &paths_of(edef, exprs));
                 self.needed.borrow_mut().insert(key, n.clone());
                 n

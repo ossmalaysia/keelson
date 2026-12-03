@@ -1188,3 +1188,5 @@ Two independent reviews were run on v0: one for extensibility/architecture, one 
 | Deferred from v1 | Cedar, multi-tenancy, column encryption, audit hash chain, provider branching, auto-rebase, MCP toolsets/prompts, WASM compiler build, npx shim, multi-instance rollout |
 
 Open items still marked [VERIFY]: IdP support for Client ID Metadata Documents with Claude/ChatGPT connectors; MCP client tool-count limits; LISTEN behaviour per pooler/provider; WASM compile of `cel` and the compiler crate; final binary size with zen-engine; CEL↔SQL null/decimal semantics.
+
+Mark stored list columns people sort on with `index: true`. Text, email, phone, URL, enum, date, datetime, number and money fields then get both sort directions and a JSON-kind guard index; mixed imported kinds keep the in-memory comparator.

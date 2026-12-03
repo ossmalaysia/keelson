@@ -109,3 +109,5 @@ Custom front-ends can do the same, or retain the body and ETag per authenticated
 session, send `If-None-Match`, and reuse that body on 304. Clear retained metadata
 when the session changes. Every other `/api/v1/*` response (including errors)
 uses `no-store`; data is not available offline.
+
+Lists request only their visible table and phone-card columns with `fields=`; record pages and line editors fetch the full record before opening a form. Reference and user pickers load on first focus or pointer interaction, sharing cached requests. Ref pickers request ids and labels only; large lists offer server search. Filter choices also load lazily, showing a disabled “First 200 shown” option when truncated. Opening a list or read view does not load picker records or people.

@@ -38,13 +38,14 @@ pub struct PgDb {
 }
 impl PgDb {
     pub fn new(tag: &str) -> Option<PgDb> {
-        let base = std::env::var("KEELSON_TEST_POSTGRES").ok().filter(|v| !v.is_empty())?;
-        let base = base.trim_end_matches('/').to_string();
-        let name = format!("kmig_{}_{}_{}", tag, std::process::id(), &keelson_core::new_id().replace('-', "")[..8]);
-        let admin = format!("{}/postgres?sslmode=disable", base);
+        let base = std::env::var("KEELSON_TEST_POSTGRES").or_else(|_| std::env::var("KEELSON_TEST_PG_URL")).ok().filter(|v| !v.is_empty())?;
+        let id = keelson_core::new_id().replace('-', "");
+        // the random end of the id: its start is a timestamp, the same for tests begun in one millisecond
+        let name = format!("kmig_{}_{}_{}", tag, std::process::id(), &id[id.len() - 12..]);
+        let (admin, url) = crate::test_support::pg_urls(&base, &name);
         let mut c = crate::backends::pg_connect(&admin).expect("connect to KEELSON_TEST_POSTGRES");
         c.batch_execute(&format!("CREATE DATABASE {}", name)).unwrap();
-        Some(PgDb { url: format!("{}/{}?sslmode=disable", base, name), admin, name })
+        Some(PgDb { url, admin, name })
     }
     pub fn exec(&self, sql: &str) {
         let mut c = crate::backends::pg_connect(&self.url).unwrap();

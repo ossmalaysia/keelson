@@ -80,6 +80,10 @@ impl Computed {
         Computed(computed_iter(entity_def).into_iter().map(|(name, src)| (name.clone(), parse(src).ok())).collect())
     }
 
+    pub fn compile_only(entity_def: &Value, only: &std::collections::BTreeSet<String>) -> Computed {
+        Computed(computed_iter(entity_def).into_iter().filter(|(name, _)| only.contains(*name)).map(|(name, src)| (name.clone(), parse(src).ok())).collect())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

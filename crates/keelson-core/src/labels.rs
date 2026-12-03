@@ -144,7 +144,7 @@ fn read_ids(db: &Connection, ent: &str, ids: &[String]) -> Vec<Value> {
 /// gets them) and for every record their `ref` fields point at. Only the
 /// records the person may read, and only for entities whose label fields
 /// they may all read.
-pub fn for_items(db: &Connection, contract: &Value, actor: &Actor, ent: &str, edef: &Value, items: &[Value]) -> Value {
+pub fn for_items(db: &Connection, contract: &Value, actor: &Actor, ent: &str, edef: &Value, items: &[Value], only_refs: Option<&BTreeSet<String>>) -> Value {
     let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     if let Some(t) = template_for(contract, edef, actor) {
         let own = out.entry(ent.to_string()).or_default();
@@ -158,7 +158,7 @@ pub fn for_items(db: &Connection, contract: &Value, actor: &Actor, ent: &str, ed
     let hide = access::hidden(contract, edef, actor);
     let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (fname, fdef) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
-        if fdef.get("type").and_then(|t| t.as_str()) != Some("ref") || hide.contains(fname) {
+        if fdef.get("type").and_then(|t| t.as_str()) != Some("ref") || hide.contains(fname) || only_refs.is_some_and(|s| !s.contains(fname)) {
             continue;
         }
         let Some(target) = fdef.get("entity").and_then(|e| e.as_str()) else { continue };

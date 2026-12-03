@@ -324,7 +324,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, query: &str) -> Res
     for (rec, it) in &found {
         let ent = it["entity"].as_str().unwrap_or("");
         let Some(edef) = ents.get(ent) else { continue };
-        if let Value::Object(m) = labels::for_items(db, contract, actor, ent, edef, std::slice::from_ref(rec)) {
+        if let Value::Object(m) = labels::for_items(db, contract, actor, ent, edef, std::slice::from_ref(rec), None) {
             for (e, ids) in m {
                 let slot = names.entry(e).or_insert_with(|| json!({}));
                 for (id, l) in ids.as_object().into_iter().flatten() {

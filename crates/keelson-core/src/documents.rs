@@ -1432,7 +1432,8 @@ fn query_params(q: &str) -> HashMap<String, String> {
 
 /// Is this request for a document's HTML or PDF (as opposed to its data)?
 pub fn is_html(path: &str, query: &str) -> bool {
-    let p: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let segs: Vec<String> = path.trim_matches('/').split('/').map(crate::path_decode).collect();
+    let p: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
     p.len() == 6 && p[0] == "api" && p[1] == "v1" && p[2] == "documents" && query_params(query).get("format").map(|f| f != "json").unwrap_or(true)
 }
 

@@ -181,6 +181,11 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
     for input in inputs {
         match check_record(contract, &input.at, &input.record, opts, &mut report.warnings) {
             Ok(Some(item)) => {
+                // a connector entity's records come from its connector alone (connectors.rs)
+                if let Some(c) = contract.pointer(&format!("/entities/{}", item.ent)).and_then(crate::connectors::source_of) {
+                    errors.push(format!("{}: {} records come from the connector `{}`; they cannot be imported", item.at, item.ent, c));
+                    continue;
+                }
                 if !seen.insert((item.ent.clone(), item.id.clone())) {
                     errors.push(format!("{}: {} `{}` appears more than once in the import", item.at, item.ent, item.id));
                     continue;

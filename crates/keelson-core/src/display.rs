@@ -137,6 +137,18 @@ pub fn check(contract: &Value) -> Vec<String> {
                 errs.push(format!("{}.page_size: must be a whole number from 1 to {} (records per page; default 25, 20 on a phone)", ename, MAX_PAGE_SIZE));
             }
         }
+        // the order a list starts in, when the person has not chosen one: `at` or `-at` (newest first)
+        if let Some(s) = edef.get("sort") {
+            let name = s.as_str().map(|s| s.strip_prefix('-').unwrap_or(s));
+            let fdef = name.and_then(|n| edef.get("fields").and_then(|f| f.get(n)));
+            match (name, fdef) {
+                (Some("created_at" | "updated_at"), _) => {}
+                (Some(_), Some(f)) if f.get("type").and_then(|t| t.as_str()) != Some("file") => {}
+                (Some(n), Some(_)) => errs.push(format!("{}.sort: `{}` is a file field, which cannot be sorted on", ename, n)),
+                (Some(n), None) => errs.push(format!("{}.sort: `{}` is not a field of {} (write a field's name, with `-` in front for the largest or newest first)", ename, n, ename)),
+                (None, _) => errs.push(format!("{}.sort: must be a field's name, with `-` in front for the largest or newest first (for example `-at`)", ename)),
+            }
+        }
         if let Some(sections) = edef.get("sections") {
             sections_check(ename, edef, sections, &mut errs);
         }

@@ -1,0 +1,83 @@
+app: {timezone: "+08:00"}
+roles:
+  boss: {title: Boss}
+  own: {title: Own}
+  none: {title: None}
+entities:
+  Customer:
+    label: name
+    fields:
+      name: {type: text}
+      owner: {type: text}
+    access:
+      - {roles: [boss], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+  Deal:
+    fields:
+      status: {type: enum, values: [OPEN, WON, LOST]}
+      currency: {type: enum, values: [MYR, SGD]}
+      value: {type: money, currency: currency}
+      closed_at: {type: datetime}
+      due: {type: date}
+      owner: {type: text}
+      customer: {type: ref, entity: Customer}
+      secret: {type: number, read: [boss]}
+      secret_date: {type: date, read: [boss]}
+      secret_text: {type: text, read: [boss]}
+      flag: {type: bool}
+      email: {type: email}
+      assigned: {type: user}
+      file: {type: file}
+    computed:
+      doubled: {type: number, expr: "value * 2"}
+      secret_computed: {type: number, expr: "secret * 2"}
+    access:
+      - {roles: [boss], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+views:
+  pipeline:
+    description: Open deals, excluding LOST.
+    on: Deal
+    where: "status != 'LOST'"
+    date: closed_at
+    filters: [owner, customer, flag, email, assigned]
+    group_by: [status, currency]
+    measures: {deals: "count()", value: "sum(value)", secret: "sum(secret)"}
+  monthly:
+    on: Deal
+    where: "due <= today()"
+    date: closed_at
+    group_by: ["month(closed_at)", "day(closed_at)", "day(due)", currency]
+    measures: {deals: "count()", value: "sum(value)"}
+  customers:
+    on: Deal
+    group_by: [customer]
+    measures: {deals: "count()"}
+  totals:
+    on: Deal
+    measures: {deals: "count()", doubled: "sum(doubled)"}
+  secret_where:
+    on: Deal
+    where: "secret > 0"
+    measures: {deals: "count()"}
+  secret_group:
+    on: Deal
+    group_by: [secret_computed]
+    measures: {deals: "count()"}
+  secret_date:
+    on: Deal
+    date: secret_date
+    measures: {deals: "count()"}
+  secret_filter:
+    on: Deal
+    filters: [secret_text]
+    measures: {deals: "count()"}
+  secret_sort:
+    on: Deal
+    measures: {secret: "sum(secret)"}
+    sort: -secret
+    limit: 10
+  secret_default_sort:
+    on: Deal
+    measures: {secret: "sum(secret)"}
+    sort: -secret

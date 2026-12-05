@@ -115,14 +115,14 @@ pub fn expr_reveals(src: &str, hidden: &BTreeSet<String>) -> bool {
         .unwrap_or(true)
 }
 
-/// What `user` means in an expression: the caller's name and effective roles.
-/// An API key is `user` too, named after the key, with the key's roles.
+/// The caller's identity for a move guard. The agent's name (`current_client`) is left out on
+/// purpose: an OAuth client chooses its own name, so it is a label for people, never a permission.
 pub fn user_binding(contract: &Value, actor: &Actor) -> Value {
     user_value(actor, &effective(contract, &actor.roles))
 }
 
 fn user_value(actor: &Actor, mine: &BTreeSet<String>) -> Value {
-    json!({"name": actor.name, "roles": mine.iter().collect::<Vec<_>>()})
+    json!({"name": actor.name, "via": actor.via.as_str(), "roles": mine.iter().collect::<Vec<_>>()})
 }
 
 /// May this person perform `action` on this record? Reads the records a rule
@@ -391,7 +391,7 @@ impl<'a> Links<'a> {
 
 /// Records of `ent` by id, as stored; an error if the database could not
 /// answer.
-fn read_ids(db: &Db, ent: &str, ids: &[String]) -> Result<Vec<Value>, crate::db::DbErr> {
+pub(crate) fn read_ids(db: &Db, ent: &str, ids: &[String]) -> Result<Vec<Value>, crate::db::DbErr> {
     let marks: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
     let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE id IN ({})", ent, marks.join(", "));
     let mut st = db.prepare(&sql)?;
@@ -503,6 +503,17 @@ pub fn copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, pa
     leak_for(contract, edef, field, |actor| !reads_all(contract, source, actor) || lookup_hidden(contract, source, actor, path))
 }
 
+/// `copy_leak` for a value an automation found by a value (`find` in
+/// automations): `path` is a field of a record of `source` found by matching a
+/// value. Someone who can read `field` of `edef` but could never read
+/// `source`, or that field of it, would learn it. A `where` that limits which
+/// records of `source` they read is not held against them: the record found
+/// is decided by a value the written record holds, not by a link they follow.
+pub fn find_leak(contract: &Value, edef: &Value, field: &str, source: &Value, path: &[String]) -> Option<String> {
+    let id = path.len() == 1 && path[0] == "id";
+    leak_for(contract, edef, field, |actor| !may_ever(contract, source, actor, "read") || (!id && lookup_hidden(contract, source, actor, path)))
+}
+
 /// A copy along a known link, either on the source or on the destination.
 pub fn linked_copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, path: &[String], link: &str, on_source: bool) -> Option<String> {
     leak_for(contract, edef, field, |actor| {
@@ -531,7 +542,7 @@ fn leak_for(contract: &Value, edef: &Value, field: &str, blocked: impl Fn(&Actor
         }
     }
     for set in sets {
-        let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: set.clone(), all_data: false };
+        let actor = Actor { via: crate::auth::Via::Screen, client: None, owner: None, key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: set.clone(), all_data: false };
         // reading the record, or the reply to creating or changing it
         if !["read", "create", "update"].iter().any(|a| may_ever(contract, edef, &actor, a)) || hidden(contract, edef, &actor).contains(field) {
             continue;
@@ -804,10 +815,29 @@ pub fn strip(rec: &mut Value, hidden: &BTreeSet<String>) {
 /// The contract as this person may know it: hidden fields removed, fields they
 /// cannot set marked read-only, entities they can never read removed.
 pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
+    let mut c = contract_for_unmarked(contract, actor);
+    // a connector entity's records are made and removed by its connector, and
+    // its `from:` fields written by it alone, whoever is asking (admins too)
+    for (_, e) in c.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+        for (_, d) in e.get_mut("fields").and_then(|f| f.as_object_mut()).into_iter().flatten() {
+            if d.get("from").is_some() {
+                d["readonly"] = json!(true);
+            }
+        }
+        if e.get("source").is_some() {
+            let update = e.pointer("/can/update").cloned().unwrap_or(json!(true));
+            e["can"] = json!({"create": false, "update": update, "delete": false});
+        }
+    }
+    c
+}
+
+fn contract_for_unmarked(contract: &Value, actor: &Actor) -> Value {
     if actor.all_data {
         return contract.clone();
     }
     let mut c = contract.clone();
+    crate::views::filter_contract(contract, actor, &mut c);
     let Some(ents) = c.get_mut("entities").and_then(|e| e.as_object_mut()) else { return c };
     let names: Vec<String> = ents.keys().cloned().collect();
     for name in names {
@@ -829,6 +859,8 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
                 }
             }
         }
+        // related sections that would read a field or entity they may not see (related.rs)
+        crate::related::filter_entity(contract, actor, e);
         // fields unique together, without any set that names a hidden field
         if e.get("unique").is_some() {
             let keys: Vec<Vec<String>> = crate::unique_keys(&edef).into_iter().filter(|k| !k.iter().any(|f| hide.contains(f))).collect();
@@ -1046,7 +1078,7 @@ pub fn summary(contract: &Value) -> Value {
     let defs = role_defs(contract).unwrap_or(&empty);
     let mut roles = Map::new();
     for (role, def) in defs {
-        let actor = Actor { key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
+        let actor = Actor { via: crate::auth::Via::Screen, client: None, owner: None, key: false, name: String::new(), scope: crate::auth::Scope::Use, roles: vec![role.clone()], all_data: false };
         let mine = effective(contract, &actor.roles);
         let mut ents = Map::new();
         for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
@@ -1066,6 +1098,12 @@ pub fn summary(contract: &Value) -> Value {
                 };
                 actions.insert(action.to_string(), grant);
             }
+            // a connector entity: its records are made and removed by the connector alone
+            if let Some(c) = crate::connectors::source_of(edef) {
+                for action in ["create", "delete"] {
+                    actions.insert(action.to_string(), json!(format!("no (records come from the connector `{}`)", c)));
+                }
+            }
             let mut e = Value::Object(actions);
             // the linked records its conditions read, as `path: Entity`
             let wheres: Vec<&str> = ACTIONS.iter().flat_map(|a| granting(edef, &mine, a).unwrap_or_default()).filter_map(|r| r.get("where").and_then(|w| w.as_str())).collect();
@@ -1074,7 +1112,10 @@ pub fn summary(contract: &Value) -> Value {
                 e["reads_through_links"] = json!(through.iter().map(|(p, t)| (p.join("."), json!(t))).collect::<Map<String, Value>>());
             }
             e["hidden_fields"] = json!(hidden(contract, edef, &actor));
-            e["read_only_fields"] = json!(unwritable(contract, edef, &actor).difference(&hidden(contract, edef, &actor)).collect::<Vec<_>>());
+            let mut read_only: BTreeSet<String> = unwritable(contract, edef, &actor).difference(&hidden(contract, edef, &actor)).cloned().collect();
+            // fields a connector fills: written by it alone
+            read_only.extend(crate::connectors::from_fields(edef).into_iter().map(|(f, _, _)| f.clone()).filter(|f| !hidden(contract, edef, &actor).contains(f)));
+            e["read_only_fields"] = json!(read_only);
             ents.insert(ename.clone(), e);
         }
         roles.insert(role.clone(), json!({"title": def.get("title"), "includes": mine, "entities": ents}));
@@ -1128,7 +1169,7 @@ mod tests {
     }
 
     fn who(name: &str, roles: &[&str]) -> Actor {
-        Actor { key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+        Actor { via: crate::auth::Via::Screen, client: None, owner: Some(name.into()), key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
     }
 
     fn deal(c: &Value) -> &Value {

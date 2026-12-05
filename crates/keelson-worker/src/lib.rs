@@ -359,6 +359,7 @@ impl DurableObject for Workspace {
         let url = req.url()?;
         let max_mb = self.env.var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.to_string().trim().parse::<f64>().ok()).filter(|n| *n > 0.0).unwrap_or(10.0);
         let host_max = (max_mb * 1024.0 * 1024.0) as u64;
+        keelson_core::files::set_upload_max(host_max);
         let limit = self.server.borrow().as_ref().map(|s| keelson_core::assets::body_limit(&s.app.contract, &req.method().to_string(), url.path(), host_max)).unwrap_or(host_max);
         let max = limit as usize;
         let too_large = || json_error(413, "too_large", &keelson_core::assets::too_large_message(limit, host_max, max_mb));

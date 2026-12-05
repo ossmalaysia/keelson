@@ -40,6 +40,24 @@ fn a_text_filter_finds_a_number_stored_in_it() {
     assert_eq!(out["total"], 1);
 }
 
+// An entity's `sort` is the order a list starts in; a sort the person asks for wins.
+#[test]
+fn an_entitys_sort_is_the_lists_starting_order() {
+    let yaml = "app: { name: T }\nentities:\n  Note:\n    sort: -at\n    fields:\n      title: { type: text }\n      at: { type: datetime }\n";
+    let (db, c) = open(yaml);
+    for (id, made, at) in [("a", "2026-01-03T00:00:00.000Z", "2026-12-01T09:00:00Z"), ("b", "2026-01-02T00:00:00.000Z", "2026-12-03T09:00:00Z"), ("c", "2026-01-01T00:00:00.000Z", "2026-12-02T09:00:00Z")] {
+        db.execute("INSERT INTO \"Note\" (id, version, created_at, updated_at, data) VALUES (?1, 1, ?2, ?2, ?3)", params![id, made, json!({"title": id, "at": at}).to_string()]).unwrap();
+    }
+    let ids = |q: &str| listing::list(&db, &c, &root(), "Note", &c["entities"]["Note"], q).unwrap()["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>().join("");
+    assert_eq!(ids("sort=-at"), "bca", "asked for");
+    assert_eq!(ids(""), "bca", "newest `at` first, not newest made first");
+    assert_eq!(ids("sort=title"), "abc", "an order asked for wins");
+    let bad = |v: &str| keelson_core::display::check(&serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&json!({"entities": {"Note": {"sort": v, "fields": {"title": {"type": "text"}, "doc": {"type": "file"}}}}})).unwrap()).unwrap()).join("\n");
+    assert!(bad("-nope").contains("Note.sort: `nope` is not a field"));
+    assert!(bad("doc").contains("file field"));
+    assert_eq!(bad("-title"), "");
+}
+
 // T35: malformed metadata stays absent from both items and count.
 #[test]
 fn rows_without_timestamps_stay_skipped() {
@@ -580,4 +598,58 @@ fn list_null_boundary_at_every_offset() {
         let q=format!("sort={sort}&offset={offset}&limit={limit}");
         assert_eq!(listing::list(&db,&c,&root(),"Deal",&c["entities"]["Deal"],&q),listing::reference(&db,&c,&root(),"Deal",&c["entities"]["Deal"],&q),"{q}");
     }}}
+}
+
+#[test]
+fn list_mcp_range_and_in_share_rest_validation_and_timezone() {
+    let (db, c) = open(include_str!("list_diff_contract.yaml"));
+    for (id, at, stage) in [("a", "2026-10-31T15:59:59Z", "Open"), ("b", "2026-10-31T16:00:00Z", "Won"), ("c", "2026-11-30T15:59:59Z", "Lost"), ("d", "2026-11-30T16:00:00Z", "Won")] {
+        crate::test_support::insert_raw(&db, "Deal", id, Some("x"), Some("x"), &json!({"at":at,"stage":stage,"amount":10,"secret":10,"secret_text":stage}).to_string());
+    }
+    let mut app = keelson_core::App {db,contract:c,contract_path:String::new(),throttle:keelson_core::users::Throttle::default(),files:None};
+    let call = |app: &mut keelson_core::App, actor: &keelson_core::auth::Actor, filter: Value| {
+        let out = keelson_core::mcp::handle(app, actor, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_records","arguments":{"entity":"Deal","filter":filter,"limit":1,"fields":["at"]}}})).unwrap();
+        serde_json::from_str::<Value>(out["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let out = call(&mut app, &root(), json!({"at.from":"2026-11-01","at.to":"2026-11-30","stage.in":"Won,Lost","amount.from":10}));
+    assert_eq!(out["total"], 2);
+    assert_eq!(out["returned"], 1);
+    assert_eq!(out["next_offset"], 1);
+    for (filter, code) in [
+        (json!({"stage.in":""}), "bad_filter"),
+        (json!({"at.wrong":"2026-11-01"}), "unknown_filter"),
+        (json!({"nope.from":1}), "unknown_filter"),
+    ] { assert_eq!(call(&mut app, &root(), filter)["code"], code); }
+    for filter in [json!({"secret.from":1}), json!({"secret_text.in":"Won,Lost"})] {
+        assert_eq!(call(&mut app, &who("a", &["own"]), filter.clone())["code"], "unknown_filter");
+        assert!(call(&mut app, &who("a", &["boss"]), filter)["total"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn list_created_at_range_keeps_milliseconds_at_both_ends() {
+    let (db, c) = open(include_str!("list_diff_contract.yaml"));
+    for (id, at) in [("a", "2026-10-31T15:59:59.999Z"), ("b", "2026-10-31T16:00:00.000Z"), ("c", "2026-11-30T15:59:59.999Z"), ("d", "2026-11-30T16:00:00.000Z")] {
+        crate::test_support::insert_raw(&db, "Deal", id, Some(at), Some(at), &json!({"stage":"Open","amount":1}).to_string());
+    }
+    let e = &c["entities"]["Deal"];
+    let q = "created_at.from=2026-11-01&created_at.to=2026-11-30";
+    let out = listing::list(&db, &c, &root(), "Deal", e, q).unwrap();
+    let ids: Vec<&str> = out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["b", "c"], "{out}");
+    assert_eq!(out, listing::reference(&db, &c, &root(), "Deal", e, q).unwrap());
+}
+
+#[test]
+fn list_id_in_returns_exactly_those_records_with_labels() {
+    let (db, c) = open(include_str!("list_diff_contract.yaml"));
+    for id in ["a", "b", "c"] {
+        crate::test_support::insert_raw(&db, "Deal", id, Some("x"), Some("x"), &json!({"stage":"Open","amount":1}).to_string());
+    }
+    let e = &c["entities"]["Deal"];
+    let q = "id.in=a,c&labels=1";
+    let out = listing::list(&db, &c, &root(), "Deal", e, q).unwrap();
+    let ids: Vec<&str> = out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["a", "c"], "{out}");
+    assert_eq!(out, listing::reference(&db, &c, &root(), "Deal", e, q).unwrap());
 }

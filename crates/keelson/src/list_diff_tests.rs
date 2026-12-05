@@ -49,6 +49,7 @@ fn compare(db: Db, c: Value, seed: u64, normal: usize, queries: usize) {
         if r.chance(80) { q.push(format!("offset={}", r.pick(&[0, 1, 5, 39, 399, 10000]))); }
         if r.chance(50) { q.push("labels=1".into()); }
         if r.chance(60) { let fields: Vec<&str> = (0..r.below(6)).map(|_| *r.pick(&names)).collect(); q.push(format!("fields={}", fields.join(","))); }
+        q.push(r.pick(&["amount.from=100", "weighted.to=500", "stage.in=Won,Lost", "account.in=a1,a2", "at.from=2026-11-29", "due.to=2026-02-01", "secret.from=10", "secret_text.in=x,y"]).to_string());
         let q = q.join("&");
         for a in [root(), who("a", &["boss"]), who("a", &["own"]), who("a", &["linked"]), who("a", &["either"]), who("a", &["wide"]), who("a", &["folded"]), who("a", &["dated"])] {
             assert_eq!(listing::list(&db, &c, &a, "Deal", e, &q), listing::reference(&db, &c, &a, "Deal", e, &q), "seed={seed}, query={q}, actor={}", a.name);
@@ -127,6 +128,7 @@ fn compare_clean(db: Db, mut c: Value, seed: u64) {
         let mut q=format!("sort={}{}&limit={}&offset={}",if r.chance(50) {"-"} else {""},sort,r.below(10),r.below(130));
         if i%5==0 {q.push_str("&q=A");}
         if r.chance(30) {q.push_str("&stage=Won");}
+        q.push_str(r.pick(&["&amount.from=3&amount.to=15", "&stage.in=Won,Lost", "&account.in=a1,a3", "&due.from=2026-01-10&due.to=2026-01-20", "&at.from=2026-11-29&at.to=2026-11-29"]));
         for a in [root(),who("chief",&["boss"]),who("a",&["own"]),who("b",&["deep"]),who("b",&["wide"])] {
             assert_eq!(listing::list(&db,&c,&a,"Plain",&c["entities"]["Plain"],&q),listing::reference(&db,&c,&a,"Plain",&c["entities"]["Plain"],&q),"seed={seed}, query={q}, actor={:?}",a.roles);
         }
@@ -188,4 +190,76 @@ fn list_page_reload_is_batched_postgres() {
     if let Some((db, c)) = pg(include_str!("list_diff_contract.yaml")) {
         page_reload_is_batched(db, c);
     }
+}
+
+
+fn new_filters(db: Db, c: Value) {
+    let e = &c["entities"]["Deal"];
+    for (id, at, n, stage, account) in [
+        ("a", "2026-10-31T15:59:59Z", -1, "Open", "a1"),
+        ("b", "2026-10-31T16:00:00Z", 2, "Won", "a2"),
+        ("c", "2026-11-30T15:59:59Z", 10, "Lost", "a3"),
+        ("d", "2026-11-30T16:00:00Z", 100, "Open", "a4"),
+    ] {
+        insert_raw(&db, "Deal", id, Some("x"), Some("x"), &json!({
+            "at":at, "due":"2026-11-01", "amount":n, "qty":n, "stage":stage,
+            "account":account, "secret":n, "secret_text":stage, "owner":"a"
+        }).to_string());
+    }
+    for (q, ids, computed) in [
+        ("at.from=2026-11-01&at.to=2026-11-30", "bc", false),
+        ("at.from=2026-11-01", "bcd", false),
+        ("at.to=2026-11-30", "abc", false),
+        ("at.from=2026-11-01T00:00:00%2B08:00&at.to=2026-11-30T23:59:59%2B08:00", "bc", false),
+        ("due.from=2026-11-01&due.to=2026-11-01", "abcd", false),
+        ("amount.from=2&amount.to=10", "bc", false),
+        ("qty.from=2&qty.to=10", "bc", false),
+        ("stage.in=Won,Lost", "bc", false),
+        ("account.in=a2,a3", "bc", false),
+        ("weighted.from=4&weighted.to=20", "bc", true),
+        ("copied_at.from=2026-11-01&copied_at.to=2026-11-30", "bc", true),
+        ("copied_due.from=2026-11-01&copied_due.to=2026-11-01", "abcd", true),
+        ("copied_stage.in=Won,Lost", "bc", true),
+        ("secret.from=2&secret.to=10", "bc", false),
+        ("secret_text.in=Won,Lost", "bc", false),
+    ] {
+        let q = format!("{q}&sort=id&fields=id");
+        listing::path_counts();
+        let out = listing::list(&db, &c, &who("a", &["boss"]), "Deal", e, &q).unwrap();
+        let [exact, narrowed, fallback] = listing::path_counts();
+        assert_eq!(fallback, 0, "{q}");
+        assert_eq!((exact, narrowed), if computed { (0, 1) } else { (1, 0) }, "{q}");
+        assert_eq!(out, listing::reference(&db, &c, &who("a", &["boss"]), "Deal", e, &q).unwrap(), "{q}");
+        assert_eq!(out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect::<String>(), ids, "{q}");
+        assert_eq!(out["total"], ids.len(), "{q}");
+    }
+    let page = listing::list(&db, &c, &root(), "Deal", e, "stage.in=Won,Lost&limit=1").unwrap();
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["next_offset"], 1);
+    for q in ["secret.from=2", "secret.in=2", "secret_text.in=Won", "secret_text.from=Won", "secret%2Efrom=2"] {
+        let err = listing::list(&db, &c, &who("a", &["own"]), "Deal", e, q).unwrap_err();
+        assert_eq!((err.0, err.1), (400, "unknown_filter"), "{q}");
+        assert_eq!(err, listing::reference(&db, &c, &who("a", &["own"]), "Deal", e, q).unwrap_err());
+    }
+    for q in ["stage.in=", "stage.in=Won,", "amount.from=abc", "at.to=2026-02-30", "due.from=2026-13-01", "title.from=x", "qty.in=2", "flag.to=true"] {
+        let err = listing::parse(&c, e, &root(), q).err().unwrap();
+        assert_eq!((err.0, err.1), (400, "bad_filter"), "{q}");
+    }
+    for q in ["unknown.from=2", "amount.wrong=2", "amount.from.extra=2", "amount.eq=2"] {
+        assert_eq!(listing::parse(&c, e, &root(), q).err().unwrap().1, "unknown_filter");
+    }
+    let fifty = vec!["Won"; 50].join(",");
+    assert!(listing::parse(&c, e, &root(), &format!("stage.in={fifty}")).is_ok());
+    assert_eq!(listing::parse(&c, e, &root(), &format!("stage.in={fifty},Lost")).err().unwrap().1, "bad_filter");
+}
+
+#[test]
+fn list_range_and_in_filters_sqlite() {
+    let (db, c) = open(include_str!("list_diff_contract.yaml"));
+    new_filters(db, c);
+}
+
+#[test]
+fn list_range_and_in_filters_postgres() {
+    if let Some((db, c)) = pg(include_str!("list_diff_contract.yaml")) { new_filters(db, c); }
 }

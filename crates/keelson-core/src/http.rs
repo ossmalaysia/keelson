@@ -203,6 +203,10 @@ pub struct Server {
     /// A tunnel connector or reverse proxy on this machine names the client
     /// in its headers (see `client_ip`). Off unless asked for.
     pub trust_proxy: bool,
+    /// Backups stored and scheduled by the native host.
+    pub backups: Option<std::sync::Arc<dyn crate::backups::Host>>,
+    /// Connector settings, status and sync, kept and run by the native host.
+    pub connectors: Option<std::sync::Arc<dyn crate::connectors::service::Host>>,
     /// Remote access (a tunnel run beside the server), when the host has it.
     pub remote_access: Option<std::sync::Arc<dyn crate::remote_access::Host>>,
     loaded_version: i64,
@@ -211,7 +215,7 @@ pub struct Server {
 impl Server {
     pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
         let loaded_version = changes::current_version(&app.db);
-        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, loaded_version }
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, backups: None, connectors: None, loaded_version }
     }
 
     /// The server's public base URL: explicit --public-url, else what the proxy/tunnel reports.
@@ -228,6 +232,8 @@ impl Server {
         let (ip, reliable) = client_ip(req, self.trust_proxy);
         crate::set_client_ip(ip, reliable);
         crate::remote_access::set_host(self.remote_access.clone());
+        crate::backups::set_host(self.backups.clone());
+        crate::connectors::service::set_host(self.connectors.clone());
         let mut out = self.answer(req);
         let meta = req.path == "/api/v1/meta";
         if req.path.starts_with("/api/v1/") {
@@ -248,6 +254,8 @@ impl Server {
         // threads are reused: nothing after this request is done for its client
         crate::set_client_ip(None, false);
         crate::remote_access::set_host(None);
+        crate::backups::set_host(None);
+        crate::connectors::service::set_host(None);
         add_security_headers(&mut out.headers, self.base_url(req).starts_with("https://"));
         out
     }
@@ -429,7 +437,7 @@ impl Server {
             // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
             let actor = match bearer.as_deref() {
                 Some(b) => oauth::lookup(&self.app.db, b).ok_or(()).or_else(|_| auth::authenticate(&self.app.db, Some(b))),
-                None if self.dev && local => Ok(Actor { key: false, name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
+                None if self.dev && local && session_actor.is_none() => Ok(Actor { via: crate::auth::Via::Api, client: None, owner: None, key: false, name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
                 None => session_actor.clone().ok_or(()),
             };
             match actor {

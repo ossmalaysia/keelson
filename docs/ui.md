@@ -29,8 +29,9 @@ Every colour, size and gap comes from a CSS custom property declared at the top 
 
 Raw palette tokens stay inside the single `tokens:start` / `tokens:end` block.
 Components use semantic tokens. The old compatibility aliases have been removed.
-`--banner-stack-h` is the sole runtime property, published by the banner stack's
-resize observer. Breakpoint conditions remain literal 768/769 px values.
+`--banner-stack-h` is published by the banner stack's resize observer;
+`--share` is the Table bar's runtime percentage (default 0%) and
+`--email-height` is the Email card's measured frame height. Breakpoint conditions remain literal 768/769 px values.
 
 ## Components
 
@@ -40,7 +41,14 @@ Screen renderers compose the shared `ui.*` helpers:
 - Values: `ui.chip` with `ui.toneFor` lifecycle tones, and `ui.counter`. Enum values retain `humanEnum` formatting.
 - Forms: `ui.input`, `ui.textarea`, `ui.select`, `ui.checkbox`, `ui.toggle`, `ui.fileInput`, `ui.refPicker`, `ui.field` and `ui.formError`. `.field-grid` lays out fields; `.form-row` wraps fields and their action. `.field-label.is-sr` preserves accessible labels when the visible control is self-describing.
 - Read view: `dl.read-list` contains `.read-item` with `dt.read-label` above `dd.read-value`; `.read-item-full` spans long text/files. `details.read-section` retains folded contract sections and `.read-heading` introduces Worked out. Read-only dialogs widen past six values.
+- Code view: `pre.code-view` holds `.code-line` rows, each with a `.tok-ln` line number and `.tok-key`, `.tok-str`, `.tok-num`, `.tok-com` spans coloured from the semantic text tokens; a search match is a `mark`. The Contract page uses it for reading (parts fold as `details.read-section`), beside the plain editor.
 - Content and feedback: `ui.card`, `ui.banner`, `ui.appBanner`, `ui.toast`, `ui.empty`, `ui.skeleton`. Card/File subparts include `.card-image` and `.file-preview`; inbox summaries use `.meta-list` and notifications use `.notice-item`.
+- Email: a sending record starts with a `ui.card` that shows addresses, subject,
+  attachment names and sizes, preview problems, and the latest send status. The
+  `.email-message` contains a white, sandboxed `.email-frame` and a hidden
+  `.email-measure` that sizes the frame to the message. Approval items open this
+  record page by subject. The Connectors email log uses `ui.table` with phone
+  cards and Load more.
 - Overlays: `ui.dialog`, `ui.sheet`, `ui.menu`, and promise-based `ui.confirm`, `ui.prompt`, `ui.notice`, with focus trapping/return and explicit layer tokens.
 - Lists: `ui.table`, `ui.listItem`, `ui.pager`, `ui.loadMore`; tables retain numeric alignment, sortable headers, one record-link Tab stop per row, truncation titles, optional phone cards and scrolling inside `.table-wrap`.
 - Layout: `ui.pageHeader`, `ui.toolbar`, `ui.actionBar`. Moves, tools and destructive/dismiss actions remain separate; phones show one action plus More at equal widths.
@@ -100,6 +108,7 @@ Keep the one-file/plain-JS/no-build/no-external-resource constraint. From `engin
 ```sh
 cargo test -p keelson ui_ -j 4
 cargo test -p keelson remote_ -j 4
+node --test ui/case-text.test.cjs   # the Tests page's own text reader and writer
 node -e "const s=require('fs').readFileSync('ui/index.html','utf8');new Function([...s.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(x=>x[1]).join('\n'));console.log('ok')"
 ```
 
@@ -112,6 +121,51 @@ finite helper variants) with CSS selectors in both directions;
 The gallery validation/import test checks all 264 fixture records. No browser,
 server or additional dependency is needed for these tests. Screenshot and
 interactive verification remain separate from these source checks.
+
+## Build > Tests
+
+`#/Tests` (build scope and up, beside Changes and Contract) has three cards: the kept test cases (run one or all; results live only while the page is open), a form that writes a new case (owner), and a trial of one rule on one record that can be kept as a case (owner). The form writes the case as YAML text and the text is what Check runs and Save keeps: a hand edit stops the form rewriting it. The page reads and writes that text itself (`caseText`, `caseRead`: the shapes cases use, no library; `node --test ui/case-text.test.cjs`). It adds no class; one rule lets text wrap inside a table cell that holds a folding row or a hint. `ui/fixtures/capture-tests.js` answers the page's calls with made-up data for each state (empty, several, after a run, the form filled in, a trace, a draft).
+
+## Build > Automations
+
+`#/Automations` (build scope and up, after Tests in the Build menu; hidden when the contract has no automations, which the screen learns from one `GET /api/v1/automations` at start-up) has two cards built only on the existing automation calls: "Rules" (title, what fires it in words, Done / Skipped / Failed counts with a danger chip for failures, Pause or Resume behind a confirmation) and "Failed runs" (rule, record link, step, error with backticks removed, when, attempts, and per row "Try the rule" and "Run again"). Both tables are `cardsOnPhone`; errors from an action appear inside the card. Pause, Resume, Run again and Try the rule are the owner's. "Try the rule" sets a module variable (`triedPreset`) and opens `#/Tests`; the "Try a rule" card reads it once, chooses that rule and record and runs the trial. No new class. Text: the top hint, "No rule has failed.", "Step n" (the run's step index plus one). `ui/fixtures/capture-automations.js` fakes the API for each state (empty, several, after Run again, paused, an action error).
+
+## Summaries
+
+`#/Summaries` is available to every signed-in person beside Notifications when one
+startup `GET /api/v1/views` returns items. The cached catalogue supplies cards in
+API order; only this page runs `GET /api/v1/views/<name>`. The heading is
+“Summaries” and the hint is “Worked out now from the records you can see. Ask your
+AI client for charts.” Labelled “From” / “To” date inputs keep bounds in the hash
+and apply to views with a date; other cards say “All time”.
+
+Each card shows the label, muted description, and a `cardsOnPhone` table of groups
+and visible measures. Enums, reference labels, calendar buckets, counts and money
+are formatted for the reader. Table subpart `.table-bar` uses `--share` for its
+width, `--color-accent-subtle`, `--radius-sm`, and `--size-handle-h`. Its first
+measure is scaled separately for each grouped currency. The default `--share`
+lives in the token block; only that property is set by the page.
+
+Footers say “N records · as of <time>”, “M without <measure name>” when applicable,
+and “Showing X of Y groups” when truncated. Null groups say “None”; empty tables
+say “Nothing in this period.” Skeletons show pending calls; server errors stay
+inside their card, including the `too_many_records` message.
+
+A row has one Tab stop. It calls the same view with JSON scalar `group.<entry>`
+values and the selected bounds, then opens a record sheet. Labels come from
+`GET /api/v1/records/<Entity>?id.in=...&labels=1&limit=50&fields=id` in batches of
+50. Links use `#/<Entity>/<id>`; a truncated result says “and more”. If label
+loading fails, record IDs remain linked and the sheet shows the server error.
+The current list implementation does not accept `id.in`, so the sheet is used
+instead of a filtered list. REST cannot represent an empty drill-down group;
+that case shows “This server cannot open records for an ungrouped summary.”
+No Rust logic is changed here.
+
+`ui/fixtures/capture-summaries.js` fakes the catalogue, view and label calls for
+several views, an empty period, truncation, a `too_many_records` error, and a
+record sheet at 390/1280 in light/dark. Browser capture and interaction review
+are assigned to the reviewer; the script also checks currency bar widths,
+request bounds, label chunk sizes and one Tab stop per row.
 
 ## HTTP caching
 

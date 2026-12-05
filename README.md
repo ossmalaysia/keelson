@@ -347,6 +347,9 @@ keelson service install --dir /path/to/data-folder --port 8080
 `keelson service status`, `stop`, `start` and `uninstall` manage it. Details,
 backups and recovery are in [docs/operations.md](docs/operations.md).
 
+An entity can also be filled from an outside source (first: a Microsoft 365 mailbox); see
+[docs/connectors.md](docs/connectors.md).
+
 ## Sharing it with your company
 
 Keelson listens only on the local machine by default.

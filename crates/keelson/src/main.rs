@@ -8,11 +8,17 @@ mod ui_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
+mod view_tests;
+#[cfg(test)]
+mod related_tests;
+#[cfg(test)]
 mod list_diff_tests;
 #[cfg(test)]
 mod approvals_tests;
 #[cfg(test)]
 mod assets_tests;
+#[cfg(test)]
+mod mcp_files_tests;
 #[cfg(test)]
 mod automation_tests;
 #[cfg(test)]
@@ -66,13 +72,41 @@ mod kept_import_tests;
 #[cfg(test)]
 mod for_each_tests;
 #[cfg(test)]
+mod find_tests;
+#[cfg(test)]
+mod cases_tests;
+#[cfg(test)]
 mod guides_tests;
 #[cfg(test)]
 mod skills_tests;
 mod backends;
+mod backup;
+mod backup_cli;
+mod backup_server;
+#[cfg(test)]
+mod backup_server_tests;
+mod backup_s3;
+mod backup_r2;
+#[cfg(test)]
+mod backup_provider_tests;
+#[cfg(test)]
+mod backup_tests;
 mod push_send;
 mod filestore;
 mod help;
+mod connector_cli;
+mod connector_m365;
+mod connector_server;
+#[cfg(test)]
+mod connector_server_tests;
+#[cfg(test)]
+mod connector_signin_tests;
+#[cfg(test)]
+mod connector_m365_tests;
+#[cfg(test)]
+mod connector_tests;
+#[cfg(test)]
+mod send_tests;
 mod import_cli;
 mod dec;
 mod map;
@@ -109,6 +143,11 @@ fn database_target(rest: &[String], default_file: &str) -> String {
         return opt(rest, "--db", default_file);
     }
     env("KEELSON_DATABASE_URL").or_else(|| env("DATABASE_URL")).unwrap_or_else(|| default_file.to_string())
+}
+
+/// An empty database in memory, for one contract test (`keelson_core::cases`).
+pub fn scratch_db() -> Result<Connection, String> {
+    backends::open(":memory:").map_err(|e| e.to_string())
 }
 
 fn open_db(target: &str) -> Result<Connection, String> {
@@ -149,12 +188,18 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     ensure_tables(&db, &contract)?;
     if let Some(t) = text {
         changes::sync_from_disk(&db, &t)?;
+        // contract tests in files beside it join those kept with it (same name: the file's wins)
+        match local_cases(contract_path, &[]) {
+            Ok(cases) if !cases.is_empty() => changes::merge_cases(&db, &cases).map_err(|e| e.2)?,
+            Ok(_) => {}
+            Err(e) => eprintln!("keelson: contract tests not loaded: {}", e),
+        }
     }
     let files: Option<std::rc::Rc<dyn keelson_core::files::FileStore>> = Some(std::rc::Rc::new(filestore::LocalDir { dir: filestore::files_dir(db_path) }));
     Ok(App { db, contract, contract_path: contract_path.to_string(), throttle: users::Throttle::default(), files })
 }
 
-fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: &str, dev: bool, remote: &tunnel::Remote) -> i32 {
+fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_url: &str, dev: bool, remote: &tunnel::Remote, delivery: keelson_core::connectors::sending::Delivery) -> i32 {
     // refuse a tunnel in dev mode, and find cloudflared, before anything is opened
     let cloudflared = match tunnel::check(remote, dev, host).and_then(|_| remote.tunnel.as_ref().map(|_| tunnel::find_cloudflared(remote.cloudflared.as_deref())).transpose()) {
         Ok(c) => c,
@@ -170,6 +215,10 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             return 1;
         }
     };
+    // Read and send with the same token store as Settings → Connectors.
+    let connector_mgr = Box::leak(Box::new(connector_server::Manager::for_server(contract_path, db_path, delivery)));
+    keelson_core::connectors::register_puller(connector_mgr.mail());
+    keelson_core::connectors::sending::register_sender(connector_mgr.mail());
     let server = match tiny_http::Server::http((host, port)) {
         Ok(s) => s,
         Err(e) => {
@@ -194,6 +243,12 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
     // remote access: the saved settings (or --tunnel / KEELSON_TUNNEL), one manager for every thread
     let remote_mgr = remote_access::Manager::new(remote_access::Paths::for_server(contract_path, db_path), port, dev, host, remote, std::sync::Arc::new(remote_access::Ureq));
     core.remote_access = Some(remote_mgr.clone());
+    let backup_mgr = backup_server::Manager::new(contract_path, db_path);
+    core.backups = Some(backup_mgr.clone());
+    backup_mgr.start();
+    // connectors: settings, status, sync now, and the sync loop (connector_server.rs)
+    core.connectors = Some(std::sync::Arc::new(connector_mgr.clone()));
+    connector_mgr.start();
     if host == "0.0.0.0" {
         println!("keelson: other devices on this network can connect at http://<this computer's IP>:{}", port);
     }
@@ -253,6 +308,8 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
         let (setup_code, setup_code_file, throttle, mgr) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone());
         // threads open their connections one at a time (PostgreSQL can trip
         // over simultaneous CREATE TABLE IF NOT EXISTS)
+        let backup_mgr = backup_mgr.clone();
+        let connector_mgr = connector_mgr.clone();
         let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let app = match open_app(&contract_path, &db_path) {
@@ -269,6 +326,8 @@ fn serve(contract_path: &str, db_path: &str, host: &str, port: u16, public_url: 
             worker.setup_code_file = setup_code_file;
             worker.app.throttle = throttle;
             worker.remote_access = Some(mgr.clone());
+            worker.backups = Some(backup_mgr);
+            worker.connectors = Some(std::sync::Arc::new(connector_mgr));
             while let Ok(req) = server.recv() {
                 // a tunnel turned on in Settings names the client in its headers from now on
                 worker.trust_proxy = mgr.trust_proxy();
@@ -394,6 +453,8 @@ fn spawn_automation_runner(contract_path: &str, db_path: &str, lock: std::sync::
 /// Answer one HTTP request with the core, refusing bodies over the upload cap.
 /// With `write_lock`, a request that may write holds it while the core runs.
 fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner) {
+    // the same cap for an upload that arrives inside an MCP call (upload_file)
+    keelson_core::files::set_upload_max(max_upload);
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').map(|(p, q)| (p.to_string(), q.to_string())).unwrap_or((url.clone(), String::new()));
     let mut body = Vec::new();
@@ -472,8 +533,13 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
         }
     };
     // a local tool on the server machine is trusted with the data, but still cannot approve
-    let actor = Actor { key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
+    let actor = Actor { via: keelson_core::auth::Via::Mcp, client: None, owner: None, key: false, name: "stdio".to_string(), scope, roles: vec![], all_data: true };
     set_ctx("stdio", "mcp-stdio");
+    // no request body limit here, but upload_file keeps to the same cap as the server
+    let max_upload_mb: f64 = std::env::var("KEELSON_MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &f64| *n > 0.0).unwrap_or(10.0);
+    keelson_core::files::set_upload_max((max_upload_mb * 1024.0 * 1024.0) as u64);
+    keelson_core::backups::set_host(Some(backup_server::Manager::new(contract_path, db_path)));
+    keelson_core::connectors::service::set_host(Some(std::sync::Arc::new(connector_server::Manager::new(contract_path, db_path))));
     // remote access: the status only, from the files the server keeps
     keelson_core::remote_access::set_host(Some(std::sync::Arc::new(remote_access::FromFiles(remote_access::Paths::for_server(contract_path, db_path)))));
     // runs left due from before (retries, or a server that was stopped)
@@ -506,6 +572,204 @@ fn mcp_stdio(contract_path: &str, db_path: &str, scope: Scope) -> i32 {
             let _ = stdout.flush();
         }
     }
+    0
+}
+
+/// The case files `keelson test` and `propose` read: the files and folders
+/// given, or else the `tests` folder beside the contract (`*.yaml`, `*.yml`).
+fn local_cases(contract_path: &str, given: &[String]) -> Result<Vec<Value>, String> {
+    let roots: Vec<std::path::PathBuf> = if given.is_empty() {
+        vec![std::path::Path::new(contract_path).parent().map(|d| d.join("tests")).unwrap_or_else(|| "tests".into())]
+    } else {
+        given.iter().map(std::path::PathBuf::from).collect()
+    };
+    let mut files: Vec<std::path::PathBuf> = vec![];
+    for r in roots {
+        if r.is_dir() {
+            let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&r).map_err(|e| format!("cannot read {}: {}", r.display(), e))?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "yaml" || x == "yml")).collect();
+            found.sort();
+            files.extend(found);
+        } else if r.exists() {
+            files.push(r);
+        } else if !given.is_empty() {
+            return Err(format!("no file or folder {}", r.display()));
+        }
+    }
+    let mut out = vec![];
+    for f in files {
+        let text = std::fs::read_to_string(&f).map_err(|e| format!("cannot read {}: {}", f.display(), e))?;
+        let cases = keelson_core::cases::parse(&text).map_err(|e| format!("{}: {}", f.display(), e))?;
+        out.extend(cases);
+    }
+    let dup = keelson_core::cases::duplicates(&out);
+    if !dup.is_empty() {
+        return Err(format!("two contract tests have the same name: {} (each name once across the files)", dup.join(", ")));
+    }
+    Ok(out)
+}
+
+/// What `keelson pull` writes to `tests/server.yaml`: the server's cases that
+/// no other local file has (a local file's case of the same name is kept as
+/// it is), so the folder never holds one name twice.
+fn pulled_cases(contract_path: &str, server: &[Value]) -> Vec<Value> {
+    let dir = std::path::Path::new(contract_path).parent().map(|d| d.join("tests")).unwrap_or_else(|| "tests".into());
+    let mut local: Vec<Value> = vec![];
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.file_name().is_some_and(|n| n == "server.yaml") || !p.extension().is_some_and(|x| x == "yaml" || x == "yml") {
+            continue;
+        }
+        if let Ok(c) = std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| keelson_core::cases::parse(&t)) {
+            local.extend(c);
+        }
+    }
+    server.iter().filter(|c| !local.iter().any(|l| l.get("name") == c.get("name"))).cloned().collect()
+}
+
+/// `keelson test [files or folders] [--contract contract.yaml] [--json]`: the
+/// contract tests, each in an empty database in memory. It opens no database
+/// of the app's: no `--db`, no DATABASE_URL.
+fn test_cmd(rest: &[String]) -> i32 {
+    let contract_path = opt(rest, "--contract", "contract.yaml");
+    let json_out = rest.iter().any(|a| a == "--json");
+    let mut given: Vec<String> = vec![];
+    let mut skip = false;
+    for a in rest {
+        if skip {
+            skip = false;
+        } else if a == "--contract" {
+            skip = true;
+        } else if !a.starts_with("--") {
+            given.push(a.clone());
+        }
+    }
+    let contract = match std::fs::read_to_string(&contract_path).map_err(|e| vec![format!("cannot read {}: {}", contract_path, e)]).and_then(|t| changes::parse_and_check(&t)) {
+        Ok(c) => c,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("error: {}", e);
+            }
+            return 2;
+        }
+    };
+    let cases = match local_cases(&contract_path, &given) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let out = keelson_core::cases::run_all(&contract, &cases);
+    if json_out {
+        println!("{}", out);
+    } else {
+        for r in out["results"].as_array().into_iter().flatten() {
+            println!("{}", keelson_core::cases::words(r));
+        }
+        if cases.is_empty() {
+            println!("no contract tests found (put them in tests/*.yaml beside {})", contract_path);
+        }
+        println!("\n{} passed, {} failed", out["passed"], out["failed"]);
+    }
+    if out["failed"].as_u64().unwrap_or(0) > 0 { 1 } else { 0 }
+}
+
+/// `keelson automation try <name> <record id>`: the dry run, on the app's
+/// database, without loading the contract file into it. When the file
+/// differs from the live contract, the file is tried as a proposed contract.
+fn try_cmd(rest: &[String]) -> i32 {
+    let (Some(name), Some(id)) = (rest.get(1).filter(|a| !a.starts_with("--")), rest.get(2).filter(|a| !a.starts_with("--"))) else {
+        eprintln!("{}", help::command("automation").unwrap_or_default());
+        return 2;
+    };
+    let contract_path = opt(rest, "--contract", "contract.yaml");
+    let db = match open_db(&database_target(rest, "keelson.db")) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let file = std::fs::read_to_string(&contract_path).ok();
+    let live_yaml = changes::current_yaml(&db);
+    let parse = |t: &str| changes::parse_and_check(t).map_err(|e| e.join("\n"));
+    let (live, proposed) = match (&live_yaml, &file) {
+        (Some(l), Some(f)) if l != f => (parse(l), Some(parse(f))),
+        (Some(l), _) => (parse(l), None),
+        (None, Some(f)) => (parse(f), None),
+        (None, None) => (Err(format!("no contract: {} is missing and the database has none", contract_path)), None),
+    };
+    let (live, proposed) = match (live, proposed.transpose()) {
+        (Ok(l), Ok(p)) => (l, p),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    if proposed.is_some() {
+        println!("{} differs from the live contract: trying it as a proposed contract", contract_path);
+    }
+    let mut app = App { db, contract: live, contract_path: contract_path.clone(), throttle: users::Throttle::default(), files: None };
+    set_ctx("local operator (cli)", "cli");
+    match keelson_core::automations::run::try_run(&mut app, name, id, proposed) {
+        Ok(out) if rest.iter().any(|a| a == "--json") => {
+            println!("{}", out);
+            0
+        }
+        Ok(out) => {
+            println!("{}", keelson_core::cases::trace_words(&out));
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e.2);
+            1
+        }
+    }
+}
+
+/// `keelson automation run-existing <name>`: a `created` automation, once on
+/// the records made before it, a batch at a time, each batch run before the
+/// next is queued (`automations::run_existing`).
+fn automation_cmd(rest: &[String]) -> i32 {
+    if rest.first().map(|s| s.as_str()) == Some("try") {
+        return try_cmd(rest);
+    }
+    let name = rest.get(1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_default();
+    if rest.first().map(|s| s.as_str()) != Some("run-existing") || name.is_empty() {
+        eprintln!("{}", help::command("automation").unwrap_or_default());
+        return 2;
+    }
+    let app = match open_app(&opt(rest, "--contract", "contract.yaml"), &database_target(rest, "keelson.db")) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let batch: i64 = opt(rest, "--batch", "200").parse().unwrap_or(200);
+    let actor = Actor { via: keelson_core::auth::Via::Api, client: None, owner: None, name: "local operator (cli)".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false };
+    set_ctx(&actor.name, "cli");
+    let mut after = String::new();
+    loop {
+        let body = json!({"after": after, "limit": batch});
+        let out = match keelson_core::automations::run_existing(&app.db, &app.contract, &actor, &name, body.as_object().unwrap()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {}", e.2);
+                return 1;
+            }
+        };
+        // this batch's runs, before the next is queued
+        run_all_due(&app);
+        println!("{} records seen, {} runs queued", out["seen"], out["queued"]);
+        match out["next"].as_str() {
+            Some(n) if out["done"] != json!(true) => after = n.to_string(),
+            _ => break,
+        }
+    }
+    let def = keelson_core::automations::get(&app.contract, &name).cloned().unwrap_or(Value::Null);
+    let runs = keelson_core::automations::existing_runs(&app.db, &name, &def);
+    println!("runs of {} on existing records: {}", name, runs);
     0
 }
 
@@ -646,7 +910,17 @@ fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
         return 1;
     }
     let endpoint = format!("{}/api/v1/changes{}", url.trim_end_matches('/'), if cmd == "diff" { "/validate" } else { "" });
-    let resp = ureq::post(&endpoint).set("Authorization", &format!("Bearer {}", key)).send_json(json!({"contract": yaml, "summary": summary}));
+    // the contract tests beside it go with it: the server runs them on the proposed contract
+    let mut payload = json!({"contract": yaml, "summary": summary});
+    match local_cases(&path, &[]) {
+        Ok(cases) if !cases.is_empty() => payload["cases"] = Value::Array(cases),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    }
+    let resp = ureq::post(&endpoint).set("Authorization", &format!("Bearer {}", key)).send_json(payload);
     let body: Value = match resp {
         Ok(r) => r.into_json().unwrap_or(Value::Null),
         Err(ureq::Error::Status(code, r)) => {
@@ -660,6 +934,12 @@ fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
         }
     };
     let report = if cmd == "diff" { &body } else { &body["report"] };
+    if let Some(t) = report.get("tests").filter(|t| !t.is_null()) {
+        println!("contract tests on the proposed contract: {} passed, {} failed", t["passed"], t["failed"]);
+        for r in t["results"].as_array().into_iter().flatten().filter(|r| r["passed"] != json!(true)) {
+            println!("{}", keelson_core::cases::words(r));
+        }
+    }
     for c in report["changes"].as_array().into_iter().flatten() {
         println!("  {}", c["text"].as_str().unwrap_or(""));
     }
@@ -758,11 +1038,14 @@ pub fn serve_from_args(rest: &[String]) -> i32 {
     serve(
         &opt(rest, "--contract", &in_dir("contract.yaml")),
         &database_target(rest, &in_dir("keelson.db")),
-        &opt(rest, "--host", &env("KEELSON_HOST").unwrap_or_else(|| "127.0.0.1".into())),
-        port,
+        (&opt(rest, "--host", &env("KEELSON_HOST").unwrap_or_else(|| "127.0.0.1".into())), port),
         &opt(rest, "--public-url", &env("KEELSON_PUBLIC_URL").unwrap_or_default()),
         rest.iter().any(|a| a == "--dev"),
         &remote,
+        keelson_core::connectors::sending::Delivery {
+            production: rest.iter().any(|a| a == "--production"),
+            redirect: env("KEELSON_SEND_REDIRECT"),
+        },
     )
 }
 
@@ -788,6 +1071,8 @@ fn positional(args: &[String]) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // contract tests run each case in an empty SQLite database in memory, never the app's
+    keelson_core::cases::set_scratch(scratch_db);
     let rest = if args.is_empty() { &args[..] } else { &args[1..] };
     // Help never has side effects: `keelson serve --help` must not start a server.
     let first = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -833,7 +1118,10 @@ fn main() {
         Some("validate") => {
             let p = positional(rest).unwrap_or_else(|| "contract.yaml".to_string());
             match std::fs::read_to_string(&p).map_err(|e| vec![format!("cannot read {}: {}", p, e)]).and_then(|t| changes::parse_and_check(&t)) {
-                Ok(_) => {
+                Ok(c) => {
+                    for w in keelson_core::related::warnings(&c) {
+                        eprintln!("warning: {}", w);
+                    }
                     println!("OK {}", p);
                     0
                 }
@@ -877,7 +1165,7 @@ fn main() {
             let port = opt(rest, "--port", "8080").parse().unwrap_or(8080);
             // a tunnel (flag or KEELSON_TUNNEL) is refused in dev mode by `serve`
             match tunnel::Remote::from_args(rest, |k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
-                Ok(remote) => serve(&contract, &database_target(rest, "keelson-dev.db"), "127.0.0.1", port, "", true, &remote),
+                Ok(remote) => serve(&contract, &database_target(rest, "keelson-dev.db"), ("127.0.0.1", port), "", true, &remote, keelson_core::connectors::sending::Delivery { production: false, redirect: std::env::var("KEELSON_SEND_REDIRECT").ok() }),
                 Err(e) => {
                     eprintln!("error: {}", e);
                     2
@@ -903,6 +1191,16 @@ fn main() {
                         match b["contract"].as_str().filter(|c| !c.is_empty()).map(|c| std::fs::write(&out, c)) {
                             Some(Ok(())) => {
                                 println!("wrote {} (live contract version {} from {})", out, b["version"], url);
+                                // the server's contract tests, beside it
+                                if let Some(all) = b["cases"].as_array().filter(|c| !c.is_empty()) {
+                                    let cases = pulled_cases(&out, all);
+                                    let dir = std::path::Path::new(&out).parent().map(|d| d.join("tests")).unwrap_or_else(|| "tests".into());
+                                    let file = dir.join("server.yaml");
+                                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, keelson_core::cases::to_yaml(&cases))) {
+                                        Ok(()) => println!("wrote {} ({} of the server's {} contract tests; the others are in your own files)", file.display(), cases.len(), all.len()),
+                                        Err(e) => eprintln!("warning: cannot write {}: {}", file.display(), e),
+                                    }
+                                }
                                 0
                             }
                             Some(Err(e)) => {
@@ -937,6 +1235,8 @@ fn main() {
                 2
             }
         },
+        Some("restore") => backup_cli::main(rest, true),
+        Some("backup") if rest.iter().any(|a| a == "--to") || rest.first().is_some_and(|a| a == "list" || a == "decrypt" || a == "check" || a == "r2") => backup_cli::main(rest, false),
         Some("backup") => {
             // A consistent copy of the database while the server keeps running, plus the contract.
             let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -975,6 +1275,9 @@ fn main() {
             }
         }
         Some("import") => import_cli::main(rest),
+        Some("connector") => connector_cli::main(rest),
+        Some("automation") => automation_cmd(rest),
+        Some("test") => test_cmd(rest),
         Some("source") => source_cli::main(rest),
         Some("export") => export_cli::main(rest),
         Some("asset") => asset_cli::main(rest),

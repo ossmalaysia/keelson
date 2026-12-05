@@ -545,9 +545,9 @@ fn a_move_refused_by_its_second_document_leaves_no_file_behind() {
 }
 
 /// A store like the Worker's: bytes it is "fetching" cannot be read yet.
-struct Fetching {
-    inner: filestore::LocalDir,
-    pending: Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+pub struct Fetching {
+    pub inner: filestore::LocalDir,
+    pub pending: Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 impl keelson_core::files::FileStore for Fetching {
@@ -840,4 +840,69 @@ fn where_a_write_cannot_be_undone_a_refused_issue_uses_no_number() {
     assert!(r["number"].as_str().unwrap().ends_with("-0001"), "{}", r["number"]);
     let (_, html) = t.doc(&admin, &format!("/api/v1/documents/Quotation/{}/quotation", id));
     assert!(html.contains(r["number"].as_str().unwrap()));
+}
+
+/// An invoice numbered on `issue`, revised back to Draft and issued again.
+const REISSUE: &str = r#"keelson: 1
+app: { name: t, title: T }
+entities:
+  Invoice:
+    fields:
+      number: { type: text, numbering: { pattern: "INV-{seq:4}", on: issue } }
+      note: { type: text }
+      status: { type: enum, values: [Draft, Issued], default: Draft }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued]
+      transitions:
+        - { name: issue, from: [Draft], to: Issued }
+        - { name: revise, from: [Issued], to: Draft }
+    documents:
+      invoice:
+        title: Invoice
+        audience: customer
+        freeze_on: issue
+        layout:
+          - text: "INVOICE {number|or:DRAFT} {note}"
+"#;
+
+#[test]
+fn a_reissue_back_from_draft_keeps_its_number_and_adds_version_2() {
+    let mut t = workspace(REISSUE);
+    let admin = t.admin.clone();
+    let (_, inv) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "first"}));
+    let (_, other) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "other"}));
+    let id = inv["id"].as_str().unwrap().to_string();
+    let rec = format!("/api/v1/records/Invoice/{}", id);
+    let path = format!("/api/v1/documents/Invoice/{}/invoice", id);
+    let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(r["number"], json!("INV-0001"));
+    // the series moves on before the re-issue
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Invoice/{}", other["id"].as_str().unwrap()), json!({"status": "Issued"})).1["number"], json!("INV-0002"));
+    let (_, v1) = t.doc(&admin, &path);
+    assert!(v1.contains("INVOICE INV-0001 first") && !v1.contains("keelson-draft"), "{}", v1);
+    // revise back to Draft and change it: the number stays
+    let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Draft", "note": "second"}));
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(r["number"], json!("INV-0001"), "a revised record keeps its number");
+    // issuing again takes no new number and keeps version 2
+    let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Issued"}));
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(r["number"], json!("INV-0001"), "issuing again takes no new number");
+    let (_, v2) = t.doc(&admin, &path);
+    assert!(v2.contains("INVOICE INV-0001 second") && !v2.contains("keelson-draft"), "{}", v2);
+    let (_, data) = t.json(&admin, "GET", &format!("{}?format=json", path), Value::Null);
+    assert_eq!(data["doc"]["version"], json!(2));
+    // version 1 is still readable, exactly as issued
+    let (c, old) = t.doc(&admin, &format!("{}?version=1", path));
+    assert_eq!(c, 200);
+    assert_eq!(old, v1);
+    let (_, list) = t.json(&admin, "GET", &format!("/api/v1/documents/Invoice/{}", id), Value::Null);
+    let versions: Vec<i64> = list["items"][0]["versions"].as_array().unwrap().iter().map(|v| v["version"].as_i64().unwrap()).collect();
+    assert_eq!(versions, vec![1, 2]);
+    // and the series was not touched by the re-issue
+    let (_, third) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "third"}));
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Invoice/{}", third["id"].as_str().unwrap()), json!({"status": "Issued"})).1["number"], json!("INV-0003"));
 }

@@ -50,15 +50,24 @@ folder.
 
 ## Backup
 
-Stop the service, copy the whole data folder, start the service. For a copy
-while running, use SQLite's own backup so the database is consistent:
+Before real data goes in, open **Settings → Backups**. Choose R2, an
+S3-compatible store, or a folder on another disk or network mount. Set the
+daily time (UTC) and retention, save, and store the recovery key in a password
+manager. Use **Check connection**, then **Back up now**. Review last success
+and admin notifications. `keelson serve` checks the schedule each minute and
+catches up after downtime.
 
-```bash
-sqlite3 /srv/keelson/keelson.db ".backup '/backups/keelson-$(date +%F).db'"
-```
+`keelson backup --out <new folder>` still makes a consistent unencrypted local
+copy. `keelson backup --to settings` runs the saved encrypted backup settings.
+Restore with `keelson restore <file> --key <recovery key> --out <new folder>`.
+Never restore over the running app. See [Backups](backups.md) for setup, REST,
+MCP, key rotation, the file format and recovery instructions.
 
-Copy `contract.yaml` alongside it. Restore by stopping the service and putting
-both files back.
+## Connectors
+
+An entity can be filled from an outside source, such as a Microsoft 365 mailbox. Its
+connection settings are private files beside the database (`connectors/`, mode 0600, never in
+the contract or git); set them up in Settings > Connectors. See [Connectors](connectors.md).
 
 ## Recovery
 
@@ -76,4 +85,4 @@ pointing at its `keelson.db`.
 
 - Intended for a small team. Several threads answer requests (one per processor, up to 8; set `KEELSON_WORKERS` to change it), so a slow list does not hold up the rest. Changes are saved one at a time.
 - SQLite on local disk. Keep the data folder off network drives.
-- No automatic backups, no high availability.
+- Scheduled backups need a running native server; there is no high availability.

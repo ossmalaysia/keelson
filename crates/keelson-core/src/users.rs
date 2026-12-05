@@ -162,7 +162,7 @@ pub fn actor_for(db: &Connection, name: &str) -> Option<Actor> {
 }
 
 fn actor(db: &Connection, name: &str, scope: Scope) -> Actor {
-    Actor { key: false, name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
+    Actor { via: crate::auth::Via::Screen, client: None, owner: Some(name.into()), key: false, name: name.to_string(), scope, roles: roles_of(db, name), all_data: scope == Scope::Owner }
 }
 
 pub fn remove(db: &Connection, name: &str) -> Result<(), String> {
@@ -372,7 +372,7 @@ pub fn setup_code() -> String {
 /// stray marks (such as the byte-order mark Windows PowerShell adds when a
 /// code is piped into `wrangler secret put`) make no difference.
 pub fn normalize_setup_code(code: &str) -> String {
-    code.trim().trim_start_matches(|c| matches!(c, '\u{feff}' | '\u{ef}' | '\u{bb}' | '\u{bf}')).trim().to_uppercase()
+    code.trim().trim_start_matches(['\u{feff}', '\u{ef}', '\u{bb}', '\u{bf}']).trim().to_uppercase()
 }
 
 #[cfg(test)]

@@ -778,7 +778,7 @@ const PORT_SKILL: &str = include_str!("../../../skills/keelson-port/SKILL.md");
 #[test]
 fn the_porting_guide_names_real_tools_and_a_valid_map() {
     let mut app = keelson_core::App { db: crate::backends::open(":memory:").unwrap(), contract: Value::Null, contract_path: String::new(), throttle: keelson_core::users::Throttle::default(), files: None };
-    let builder = keelson_core::auth::Actor { name: "ai".into(), scope: keelson_core::auth::Scope::Build, roles: vec![], all_data: true, key: true };
+    let builder = keelson_core::auth::Actor { via: keelson_core::auth::Via::Api, client: Some("ai".into()), owner: None, name: "ai".into(), scope: keelson_core::auth::Scope::Build, roles: vec![], all_data: true, key: true };
     let list = keelson_core::mcp::handle(&mut app, &builder, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     for tool in ["get_contract", "validate_change", "propose_change", "describe_app", "list_records", "get_record", "explain_record"] {

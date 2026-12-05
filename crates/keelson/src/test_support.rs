@@ -17,12 +17,12 @@ pub fn open(contract: &str) -> (Db, Value) {
 
 /// An admin: sees and may do everything.
 pub fn root() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some("root".into()), name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 /// A signed-in person with these contract roles.
 pub fn who(name: &str, roles: &[&str]) -> Actor {
-    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some(name.into()), name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
 }
 
 /// Deterministic test generator; no dependency or global random state.
@@ -79,4 +79,14 @@ fn postgres_base_and_full_urls_preserve_options() {
         assert_eq!(pg_urls(base, "test"), ("postgres://u:p@localhost:5432/postgres?sslmode=disable".into(), "postgres://u:p@localhost:5432/test?sslmode=disable".into()));
     }
     assert_eq!(pg_urls("postgres://u@host/db?sslmode=require", "test"), ("postgres://u@host/db?sslmode=require".into(), "postgres://u@host/test?sslmode=require".into()));
+}
+
+/// Runs every automation run that is due, until none is.
+pub fn run_all(app: &keelson_core::App) {
+    for _ in 0..100 {
+        let s = keelson_core::automations::run_due(app, 100, 60_000);
+        if s.ran == 0 || !s.more {
+            break;
+        }
+    }
 }

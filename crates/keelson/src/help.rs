@@ -28,7 +28,16 @@ Change a live app
 Run and maintain
   keelson service install|start|stop|status|uninstall
   keelson backup --out <new folder>
+  keelson backup --to settings [--db keelson.db] [--contract contract.yaml]\nkeelson backup --to folder:<path> [--key <recovery key>] [--keep 30]
+  keelson backup list --to folder:<path>
+  keelson restore <file|name> --key <recovery key> --out <new folder>
   keelson import <records.jsonl>        load records from another system (ids, states, numbers kept)
+  keelson automation run-existing <name>   run a `created` automation once on the records made before it
+  keelson automation try <name> <id>       what an automation would do to one record (nothing is saved)
+  keelson test [files or folders]          run the contract tests (tests/*.yaml beside the contract)
+  keelson connector ingest <Entity> <changes.json>   apply changes to an entity a connector fills
+  keelson connector status | sync <Entity>           connector status (no secrets); run one sync now
+  keelson connector connect <Entity> [--mailbox <address>]   sign in with Microsoft (a code to type), choose mailboxes
 
 Move an existing app onto Keelson (read-only on the old system)
   keelson source inspect <source>       tables, columns, keys, values of the old database or CSV folder
@@ -58,13 +67,15 @@ Requests from this machine need no sign-in. Not for real data.
 Check the contract loaded after each edit:
   curl -s http://localhost:8080/api/v1/dev/status",
         "serve" => "\
-keelson serve [--contract contract.yaml] [--db keelson.db | --database-url postgres://...]
+keelson serve [--production] [--contract contract.yaml] [--db keelson.db | --database-url postgres://...]
               [--host 127.0.0.1] [--port 8080] [--public-url https://...]
               [--trust-proxy] [--tunnel quick|<token>] [--cloudflared <path>]
 
 The real server: people sign in, roles apply, contract changes need approval.
 Your front-end is a separate app that calls this server's API.
 
+  --production      deliver connector email to its intended recipients
+                    otherwise use KEELSON_SEND_REDIRECT as the only recipient
   --host 0.0.0.0    accept connections from other devices on the network
   --public-url      the https address people use, when behind a proxy or tunnel
   --trust-proxy     a tunnel or proxy on this machine names the client: take its
@@ -185,7 +196,8 @@ keelson service install|start|stop|status|uninstall [--name keelson] [serve opti
 
 Runs  keelson serve  as a background service that starts with the computer
 (Windows service, systemd user service or launchd agent).",
-        "backup" => "keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]\n\nA consistent copy of the database and the contract, plus the uploaded files (the files folder beside the database), while the server keeps running.",
+        "restore" => "keelson restore <file|name> --key <recovery key> --out <new folder> [--to folder:<path>|s3|r2] [provider options]\n\nProvider options are listed in keelson help backup. Refuses non-empty folders. Stop the old server, then use --db and --contract to serve the restored folder.",
+        "backup" => "keelson backup --out <new folder> [--db keelson.db] [--contract contract.yaml]\n\nA consistent copy of the database and the contract, plus the uploaded files (the files folder beside the database), while the server keeps running.\n\nkeelson backup --to settings [--db keelson.db] [--contract contract.yaml]\nkeelson backup --to folder:<path> [--key <recovery key>] [--keep 30]\nkeelson backup list --to folder:<path>\nkeelson backup decrypt <file> --key <recovery key> --out <new folder>\n\nkeelson backup --to s3 --endpoint <origin> --region <region> --bucket <bucket> [--path-style]\nkeelson backup --to r2 --account <account id> --bucket <bucket>\nkeelson backup check --to <provider> [provider options]\nkeelson backup r2 token-url|verify|accounts\nkeelson backup r2 buckets --account <account id>\nkeelson backup r2 create-bucket --account <account id> --bucket <bucket>\n\nS3 reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the environment. R2 reads CLOUDFLARE_API_TOKEN (a user token with R2 edit and Account Settings read). token-url prints the dashboard pre-fill link. S3 defaults to virtual-host addressing; use --path-style for MinIO and similar stores. list and restore by name accept the same provider options. All providers use encrypted archives. Without --key a new recovery key is shown once; store it in your password manager. --keep retains the newest N archives for this app after a successful copy. decrypt opens and verifies the archive into a new or empty folder. Set up Settings > Backups first, and keep the recovery key. keelson backup --to settings runs the saved provider, key and retention; keelson backup list and keelson backup check default to saved settings. Daily schedules run in keelson serve, at the selected UTC time. See docs/backups.md.",
         "update" => "\
 keelson update [--check] [--version v0.0.5]
 
@@ -202,6 +214,38 @@ the database: no server or browser needed, so a fresh install or an import
 can produce documents straight away. The image or font is checked from its
 bytes; every upload is a new version and is audited. `list` shows which
 declared assets are still missing.",
+        "connector" => "\
+keelson connector ingest <Entity> <changes.json> [--contract contract.yaml] [--db keelson.db | --database-url postgres://...]
+keelson connector status [--contract contract.yaml] [--db keelson.db]
+keelson connector sync <Entity> [--contract contract.yaml] [--db keelson.db]
+keelson connector connect <Entity> [--admin] [--mailbox <address>]... [--contract contract.yaml] [--db keelson.db]
+keelson connector disconnect <Entity> [--contract contract.yaml] [--db keelson.db]
+
+status shows each entity a connector fills: whether it syncs here, its
+settings without secrets, the last run, totals, failed items and the next
+run. connect signs in with Microsoft: it prints an address and a code; open the
+address on any device, type the code and sign in as an account that can open
+the mailbox. No secret is needed. It then saves the mailboxes given with
+--mailbox (each is checked first), or lists the ones this account can choose
+(its own, its Microsoft 365 groups; shared mailboxes are typed). A group
+mailbox needs an administrator's sign-in once: --admin. disconnect forgets
+the sign-in; records are kept.
+sync runs one sync now with the saved settings (refused while another
+runs, or when it is off or has no start date). Settings are kept in
+<data dir>/connectors/<Entity>.json (mode 0600) and changed in Settings >
+Connectors or with PUT /api/v1/connectors/<Entity>/settings.
+
+
+Applies a file of changes to an entity filled by a connector (`source:` in the
+contract), exactly as its connector would: as the app itself, through the
+normal write path, one item at a time. The file is a list of changes:
+  {\"id\": \"<provider id>\", \"facts\": {\"subject\": \"...\", ...}}   new or changed item
+  {\"id\": \"<provider id>\", \"removed\": true}                      removed at the source
+An item seen before updates only the fields whose fact changed (none: nothing
+is written); a fact left out leaves its field as it is. A removed item is kept
+and flagged. A file fact is {\"name\", \"mime\", \"data\": base64} or
+{\"path\": <file next to the changes file>}. An item that fails is reported and
+tried again the next time it is ingested; the others are applied.",
         "import" => "\
 keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
                [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
@@ -263,6 +307,42 @@ Ids, timestamps, versions, states, numbers and every kept version of a
 document (byte for byte) are kept; computed values are left out. People,
 keys, the audit log and contract history are not exported.
 Details: docs/migrate.md",
+        "test" => "\
+keelson test [files or folders] [--contract contract.yaml] [--json]
+
+Runs the contract tests: cases in tests/*.yaml beside the contract (or the
+files and folders given). Each case starts from an empty database in memory,
+loads its `given` records, makes its `when` actions through the app's real
+rules as the person, role or connector it names, runs every automation they
+set off to the end, then checks its `expect`. It never opens the app's
+database or files, and nothing is sent. Prints PASS or FAIL per case, with
+what was expected and what was found, and a summary; exits 1 if any case
+fails. --json prints the results for a tool. Format: docs/contract-tests.md.",
+        "automation" => "\
+keelson automation try <name> <record id> [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] [--json]
+
+A dry run: what the automation would do to that record, step by step (each step
+run or skipped and why, each lookup and what it found, each record it would
+create or change, the automations it would then set off), inside a transaction
+that is always undone. Nothing is saved, no notification or push is made. When
+contract.yaml differs from the live contract, it is tried as a proposed one
+(the database's contract is not changed).
+
+keelson automation run-existing <name> [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] [--batch 200]
+
+Runs an automation that fires when a record is created (`when: { created: true }`)
+once on the records made before it, a batch at a time. Each record gets an
+ordinary run: as the automation's role, its `if` decides (a record it would not
+accept is skipped), and every write is in the audit log as the automation. Safe
+to stop and start again: a record already run (or queued) for this version of
+the automation is not run twice, so running it again changes nothing. Change
+the automation and a new pass covers every record again.
+
+Prints each batch and the runs by status at the end; the runs (trigger
+\"existing record\") are also in Build > Automations and
+GET /api/v1/automations/runs?automation=<name>. A server using the same
+database runs them too; the same pass is POST /api/v1/automations/<name>/existing
+and the MCP tool run_automation_on_existing (owner).",
         "mcp" => "keelson mcp [--contract contract.yaml] [--db keelson.db] [--scope use|build]\n\nMCP over stdio for AI clients on this machine. Approval always stays with a human admin.",
         _ => return None,
     })

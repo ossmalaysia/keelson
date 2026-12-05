@@ -152,10 +152,10 @@ pub fn find_move<'a>(entity_def: &'a Value, old: Option<&Value>, new: &Value) ->
     let field = lc.get("field")?.as_str()?;
     let old_state = old?.get(field).cloned().unwrap_or(Value::Null);
     let new_state = new.get(field).cloned().unwrap_or(Value::Null);
-    if old_state == new_state || arr(lc, "terminal").iter().any(|t| *t == old_state) {
+    if old_state == new_state || arr(lc, "terminal").contains(&old_state) {
         return None;
     }
-    arr(lc, "transitions").iter().find(|t| arr(t, "from").iter().any(|s| *s == old_state) && t.get("to") == Some(&new_state))
+    arr(lc, "transitions").iter().find(|t| arr(t, "from").contains(&old_state) && t.get("to") == Some(&new_state))
 }
 
 /// Like `check_transition`, with `user` (`{"name", "roles"}`, as access rules
@@ -181,14 +181,14 @@ pub fn check_transition_as(entity_def: &Value, old: Option<&Value>, new: &Value,
         return vec![];
     }
     let os = old_state.as_str().unwrap_or("");
-    if arr(lc, "terminal").iter().any(|t| *t == old_state) {
+    if arr(lc, "terminal").contains(&old_state) {
         return vec![viol(
             "transition_not_allowed",
             Some(field),
             format!("{} is terminal; cannot change {}", os, field),
         )];
     }
-    let from_ok = |t: &Value| arr(t, "from").iter().any(|s| *s == old_state);
+    let from_ok = |t: &Value| arr(t, "from").contains(&old_state);
     let allowed: Vec<&Value> = arr(lc, "transitions").iter().filter(|t| from_ok(t)).collect();
     let Some(t) = allowed.iter().find(|t| t.get("to") == Some(&new_state)) else {
         let targets: Vec<String> = allowed

@@ -80,6 +80,16 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
                 output.insert(k.clone(), s);
             }
         }
+        // a connector entity: its `from:` fields are written by the connector alone
+        for (k, f, fact) in crate::connectors::from_fields(def) {
+            let connector = crate::connectors::from_connector(def, fact);
+            input.remove(k);
+            required.retain(|r| r.as_str() != Some(k.as_str()));
+            let mut s = output.get(k).cloned().unwrap_or_else(|| field_schema(f));
+            s["readOnly"] = json!(true);
+            s["description"] = json!(format!("from the connector {} (fact `{}`); read-only", connector.unwrap_or("?"), fact));
+            output.insert(k.clone(), s);
+        }
         for k in ["id", "created_at", "updated_at"] {
             output.insert(k.into(), json!({"type": "string", "readOnly": true}));
         }
@@ -113,7 +123,7 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         let labels_param = json!({"name": "labels", "in": "query", "required": false, "description": "1: also return _labels, the names of these records and of the records their ref fields point at", "schema": {"type": "string", "enum": ["1"]}});
         let labels_map = json!({"type": "object", "description": "{ Entity: { id: name } }", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}});
         paths.insert(format!("/api/v1/records/{}", name), json!({
-            "get": {"operationId": format!("list{}", name), "tags": [name], "parameters": [labels_param.clone(), fields_param.clone()], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}, "_labels": labels_map}}))}},
+            "get": {"operationId": format!("list{}", name), "description": "Filter by field=value, inclusive field.from/field.to on date, datetime, number and money, or field.in=a,b on text, enum, ref, user and email (1 to 50 values). Plain dates on datetime fields cover the whole day in app.timezone; full datetimes normalize to UTC. Stored and computed fields are supported; total counts filtered records.", "tags": [name], "parameters": [labels_param.clone(), fields_param.clone()], "responses": {"200": ok(json!({"type": "object", "properties": {"items": {"type": "array", "items": rec}, "_labels": labels_map}}))}},
             "post": {"operationId": format!("create{}", name), "tags": [name], "requestBody": inp, "responses": {"201": ok(rec.clone()), "422": err}},
         }));
         paths.insert(format!("/api/v1/records/{}/{{id}}", name), json!({
@@ -123,11 +133,53 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
                 "requestBody": inp, "responses": {"200": ok(rec.clone()), "404": err, "409": err, "422": err}},
             "delete": {"operationId": format!("delete{}", name), "tags": [name], "responses": {"200": {"description": "Deleted"}, "404": err}},
         }));
+        if crate::connectors::sending::connector_of(def).is_some() {
+            let strings = json!({"type": "array", "items": {"type": "string"}});
+            paths.insert(format!("/api/v1/records/{}/{{id}}/email", name), json!({
+                "parameters": id,
+                "get": {"operationId": format!("preview{}Email", name), "tags": [name], "description": "Preview the email as the caller may read it, without queuing, sending or applying a test redirect.",
+                    "responses": {"200": ok(json!({"type": "object", "properties": {
+                        "from": {"type": "string"}, "from_name": {"type": ["string", "null"]},
+                        "to": strings, "cc": strings, "subject": {"type": "string"}, "text": {"type": "string"}, "html": {"type": "string"},
+                        "attachments": {"type": "array", "items": {"type": "object", "properties": {
+                            "name": {"type": "string"}, "mime": {"type": "string"}, "size": {"type": "integer"}}}},
+                        "reply": {"type": "boolean"}, "problems": strings, "stage": {"type": ["string", "null"]},
+                        "error": {"type": ["string", "null"]}, "sent_at": {"type": ["string", "null"], "format": "date-time"}
+                    }})), "404": err}
+                }
+            }));
+        }
+        // records of a connector entity are made and removed by the connector only
+        if let Some(c) = crate::connectors::source_of(def) {
+            let note = format!("Records come from the connector {}: they cannot be created or deleted here.", c);
+            for p in [format!("/api/v1/records/{}", name), format!("/api/v1/records/{}/{{id}}", name)] {
+                if let Some(o) = paths.get_mut(&p).and_then(|v| v.as_object_mut()) {
+                    o.remove("post");
+                    o.remove("delete");
+                }
+            }
+            if let Some(s) = schemas.get_mut(name.as_str()) {
+                let d = s["description"].as_str().unwrap_or("").to_string();
+                s["description"] = json!(format!("{} {}", d, note).trim());
+            }
+        }
         paths.insert(format!("/api/v1/explain/{}/{{id}}", name), json!({
             "parameters": id,
             "get": {"operationId": format!("explain{}", name), "tags": [name], "description": "Computed values and invariants with their evaluation trace.", "responses": {"200": {"description": "OK"}}},
         }));
     }
+    let obj = json!({"type": "object"});
+    paths.insert("/api/v1/summarize".into(), json!({"post": {"operationId":"summarize", "tags":["views"], "description":"Ad-hoc summary of readable records (use scope). Prefer a named view. Never mix currencies; report _empty. Each row includes list_filter. The 20,000 record cap applies.", "requestBody":{"required":true,"content":{"application/json":{"schema":crate::views::summarize_schema()}}}, "responses":{"200":ok_json(obj.clone()),"400":err.clone(),"404":err.clone(),"422":err.clone()}}}));
+    paths.insert("/api/v1/views".into(), json!({"get": {"operationId": "listViews", "tags": ["views"], "description": "Readable named summaries (use scope). Prefer a view when one fits; state its description/where and never add different currencies.", "responses": {"200": ok_json(json!({"type": "object", "properties": {"items": {"type": "array", "items": obj.clone()}}}))}}}));
+    paths.insert("/api/v1/views/{name}".into(), json!({"get": {"operationId": "runView", "tags": ["views"], "description": "Run a named summary over readable records. Exact query filters must be declared by the view. group.<entry> for every group_by entry returns up to 500 matching record ids; JSON scalar values preserve null, bool and number types. _empty counts records without a value. More than 20,000 source records is refused: narrow with from/to.", "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "from", "in": "query", "schema": {"type": "string"}}, {"name": "to", "in": "query", "schema": {"type": "string"}}], "responses": {"200": ok_json(obj.clone()), "400": err.clone(), "404": err.clone(), "422": err.clone()}}}));
+    let rel_params = json!([{"name": "entity", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]);
+    paths.insert("/api/v1/records/{entity}/{id}/related".into(), json!({"get": {"operationId": "relatedSections", "tags": ["related"], "description": "The first rows of every related section of this record that the caller may see (the entity's `related`), each with name, title, kind, items and total. 404 when the caller may not read the record.", "parameters": rel_params, "responses": {"200": ok_json(json!({"type": "object", "properties": {"entity": {"type": "string"}, "id": {"type": "string"}, "sections": {"type": "array", "items": obj.clone()}}})), "404": err.clone()}}}));
+    let mut one = rel_params.as_array().cloned().unwrap_or_default();
+    one.push(json!({"name": "section", "in": "path", "required": true, "schema": {"type": "string"}}));
+    one.push(json!({"name": "limit", "in": "query", "required": false, "description": "default 20, at most 100", "schema": {"type": "integer", "minimum": 1}}));
+    one.push(json!({"name": "offset", "in": "query", "required": false, "description": "next_offset of the previous page", "schema": {"type": "integer", "minimum": 0}}));
+    one.push(json!({"name": "cursor", "in": "query", "required": false, "description": "a timeline's next page: next_cursor of the previous page, as given", "schema": {"type": "string"}}));
+    paths.insert("/api/v1/records/{entity}/{id}/related/{section}".into(), json!({"get": {"operationId": "relatedSection", "tags": ["related"], "description": "One page of a related section: items, total and next_offset (a list) or next_cursor (a timeline, newest first; total and left_out, records with no date, on the first page only) when more follow. 404 when the caller may not read the record or the section.", "parameters": one, "responses": {"200": ok_json(obj.clone()), "400": err.clone(), "404": err.clone(), "422": err.clone()}}}));
     paths.insert("/api/v1/search".into(), json!({
         "get": {"operationId": "search", "tags": ["search"],
             "description": "Find records across the app by their name (label) and searchable fields, ignoring case: only entities in the search (`search`, default: those in the menu), only fields and records the caller may read. Entities in menu order; names starting with the text first. Bounded: at most per_entity from each entity and limit in all; truncated is true when more may exist.",
@@ -155,12 +207,31 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
             "responses": {"200": ok_json(json!({"type": "object", "properties": {
                 "items": {"type": "array", "items": {"type": "object", "properties": {
                     "entity": {"type": "string"}, "id": {"type": "string"}, "version": {"type": "integer"}, "label": {"type": ["string", "null"]},
+                    "subject": {"type": ["string", "null"], "description": "Visible email subject on sending entities"},
                     "state": {"type": "string"}, "waiting_since": {"type": "string"}, "summary": {"type": "object"},
                     "decisions": {"type": "array", "items": decision}}}},
                 "count": {"type": "integer"}, "truncated": {"type": "boolean"}, "can_approve": {"type": "boolean"},
                 "_labels": {"type": "object", "description": "{ Entity: { id: name } }"}}})), "400": err.clone(), "404": err.clone()}},
     }));
     let obj = json!({"type": "object"});
+    // contract tests and the dry run (cases.rs, automations/run.rs)
+    let body = |props: Value, req: &[&str]| json!({"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": props, "required": req}}}});
+    let name_param = json!([{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}}]);
+    let results = json!({"type": "object", "properties": {"passed": {"type": "integer"}, "failed": {"type": "integer"}, "results": {"type": "array", "items": {"type": "object", "properties": {
+        "name": {"type": "string"}, "passed": {"type": "boolean"}, "failures": {"type": "array", "items": {"type": "string"}}, "refused": {"type": ["object", "null"]}, "runs": {"type": "array", "items": obj.clone()}}}}}});
+    paths.insert("/api/v1/tests".into(), json!({"get": {"operationId": "listTests", "tags": ["tests"], "description": "The contract tests (cases) kept with the live contract. Build scope.", "responses": {"200": ok_json(json!({"type": "object", "properties": {"version": {"type": "integer"}, "items": {"type": "array", "items": obj.clone()}}})), "403": err.clone()}}}));
+    paths.insert("/api/v1/tests/run".into(), json!({"post": {"operationId": "runTests", "tags": ["tests"], "description": "Runs contract tests, each in an empty scratch database: all kept ones, `names`, or one unsaved `case`; against the live contract or a proposed `contract` (YAML). Build scope.",
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}, "case": obj.clone(), "contract": {"type": "string"}}}}}}, "responses": {"200": ok_json(results.clone()), "403": err.clone(), "422": err.clone()}}}));
+    paths.insert("/api/v1/tests/{name}".into(), json!({
+        "get": {"operationId": "getTest", "tags": ["tests"], "parameters": name_param.clone(), "responses": {"200": ok_json(obj.clone()), "404": err.clone()}},
+        "put": {"operationId": "saveTest", "tags": ["tests"], "description": "Saves a case with the live contract (no new contract version). Owner scope.", "parameters": name_param.clone(), "requestBody": body(json!({"case": obj.clone()}), &["case"]), "responses": {"200": ok_json(obj.clone()), "403": err.clone(), "422": err.clone()}},
+        "delete": {"operationId": "deleteTest", "tags": ["tests"], "description": "Owner scope.", "parameters": name_param.clone(), "responses": {"200": ok_json(obj.clone()), "404": err.clone()}},
+    }));
+    paths.insert("/api/v1/tests/{name}/run".into(), json!({"post": {"operationId": "runTest", "tags": ["tests"], "parameters": name_param.clone(), "responses": {"200": ok_json(results), "404": err.clone()}}}));
+    paths.insert("/api/v1/automations/{name}/try".into(), json!({"post": {"operationId": "tryAutomation", "tags": ["tests"], "description": "Dry run of one automation on one existing record: a step-by-step trace, inside a transaction that is always rolled back; nothing is saved or sent. `contract` (YAML) tries a proposed contract. Owner scope (the trace quotes stored values).",
+        "parameters": name_param.clone(), "requestBody": body(json!({"record": {"type": "string"}, "contract": {"type": "string"}}), &["record"]), "responses": {"200": ok_json(obj.clone()), "403": err.clone(), "404": err.clone(), "409": err.clone()}}}));
+    paths.insert("/api/v1/automations/{name}/try/case".into(), json!({"post": {"operationId": "draftTestFromTrial", "tags": ["tests"], "description": "A draft case from a dry run on a real record, with names, addresses, phone numbers and ids made up. Not saved. Owner scope.",
+        "parameters": name_param, "requestBody": body(json!({"record": {"type": "string"}}), &["record"]), "responses": {"200": ok_json(obj.clone()), "403": err.clone(), "404": err.clone()}}}));
     paths.insert("/api/v1/notifications".into(), json!({
         "get": {"operationId": "listNotifications", "tags": ["notifications"], "description": "The caller's own notifications (from automations' notify actions), newest first, with the unread count.",
             "parameters": [{"name": "unread", "in": "query", "required": false, "schema": {"type": "string", "enum": ["1"]}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer"}}, {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer"}}],
@@ -173,6 +244,62 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
     paths.insert("/api/v1/push/subscriptions".into(), json!({
         "post": {"operationId": "subscribePush", "tags": ["notifications"], "description": "Store this browser's PushSubscription ({ endpoint, keys: { p256dh, auth } }) for the signed-in person. The endpoint must be a browser push service.", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"201": ok_json(obj.clone()), "403": err.clone(), "422": err.clone(), "501": err.clone()}},
         "delete": {"operationId": "unsubscribePush", "tags": ["notifications"], "description": "Forget this browser ({ endpoint }).", "requestBody": {"required": true, "content": {"application/json": {"schema": obj.clone()}}}, "responses": {"200": ok_json(obj)}},
+    }));
+    // connectors: settings, status and sync of the entities an outside source fills (native server only)
+    let ent_param = json!([{"name": "entity", "in": "path", "required": true, "schema": {"type": "string"}, "description": "An entity with a `source` or `send` connector"}]);
+    paths.insert("/api/v1/connectors".into(), json!({
+        "get": {"operationId": "connectorStatus", "tags": ["connectors"], "description": "Build or owner scope. For each connector entity: whether this server syncs it (and why not), whether it is on, its settings without secrets (client_secret_set says whether a secret is saved), the last run and its counts, totals, failed items (at most 20, with failed_count), the last error in plain words and the next run.",
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"available": {"type": "boolean"}, "connectors": {"type": "array", "items": {"type": "object"}}}})), "403": err.clone()}},
+    }));
+    paths.insert("/api/v1/connectors/{entity}/sends".into(), json!({
+        "get": {"operationId": "connectorSends", "tags": ["connectors"], "description": "List an entity's email send attempts newest first. Build scope or higher.",
+            "parameters": [{"name": "entity", "in": "path", "required": true, "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 500}},
+                {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0}}],
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"}, "when": {"type": "string", "format": "date-time"}, "record": {"type": "string"}, "label": {"type": ["string", "null"]}, "mailbox": {"type": ["string", "null"]},
+                "recipients": {"type": ["object", "null"], "properties": {"to": {"type": "array", "items": {"type": "string"}}, "cc": {"type": "array", "items": {"type": "string"}}}},
+                "state": {"enum": ["queued", "sending", "sent", "failed", "unknown"]}, "error": {"type": ["string", "null"]}, "provider_code": {"type": ["string", "null"]}}}},
+                "next_offset": {"type": ["integer", "null"]}}})), "400": err.clone(), "403": err.clone(), "404": err.clone(), "422": err.clone()}}
+    }));
+    paths.insert("/api/v1/connectors/{entity}/settings".into(), json!({
+        "parameters": ent_param.clone(),
+        "put": {"operationId": "connectorSettings", "tags": ["connectors"], "description": "Owner scope. Change the private settings: tenant_id, client_id, client_secret, mailbox, start_date (YYYY-MM-DD, or null), interval_minutes (at least 1, default 2), enabled, and send_from (allowed sender addresses). Fields left out keep their value; a client_secret left out or empty keeps the saved one. Returns the entity's status.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {
+                "tenant_id": {"type": "string"}, "client_id": {"type": "string"}, "client_secret": {"type": "string", "writeOnly": true}, "mailbox": {"type": "string"},
+                "send_from": {"type": "array", "items": {"type": "string", "format": "email"}}, "start_date": {"type": ["string", "null"]}, "interval_minutes": {"type": "integer", "minimum": 1}, "enabled": {"type": "boolean"}}}}}},
+            "responses": {"200": ok_json(json!({"type": "object"})), "400": err.clone(), "403": err.clone(), "404": err.clone()}},
+    }));
+    paths.insert("/api/v1/connectors/{entity}/connect".into(), json!({
+        "parameters": ent_param.clone(),
+        "post": {"operationId": "connectorConnect", "tags": ["connectors"], "description": "Owner scope. Start signing in with Microsoft (device code): returns {state: waiting, user_code, verification_uri, expires_at, interval}. A person opens verification_uri, types user_code and signs in; the server polls Microsoft until then. Body {admin: true} asks for the group permissions (an administrator's sign-in). One sign-in at a time: while one waits, the same code is returned.",
+            "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"admin": {"type": "boolean"}}}}}},
+            "responses": {"200": ok_json(json!({"type": "object"})), "403": err.clone(), "409": err.clone()}},
+        "get": {"operationId": "connectorConnectState", "tags": ["connectors"], "description": "Owner scope. The sign-in's state: not_connected, waiting (with the code), connected (account {name, address}), needs_admin (a group mailbox needs an administrator's sign-in), failed (message).",
+            "responses": {"200": ok_json(json!({"type": "object"})), "403": err.clone()}},
+    }));
+    paths.insert("/api/v1/connectors/{entity}/disconnect".into(), json!({
+        "parameters": ent_param.clone(),
+        "post": {"operationId": "connectorDisconnect", "tags": ["connectors"], "description": "Owner scope. Forget the saved sign-in (the refresh token). Records are kept; syncing stops until someone signs in again.",
+            "responses": {"200": ok_json(json!({"type": "object"})), "403": err.clone()}},
+    }));
+    paths.insert("/api/v1/connectors/{entity}/mailboxes".into(), json!({
+        "parameters": [ent_param[0].clone(), {"name": "verify", "in": "query", "required": false, "schema": {"type": "string"}, "description": "An address to check now: readable, and its kind"}],
+        "get": {"operationId": "connectorMailboxes", "tags": ["connectors"], "description": "Owner scope. The mailboxes the signed-in account can choose: its own, the Microsoft 365 groups it belongs to (a group needs an administrator's sign-in), and a note that shared mailboxes must be typed. With verify=<address>: that address's kind (user or group) or why it cannot be read. Save the chosen list with PUT .../settings {mailboxes: [{address}]}.",
+            "responses": {"200": ok_json(json!({"type": "object"})), "403": err.clone(), "409": err.clone(), "422": err.clone()}},
+    }));
+    for (action, desc) in [("check", "Owner scope. Check the saved settings: sign in, then read one message. ok and a message in plain words saying which step failed."), ("sync", "Owner scope. Start a sync now, in the background. 409 while one is running, or when the connector is off or not set up.")] {
+        paths.insert(format!("/api/v1/connectors/{{entity}}/{}", action), json!({
+            "parameters": ent_param.clone(),
+            "post": {"operationId": format!("connector{}", if action == "check" { "Check" } else { "Sync" }), "tags": ["connectors"], "description": desc,
+                "responses": {"200": ok_json(json!({"type": "object"})), "403": err.clone(), "404": err.clone(), "409": err.clone()}},
+        }));
+    }
+    paths.insert("/api/v1/connectors/{entity}/reread".into(), json!({
+        "parameters": ent_param.clone(),
+        "post": {"operationId": "connectorReread", "tags": ["connectors"], "description": "Owner scope. Read again: marks the entity's items (neither failed nor removed; with since, those first seen on or after that date) to be read again from the source by the next syncs, at most 100 per run. Not failures: never counted as failed and no alert. Returns {entity, marked, rereading}; the status shows rereading until done.",
+            "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"since": {"type": "string", "description": "YYYY-MM-DD"}}}}}},
+            "responses": {"200": ok_json(json!({"type": "object", "properties": {"entity": {"type": "string"}, "marked": {"type": "integer"}, "rereading": {"type": "integer"}}})), "400": err.clone(), "403": err.clone(), "404": err.clone(), "409": err.clone()}},
     }));
     paths.insert("/api/v1/files".into(), json!({
         "post": {"operationId": "uploadFile", "tags": ["files"],

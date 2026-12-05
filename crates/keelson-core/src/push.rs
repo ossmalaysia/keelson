@@ -277,9 +277,6 @@ pub fn mark_read(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Val
 
 // ---- the `notify` action
 
-/// The people a `to` names on this record: values of `user` fields, and
-/// everyone holding a role (or a role that inherits it).
-
 /// A `to` entry that is a path through links ending at a `user` field, e.g.
 /// `owner.login` (the deal's owner is a Staff record whose `login` is their
 /// account): the entities it passes and whether it ends at a `user` field.
@@ -423,30 +420,29 @@ pub fn notify_deciding(app: &App, automation: &str, deciding: &[String], ent: &s
         let t: String = t.chars().take(200).collect();
         let b: Option<String> = body.as_deref().and_then(fill).map(|b| b.chars().take(1000).collect());
         let u = fill(&url).filter(|u| u.starts_with('#') || u.starts_with('/'));
-        let id = crate::new_id();
-        let now = crate::now();
-        app.db
-            .execute(
-                "INSERT INTO _notifications (id, \"user\", title, body, url, entity, record_id, automation, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![id, user, t, b, u, ent, rid, automation, now],
-            )
-            .map_err(dberr)?;
-        let subs: Vec<String> = {
-            let mut st = app.db.prepare("SELECT id FROM _push_subscriptions WHERE \"user\" = ?1").map_err(dberr)?;
-            let rows: Vec<String> = st.query_map(params![user], |r| r.get(0)).map_err(dberr)?.flatten().collect();
-            rows
-        };
-        for s in subs {
-            app.db
-                .execute(
-                    "INSERT INTO _push_outbox (id, notification_id, subscription_id, attempts, due_at, status, created_at) VALUES (?1, ?2, ?3, 0, ?4, 'queued', ?5)",
-                    params![crate::new_id(), id, s, crate::unix_millis() as i64, now],
-                )
-                .map_err(dberr)?;
-        }
+        enqueue(&app.db, &user, &crate::new_id(), (&t, b.as_deref(), u.as_deref()), Some((ent, &rid)), Some(automation))?;
         sent += 1;
     }
     Ok(sent)
+}
+
+/// Store an in-app notification and queue it for each of the user's devices.
+pub(crate) fn enqueue(db: &Connection, user: &str, id: &str, (title, body, url): (&str, Option<&str>, Option<&str>), record: Option<(&str, &str)>, automation: Option<&str>) -> Result<(), ApiErr> {
+    let (ent, rid) = record.unzip();
+    let now = crate::now();
+    let inserted = db.execute(
+        "INSERT INTO _notifications (id, \"user\", title, body, url, entity, record_id, automation, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (id) DO NOTHING",
+        params![id, user, title, body, url, ent, rid, automation, now],
+    ).map_err(dberr)?;
+    if inserted == 0 { return Ok(()); }
+    let mut st = db.prepare("SELECT id FROM _push_subscriptions WHERE \"user\" = ?1").map_err(dberr)?;
+    for s in st.query_map(params![user], |r| r.get::<_, String>(0)).map_err(dberr)? {
+        db.execute(
+            "INSERT INTO _push_outbox (id, notification_id, subscription_id, attempts, due_at, status, created_at) VALUES (?1, ?2, ?3, 0, ?4, 'queued', ?5)",
+            params![crate::new_id(), id, s.map_err(dberr)?, crate::unix_millis() as i64, now],
+        ).map_err(dberr)?;
+    }
+    Ok(())
 }
 
 /// Contract check for a `notify` action.

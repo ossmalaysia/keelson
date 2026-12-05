@@ -1,0 +1,386 @@
+//! Send and lookup against the local Graph stub.
+use super::{json_mail, reply_mime, SENT_PROPERTY_ID, SEND_SCOPE};
+use crate::backup::Scratch;
+use crate::connector_m365::{self as m365, MailPuller, BASE_SCOPES, NAME};
+use crate::connector_m365_tests::{stub, Seen, Stub, CONTRACT, MAILBOX};
+use crate::connector_server::Manager;
+use keelson_core::assets::{base64, unbase64};
+use keelson_core::connectors::service::Host;
+use keelson_core::connectors::sending::{Attachment, Lookup, Message, Recipients, Reply, SendOutcome, Sender, TAG_HEADER};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::time::Duration;
+
+const OUT: &str = "OutgoingMail";
+const OWN: &str = "owner@example.test";
+const GROUP: &str = "group@example.test";
+const TAG: &str = "send-attempt";
+const SINCE: &str = "2026-12-05T01:00:00Z";
+const SENT: &str = "2026-12-05T01:02:00Z";
+
+const OUTGOING: &str = r#"
+  OutgoingMail:
+    send:
+      connector: microsoft365.mail
+      on: queue
+      results: { sent: Sent, failed: Failed, unknown: Unknown }
+      recipients: { entity: Recipient, address: email, kind: kind }
+    fields:
+      stage: { type: enum, values: [Draft, Sending, Sent, Failed, Unknown], default: Draft }
+      mailbox: { type: email, to: from }
+      subject: { type: text, to: subject }
+      body: { type: text, to: text }
+      original: { type: ref, entity: Mail, to: reply_to }
+    lifecycle:
+      field: stage
+      initial: Draft
+      lock_states: [Sending]
+      transitions:
+        - { name: queue, from: [Draft], to: Sending }
+        - { name: sent, from: [Sending], to: Sent, roles: [connector] }
+        - { name: failed, from: [Sending], to: Failed, roles: [connector] }
+        - { name: unknown, from: [Sending], to: Unknown, roles: [connector] }
+        - { name: recovered_sent, from: [Unknown], to: Sent, roles: [connector] }
+        - { name: recovered_failed, from: [Unknown], to: Failed, roles: [connector] }
+  Recipient:
+    fields:
+      mail: { type: ref, entity: OutgoingMail, required: true, part_of: true }
+      email: { type: email }
+      kind: { type: enum, values: [TO, CC] }
+"#;
+
+fn settings(s: &Stub) -> Value {
+    s.signin_settings(json!([{"address": MAILBOX, "kind": "user"}, {"address": GROUP, "kind": "group", "group_id": "group-1"}]))
+}
+
+fn token(refresh: &str, send: bool) -> Value {
+    let scopes = if send { format!("{} {}", BASE_SCOPES, SEND_SCOPE) } else { BASE_SCOPES.into() };
+    json!({"refresh_token": refresh, "scopes": scopes, "account": {"name": "Owner", "address": OWN}})
+}
+
+fn sender(s: &Stub) -> MailPuller {
+    MailPuller::with_settings(settings(s)).with_token(token("out-refresh", true))
+}
+
+fn write_settings(dir: &Path, entity: &str, value: &Value) {
+    crate::remote_access::ensure_dir(&dir.join("connectors")).unwrap();
+    crate::remote_access::write_private(&m365::settings_path(dir, entity), &value.to_string()).unwrap();
+}
+
+fn message() -> Message {
+    Message {
+        tag: TAG.into(), from: MAILBOX.into(), from_name: Some("Shared".into()),
+        recipients: Recipients { to: vec!["one@example.test".into(), "two@example.test".into()], cc: vec!["copy@example.test".into()] },
+        subject: "Estimate".into(), text: "Here is the estimate.".into(), html: "<p>Here is the estimate.</p>".into(),
+        reply_to: None, attachments: vec![Attachment { name: "Estimate.pdf".into(), mime: "application/pdf".into(), bytes: b"%PDF-made-up".to_vec() }],
+    }
+}
+
+fn reply(id: Option<&str>, provider_id: Option<&str>) -> Reply {
+    Reply {
+        entity: "Mail".into(), record: "keelson-record".into(), connector: NAME.into(),
+        internet_message_id: id.map(String::from), provider_id: provider_id.map(String::from),
+    }
+}
+
+fn send(p: &MailPuller, m: &Message) -> SendOutcome {
+    p.send(OUT, &Map::new(), m)
+}
+
+fn posts(s: &Stub) -> Vec<Seen> {
+    s.seen().into_iter().filter(|r| r.url.ends_with("/sendMail")).collect()
+}
+
+fn sent(result: SendOutcome) {
+    match result {
+        SendOutcome::Sent { sent_at, message_id } => {
+            assert!(keelson_expr::normalize_datetime(&sent_at).is_some());
+            assert!(message_id.is_empty());
+        }
+        other => panic!("expected Sent, got {:?}", other),
+    }
+}
+
+#[test]
+fn mail_payloads_preserve_bodies_and_keep_newlines_out_of_headers() {
+    let mut m = message();
+    m.text.push_str("\n\n________________________________\nFrom: Dana\n\nOriginal question");
+    m.html.push_str("<div><hr><b>From:</b> Dana<br><br>Original question</div>");
+    let json = json_mail(&m, &m.subject);
+    assert_eq!(json["message"]["body"]["content"], m.html);
+    assert_eq!(json["message"]["singleValueExtendedProperties"][0]["id"], SENT_PROPERTY_ID);
+    m.subject = "Estimate —\r\nBcc: extra@example.test".into();
+    m.attachments[0].name = "估价.pdf\r\nX-Injection: yes".into();
+    let parent = "<parent@example.test>";
+    let mime = reply_mime(&m, &m.subject, parent, &[parent.into()]);
+    assert!(mime.contains("Subject: =?UTF-8?B?"));
+    assert!(mime.contains("filename*=UTF-8''%E4%BC%B0%E4%BB%B7.pdf"));
+    for (kind, expected) in [("plain", &m.text), ("html", &m.html)] {
+        let header = format!("Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+        let (_, body) = mime.split_once(&header).unwrap();
+        let (encoded, _) = body.split_once("\r\n--keelson-body").unwrap();
+        assert_eq!(unbase64(&encoded.replace("\r\n", "")).unwrap(), expected.as_bytes());
+    }
+    assert!(!mime.contains("\r\nBcc:") && !mime.contains("\r\nX-Injection:"));
+}
+
+#[test]
+fn new_mail_sends_json_and_saves_both_tags() {
+    let s = stub();
+    sent(send(&sender(&s), &message()));
+    let requests = posts(&s);
+    assert_eq!(requests.len(), 1);
+    let r = &requests[0];
+    assert_eq!(r.method, "POST");
+    assert_eq!(r.url, "/v1.0/users/shared%40example.test/sendMail");
+    assert_eq!(r.header("Content-Type"), Some("application/json"));
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v, json!({
+        "message": {
+            "from": {"emailAddress": {"address": MAILBOX, "name": "Shared"}},
+            "subject": "Estimate", "body": {"contentType": "HTML", "content": "<p>Here is the estimate.</p>"},
+            "toRecipients": [{"emailAddress": {"address": "one@example.test"}}, {"emailAddress": {"address": "two@example.test"}}],
+            "ccRecipients": [{"emailAddress": {"address": "copy@example.test"}}],
+            "attachments": [{"@odata.type": "#microsoft.graph.fileAttachment", "name": "Estimate.pdf",
+                "contentType": "application/pdf", "contentBytes": base64(b"%PDF-made-up")}],
+            "internetMessageHeaders": [{"name": TAG_HEADER, "value": TAG}],
+            "singleValueExtendedProperties": [{"id": SENT_PROPERTY_ID, "value": TAG}],
+        },
+        "saveToSentItems": true,
+    }));
+    let mut plain = message();
+    plain.html.clear();
+    sent(send(&sender(&s), &plain));
+    let v: Value = serde_json::from_str(&posts(&s)[1].body).unwrap();
+    assert_eq!(v["message"]["body"], json!({"contentType": "Text", "content": plain.text}));
+}
+
+#[test]
+fn mime_reply_reads_headers_with_the_reading_sign_in() {
+    let s = stub();
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let mut reader = settings(&s);
+    // A mailbox saved before the list kept bare provider ids.
+    reader.as_object_mut().unwrap().remove("mailboxes");
+    reader["mailbox"] = json!(MAILBOX);
+    write_settings(&dir.0, "Mail", &reader);
+    write_settings(&dir.0, OUT, &settings(&s));
+    let p = MailPuller::from_dir(dir.0.clone());
+    p.save_sign_in("Mail", &token("read-refresh", false)).unwrap();
+    p.save_sign_in(OUT, &token("out-refresh", true)).unwrap();
+    s.message("original", "inbox", "Estimate");
+    s.w().messages.get_mut("original").unwrap()["internetMessageHeaders"] = json!([
+        {"name": "References", "value": "<root@example.test>\r\n <earlier@example.test>"},
+    ]);
+
+    let mut m = message();
+    m.reply_to = Some(reply(None, Some("original")));
+    sent(send(&p, &m));
+
+    assert_eq!(s.w().refresh_seen, ["read-refresh", "out-refresh"]);
+    let original = s.seen().into_iter().find(|r| r.url.contains("/messages/original?")).unwrap();
+    assert_eq!(original.header("Authorization"), Some("Bearer sat-1"));
+    let requests = posts(&s);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("Authorization"), Some("Bearer sat-2"));
+    assert_eq!(requests[0].header("Content-Type"), Some("text/plain"));
+    let mime = String::from_utf8(unbase64(&requests[0].body).unwrap()).unwrap();
+    for part in [
+        "From: shared@example.test", "To: one@example.test,\r\n two@example.test", "Cc: copy@example.test",
+        "Subject: RE: Estimate", "In-Reply-To: <original@example.test>",
+        "References: <root@example.test>\r\n <earlier@example.test>\r\n <original@example.test>",
+        "X-Keelson-Send: send-attempt", "multipart/mixed", "multipart/alternative", "text/plain", "text/html",
+        "Content-Type: application/pdf; name=\"Estimate.pdf\"", "filename=\"Estimate.pdf\"",
+        &base64(b"%PDF-made-up"), &base64(m.text.as_bytes()), &base64(m.html.as_bytes()),
+    ] {
+        assert!(mime.contains(part), "missing {} in {}", part, mime);
+    }
+}
+
+#[test]
+fn big_mime_reply_and_group_reply_go_as_new_mail() {
+    let s = stub();
+    let p = sender(&s);
+    let mut big = message();
+    big.attachments[0].bytes.resize(5 * 1024 * 1024 / 2, b'a');
+    big.reply_to = Some(reply(Some("<original@example.test>"), None));
+    sent(send(&p, &big));
+    let mut group = message();
+    group.reply_to = Some(reply(None, Some("group@example.test|thread|post")));
+    sent(send(&p, &group));
+    let requests = posts(&s);
+    assert_eq!(requests.len(), 2);
+    for r in &requests {
+        assert_eq!(r.header("Content-Type"), Some("application/json"));
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["message"]["subject"], "RE: Estimate");
+        assert_eq!(v["message"]["internetMessageHeaders"], json!([{"name": TAG_HEADER, "value": TAG}]));
+    }
+    let v: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(unbase64(v["message"]["attachments"][0]["contentBytes"].as_str().unwrap()).unwrap(), big.attachments[0].bytes);
+    assert!(!s.seen().iter().any(|r| r.url.contains("/groups/")));
+}
+
+#[test]
+fn oversize_attachment_fails_before_any_request() {
+    let p = MailPuller::with_settings(json!({}));
+    let mut m = message();
+    m.reply_to = Some(reply(Some("<original@example.test>"), Some("shared@example.test|original")));
+    m.attachments[0].bytes.resize(3 * 1024 * 1024 + 1, 0);
+    match send(&p, &m) {
+        SendOutcome::Failed { error, code: None, retry_after: None } => assert_eq!(error, "The attachment Estimate.pdf is larger than 3 MB"),
+        other => panic!("expected size failure, got {:?}", other),
+    }
+}
+
+#[test]
+fn graph_refusals_have_plain_errors_and_only_temporary_ones_retry() {
+    for (status, code, words, retry, expected, error) in [
+        (401, "InvalidAuthenticationToken", "rejected", None, "401", "Sign in again to allow sending"),
+        (403, "ErrorSendAsDenied", "denied", None, "403", "The signed-in account has no Send As right on shared@example.test"),
+        (403, "ErrorAccessDenied", "SendAs is missing", None, "403", "The signed-in account has no Send As right on shared@example.test"),
+        (403, "ErrorGroupIsUsedInNonGroupURI", "", None, "403", "Microsoft 365 group mailboxes cannot send email"),
+        (400, "ErrorInvalidRequest", "Invalid sender sat-1 / out-refresh / rt-2", None, "400", "Invalid sender (hidden) / (hidden) / (hidden)"),
+        (429, "TooManyRequests", "", Some("35"), "429", "Microsoft 365 is limiting how fast email can be sent"),
+        (503, "ErrorServerBusy", "", None, "503", "Microsoft 365 is temporarily unavailable"),
+    ] {
+        let s = stub();
+        s.w().send_answers.push_back((status, retry.map(String::from), json!({"error": {"code": code, "message": words}})));
+        match send(&sender(&s), &message()) {
+            SendOutcome::Failed { error: actual, code, retry_after } => {
+                assert_eq!(actual, error);
+                assert_eq!(code.as_deref(), Some(expected));
+                assert_eq!(retry_after, retry.map(|r| Duration::from_secs(r.parse().unwrap())));
+            }
+            other => panic!("expected {} failure, got {:?}", status, other),
+        }
+        assert_eq!(posts(&s).len(), 1);
+    }
+}
+
+#[test]
+fn timeout_and_other_server_errors_leave_the_send_unknown() {
+    let s = stub();
+    let mut p = sender(&s);
+    p.agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_millis(200)).build();
+    s.w().send_delay = Duration::from_millis(450);
+    assert!(matches!(send(&p, &message()), SendOutcome::Unknown { error } if error.contains("Checking Sent Items")));
+    assert_eq!(posts(&s).len(), 1);
+
+    let s = stub();
+    s.w().send_answers.push_back((500, None, json!({"error": {"message": "sat-1"}})));
+    assert!(matches!(send(&sender(&s), &message()), SendOutcome::Unknown { error } if error.contains("500") && !error.contains("sat-1")));
+    assert_eq!(posts(&s).len(), 1);
+
+    // a gateway timeout may come after Microsoft took the mail: looked up, never retried blindly
+    let s = stub();
+    s.w().send_answers.push_back((504, Some("8".into()), json!({"error": {"code": "Timeout"}})));
+    assert!(matches!(send(&sender(&s), &message()), SendOutcome::Unknown { error } if error.contains("504")));
+    assert_eq!(posts(&s).len(), 1);
+}
+
+fn lookup(p: &MailPuller) -> Lookup {
+    p.lookup(OUT, &Map::new(), MAILBOX, TAG, SINCE)
+}
+
+#[test]
+fn lookup_matches_the_property_or_header_and_returns_the_internet_id() {
+    let s = stub();
+    for marker in [
+        json!({"singleValueExtendedProperties": [{"id": SENT_PROPERTY_ID.to_lowercase(), "value": TAG}]}),
+        json!({"internetMessageHeaders": [{"name": TAG_HEADER.to_lowercase(), "value": TAG}]}),
+    ] {
+        let mut item = json!({"id": "graph-id", "internetMessageId": "<sent@example.test>", "sentDateTime": SENT});
+        item.as_object_mut().unwrap().extend(marker.as_object().unwrap().clone());
+        s.page("found", vec![item], None, None);
+        s.w().pages.insert("lookup:initial".into(), json!({"value": [], "@odata.nextLink": s.link("found").0}));
+        assert!(matches!(lookup(&sender(&s)), Lookup::Found { sent_at, message_id } if sent_at == SENT && message_id == "<sent@example.test>"));
+    }
+    let initial = s.seen().into_iter().find(|r| r.url.contains("/SentItems/messages?")).unwrap();
+    let url = keelson_core::path_decode(&initial.url);
+    assert!(url.contains(&format!("$filter=sentDateTime ge {}", SINCE)), "{}", url);
+    assert!(url.contains("$select=id,sentDateTime,internetMessageId,internetMessageHeaders"));
+    assert!(url.contains(&format!("$expand=singleValueExtendedProperties($filter=id eq '{}')", SENT_PROPERTY_ID)));
+    assert!(url.contains("$top=50"));
+}
+
+#[test]
+fn lookup_distinguishes_complete_from_failed_or_unread_pages() {
+    let s = stub();
+    let p = sender(&s);
+    assert!(matches!(lookup(&p), Lookup::NotFound { complete: false }));
+    s.w().pages.insert("lookup:initial".into(), json!({"value": []}));
+    assert!(matches!(lookup(&p), Lookup::NotFound { complete: true }));
+
+    s.w().pages.insert("lookup:initial".into(), json!({"value": [], "@odata.nextLink": s.link("missing").0}));
+    assert!(matches!(lookup(&p), Lookup::NotFound { complete: false }));
+    s.w().pages.insert("lookup:initial".into(), json!({"value": [], "@odata.nextLink": s.link("1").0}));
+    for (page, next) in [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5")] {
+        s.page(page, vec![], Some(next), None);
+    }
+    s.page("5", vec![], None, None);
+    assert!(matches!(lookup(&p), Lookup::NotFound { complete: false }));
+    assert!(!s.seen().iter().any(|r| r.url == s.link("5").1));
+    s.page("4", vec![], None, None);
+    assert!(matches!(lookup(&p), Lookup::NotFound { complete: true }));
+}
+
+#[test]
+fn ready_requires_the_scope_in_the_saved_sign_in() {
+    let p = MailPuller::with_settings(json!({"auth": "signin"})).with_token(token("read-refresh", false));
+    assert_eq!(p.ready(OUT, &Map::new()).unwrap_err(), "Sign in again to allow sending");
+}
+
+fn manager(dir: &Path, mail: MailPuller) -> (Manager, keelson_core::App) {
+    let path = dir.join("contract.yaml");
+    std::fs::write(&path, format!("{}{}", CONTRACT, OUTGOING)).unwrap();
+    let db = dir.join("keelson.db");
+    let (path, db) = (path.to_str().unwrap(), db.to_str().unwrap());
+    let app = crate::open_app(path, db).unwrap();
+    (Manager::with_puller(path, db, mail), app)
+}
+
+#[test]
+fn sending_entity_signs_in_with_the_send_scope() {
+    let s = stub();
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let p = MailPuller::from_dir(dir.0.clone());
+    write_settings(&dir.0, OUT, &s.signin_settings(json!([{"address": MAILBOX, "kind": "user"}])));
+    s.w().me = json!({"displayName": "Owner", "mail": OWN});
+    s.w().device.push_back("ok_send".into());
+    let (manager, app) = manager(&dir.0, p);
+    let call = |action, body| manager.call(&app.contract, action, Some(OUT), &body);
+    call("connect", json!({})).unwrap();
+    let started = s.seen().into_iter().find(|r| r.url.ends_with("/devicecode")).unwrap();
+    assert!(started.body.contains(SEND_SCOPE) && !started.body.contains("Group-Conversation"));
+    for _ in 0..400 {
+        if manager.connect_state(OUT)["state"] != "waiting" { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(manager.connect_state(OUT)["state"], "connected");
+    manager.mail().ready(OUT, &Map::new()).unwrap();
+    assert!(manager.mail().signed_in("Mail").unwrap().is_none());
+}
+
+#[test]
+fn send_settings_offer_the_account_and_shared_mailboxes_and_reject_other_senders() {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    let p = MailPuller::from_dir(dir.0.clone());
+    write_settings(&dir.0, OUT, &json!({"mailboxes": [
+        {"address": MAILBOX, "kind": "user"}, {"address": GROUP, "kind": "group", "group_id": "group-1"},
+    ]}));
+    p.save_sign_in(OUT, &token("out-refresh", true)).unwrap();
+    let (manager, app) = manager(&dir.0, p);
+    let call = |action, body| manager.call(&app.contract, action, Some(OUT), &body);
+    let settings = call("settings", json!({"send_from": [OWN.to_uppercase(), MAILBOX]})).unwrap();
+    assert_eq!(settings["can_send_from"], json!([OWN, MAILBOX]));
+    assert_eq!(settings["settings"]["can_send_from"], json!([OWN, MAILBOX]));
+    assert_eq!(settings["settings"]["send_from"], json!([OWN, MAILBOX]));
+    assert!(settings["reason"].is_null());
+    for address in [GROUP, "other@example.test"] {
+        let (status, _, error) = call("settings", json!({"send_from": [address]})).unwrap_err();
+        assert_eq!(status, 400);
+        assert_eq!(error, format!("{} is not one of the connector's sender choices", address));
+    }
+    assert_eq!(call("settings", json!({})).unwrap()["settings"]["send_from"], json!([OWN, MAILBOX]));
+}

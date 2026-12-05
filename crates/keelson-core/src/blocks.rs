@@ -1350,7 +1350,7 @@ pub fn html(d: &Doc) -> String {
         "body {{ font: {}/1.4 Arial, Helvetica, sans-serif; color: #222; margin: 0; }}\n\
 .sheet {{ max-width: {}; margin: 0 auto; padding: 8mm 0; }}\n\
 .blk {{ margin: 0 0 5mm; }}\n\
-.top {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8mm; }}\n\
+.top {{ display: flex; justify-content: space-between; align-items: center; gap: 8mm; }}\n\
 .top img {{ max-height: 22mm; max-width: 60mm; }}\n\
 .top h1 {{ font-size: 22pt; letter-spacing: 3px; margin: 0 0 2mm; color: {c}; text-align: right; }}\n\
 .top .who {{ text-align: right; font-size: 8.5pt; }}\n\

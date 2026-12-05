@@ -14,6 +14,7 @@ keelson-expr = { path = "../keelson-expr" }
 keelson-engine = { path = "../keelson-engine" }
 ureq = { version = "2", features = ["json"] }
 ring = "0.17"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 postgres = "0.19"
 tokio-postgres-rustls = "0.13"

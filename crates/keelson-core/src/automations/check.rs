@@ -2,7 +2,7 @@
 //! mistake is refused then and not found when a run fails.
 use super::clock;
 use crate::access;
-use crate::changes::expr_errors;
+use crate::changes::{expr_errors, expr_errors_with};
 use serde_json::{Map, Value};
 
 /// Names an automation's expressions may use besides the record's fields.
@@ -27,17 +27,24 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     let Some(d) = def.as_object() else { return vec![format!("{}: must be a map with run_as, when and do", at)] };
     for k in d.keys() {
         match k.as_str() {
-            "title" | "run_as" | "when" | "if" | "do" | "every" | "for" => {}
-            _ => errs.push(format!("{}: `{}` is not part of an automation (use title, run_as, when or every and for, if, do)", at, k)),
+            "title" | "run_as" | "when" | "if" | "do" | "every" | "for" | "shares" | "let" => {}
+            _ => errs.push(format!("{}: `{}` is not part of an automation (use title, run_as, when or every and for, let, if, do, shares)", at, k)),
         }
     }
     check_run_as(c, &at, d.get("run_as"), &mut errs);
     let scheduled = d.contains_key("every") || d.contains_key("for");
     let found = if scheduled { check_schedule(c, &at, d, &mut errs) } else { check_when(c, &at, d.get("when"), &mut errs) };
     let Some((ename, edef)) = found else { return errs };
+    // who is told by a notification is decided by what its conditions read on the record: no `find` there
+    let notifies = d.get("do").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(sends));
+    let lets = check_lets(c, &at, ename, edef, def, notifies, &mut errs);
+    let also: Vec<&str> = META.iter().copied().chain(lets.iter().map(|(n, _)| n.as_str())).collect();
     match d.get("if") {
         None => {}
-        Some(Value::String(src)) => errs.extend(expr_errors(c, &format!("{}.if", at), ename, edef, src, &META)),
+        Some(Value::String(src)) => {
+            errs.extend(expr_errors_with(c, &format!("{}.if", at), ename, edef, src, &also, true));
+            errs.extend(no_finds_with_notify(&format!("{}.if", at), src, notifies));
+        }
         Some(_) => errs.push(format!("{}.if: must be an expression in quotes, e.g. \"amount > 50000\"", at)),
     }
     let actions = match d.get("do") {
@@ -47,9 +54,30 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
             return errs;
         }
     };
-    let src = Source { c, ename, edef };
+    let shares = check_shares(&at, ename, edef, def, &mut errs);
+    // each step sees the records the steps before it made (`create: { as: <name> }`)
+    let mut src = Source { c, ename, edef, finds: true, names: vec![], shares, lets };
     for (i, a) in actions.iter().enumerate() {
         errs.extend(check_action(&src, &format!("{}.do[{}]", at, i), a));
+        if let Some(cond) = a.get("if") {
+            errs.extend(check_step_if(&src, &format!("{}.do[{}].if", at, i), cond, a, notifies));
+        }
+        if let Some(name) = a.pointer("/create/as") {
+            let nat = format!("{}.do[{}].create.as", at, i);
+            match name.as_str() {
+                Some(n) if !n.is_empty() && n.chars().next().is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_') && n.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_') => {
+                    let clash = edef.pointer(&format!("/fields/{}", n)).is_some() || edef.pointer(&format!("/computed/{}", n)).is_some() || META.contains(&n) || matches!(n, "user" | "null" | "true" | "false") || src.lets.iter().any(|(l, _)| l == n);
+                    if clash {
+                        errs.push(format!("{}: `{}` is already a name on {} (a field or a word of the language); choose another", nat, n, ename));
+                    } else if src.names.iter().any(|(x, _)| x == n) {
+                        errs.push(format!("{}: `{}` names an earlier step's record already", nat, n));
+                    } else {
+                        src.names.push((n.to_string(), a.pointer("/create/entity").and_then(|e| e.as_str()).unwrap_or("").to_string()));
+                    }
+                }
+                _ => errs.push(format!("{}: a name in lower-case letters, digits and '_', e.g. `as: lead`", nat)),
+            }
+        }
     }
     // an `if` or a schedule's `where` decides whether the actions happen
     if let (Some(cond), true) = (d.get("if").and_then(|i| i.as_str()), errs.is_empty()) {
@@ -61,6 +89,32 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     }
     if let (Some(cond), true) = (def.pointer("/for/where").and_then(|i| i.as_str()), errs.is_empty()) {
         errs.extend(if_leaks(&src, &format!("{}.for.where", at), "where", cond, actions));
+    }
+    errs
+}
+
+/// Does this action (or one inside its for_each) send a notification?
+fn sends(a: &Value) -> bool {
+    a.get("notify").is_some() || a.pointer("/for_each/do").and_then(|d| d.as_array()).is_some_and(|d| d.iter().any(sends))
+}
+
+fn no_finds_with_notify(at: &str, src: &str, notifies: bool) -> Vec<String> {
+    let uses = keelson_expr::parse(src).map(|e| !keelson_expr::finds(&e).is_empty()).unwrap_or(false);
+    if notifies && uses {
+        return vec![format!("{}: find() and count() cannot decide an automation that sends notifications (who may be told is worked out from what its conditions read on the record); put the notification in an automation of its own", at)];
+    }
+    vec![]
+}
+
+/// A step's own `if`: an expression on the record that fired, as the actions
+/// before it left it; the step is made only when it is true.
+fn check_step_if(src: &Source, at: &str, cond: &Value, a: &Value, notifies: bool) -> Vec<String> {
+    let Some(cond) = cond.as_str() else { return vec![format!("{}: must be an expression in quotes, e.g. \"customer == null\"", at)] };
+    let mut errs = expr_errors_with(src.c, at, src.ename, src.edef, cond, &src.also(), true);
+    errs.extend(named_errors(src, at, cond));
+    errs.extend(no_finds_with_notify(at, cond, notifies && sends(a)));
+    if errs.is_empty() {
+        errs.extend(if_leaks(src, at, "if", cond, std::slice::from_ref(a)));
     }
     errs
 }
@@ -203,12 +257,148 @@ struct Source<'a> {
     c: &'a Value,
     ename: &'a str,
     edef: &'a Value,
+    /// May its expressions use `find` and `count`? On the record that fired, not inside a for_each.
+    finds: bool,
+    /// The records earlier steps made and named (`create: { as }`), with their entities.
+    names: Vec<(String, String)>,
+    /// Fields of the record that fired the automation may copy, and branch on,
+    /// although some readers of what it writes cannot read them (`shares`).
+    shares: Vec<String>,
+    /// The automation's named values (`let`), in order, with their expressions.
+    lets: Vec<(String, String)>,
+}
+
+/// `let: { name: expression }`: names in lower case that hide nothing, each
+/// expression checked with the names before it.
+fn check_lets(c: &Value, at: &str, ename: &str, edef: &Value, def: &Value, notifies: bool, errs: &mut Vec<String>) -> Vec<(String, String)> {
+    let Some(v) = def.get("let") else { return vec![] };
+    let Some(map) = v.as_object() else {
+        errs.push(format!("{}.let: a map of name: expression, e.g. {{ email: \"lower(trim(sender))\" }}", at));
+        return vec![];
+    };
+    if notifies {
+        errs.push(format!("{}.let: named values cannot be used in an automation that sends notifications (who may be told is worked out from the fields its conditions read); put the notification in an automation of its own", at));
+    }
+    let mut out: Vec<(String, String)> = vec![];
+    for (n, e) in map {
+        let nat = format!("{}.let.{}", at, n);
+        let ok_name = n.chars().next().is_some_and(|ch| ch.is_ascii_lowercase() || ch == '_') && n.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
+        let builtin = META.contains(&n.as_str()) || matches!(n.as_str(), "user" | "null" | "true" | "false" | "in") || keelson_expr::FUNCTIONS.contains(&n.as_str()) || keelson_expr::LOOKUPS.contains(&n.as_str());
+        let as_name = def.get("do").and_then(|d| d.as_array()).into_iter().flatten().any(|a| a.pointer("/create/as").and_then(|x| x.as_str()) == Some(n.as_str()));
+        if !ok_name {
+            errs.push(format!("{}: a name in lower-case letters, digits and '_'", nat));
+        } else if edef.pointer(&format!("/fields/{}", n)).is_some() || edef.pointer(&format!("/computed/{}", n)).is_some() {
+            errs.push(format!("{}: `{}` is a field of {}; a named value may not hide it", nat, n, ename));
+        } else if builtin {
+            errs.push(format!("{}: `{}` is a word of the language; choose another name", nat, n));
+        } else if as_name {
+            errs.push(format!("{}: `{}` names a record a step makes (`as:`); choose another name", nat, n));
+        }
+        let Some(src) = e.as_str() else {
+            errs.push(format!("{}: must be an expression in quotes", nat));
+            continue;
+        };
+        let also: Vec<&str> = META.iter().copied().chain(out.iter().map(|(x, _)| x.as_str())).collect();
+        errs.extend(expr_errors_with(c, &nat, ename, edef, src, &also, true));
+        out.push((n.clone(), src.to_string()));
+    }
+    out
+}
+
+/// The fields of the record that fired that an automation's own expressions
+/// read themselves (not through a link): its `if`, and each top-level step's
+/// `if` and values.
+pub(crate) fn reads(def: &Value) -> Vec<String> {
+    let mut srcs: Vec<&str> = def.get("if").and_then(|i| i.as_str()).into_iter().collect();
+    srcs.extend(def.get("let").and_then(|l| l.as_object()).into_iter().flatten().filter_map(|(_, v)| v.as_str()));
+    for a in def.get("do").and_then(|d| d.as_array()).into_iter().flatten() {
+        srcs.extend(a.get("if").and_then(|i| i.as_str()));
+        for p in ["/update/set", "/create/data"] {
+            srcs.extend(a.pointer(p).and_then(|m| m.as_object()).into_iter().flatten().filter_map(|(_, v)| v.as_str()));
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    for src in srcs {
+        let Ok(ast) = keelson_expr::parse(src) else { continue };
+        for p in keelson_expr::paths(&ast).into_iter().filter(|p| p.len() == 1) {
+            if !out.contains(&p[0]) {
+                out.push(p[0].clone());
+            }
+        }
+    }
+    out
+}
+
+/// `shares: [body, sender_name]`: fields of the entity that fired, each one
+/// the automation reads.
+fn check_shares(at: &str, ename: &str, edef: &Value, def: &Value, errs: &mut Vec<String>) -> Vec<String> {
+    let Some(v) = def.get("shares") else { return vec![] };
+    let Some(list) = v.as_array().filter(|l| !l.is_empty() && l.iter().all(Value::is_string)) else {
+        errs.push(format!("{}.shares: a list of fields of {} this automation may share, e.g. [body]", at, ename));
+        return vec![];
+    };
+    let read = reads(def);
+    let mut out = vec![];
+    for f in list.iter().filter_map(|f| f.as_str()) {
+        if edef.pointer(&format!("/fields/{}", f)).is_none() && edef.pointer(&format!("/computed/{}", f)).is_none() {
+            errs.push(format!("{}.shares: `{}` is not a field of {}", at, f, ename));
+        } else if !read.iter().any(|r| r == f) {
+            errs.push(format!("{}.shares: the automation does not read `{}`, so there is nothing to share; leave it out", at, f));
+        } else {
+            out.push(f.to_string());
+        }
+    }
+    out
+}
+
+impl Source<'_> {
+    /// The names its expressions may use besides the record's fields.
+    fn also(&self) -> Vec<&str> {
+        META.iter().copied().chain(self.names.iter().map(|(n, _)| n.as_str())).chain(self.lets.iter().map(|(n, _)| n.as_str())).collect()
+    }
+
+    /// `expr`, and the `let` expressions it reads (and those they read): a
+    /// named value counts as the fields it was worked out from.
+    fn expanded(&self, expr: &str) -> Vec<String> {
+        let mut out = vec![expr.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            if let Ok(ast) = keelson_expr::parse(&out[i]) {
+                for p in keelson_expr::paths(&ast) {
+                    if let Some((_, src)) = self.lets.iter().find(|(n, _)| *n == p[0]) {
+                        if !out.contains(src) {
+                            out.push(src.clone());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// `lead.field`, for a record an earlier step made: one field of its entity.
+fn named_errors(src: &Source, at: &str, expr: &str) -> Vec<String> {
+    let Ok(ast) = keelson_expr::parse(expr) else { return vec![] };
+    let mut errs = vec![];
+    for p in keelson_expr::paths(&ast) {
+        let Some((_, ent)) = src.names.iter().find(|(n, _)| *n == p[0]) else { continue };
+        let Some(tdef) = entity(src.c, ent) else { continue };
+        let ok = p.len() == 2 && (META.contains(&p[1].as_str()) || tdef.pointer(&format!("/fields/{}", p[1])).is_some() || tdef.pointer(&format!("/computed/{}", p[1])).is_some());
+        if !ok {
+            errs.push(format!("{}: `{}` reads the {} an earlier step made; give one of its fields, e.g. `{}.id`", at, p.join("."), ent, p[0]));
+        }
+    }
+    errs
 }
 
 fn check_action(src: &Source, at: &str, a: &Value) -> Vec<String> {
     let Some(o) = a.as_object() else { return vec![format!("{}: an action is a map: update, move, create, notify or for_each", at)] };
     let kinds: Vec<&str> = ["update", "move", "create", "notify", "for_each"].into_iter().filter(|k| o.contains_key(*k)).collect();
-    let extra: Vec<&String> = o.keys().filter(|k| !["update", "move", "create", "notify", "for_each", "record"].contains(&k.as_str())).collect();
+    // a step's own `if` is checked with the automation (`check_step_if`); not inside a for_each
+    let allowed: &[&str] = if src.finds { &["update", "move", "create", "notify", "for_each", "record", "if"] } else { &["update", "move", "create", "notify", "for_each", "record"] };
+    let extra: Vec<&String> = o.keys().filter(|k| !allowed.contains(&k.as_str())).collect();
     if kinds.len() != 1 || !extra.is_empty() || (o.contains_key("record") && kinds != ["move"]) {
         return vec![format!("{}: each action is exactly one of update, move, create, notify or for_each", at)];
     }
@@ -233,7 +423,7 @@ fn for_each_source<'a>(src: &Source<'a>, at: &str, fe: &'a Value) -> Result<Sour
     if !links {
         return Err(format!("{}.via: `{}` must be a ref field of {} that points at {} (the record the automation runs on)", at, via, ename, src.ename));
     }
-    Ok(Source { c: src.c, ename, edef })
+    Ok(Source { c: src.c, ename, edef, finds: false, names: vec![], shares: vec![], lets: vec![] })
 }
 
 /// `for_each: { entity, via, where, do }`: the linked records, and actions
@@ -262,6 +452,10 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
     };
     for (i, a) in actions.iter().enumerate() {
         let aat = format!("{}.do[{}]", at, i);
+        if a.get("if").is_some() {
+            errs.push(format!("{}.if: a step `if` is not available inside a for_each; the for_each's `where` picks the records", aat));
+            continue;
+        }
         let kinds: Vec<&str> = a.as_object().map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
         match kinds.as_slice() {
             ["update"] | ["move"] | ["notify"] => {
@@ -307,7 +501,14 @@ fn check_update(src: &Source, at: &str, u: &Value) -> Vec<String> {
     };
     let same = relation(o.get("record"));
     match o.get("set").and_then(|s| s.as_object()).filter(|s| !s.is_empty()) {
-        Some(set) => values(src, &format!("{}.set", at), tname, tdef, set, same),
+        Some(set) => {
+            // a connector's fields are written by the connector alone
+            let fed: Vec<String> = crate::connectors::from_fields(tdef).into_iter().filter(|(f, _, _)| set.contains_key(*f)).map(|(f, _, fact)| format!("{}.set.{}: {}.{} comes from the connector `{}`; an automation cannot set it", at, f, tname, f, crate::connectors::from_connector(tdef, fact).unwrap_or("?"))).collect();
+            if !fed.is_empty() {
+                return fed;
+            }
+            values(src, &format!("{}.set", at), tname, tdef, set, same)
+        }
         None => vec![format!("{}.set: a map of field: value", at)],
     }
 }
@@ -315,13 +516,18 @@ fn check_update(src: &Source, at: &str, u: &Value) -> Vec<String> {
 fn check_create(src: &Source, at: &str, cr: &Value) -> Vec<String> {
     let tname = cr.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let Some(tdef) = entity(src.c, tname) else { return vec![format!("{}.entity: `{}` is not an entity", at, tname)] };
-    if let Some(k) = cr.as_object().and_then(|o| o.keys().find(|k| *k != "entity" && *k != "data")) {
-        return vec![format!("{}: `{}` is not part of a create (use entity and data)", at, k)];
+    if let Some(c) = crate::connectors::source_of(tdef) {
+        return vec![format!("{}.entity: {} records come from the connector `{}`; an automation cannot create them", at, tname, c)];
+    }
+    if let Some(k) = cr.as_object().and_then(|o| o.keys().find(|k| *k != "entity" && *k != "data" && *k != "as")) {
+        return vec![format!("{}: `{}` is not part of a create (use entity, data and as)", at, k)];
     }
     let mut errs = vec![];
+    // filled with the person creating it: an automation is not one, so the create must say what goes there (a value, or null)
+    let given = |f: &str| cr.pointer(&format!("/data/{}", f)).is_some();
     for (f, d) in tdef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
-        if d.get("default").and_then(|x| x.as_str()) == Some("current_user") {
-            errs.push(format!("{}: {}.{} is filled with the person creating the record, and an automation is not a person", at, tname, f));
+        if d.get("default").and_then(|x| x.as_str()) == Some("current_user") && !given(f) {
+            errs.push(format!("{}: {}.{} is filled with the person creating the record, and an automation is not a person; set it in `data` (for example `{}: \"null\"` to leave it empty)", at, tname, f, f));
         }
     }
     match cr.get("data").map(|d| d.as_object()) {
@@ -346,7 +552,7 @@ fn check_move(src: &Source, at: &str, m: &Value, record: Option<&Value>) -> Vec<
             .and_then(|s| s.as_object())
             .into_iter()
             .flatten()
-            .filter(|(_, v)| v.as_str() == Some("current_user"))
+            .filter(|(_, v)| matches!(v.as_str(), Some("current_user" | "current_owner")))
             .map(|(f, _)| format!("{}: `{}` fills {} with the person making the move, and an automation is not a person", at, name, f))
             .collect(),
     }
@@ -367,7 +573,9 @@ fn values(src: &Source, at: &str, tname: &str, tdef: &Value, set: &Map<String, V
     let mut errs = vec![];
     for (f, v) in set {
         let fat = format!("{}.{}", at, f);
-        if let Some(e) = field_error(tname, tdef, f) {
+        // a create may say what goes in a field filled with the person creating it (see check_create)
+        let creating_person = matches!(rel, Relation::Unrelated) && tdef.pointer(&format!("/fields/{}/default", f)).and_then(|d| d.as_str()) == Some("current_user");
+        if let Some(e) = field_error(tname, tdef, f).filter(|_| !creating_person) {
             errs.push(format!("{}: {}", fat, e));
             continue;
         }
@@ -375,12 +583,16 @@ fn values(src: &Source, at: &str, tname: &str, tdef: &Value, set: &Map<String, V
             errs.push(format!("{}: a value is an expression in quotes, e.g. \"'Open'\" or \"amount * 2\"", fat));
             continue;
         };
-        let found = expr_errors(src.c, &fat, src.ename, src.edef, expr, &META);
+        let mut found = expr_errors_with(src.c, &fat, src.ename, src.edef, expr, &src.also(), src.finds);
+        found.extend(named_errors(src, &fat, expr));
         if !found.is_empty() {
             errs.extend(found);
             continue;
         }
         errs.extend(leaks(src, &fat, tname, tdef, f, expr, rel.clone()));
+        for (what, role) in found_leaks(src, tdef, f, expr) {
+            errs.push(format!("{}: it stores {}, which {} cannot read, in {}.{}, which they can read; limit who can read `{}`", fat, what, role, tname, f, f));
+        }
     }
     errs
 }
@@ -417,9 +629,25 @@ fn leaks(src: &Source, at: &str, tname: &str, tdef: &Value, f: &str, expr: &str,
 /// of `tdef` (the same record, or another) could not read there, with a role
 /// that shows it.
 fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for e in src.expanded(expr) {
+        for x in leaked_one(src, tdef, f, &e, rel.clone()) {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+fn leaked_one(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec<(String, String)> {
     let Ok(ast) = keelson_expr::parse(expr) else { return vec![] };
     let mut out = vec![];
-    for p in keelson_expr::paths(&ast).iter().filter(|p| !META.contains(&p[0].as_str()) && !matches!(p[0].as_str(), "null" | "true" | "false")) {
+    // a record an earlier step made (`lead.id`): its values came from this automation's own expressions, checked where it was made
+    // and a field the automation `shares`: the contract says it may show it
+    // (the field itself only: not what is read through it, `customer.name`)
+    let named = |p: &Vec<String>| src.names.iter().any(|(n, _)| *n == p[0]) || (p.len() == 1 && src.shares.contains(&p[0])) || src.lets.iter().any(|(n, _)| *n == p[0]);
+    for p in keelson_expr::paths(&ast).iter().filter(|p| !META.contains(&p[0].as_str()) && !matches!(p[0].as_str(), "null" | "true" | "false") && !named(p)) {
         let who = match &rel {
             Relation::Same => access::lookup_leak(src.c, tdef, f, p),
             Relation::Source(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, true),
@@ -428,6 +656,29 @@ fn leaked(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec
         };
         if let Some(role) = who {
             out.push((p.join("."), role));
+        }
+    }
+    out
+}
+
+/// Each value a `find` or `count` in `expr` reads on the records it finds
+/// that some reader of `f` of `tdef` could never read there, with a role that
+/// shows it (`access::find_leak`).
+fn found_leaks(src: &Source, tdef: &Value, f: &str, expr: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let all: Vec<_> = src.expanded(expr).iter().filter_map(|e| keelson_expr::parse(e).ok()).flat_map(|a| keelson_expr::finds(&a)).collect();
+    for (func, ent, field, pick) in all {
+        let Some(fdef) = entity(src.c, &ent) else { continue };
+        // what it matched on, and what it gives: a field, or (the one record's id) only that it exists
+        let mut read = vec![field.clone()];
+        read.extend(pick.filter(|p| p != "id" && p != &field));
+        for p in read {
+            if let Some(role) = crate::access::find_leak(src.c, tdef, f, fdef, std::slice::from_ref(&p)) {
+                let what = format!("`{}.{}` (through {}())", ent, p, func);
+                if !out.iter().any(|(w, _)| *w == what) {
+                    out.push((what, role));
+                }
+            }
         }
     }
     out
@@ -474,6 +725,13 @@ fn if_leaks(src: &Source, at: &str, what: &str, cond: &str, actions: &[Value]) -
                     "{}: the `{}` reads `{}` of {}, which {} cannot read, but they can read {} that this automation writes only when it holds, so it would tell them; leave it out of the `{}` or limit who can read {}",
                     at, what, p, src.ename, role, shown, what, shown
                 );
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+            for (p, role) in found_leaks(src, tdef, &f, cond) {
+                let shown = if f == "id" { format!("a new {}", tname) } else { format!("{}.{}", tname, f) };
+                let e = format!("{}: the `{}` reads {}, which {} cannot read, but they can read {} that this automation writes only when it holds, so it would tell them; leave it out of the `{}` or limit who can read {}", at, what, p, role, shown, what, shown);
                 if !errs.contains(&e) {
                     errs.push(e);
                 }

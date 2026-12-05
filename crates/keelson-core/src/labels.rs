@@ -132,7 +132,7 @@ fn read_ids(db: &Connection, ent: &str, ids: &[String]) -> Vec<Value> {
         let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("?{}", i)).collect();
         let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE id IN ({})", ent, marks.join(", "));
         let Ok(mut st) = db.prepare(&sql) else { continue };
-        let params: Vec<crate::db::Param> = chunk.iter().map(|i| crate::db::ToParam::to_param(i)).collect();
+        let params: Vec<crate::db::Param> = chunk.iter().map(crate::db::ToParam::to_param).collect();
         if let Ok(rows) = st.query_map(params, |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
             out.extend(rows.flatten());
         }

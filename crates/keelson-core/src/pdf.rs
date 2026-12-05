@@ -708,9 +708,10 @@ impl<'a> Lay<'a> {
             Block::Header { logo, title, lines } => {
                 let mut a = Atom::default();
                 let (mut lw, mut lh) = (0.0, 0.0);
+                let mut logo_idx = None;
                 if let Some(idx) = logo.as_ref().and_then(|l| self.picture(l)) {
                     (lw, lh) = self.fit(idx, None, None, 60.0 * MM, 22.0 * MM);
-                    a.ops.push(Op::Image { idx, x: 0.0, y: 0.0, w: lw, h: lh });
+                    logo_idx = Some(idx);
                 }
                 // on a narrow page (a receipt) the logo goes above the text
                 let stacked = lw > 0.0 && self.w - lw - 8.0 * MM < self.w * 0.5;
@@ -722,6 +723,11 @@ impl<'a> Lay<'a> {
                     y += self.para(&mut a.ops, &[vec![Run { text: title.clone(), bold: true }]], rx, y, rw, Align::Right, st) + 2.0 * MM;
                 }
                 y += self.para(&mut a.ops, lines, rx, y, rw, Align::Right, Style { size: 8.5, ..self.base() });
+                // beside the text the logo sits in the middle of the header's height; above it (stacked), at the top
+                if let Some(idx) = logo_idx {
+                    let ly = if stacked { 0.0 } else { ((y - lh) / 2.0).max(0.0) };
+                    a.ops.push(Op::Image { idx, x: 0.0, y: ly, w: lw, h: lh });
+                }
                 a.h = y.max(lh);
                 items.push(Item::Atom(a));
             }

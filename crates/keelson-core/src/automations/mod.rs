@@ -43,11 +43,12 @@ pub mod clock;
 pub mod run;
 
 pub use check::check;
+pub(crate) use check::reads;
 pub use run::{run_due, Slice};
 
 /// The queue and the pause switches. The switches live outside the contract:
 /// pausing is an operational decision, not a change to the app.
-pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, def_hash TEXT, created_at TEXT, updated_at TEXT);
+pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _automation_runs (id TEXT PRIMARY KEY, automation TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, \"trigger\" TEXT NOT NULL, \"key\" TEXT NOT NULL UNIQUE, due_at BIGINT NOT NULL, step INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, error_count INTEGER NOT NULL DEFAULT 0, contract_version INTEGER, fired_by TEXT, depth INTEGER NOT NULL DEFAULT 1, root TEXT NOT NULL, def_hash TEXT, named TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_due ON _automation_runs (status, due_at);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_root ON _automation_runs (root);
 CREATE INDEX IF NOT EXISTS kq_automation_runs_record ON _automation_runs (entity, record_id, automation);
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS _automation_children (run_id TEXT NOT NULL, step INTE
 CREATE INDEX IF NOT EXISTS kq_automation_children_root ON _automation_children (root);";
 
 /// Columns added since the first build of these tables, for databases that have it.
-pub const MIGRATIONS: [&str; 7] = [
+pub const MIGRATIONS: [&str; 8] = [
     "ALTER TABLE _automation_runs ADD COLUMN def_hash TEXT",
     // replaced by kq_automation_runs_recent: counting a minute's runs must not read an automation's whole history
     "DROP INDEX IF EXISTS kq_automation_runs_automation",
@@ -66,6 +67,8 @@ pub const MIGRATIONS: [&str; 7] = [
     "ALTER TABLE _automation_settings ADD COLUMN last_slot BIGINT",
     "ALTER TABLE _automation_settings ADD COLUMN scan_slot BIGINT",
     "ALTER TABLE _automation_settings ADD COLUMN scan_cursor TEXT",
+    // the records a run's `create ... as: <name>` steps made, by name
+    "ALTER TABLE _automation_runs ADD COLUMN named TEXT",
 ];
 
 /// How long a chain of automations may grow: a person's change fires runs
@@ -178,7 +181,7 @@ pub fn trigger_label(def: &Value) -> String {
 /// admin.
 pub fn actor(name: &str, def: &Value) -> Actor {
     let roles = def.get("run_as").and_then(|r| r.as_str()).map(|r| vec![r.to_string()]).unwrap_or_default();
-    Actor { name: format!("automation:{}", name), scope: Scope::Use, roles, all_data: false, key: true }
+    Actor { via: crate::auth::Via::System, client: Some(name.to_string()), owner: None, name: format!("automation:{}", name), scope: Scope::Use, roles, all_data: false, key: true }
 }
 
 // ---- what a write fires
@@ -362,6 +365,7 @@ fn queue_one(db: &Connection, name: &str, def: &Value, ev: &Event, chain: Option
         fired_by,
         depth,
         root,
+        trigger: None,
     };
     insert_run(db, &run).map(|_| ())
 }
@@ -379,12 +383,14 @@ pub struct NewRun<'a> {
     pub fired_by: Option<String>,
     pub depth: i64,
     pub root: String,
+    /// What fired it, in words, when not the automation's trigger (`run_existing`).
+    pub trigger: Option<String>,
 }
 
 impl<'a> NewRun<'a> {
     /// A run the clock fires (a date or a schedule slot): the start of its own chain.
     pub fn timed(name: &'a str, def: &'a Value, entity: &'a str, id: &'a str, key: String, due_at: i64) -> NewRun<'a> {
-        NewRun { name, def, entity, id, root: key.clone(), key, due_at, status: "queued", error: None, fired_by: Some("clock".into()), depth: 1 }
+        NewRun { name, def, entity, id, root: key.clone(), key, due_at, status: "queued", error: None, fired_by: Some("clock".into()), depth: 1, trigger: None }
     }
 }
 
@@ -400,7 +406,7 @@ pub fn insert_run(db: &Connection, r: &NewRun) -> Result<usize, ApiErr> {
                 r.name,
                 r.entity,
                 r.id,
-                trigger_label(r.def),
+                r.trigger.clone().unwrap_or_else(|| trigger_label(r.def)),
                 r.key,
                 r.due_at,
                 r.status,
@@ -438,6 +444,27 @@ pub fn review(old: &Value, new: &Value) -> (Vec<Value>, Vec<String>) {
             Some(o) if o != def => lines.push(line("automation_changed", format!("Change automation {}", name))),
             _ => {}
         }
+        // `shares`: fields some readers of what it writes cannot read, shown to them on purpose
+        let shares = |d: &Value| -> Vec<String> { d.get("shares").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let (was, now) = (before.map(shares).unwrap_or_default(), shares(def));
+        if was != now {
+            let ent = entity_of(def);
+            let text = if now.is_empty() {
+                format!("{} no longer shares fields of {} beyond who may read them", name, ent)
+            } else {
+                let fields: Vec<String> = now.iter().map(|f| format!("{}.{}", ent, f)).collect();
+                format!("{} now shares {} with everyone who can read the {} records it {}", name, and_list(&fields), and_list(&written_entities(def)), "creates or changes")
+            };
+            lines.push(line("access_changed", text.clone()));
+            if !now.is_empty() {
+                impact.push(text);
+            }
+        }
+        // `let`: the named values it works out, by name (the definitions are in the contract)
+        let lets = |d: &Value| -> Vec<String> { d.get("let").and_then(|l| l.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default() };
+        if before.map(|b| b.get("let")) != Some(def.get("let")) && def.get("let").is_some() {
+            lines.push(line("automation_changed", format!("{} works out named values first: {}", name, and_list(&lets(def)))));
+        }
         if before.map(role) != Some(role(def)) {
             lines.push(line("access_changed", format!("Automation {} acts as role {}", name, role(def))));
             impact.push(format!("automation {} will create and change records with the rights of role {}, with no one clicking", name, role(def)));
@@ -447,6 +474,36 @@ pub fn review(old: &Value, new: &Value) -> (Vec<Value>, Vec<String>) {
         lines.push(line("automation_removed", format!("Remove automation {} (its queued runs are cancelled)", name)));
     }
     (lines, impact)
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => "no".into(),
+        [a] => a.clone(),
+        _ => format!("{} and {}", items[..items.len() - 1].join(", "), items[items.len() - 1]),
+    }
+}
+
+/// The entities an automation writes: the one that fired (update, move), those
+/// it creates, its `part_of` parents and the records a for_each reaches.
+fn written_entities(def: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut add = |e: &str| {
+        if !e.is_empty() && !out.iter().any(|x| x == e) {
+            out.push(e.to_string());
+        }
+    };
+    for a in def.get("do").and_then(|d| d.as_array()).into_iter().flatten() {
+        if let Some(e) = a.pointer("/create/entity").and_then(|e| e.as_str()) {
+            add(e);
+        } else if let Some(e) = a.pointer("/for_each/entity").and_then(|e| e.as_str()) {
+            add(e);
+        } else if a.get("update").is_some() || a.get("move").is_some() {
+            add(entity_of(def));
+        }
+    }
+    out
 }
 
 // ---- pause
@@ -576,6 +633,78 @@ pub fn retry(db: &Connection, contract: &Value, actor: &Actor, id: &str) -> Resu
     let mut row = db.query_row(&format!("SELECT {} FROM _automation_runs WHERE id = ?1", RUN_COLS), params![id], |r| run_json(r, actor.all_data)).map_err(crate::dberr)?;
     row["children"] = children(db, id, actor.all_data);
     Ok(row)
+}
+
+// ---- run once over existing records
+
+/// How many records one call of `run_existing` goes through, unless it asks for fewer (at most 500).
+pub const EXISTING_PAGE: i64 = 200;
+
+/// The trigger a run on an existing record shows.
+pub const EXISTING: &str = "existing record";
+
+/// `POST /api/v1/automations/{name}/existing` with `{"after": "<id>", "limit": n}`:
+/// runs a `created` automation once on records made before it, a page at a
+/// time (by id, after `after`). Each record gets an ordinary queued run, so it
+/// runs as the automation's role, its `if` is checked when it starts (a record
+/// it would not accept is `skipped`), every write is audited as the
+/// automation, and "Run again" works on a failure. A run's key is the
+/// automation, its definition and the record: a page queued again, or the
+/// whole pass started over, queues nothing twice, so a pass can be stopped and
+/// started again; once the automation is changed, a new pass covers every
+/// record again. The reply counts this pass's runs by status.
+pub fn run_existing(db: &Connection, contract: &Value, actor: &Actor, name: &str, body: &Map<String, Value>) -> Result<Value, ApiErr> {
+    let Some(def) = get(contract, name) else { return Err((404, "not_found", format!("no automation named `{}`", name), None)) };
+    if trigger(def) != Some(Trigger::Created) {
+        return Err((
+            422,
+            "not_on_created",
+            format!("only an automation that fires when a record is created (`when: {{ created: true }}`) can be run on existing records; `{}` fires on {}", name, trigger_label(def)),
+            None,
+        ));
+    }
+    if paused(db, name) {
+        return Err((409, "paused", format!("`{}` is paused; resume it first", name), None));
+    }
+    let after = body.get("after").and_then(|a| a.as_str()).unwrap_or("").to_string();
+    let limit = match body.get("limit") {
+        None | Some(Value::Null) => EXISTING_PAGE,
+        Some(v) => v.as_i64().filter(|n| *n >= 1).map(|n| n.min(500)).ok_or((422, "bad_request", "limit must be a whole number from 1 to 500".to_string(), Some("limit".to_string())))?,
+    };
+    let ent = entity_of(def);
+    let ids: Vec<String> = {
+        let mut st = db.prepare(&format!("SELECT id FROM \"{}\" WHERE id > ?1 ORDER BY id LIMIT ?2", ent)).map_err(crate::dberr)?;
+        st.query_map(params![after, limit], |r| r.get::<_, String>(0)).map_err(crate::dberr)?.flatten().collect()
+    };
+    let hash = def_hash(def);
+    let (mut queued, now) = (0usize, crate::unix_millis() as i64);
+    for id in &ids {
+        let key = format!("{}/existing/{}/{}/{}", name, hash, ent, id);
+        let run = NewRun { name, def, entity: ent, id, root: key.clone(), key, due_at: now, status: "queued", error: None, fired_by: Some(actor.name.clone()), depth: 1, trigger: Some(EXISTING.into()) };
+        queued += insert_run(db, &run)?;
+    }
+    if queued > 0 {
+        crate::audit(db, "_automation", name, &format!("run on existing records: {} queued", queued));
+    }
+    let done = (ids.len() as i64) < limit;
+    let mut out = json!({"automation": name, "seen": ids.len(), "queued": queued, "done": done, "next": if done { Value::Null } else { json!(ids.last()) }});
+    out["runs"] = existing_runs(db, name, def);
+    Ok(out)
+}
+
+/// The runs of the current definition of `name` on existing records, by status.
+pub fn existing_runs(db: &Connection, name: &str, def: &Value) -> Value {
+    let prefix = format!("{}/existing/{}/", name, def_hash(def));
+    let mut out = Map::new();
+    // the prefix is the name (checked: letters, digits, `_`), a fixed word and hex: only `_` is a pattern character, and the name is matched exactly
+    if let Ok(mut st) = db.prepare("SELECT status, COUNT(*) FROM _automation_runs WHERE automation = ?1 AND \"key\" LIKE ?2 GROUP BY status") {
+        if let Ok(rows) = st.query_map(params![name, format!("{}%", prefix)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (s, n) in rows.flatten() {
+                out.insert(s, json!(n));
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 /// When the earliest queued run of an automation that is not paused is due,

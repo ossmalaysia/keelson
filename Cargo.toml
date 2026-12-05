@@ -4,12 +4,11 @@ members = ["crates/keelson-expr", "crates/keelson-engine", "crates/keelson-core"
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.0.8"
+version = "0.0.9"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 

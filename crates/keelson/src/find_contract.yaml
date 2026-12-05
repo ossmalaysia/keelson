@@ -1,0 +1,52 @@
+# The app the find tests run on (made-up data only). Each test adds its own `automations:`.
+app: { title: Find tests, timezone: "+08:00" }
+roles:
+  filer: { title: Filing bot }
+  narrow_bot: { title: Narrow bot }
+  sales: { title: Sales }
+  outsider: { title: Outsider }
+  viewer: { title: Reads customers, not mail }
+entities:
+  Customer:
+    fields:
+      name: { type: text, required: true }
+      customer_code: { type: text, unique: true }
+      status: { type: enum, values: [LEAD, ACTIVE] }
+    access:
+      - { roles: [filer], allow: [read, create] }
+      - { roles: [narrow_bot, sales, viewer], allow: [read] }
+  Contact:
+    fields:
+      customer: { type: ref, entity: Customer }
+      name: { type: text }
+      email: { type: email, index: true }
+      phone: { type: text }
+      code: { type: text, index: true, read: [filer, sales] }
+    computed:
+      email_domain: { type: text, expr: "domain(email)", index: true }
+    access:
+      - { roles: [filer], allow: [read, create] }
+      - { roles: [sales, viewer], allow: [read] }
+      - { roles: [narrow_bot], allow: [read], where: "name != 'Hidden'" }
+  MailDomain:
+    fields:
+      domain: { type: text, unique: true }
+      kind: { type: enum, values: [OURS, FREE_MAIL, NOT_A_CUSTOMER, FORM_SERVICE] }
+    access:
+      - { roles: [filer, narrow_bot, sales, viewer], allow: [read] }
+  Mail:
+    fields:
+      subject: { type: text }
+      body: { type: text }
+      sender: { type: email }
+      to: { type: text }
+      cc: { type: text }
+      thread: { type: text, index: true }
+      customer: { type: ref, entity: Customer, index: true }
+      contact: { type: ref, entity: Contact }
+      filed_by: { type: text }
+      note: { type: text }
+      hits: { type: number }
+    access:
+      - { roles: [filer, narrow_bot], allow: [read, update] }
+      - { roles: [sales], allow: [read] }

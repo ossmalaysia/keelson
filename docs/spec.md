@@ -218,7 +218,7 @@ fields:
 | `long_text` | | `text` | `TEXT` |
 | `int` | 64-bit | `bigint` | `INTEGER` |
 | `decimal(p,s)` | p ≤ 28 (rust_decimal limit) | `numeric(p,s)` | `INTEGER` scaled by 10^s |
-| `money` | `rust_decimal`; currency fixed per field in v1 (no currency column) | `numeric(19,4)` | `INTEGER` scaled by 10^4 |
+| `money` | `rust_decimal`; `currency:` a fixed code (`MYR`) or the name of an enum/text field of the same entity holding each record's currency | `numeric(19,4)` | `INTEGER` scaled by 10^4 |
 | `percent` | 0–100 decimal | `numeric(7,4)` | `INTEGER` scaled by 10^4 |
 | `bool` | | `boolean` | `INTEGER` |
 | `date`, `datetime` | datetime stored UTC | `date`, `timestamptz` | `TEXT` ISO-8601 |
@@ -258,6 +258,7 @@ computed:
 - Expressions are CEL (§5), MUST be side-effect free, MAY reference fields of the same record and of `ref` targets one hop away (`company.tier`).
 - `store: virtual` (default) evaluates on read. `store: stored` materialises a column, maintained by the kernel on write, backfilled on change. Stored computed fields MUST NOT depend on `now`.
 - Filtering/sorting on a virtual computed field is allowed only if its expression is in the SQL-translatable subset (§5.4); otherwise the compiler requires `store: stored`.
+- Implemented so far: every computed value is kept in the record's data when it is written; `index: true` on a computed field (`type: text` or `email`, an `expr` reading only the record's own stored fields, no `today()`/`now()`, no link, no rollup) makes that kept value an indexed, always-current column, so automations can `find` by it (§4.11). Records written before such a field existed, or before its expression changed, are worked out again when the contract loads (once per expression, remembered in `_stored_computed`; versions and audit untouched). Example: `email_domain: { type: text, expr: "domain(email)", index: true }`.
 
 #### 4.5.1 Rollups
 
@@ -305,6 +306,67 @@ lifecycle:
 ```
 
 A `state` field can only change through a transition's command. Guards are CEL. Failed guard returns a structured error with trace (§13).
+
+Keelson move guards can use `user.name`, `user.roles` and `user.via`. `user.via` is
+`screen` for a browser session, `mcp` for any MCP request, `api` for REST using a key or an
+OAuth token, or `system` for automations and connectors.
+Permissions depend on the caller's identity, scope and roles. A move's `set:` can fill a user
+field with `current_user` or `current_owner`, a text field with `current_client` (the agent's name: the registered OAuth `client_name`, the
+API key's name, the automation or connector name, or null for a browser session; a label for
+people only, never readable by a guard, because an OAuth client chooses its own name), a date with `today`, or a datetime with `now`. It can also copy
+record values. `current_owner` follows the account behind a session or OAuth token
+and the creator of an API key. The move is refused if the account is absent. API keys from
+before this change and CLI-created keys have a null `created_by`.
+
+#### 4.7.1 Connectors
+
+`source:` names a connector that fills an entity. `from:` maps its read facts to read-only
+fields. On an entity with `send:`, `from:` can also map the send results `error`, `sent_at`
+and `internet_message_id`. `to:` maps stored or computed fields to send inputs and requires
+`send:`. See [Connectors](connectors.md#sending) for the fact types.
+
+A sending entity names the connector, a named `on` move, the `sent`, `failed` and `unknown`
+states under `results`, and the `part_of` recipient entity and its address and kind fields.
+Optional `cc_fields` lists email fields on the sending record. The move's save creates
+a queue row in the same transaction. The native worker claims attempts, checks the mailbox
+against the connector's `send_from` list and records the result through a normal lifecycle
+move. Each result needs a move from the queue move's target that allows `connector`.
+The `unknown` state also needs explicit moves to the `sent` and `failed` states that allow
+`connector`, so the worker can record the outcome of a later lookup. The lifecycle holds
+status, and result moves still obey guards and locks.
+
+`GET /api/v1/meta` marks each sending entity with `sends: true`.
+`GET /api/v1/records/{Entity}/{id}/email` and MCP `preview_email({entity, id})`
+need use scope or higher. They return `from`, `from_name`, `to`, `cc`, `subject`,
+`text`, `html`, `attachments: [{name, mime, size}]`, `reply`, `problems`, `stage`,
+`error` and `sent_at`. Size is in bytes. The preview uses the worker's message
+builder and the caller's read access, including for files, kept documents and
+quoted mail. It returns 404 for a non-sending entity or an unreadable record.
+Build problems leave the readable parts in the response. Previewing has no write
+effect and uses the intended recipients even on test servers.
+
+The inbox includes `subject` on sending records. An email log item from
+`GET /api/v1/connectors/{Entity}/sends` or MCP `connector_sends` includes the
+record's `label` when available and readable.
+
+For `on: queue` and `results: { sent: Sent, failed: Failed, unknown: Unknown }`, the lifecycle
+can declare these transitions.
+
+```yaml
+transitions:
+  - { name: queue, from: [Draft], to: Sending }
+  - { name: sent, from: [Sending], to: Sent, roles: [connector] }
+  - { name: failed, from: [Sending], to: Failed, roles: [connector] }
+  - { name: unknown, from: [Sending], to: Unknown, roles: [connector] }
+  - { name: recovered_sent, from: [Unknown], to: Sent, roles: [connector] }
+  - { name: recovered_failed, from: [Unknown], to: Failed, roles: [connector] }
+```
+
+A server without `--production` delivers only to the configured `KEELSON_SEND_REDIRECT` address.
+
+The build scope can read the paginated send log through
+`GET /api/v1/connectors/{Entity}/sends` or MCP `connector_sends`. The log holds attempt
+metadata and errors. The record keeps the latest applied result.
 
 ### 4.8 Decision tables
 
@@ -400,28 +462,239 @@ automations:
 - **Triggers** (`when`): `entity` plus exactly one of `created: true`, `changed: [fields]` (stored fields of an update; `true` for any), `moves: <name>` or `moves: { to: <state> }`. Or `date: <date|datetime field>` with `before`/`after: Nd|Nh|Nm`: due at the field's moment (a date is 00:00 in `app.timezone`) plus or minus the offset, once per record per date value.
 - **Schedules**: `every: hourly | daily at HH:MM | weekly on <day> at HH:MM` (app time) with `for: { entity, where }` in place of `when`; each slot queues a run per record `where` holds for.
 - **`if`**: checked when the run starts, against the record as it is then; not true → `skipped`.
-- **Actions** (`do`, in order): `update: { set }` on the record, `update: { record: <part_of ref>, set }` on its parent, `move: <name>` (optional sibling `record: <part_of ref>`), `create: { entity, data }`. Every value is an expression (§5) worked out on the record that fired, lookups included.
-- **Who acts.** `run_as` (required) names a declared role. The actor is `automation:<name>` holding only that role: no account, not an admin. Validation refuses an automation that writes a `type: user` field, creates a record with `default: current_user`, or makes a move whose `set` uses `current_user`.
+- **Actions** (`do`, in order): `update: { set }` on the record, `update: { record: <part_of ref>, set }` on its parent, `move: <name>` (optional sibling `record: <part_of ref>`), `create: { entity, data }`. Every value is an expression (§5) worked out on the record that fired, lookups included. Each action sees the record as the actions before it left it.
+- **A step's own `if`** (a sibling of the action, not inside a `for_each`): worked out on the record as the earlier steps left it; not true → the step is passed over (it still counts as made) and the run goes on.
+- **Finding records by a value** (only in an automation's `if`, a step's `if` and `update`/`create` values; not in a schedule's `for.where`, a `for_each`, or an automation that sends notifications): `find(Entity, field, value)` is the id of the one record whose `field` equals `value` (text, or a list of text: any of them), null when none or several match; `find(Entity, field, value).other` is the one value of `other` among the matching records that have one, null when none or they differ; `count(Entity, field, value)` is how many match. An `email` field is compared ignoring case and surrounding spaces; other text exactly. They read as the automation's role: a record or field it may not read is not found. The field must be indexed (`index: true`, `unique`, `searchable`, a `ref`, or an indexed computed field, §4.5); one lookup reads at most 200 records and matches at most 50 values (past either, null), and one run makes at most 20 lookups (past that, the run fails). A value found and stored in a field (or deciding an `if`) must be readable, entity and field, by every role that can read where it lands (`access::find_leak`; a `where` limiting which records they read is not required).
+- **Named values**: `let: { name: expression }` on an automation, worked out once per run (start of the run, in order, later names may use earlier ones), readable in `if`, step `if`s and step values; names may not hide a field of the triggering entity, an `as:` name or a built-in; lookups in a `let` count once; for leak checks a name counts as the fields it reads.
+- **A name for a made record**: `create: { entity, as: <name>, data }`; later steps read `<name>.id` and `<name>.<field>` (as the role may read it). A create step passed over by its `if` (or not reached yet) leaves the name a record with no values (`lead.id` is null). The name is kept with the run (`_automation_runs.named`), so "Run again" after a later step failed still knows the record. Not inside a `for_each`; not in the automation's own `if`.
+- **`unique_code(name, Entity.field, max)`** (automations only): a code of capital letters and digits from `name` (initials first, then more of the first word to reach 2; `XX` when the name has fewer Latin letters or digits), at most `max` (2 to 20) characters, with 2, 3, ... after it while taken (among all records, whatever the role reads; at most 50 tries, one lookup). The field must be `unique: true`. On one server, writes (and so runs) are made one at a time, so the code is checked and taken in one step and never repeats; a create refused by `unique` (a record added in between by another process) fails the run, and "Run again" makes the next free code. Like every `unique` field, it is a check before the insert, not a database constraint: two processes writing to one PostgreSQL database at the same instant could both keep one code.
+- **Run once on existing records**: `POST /api/v1/automations/{name}/existing` (owner) with `{"after", "limit"}`, the MCP tool `run_automation_on_existing`, or `keelson automation run-existing <name>`: an automation with `when: { created: true }` gets an ordinary queued run per existing record, a page at a time by id, keyed (automation, definition fingerprint, record), so a page or the whole pass can be repeated without running anything twice; a changed automation can be run over them again. Runs show `trigger: existing record` and `fired_by` the person; each starts its own chain.
+- **Who acts.** `run_as` (required) names a declared role. The actor is `automation:<name>` holding only that role: no account, not an admin. Validation refuses an automation that writes a `type: user` field, makes a move whose `set` uses `current_user` or `current_owner`, or creates a record with a `default: current_user` field its `data` does not set (`"null"` leaves it empty, allowed on create even where the role may not write the field).
+- **`shares: [fields]`**: fields of the triggering entity the automation may copy into what it writes and branch on although some readers of what it writes cannot read them; only those are exempt from the copy checks, each must exist and be read by it, and change review reports it as an access change ("<name> now shares Mail.body with everyone who can read the Customer records it creates or changes").
 - **Through the kernel.** Each action is an internal request through `route`/`handle`: defaults, blocked writes, read checks, field and entity access, guards, `roles:` on moves, invariants, `part_of`, numbering, document freezes and locks all apply. A refused action fails the run; it is never forced (C4).
 - **Checks when proposed**: unknown entity/field/move/state, expressions that do not parse, `run_as` not declared, `record:` not a `part_of` field, the `current_user` cases, and a value copied to a field some of whose readers could not read it at its source (`access::copy_leak`, the same rule as `lookup_leak`). Change review lists each automation added, changed or removed, and flags a new or changed `run_as` as an access change.
-- Runtime: §6.4 (queue), §6.5 (runner). Not in version 1: webhooks, email, calls to other systems, `deleted` triggers, writing to a record other than the one that fired, its `part_of` parent or a new one.
+- Runtime: §6.4 (queue), §6.5 (runner). Automations can make a send move under the ordinary move checks. Direct webhooks and calls to other systems are outside the automation runtime, as are `deleted` triggers, writing to a record other than the one that fired, its `part_of` parent or a new one.
 
 ### 4.12 Views
+
+A top-level `views:` map defines named summaries, computed fresh over the records
+this person may read. AI clients draw charts from the returned numbers.
 
 ```yaml
 views:
   pipeline_by_stage:
+    label: Pipeline by stage
+    description: Open deals by status, excluding LOST and NOT_A_DEAL.
     on: Deal
-    where: "!(stage in ['won','lost'])"
-    group_by: [stage]
-    aggregate: { count: "count()", total: "sum(amount)", weighted: "sum(weighted_value)" }
-  my_overdue_tasks:
-    on: Task
-    where: "owner == principal.user_id && due_date < today && status != 'done'"
-    sort: [due_date]
+    where: "!(status in ['LOST', 'NOT_A_DEAL'])"
+    date: closed_at
+    filters: [owner, customer]
+    group_by: ["month(closed_at)", status, currency]
+    measures: { deals: "count()", value: "sum(estimated_value)" }
+    sort: -value
+    limit: 100
 ```
 
-Views are named, parameterisable read queries. `where` MUST be in the SQL-translatable subset. Exposed as REST endpoints and MCP tools. Row and field policies are always applied on top.
+- The view name and each measure name must match `[a-z][a-z0-9_]*`.
+- `label` defaults to the name; `description` is optional text explaining the number.
+- `on` names an entity. `where` is an optional expression over its own stored or
+  computed fields, including `created_at` and `updated_at`. Link paths such as
+  `customer.name` are not allowed. Ordinary expression functions work, including
+  `today()` and `now()` with the engine clock. Only an exactly true result counts;
+  nulls and evaluation errors do not.
+- `date` optionally declares a date/datetime field (or `created_at`/`updated_at`)
+  for caller `from`/`to` bounds. Bounds are inclusive; a plain date on a datetime
+  uses the whole local day in `app.timezone`.
+- `filters` optionally lists stored text, enum, ref, user, email or bool fields
+  callers may filter by exact value. Values are bound through the list pipeline;
+  unknown arguments are errors. Callers cannot submit expression text.
+- `group_by` optionally lists own non-file fields, or `month(f)` / `day(f)` of
+  date/datetime fields. No groups means one row of totals, including a zero count
+  when nothing matches. Null is its own group. Buckets are `YYYY-MM` / `YYYY-MM-DD`,
+  in `app.timezone` for datetimes; date fields keep their calendar date. Empty
+  months are absent. Ref groups use ids and add `<field>_label` only when the list
+  pipeline supplies an access-checked label.
+- `measures` is a nonempty map of `count()` or `sum(f)` where `f` is an own number
+  or money field. Sums round each value to cents before adding, then divide by 100.
+  Null/non-number values are skipped. Every row has `<measure>_empty`, counting
+  records without a numeric value (`count()` always has zero empty values).
+- `sort` names a group entry or measure; prefix `-` for descending. Numbers sort
+  numerically, text lexically, nulls last. Without it, group keys sort ascending.
+- `limit` is 1–1000 groups, default 100. `groups_total` reports the full group count;
+  `truncated` says whether groups were cut.
+
+**Currency:** if a money field has `currency: currency` (a field rather than a
+fixed code such as `MYR`), each sum must include that field in `group_by`, or pin it
+with `currency == 'MYR'` at the top level of an `&&` chain in `where`. An `||` or
+negated equality does not pin currency. Never add different currencies together.
+
+**Access:** the runner reads exclusively through the ordinary list pipeline, with
+row access and computed-field checks. A view is withheld (404 and absent from
+`list_views` and the served contract) if its entity cannot be read or its `where`,
+groups, date or filters reveal a hidden field. Hidden sum measures have
+`hidden: true` in result metadata and no row values; their definitions are removed
+from the served contract. Sorting by a hidden measure with a limit withholds the
+view; this includes the default limit. `/api/v1/meta` and MCP `describe_app` never
+show a withheld view's definition.
+
+**REST and MCP:** `GET /api/v1/views` returns `{items: [...]}`;
+`GET /api/v1/views/pipeline_by_stage?from=2026-11-01&to=2026-11-30&owner=alice`
+runs it. MCP offers read-only `list_views` and
+`run_view {name, from?, to?, filters?: {}, group?: {}}` to signed-in users (`use`
+scope). The result includes `name`, `label`, `description`, `on`, `where`,
+`date: {field, from, to}` (or null), `filters_applied`, `timezone`, UTC `as_of`,
+`group_by`, `measures: [{name, of, hidden?}]`, `rows`, `records`, `groups_total`,
+and `truncated`. More than 20,000 readable records after caller date/exact filters,
+before `where`, returns 422 `too_many_records`: narrow with `from`/`to`.
+
+For drill-down pass `group` with every group entry as written, for example
+`{"month(closed_at)": "2026-11", "status": "OPEN", "currency": "MYR"}`.
+REST uses `group.month(closed_at)=2026-11&group.status=OPEN&group.currency=MYR`
+(URL-encode keys and values). It returns `{records: [ids], truncated}` with at
+most 500 ids. REST group values accept JSON scalars: `null`, `true`, and numbers
+keep their type; quote strings such as `"123"` or `"null"` to distinguish them.
+
+When **the owner asks for a number**:
+1. Call `list_views` and choose a fitting definition.
+2. Call `run_view` with the period and exact filters. If no view fits, use
+   `summarize` with structured filters and groups. If the question cannot be
+   expressed by a summary, use `list_records` and page through all results
+   before computing a total.
+3. Answer with the definition (`description`/`where`), period, separate numbers
+   per currency, and `_empty` counts. Explain truncation. Draw charts yourself.
+
+**Ad-hoc summaries:** MCP `summarize` and `POST /api/v1/summarize` (use scope)
+accept `{entity, filters: [{field, op, value}], group_by: [...], measures:
+{name: "count()" | "sum(f)"}, sort?, limit?}`. Filters are optional; an empty
+`group_by` returns totals. Operators: `eq`, `in` (1–50 scalars), `from`, `to`,
+and `is_null` (value `true`). No caller expression text or `where` is accepted.
+The same validation, access, cents, `_empty`, timezone, cap, labels, sorting
+and truncation rules as named views apply. Hidden and unknown fields both
+return 400 `unknown_filter` / "not a field"; an unreadable entity returns 404.
+Summing money with a currency field requires that field in `group_by` or an
+`eq` filter on it. List filter rules apply: `in` works on text, enums, refs,
+users and email, and values must be non-empty and contain no commas; ranges
+work on dates, datetimes and numbers.
+
+Every summary row includes `list_filter`, a URL-encoded list query string
+combining the spec's filters and the group's values. `month(f)` becomes
+`f.from=YYYY-MM-01&f.to=<last day>`; `day(f)` uses that day for both bounds;
+null uses `f=`. Pass it to the entity's list endpoint to see the records
+behind the count. Repeated keys are intersected, so existing bounds remain
+in force.
+
+Change review reports views added, changed or removed. For each added or
+changed view it reports each role's access: the whole view, without named
+measures, or nothing (withheld), marked as access changes.
+
+Contract cases support `view: {name, as: {user, roles}, from?, to?, filters?,
+group?}` and `expect: {view: {rows: [...], records: N}}`. The last view result
+is checked in row order, only for keys written, with the usual form value
+comparison. A withheld view can be tested with `refused: not_found`.
+See `docs/contract-tests.md` for a complete example.
+
+#### 4.12.1 Related records
+
+`related:` on an entity declares sections that a record's page shows: the
+records of another entity that link to it. Nothing is stored; each section
+is a saved query run when asked, through `listing::list` as the caller.
+
+```yaml
+Customer:
+  related:
+    contacts: { title: Contacts, entity: Contact, via: customer }
+    unpaid:   { title: Unpaid invoices, entity: Invoice, via: customer, where: "status == 'ISSUED'", sort: -issued_at, limit: 10 }
+```
+
+| Key | Meaning | Checked |
+|---|---|---|
+| name | the map key | `[a-z][a-z0-9_]*`, unique on the entity (a YAML key written twice is refused) |
+| `title` | heading; default the name | text |
+| `entity` | the entity listed | must exist |
+| `via` | its `ref` field that points at this entity | a `ref` to this entity; direct links only; not named `q`, `sort`, `limit`, `offset`, `fields` or `labels` (words of the list's query) |
+| `where` | expression over the listed entity's own fields and computed values | parses, own fields only, known functions; a warning when it cannot run as list filters or uses a computed value |
+| `sort` | one own field, `-` for descending; default `-created_at` | own, not a file |
+| `limit` | rows shown on the record's page; default 5 | 1–100 |
+| `timeline` | in place of `entity`/`via`/`where`/`sort`: a list of sources merged newest first | 1–10 sources, one per entity; the section then takes only `title`, `timeline`, `limit` |
+
+A timeline source has `entity`, `via` and `where` as above, `at` (a stored
+`date` or `datetime` field; `created_at`/`updated_at` are refused because
+they carry milliseconds, and so is a field named like a word of the list's
+query), and optional `title`, `text` (fields of the
+entity, not files) and `direction` (an enum field).
+
+**Timeline order.** Each item has a moment: a `datetime` as stored (UTC,
+`YYYY-MM-DDTHH:MM:SSZ`), a `date` as that day at 00:00 in `app.timezone`.
+Items run by (moment, entity name, id) from last to first, each compared as
+text byte by byte. This one order is used to merge, to cut pages and in the
+cursor. Every write keeps a datetime in that form; a value written straight
+to the database in another form is placed by its text, and a walk still
+shows each item once and ends. The cursor's moment is taken back as any
+text, since it is whatever a stored value gave.
+
+**Timeline paging.** By cursor, because a merged list cannot skip fairly.
+`next_cursor` is the last item's (moment, entity, id), as JSON text the
+caller passes back unchanged. For each source the engine turns the cursor
+into a keyset on its own field: a datetime source continues after (moment,
+id) when it is the cursor's entity, at or before the moment when its name
+sorts before the cursor's entity, strictly before it when after; a date
+source does the same with the cursor's local day when the moment is that
+day's 00:00, and otherwise takes that day and every earlier one. Each source
+reads at most `limit` records strictly older by index (`via = id`, `at`,
+then `id`; `keelson validate` warns when `at` has no `index: true`, and
+each page then reads the linked records), the pages are merged and the first
+`limit` kept. Every page after the first costs the same, and records added
+while paging neither repeat nor drop an item.
+
+**Timeline counts.** Only the first page (no cursor) has them: `total` is
+the sum of one count per source of the records with `at` set (so it agrees
+with the pages); `left_out` the sum of those with no `at` (null or empty).
+Each source's page and both counts come from one list call; later pages
+skip the counts, so a role with a row rule (whose every counted list is
+checked again in full) pays for that once per timeline, not per page. A
+source whose `where` cannot be said as list filters reads its linked
+records once per page to filter, count and page.
+
+**Keyset lists (engine).** `listing::list_with(…, Some(&Seek))` is the
+ordinary list with keyset paging, for callers inside the engine (never a
+query word): only records with a value in the sort field, ties broken by
+`id` in the sort's direction, `after: (value, id)` strictly after it, and
+`next_after` when more follow; `total` counts every record with a value
+wherever the page starts and `missing` those without one. `uncounted: true`
+leaves both out (no count queries, no access re-count). The SQL path (an indexed sort field) and the
+reference implementation (`reference_with`) give the same answers; any
+other sort is paged after reading the rows.
+
+**Execution.** A plain section is the list `?{via}={id}&sort={sort}` plus
+`where`. `field == 'text'` and `field in [...]` on text-like fields, joined
+by `&&`, become list filters (database, exact count by index); any other
+`where` is evaluated on the list's own rows (exactly true counts; more than
+20,000 linked records is 422 `too_many_records`, read in one list call that
+stops one past the cap). In the all-sections answer a section that fails
+this way has `error: {code, message}` and no items; the others still show.
+Paging is `limit` (default
+20, at most 100) and `offset`, with `next_offset`, as lists.
+
+**Access.** The parent record must be readable (`404` otherwise, on every
+door). A section is withheld from a caller who can never read its entity or
+may not read a field its `via`, `where` or `sort` names: absent from
+answers, `404` by name, removed from the served contract. Rows and fields
+are those the list gives the caller. A timeline is decided per source (its
+`at`, `title`, `text` and `direction` too): a source the caller may not see
+is left out of the timeline and of its served definition, the others still
+show, and a timeline with none left is withheld.
+
+**Surfaces.** `GET /api/v1/records/{entity}/{id}/related` (first page of
+every visible section, no arguments), `GET
+/api/v1/records/{entity}/{id}/related/{section}?limit=&offset=` or
+`?limit=&cursor=` for a timeline (other arguments are 400; `offset` on a
+timeline and `cursor` on a list too), MCP `related {entity, id, section?,
+limit?, offset?, cursor?}`, and `related` in `/api/v1/meta` with `title`,
+`kind`, `limit` and `sort` filled in. A timeline answers `sources`, `items:
+[{entity, id, at, title?, text?, direction?}]`, `total` and `left_out` (first
+page only) and `next_cursor`. Change review lists sections added, changed and removed and,
+per role, whether it sees each added or changed one, or a timeline without
+some sources.
 
 ### 4.13 Tests
 
@@ -490,6 +763,7 @@ What Keelson builds on top (the crate does not provide these):
 - **Type-checker** over the CEL AST using contract field types: catches unknown fields, wrong types, mixed currencies, non-translatable filters at compile time. This is a significant work item (weeks), scheduled in M1.
 - **Decimal type** as a custom `Val` with arithmetic for both operand orders (`100 * amount` and `amount * 100`); integer literals are promoted to decimal when the other operand is decimal (done by the type-checker rewriting the AST).
 - **Tracing** by walking the AST and evaluating node by node (explain mode only; normal evaluation uses the fast path).
+- **String escapes**: in a quoted string `\n` is a line break, `\t` a tab, and `\'`, `\"`, `\\` the character itself; any other backslash is kept as written, so a `matches()` pattern such as `'\bsdn\b'` arrives whole.
 
 ### 5.2 Bindings
 
@@ -497,6 +771,7 @@ What Keelson builds on top (the crate does not provide these):
 |---|---|
 | fields of the current record (bare names), `self` | computed, invariants, guards, preconditions, effects |
 | `input` | commands |
+| `user.name`, `user.roles`, `user.via` | move guards and access conditions |
 | `principal` (`user_id`, `roles`, `team_ids`, `managed_team_member_ids`) | everywhere except stored computed |
 | `now`, `today` | everywhere except stored computed; fixed once per request |
 | `event`, `item` | automations |
@@ -506,7 +781,7 @@ What Keelson builds on top (the crate does not provide these):
 
 `date(x)`, `days_between(a,b)`, `days_since(x)`, `add_days(d,n)`, `round(x,n)`, `min`, `max`, `abs`, `coalesce`, `contains`, `starts_with`, `lower`, `upper`, `len`, `money(amount,'MYR')`, `decide(name, map)`, `count()/sum()/avg()/min()/max()` (views only), `start_of_month(d)`, `end_of_month(d)`, `start_of_week(d)`. Cross-record values such as `last_activity_at` are **rollups** (§4.5.1), not expressions.
 
-Implemented so far (see skills/keelson/SKILL.md, "Expressions"): `if(c,a,b)` (lazy), `today()`, `now()`, `days_between(a,b)`, `hours_between(a,b)`, `add_days(d,n)`, `add_hours(dt,n)` and `date(value, format)`, which formats rather than converts. `today()` uses `app.timezone`, a fixed UTC offset; time zone names are not supported yet.
+Implemented so far (see skills/keelson/SKILL.md, "Expressions"): `if(c,a,b)` (lazy), `today()`, `now()`, `days_between(a,b)`, `hours_between(a,b)`, `add_days(d,n)`, `add_hours(dt,n)` and `date(value, format)`, which formats rather than converts. `today()` uses `app.timezone`, a fixed UTC offset; time zone names are not supported yet. Text: `domain(address)` (the domain of a mail address, lower-cased, `''` for anything that is not one; `Name <a@b.com>` is read as `a@b.com`) and `addresses(text)` (the addresses in a list written with commas or semicolons, lower-cased, each once, others dropped). `is_email(x)` (one plain address). `labelled(text, label, labels)`: in text where each label is on a line of its own and its value on the next (an empty value has no line), the next non-empty line after the first line equal to `label` (ignoring case and surrounding spaces), null when that line is one of `labels` (the form's labels: the value was empty), the text ends, or the label is absent. In automations only: `find(Entity, field, value)`, `find(...).field`, `count(Entity, field, value)` and `unique_code(name, Entity.field, max)` (§4.11).
 
 Money arithmetic uses decimal semantics; mixing currencies is a type error.
 
@@ -571,7 +846,7 @@ The read planner builds SQL from: entity + requested fields + view/filters + row
 - **Retries**: only server and database errors (5xx, `db_error`) retry, after 1 minute, 10 minutes and 1 hour. A rule refusal fails at once; failing again with the same error (after "Run again") increments the row's error count.
 - **Loops**: a run's writes fire further automations in the same chain (root event), up to depth 5 (a deeper one is recorded as `failed`) and at most 100 writes per root event; an automation never fires again on the same record within its chain.
 - **Hosts**: native, a runner thread with its own connection, woken every 30 s and by each request that queued a run, taking the same write lock as requests (Postgres leases with `FOR UPDATE SKIP LOCKED` later); `keelson dev` and stdio MCP run queued work right after the request; Cloudflare Worker, a Durable Object alarm set to the earliest `due_at`, running a slice (about 200 ms or 100 runs) and setting itself again. All hosts call `automations::run_due`.
-- **Admin**: `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` (build scope; error text to admins only), `POST /api/v1/automations/runs/{id}/retry` and `PUT /api/v1/automations/{name}/paused` (owner), and the same as MCP tools.
+- **Admin**: `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` (build scope; error text to admins only), `POST /api/v1/automations/runs/{id}/retry`, `PUT /api/v1/automations/{name}/paused` and `POST /api/v1/automations/{name}/existing` (owner), and the same as MCP tools.
 - **Date rows**: a date trigger is a future queue row, keyed `(automation, record, date value)`, armed when the record is created or its date changes (the row for the old date is replaced; no date, no row) and deleted with the record. `_automation_settings` keeps, per date automation or schedule, a fingerprint of the definition and `armed_from`: on every contract load (`clock::sync`) one that is new or changed is armed from that moment, so nothing fires for history, and a backfill pass pages through existing records by id (300 a tick, no long transaction) arming those still to come.
 - **Schedules**: `last_slot` per automation. When the latest slot (in `app.timezone`, a fixed offset) is newer, one pass over `for` (paged by id, 300 a tick, a cursor kept between ticks) queues a run per matching record keyed `(automation, slot, record)`. After downtime or a pause it catches up once, with the latest slot; a new or changed schedule starts at its next slot. Date and schedule runs start their own chain, `fired_by: clock`.
 - **Re-arming**: the arming fingerprint is the definition plus `app.timezone`, so a changed zone recomputes due times; an automation that leaves the contract forgets its arming, so a rollback or re-add arms again from then, with a backfill. Queue rows are indexed by `(entity, record_id, automation)` so arming and deleting a record's rows stay cheap however long the queue.
@@ -820,6 +1095,7 @@ commands:
 - **Tool list varies by authorisation, never by connection:** the list is computed from (token scopes ∩ user policies ∩ client allowlist keyed on the token's `client_id`) and the active bundle. `cacheScope` is per-principal; `ttlMs` short (default 60 s) so swaps propagate even to clients not listening.
 - **Tool annotations:** reads `readOnlyHint: true`; delete or `confirm: true` commands `destructiveHint: true`; `idempotent: true` → `idempotentHint: true`; all `openWorldHint: false`. Annotations are hints for clients; the server never relies on them for safety.
 - **Tool budget:** v1 uses the per-client tool allowlist (§8.7) and MUST keep generic tools available so clients with tool limits still work; selectable toolsets in v1.1. **[VERIFY]** practical tool-count limits in major clients.
+- **Files** (use scope, the caller's own rights): `upload_file {name, mime, content_base64}` is `POST /api/v1/files` from base64 (same checks, same pending file only its uploader can see or attach, same storage and answer `{id, name, mime, size, sha256}`); the file is attached by setting a `file` field to its id with `create_record`/`update_record`, where the field's `accept` and `max_mb` are checked. The decoded file must be within `KEELSON_MAX_UPLOAD_MB` (`too_large`); the whole request stays within the same request-body limit, so over HTTP a file can be about 3/4 of it (the limit is not raised for `/mcp`: the body is read before sign-in). Refusals: `invalid_base64`, `empty_file`, `required`, `files_not_configured`. `read_file {id}` passes exactly the check of `GET /api/v1/files/{id}` (record and field readable, or the caller's own pending file), refusing anything else as `not_found` like a missing id; it returns the description as text, then an `image` block for PNG/JPEG/GIF/WebP (sniffed from the bytes), a text resource for text, JSON, XML and CSV, else a `blob` resource; over 5 MB, only the description and a note to use REST. On a host that fetches bytes asynchronously (R2) it refuses with `fetch_needed` and the host runs it again.
 - **Build tools** (only with build scopes): `explain_contract`, `propose_change`, `propose_ui_change`, `validate_change`, `simulate_impact`, `preview_change`, `generate_tests`, `generate_sample_data`, `check_policy`, `get_change_request`, `list_change_requests`. There is **no** `apply_change` tool.
 - **Approval is never completed over MCP (C5).** Elicitation responses are produced by the client and can be automated, so they don't prove a human. `request_approval(cr_id)` returns an `input_required` result in **URL mode** pointing to the Keelson UI approval page for that CR; the human approves there (authenticated session, typed confirmation where required), and the server verifies the approval record. The MCP client only learns the outcome.
 - **Swaps:** on bundle swap the server emits `notifications/tools/list_changed` on open `subscriptions/listen` streams. Each tool call is pinned to the bundle active when it starts. A call to a tool removed by a swap returns a retryable error telling the client to refresh the tool list (deprecated aliases avoid this for renames, §9.1).

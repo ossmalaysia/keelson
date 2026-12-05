@@ -881,3 +881,65 @@ fn counting_a_minute_s_clock_runs_reads_only_that_minute() {
     assert!(plan.iter().any(|p| p.contains("kq_automation_runs_recent") && p.contains("updated_at>?")), "{:?}", plan);
     set_time(None);
 }
+
+// ---- the alert to owners when a run fails
+
+const HOLD_CLOSE: &str = r#"
+  close:
+    title: Close the deal
+    run_as: ops_bot
+    when: { entity: Deal, changed: [amount] }
+    do:
+      - move: win
+"#;
+
+fn add_user(app: &App, name: &str, role: &str) {
+    keelson_core::users::ensure(&app.db).unwrap();
+    app.db.execute("INSERT INTO _users (name, role, salt, hash, rounds, created_at) VALUES (?1, ?2, '', '', 1, '')", params![name, role]).unwrap();
+}
+
+/// The automation-failure notifications: (user, title, body, url).
+fn alerts(app: &App) -> Vec<(String, String, String, String)> {
+    let mut st = app.db.prepare("SELECT \"user\", title, body, url FROM _notifications WHERE id LIKE 'automation-failed-%' ORDER BY \"user\", id").unwrap();
+    st.query_map(params![], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().flatten().collect()
+}
+
+#[test]
+fn a_failed_run_alerts_each_owner_once_per_burst() {
+    let app = app(HOLD_CLOSE);
+    add_user(&app, "alice", "owner");
+    add_user(&app, "bob", "owner");
+    add_user(&app, "carol", "use");
+    let d1 = id(&post(&app, "Deal", json!({"name": "ERP", "note": "hold"})));
+    patch(&app, "Deal", &d1, json!({"amount": 5}));
+    run(&app);
+    let a = alerts(&app);
+    assert_eq!(a.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["alice", "bob"], "each owner once, not a non-owner");
+    assert_eq!(a[0].1, "Close the deal failed on one Deal");
+    assert!(a[0].2.starts_with("Ask your AI client to check it, or open Build > Automations to see why."), "{}", a[0].2);
+    assert!(a[0].2.contains("on hold"), "{}", a[0].2);
+    assert_eq!(a[0].3, "#/Automations");
+
+    // a second failure of the same rule while the first is still failed: no new alert
+    let d2 = id(&post(&app, "Deal", json!({"name": "CRM", "note": "hold"})));
+    patch(&app, "Deal", &d2, json!({"amount": 7}));
+    run(&app);
+    assert_eq!(statuses(&app), vec!["close:failed", "close:failed"]);
+    assert_eq!(alerts(&app).len(), 2);
+
+    // both fixed and run again: nothing failed; a new failure alerts again
+    for d in [&d1, &d2] {
+        patch(&app, "Deal", d, json!({"note": ""}));
+    }
+    for r in runs(&app) {
+        automations::retry(&app.db, &app.contract, &root(), r["id"].as_str().unwrap()).unwrap();
+    }
+    run(&app);
+    assert_eq!(statuses(&app), vec!["close:done", "close:done"]);
+    let d3 = id(&post(&app, "Deal", json!({"name": "HR", "note": "hold"})));
+    patch(&app, "Deal", &d3, json!({"amount": 9}));
+    run(&app);
+    let a = alerts(&app);
+    assert_eq!(a.len(), 4);
+    assert!(a.iter().all(|x| x.0 != "carol"), "a non-owner gets nothing");
+}

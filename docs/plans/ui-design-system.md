@@ -689,6 +689,7 @@ One control in every case. It replaces `refInput()`:
 - **Variants:**
   - `card-flush`: no padding, for a table or list inside
   - `card-action`: a whole-card button, the template picker (hover edge `--color-accent`)
+- **Email card:** a read list for the envelope, attachment sizes and status, plus a warning banner for preview problems. Its `.email-message`, `.email-frame` and `.email-measure` subparts give the sandboxed HTML a white background and size it to its content.
 - **Rule:** never put a card in a card. A table inside a card uses `card-flush` or no card.
 - **JS:** `ui.card({ title, actions, body, flush, full }) → HTMLElement`.
 - **Replaces:** `.box`, `.ib` (approvals), the notification list's `.table-wrap`, the template `.card`, `.inbox`.
@@ -724,6 +725,8 @@ One control in every case. It replaces `refInput()`:
 - **Replaces:** `.rcs`, `.rc`, `.rm`, `.rt`, `.rs`, `.rr`, `.ra`, and the `cardEl()` markup.
 
 ### 3.10 Table
+
+- **Share bar:** `.table-bar` is a decorative cell subpart: width `--share` (runtime percentage, default 0% in tokens), height `--size-handle-h`, fill `--color-accent-subtle`, corners `--radius-sm`, top gap `--space-1`. Summary bars compare only rows in the same currency partition.
 
 - **Anatomy:**
 

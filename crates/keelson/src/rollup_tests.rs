@@ -35,7 +35,7 @@ fn setup() -> (Db, Value) {
 }
 
 fn root() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some("root".into()), name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 fn post(db: &Db, c: &Value, ent: &str, body: Value) -> Value {
@@ -70,7 +70,7 @@ fn a_where_is_checked_when_the_contract_loads() {
 fn a_where_on_a_hidden_field_hides_the_total() {
     let hidden = CONTRACT.replacen("reason: { type: text }", "reason: { type: text, read: [hr] }", 1).replacen("status == 'Pending'", "reason == 'medical'", 1);
     let c = changes::parse_and_check(&hidden).unwrap_or_else(|e| panic!("{:?}", e));
-    let staff = Actor { name: "sam".into(), scope: Scope::Use, roles: vec!["staff".into()], all_data: false, key: false };
+    let staff = Actor { via: keelson_core::auth::Via::Screen, client: None, owner: None, name: "sam".into(), scope: Scope::Use, roles: vec!["staff".into()], all_data: false, key: false };
     let h = keelson_core::access::hidden(&c, &c["entities"]["Employee"], &staff);
     assert!(h.contains("pending"), "counting by a hidden field would reveal it");
     assert!(!h.contains("days_taken"));
@@ -223,8 +223,8 @@ fn latest_is_checked_when_the_contract_loads_and_hidden_when_its_order_is() {
     assert!(changes::parse_and_check(&with_by).unwrap_err().join("\n").contains("`by` is only for"));
     // ordering by a field someone may not read would tell them how it compares
     let c = changes::parse_and_check(&LATEST.replace("by: valid_from }", "by: note }")).unwrap_or_else(|e| panic!("{:?}", e));
-    let staff = Actor { name: "sam".into(), scope: Scope::Use, roles: vec!["staff".into()], all_data: false, key: false };
-    let buyer = Actor { name: "bo".into(), scope: Scope::Use, roles: vec!["buyer".into()], all_data: false, key: false };
+    let staff = Actor { via: keelson_core::auth::Via::Screen, client: None, owner: None, name: "sam".into(), scope: Scope::Use, roles: vec!["staff".into()], all_data: false, key: false };
+    let buyer = Actor { via: keelson_core::auth::Via::Screen, client: None, owner: None, name: "bo".into(), scope: Scope::Use, roles: vec!["buyer".into()], all_data: false, key: false };
     let h = keelson_core::access::hidden(&c, &c["entities"]["Product"], &staff);
     assert!(h.contains("first_cost") && !h.contains("unit_cost"), "{h:?}");
     assert!(keelson_core::access::hidden(&c, &c["entities"]["Product"], &buyer).is_empty());

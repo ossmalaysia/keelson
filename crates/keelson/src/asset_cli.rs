@@ -13,7 +13,7 @@ pub const USAGE: &str = "usage: keelson asset put <name> <file> [--contract cont
 
 /// Whoever can open the database file is its operator: the same trust as `keelson user add`.
 fn operator() -> Actor {
-    Actor { name: "local operator (cli)".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Api, client: None, owner: None, name: "local operator (cli)".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 /// Positional arguments, skipping `--flag value` pairs.

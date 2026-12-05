@@ -71,8 +71,14 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize, usize)>, ExprError> {
             i += 1;
             let mut v = String::new();
             while i < c.len() && c[i] != ch {
-                // `\'`, `\"` and `\\` stand for the character; any other backslash
-                // is kept, so a pattern such as '\b' reaches matches() whole
+                // `\'`, `\"` and `\\` stand for the character, `\n` and `\t` for a line break
+                // and a tab (a regex reads them the same way); any other backslash is
+                // kept, so a pattern such as '\b' reaches matches() whole
+                if c[i] == '\\' && i + 1 < c.len() && matches!(c[i + 1], 'n' | 't') {
+                    v.push(if c[i + 1] == 'n' { '\n' } else { '\t' });
+                    i += 2;
+                    continue;
+                }
                 if c[i] == '\\' && i + 1 < c.len() && matches!(c[i + 1], '\'' | '"' | '\\') {
                     i += 1;
                 }
@@ -128,6 +134,35 @@ impl<'a> P<'a> {
         } else {
             err(format!("expected '{o}'"))
         }
+    }
+    /// `find(Entity, field, value)` and `count(...)`: the entity and the field
+    /// are names, kept as text so nothing takes them for fields of the record;
+    /// `find(...).other` reads one field of what it finds, kept as a fourth name.
+    fn lookup(&mut self, id: String, mut args: Vec<Expr>, s: usize) -> Result<Expr, ExprError> {
+        for (i, what) in [(0, "entity"), (1, "field")] {
+            let name = match &args[i].kind {
+                Kind::Path(p) if p.len() == 1 => p[0].clone(),
+                Kind::Lit(Value::String(n)) => n.clone(),
+                _ => return err(format!("{id}(): argument {} must be the name of an {what}, e.g. {id}(Contact, email, sender)", i + 1)),
+            };
+            args[i] = Expr { kind: Kind::Lit(Value::String(name)), text: args[i].text.clone() };
+        }
+        if self.peek_op(".") {
+            if id != "find" {
+                return err(format!("{id}() gives a number; it has no fields"));
+            }
+            self.i += 1;
+            let field = match self.t.get(self.i) {
+                Some((Tok::Id(x), _, _)) => x.clone(),
+                _ => return err("expected a field name after 'find(...).'"),
+            };
+            self.i += 1;
+            if self.peek_op(".") {
+                return err("find(...).field reads one field of what it finds; to go further, find again by that value");
+            }
+            args.push(Expr { kind: Kind::Lit(Value::String(field.clone())), text: field });
+        }
+        Ok(self.mk(Kind::Call(id, args), s))
     }
     fn bin_level(&mut self, ops: &[&str], next: fn(&mut Self) -> Result<Expr, ExprError>) -> Result<Expr, ExprError> {
         let s = self.start();
@@ -233,6 +268,18 @@ impl<'a> P<'a> {
                             pattern::check(p)?;
                         }
                     }
+                    if id == "unique_code" {
+                        // `Customer.customer_code`: the entity and field whose values must not repeat
+                        let target = match &args[1].kind {
+                            Kind::Path(p) if p.len() == 2 => p.join("."),
+                            _ => return err("unique_code(): argument 2 is the entity and field the code must be unique in, e.g. unique_code(name, Customer.customer_code, 6)"),
+                        };
+                        args[1] = Expr { kind: Kind::Lit(Value::String(target)), text: args[1].text.clone() };
+                        return Ok(self.mk(Kind::Call(id, args), s));
+                    }
+                    if LOOKUPS.contains(&id.as_str()) {
+                        return self.lookup(id, args, s);
+                    }
                     Ok(self.mk(Kind::Call(id, args), s))
                 }
                 _ => {
@@ -255,21 +302,118 @@ impl<'a> P<'a> {
     }
 }
 
-/// Every function the language provides.
-pub const FUNCTIONS: [&str; 20] = [
+/// Every function the language provides everywhere.
+pub const FUNCTIONS: [&str; 24] = [
     "abs", "round", "min", "max", "len", "coalesce", "trim", "lower", "upper", "starts_with", "contains", "matches",
-    "if", "today", "now", "days_between", "hours_between", "add_days", "add_hours", "date",
+    "if", "today", "now", "days_between", "hours_between", "add_days", "add_hours", "date", "domain", "addresses",
+    "is_email", "labelled",
 ];
+
+/// Functions that read other records by a value: `find(Entity, field, value)`
+/// (and `find(...).other`) and `count(Entity, field, value)`. Only automations
+/// provide them (`eval_with`); they are not in `FUNCTIONS`, so a computed
+/// field, guard, invariant or access rule that uses one is refused.
+/// `unique_code(name, Entity.field, max)` also reads other records: which
+/// codes are taken.
+pub const LOOKUPS: [&str; 3] = ["find", "count", "unique_code"];
+
+/// How many codes `unique_code` tries: the code itself, then with 2, 3, ... after it.
+pub const CODE_TRIES: usize = 50;
+
+/// The code `unique_code` uses for a name with no letters or digits it can use.
+pub const CODE_FALLBACK: &str = "XX";
+
+/// The codes `unique_code` tries for `name`, in order, each at most `max`
+/// characters: capital letters and digits from the name's words (A-Z, 0-9),
+/// initials first, then more of the first word until there are at least 2
+/// (`Acme` is `AC`, `Tan Ah Kow Trading` is `TAKT`); `XX` for a name with
+/// fewer (no Latin letters: `陈氏贸易`); then the same cut short to make room for
+/// 2, 3, ... (`AC2`, `AC3`).
+pub fn code_candidates(name: &str, max: usize) -> Vec<String> {
+    let words: Vec<Vec<char>> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_uppercase().chars().collect()).collect();
+    let mut base: String = words.iter().map(|w| w[0]).take(max).collect();
+    if base.len() < 2 {
+        if let Some(first) = words.first() {
+            base.extend(first.iter().skip(1).take(2 - base.len()));
+        }
+    }
+    if base.len() < 2 {
+        base = CODE_FALLBACK.to_string();
+    }
+    base.truncate(max);
+    let mut out = vec![base.clone()];
+    for n in 2..=CODE_TRIES {
+        let tail = n.to_string();
+        let keep = max.saturating_sub(tail.len()).min(base.len());
+        out.push(format!("{}{}", &base[..keep], tail));
+    }
+    out
+}
+
+/// One `find` or `count`, as the host gets it.
+#[derive(Debug)]
+pub struct Find<'a> {
+    /// `count`: how many records match; otherwise `find`.
+    pub count: bool,
+    pub entity: &'a str,
+    pub field: &'a str,
+    /// What `field` must equal: text, or a list of text (any of them).
+    pub value: &'a Value,
+    /// `find(...).pick`: the one value of `pick` among the records found
+    /// (those that have one), instead of the one record's id.
+    pub pick: Option<&'a str>,
+}
+
+/// The host that answers `find` and `count` (an automation run reads the
+/// records as its role); the language itself reads no records.
+pub trait Finder {
+    fn find(&self, q: &Find) -> Result<Value, ExprError>;
+    /// Which of `values` some record of `entity` already holds in `field` (`unique_code`).
+    fn taken(&self, entity: &str, field: &str, values: &[String]) -> Result<Vec<String>, ExprError>;
+}
 
 /// Functions whose argument count is checked when the expression is parsed,
 /// so a contract with a wrong count is refused when it loads.
 fn fixed_arity(name: &str) -> Option<usize> {
     match name {
         "today" | "now" => Some(0),
+        "domain" | "addresses" => Some(1),
         "days_between" | "hours_between" | "add_days" | "add_hours" | "date" | "matches" => Some(2),
-        "if" => Some(3),
+        "is_email" => Some(1),
+        "if" | "find" | "count" | "labelled" | "unique_code" => Some(3),
         _ => None,
     }
+}
+
+/// `labelled(text, label, labels)`: in text where each label is on a line of
+/// its own and its value on the next, the value for `label`: the next
+/// non-empty line after the first line that is the label (ignoring case and
+/// surrounding spaces). Nothing when that line is itself one of `labels` (the
+/// value was left empty), or the text ends, or the label is not there.
+fn labelled(text: &str, label: &str, labels: &[String]) -> Option<String> {
+    let want = label.trim().to_lowercase();
+    let mut lines = text.lines().map(str::trim);
+    lines.find(|l| l.to_lowercase() == want)?;
+    let next = lines.find(|l| !l.is_empty())?;
+    let lower = next.to_lowercase();
+    (lower != want && !labels.contains(&lower)).then(|| next.to_string())
+}
+
+/// The address in one entry of an address list, lower-cased: `Ana <Ana@Acme.com>`
+/// is `ana@acme.com`. `None` for anything that is not one address with a
+/// domain that has a dot (`ana`, `ana@`, `@acme.com`, `ana@acme`, `a b@c.com`).
+pub fn address(text: &str) -> Option<String> {
+    let t = text.trim();
+    // `Name <address>`: the part in the last angle brackets
+    let t = match (t.rfind('<'), t.ends_with('>')) {
+        (Some(i), true) => &t[i + 1..t.len() - 1],
+        _ => t,
+    };
+    let t = t.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+    let (local, domain) = t.split_once('@')?;
+    let ok_domain = domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !domain.contains("..") && !domain.contains('@');
+    let ok = !local.is_empty() && ok_domain && !t.chars().any(|c| c.is_whitespace() || c == '<' || c == '>' || c == ',' || c == ';');
+    ok.then_some(t)
 }
 
 /// Where the host puts records read through a link, so that `customer.name`
@@ -289,6 +433,39 @@ pub fn paths(e: &Expr) -> Vec<Vec<String>> {
                     out.push(p.clone());
                 }
             }
+            Kind::List(items) | Kind::Call(_, items) => items.iter().for_each(|i| walk(i, out)),
+            Kind::Not(x) | Kind::Neg(x) => walk(x, out),
+            Kind::Bin(_, l, r) | Kind::In(l, r) => {
+                walk(l, out);
+                walk(r, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(e, &mut out);
+    out
+}
+
+/// Each `find` and `count` an expression makes, as (function, entity, field,
+/// `find(...).pick`), for the contract checks.
+pub fn finds(e: &Expr) -> Vec<(String, String, String, Option<String>)> {
+    fn walk(e: &Expr, out: &mut Vec<(String, String, String, Option<String>)>) {
+        match &e.kind {
+            Kind::Call(name, args) if LOOKUPS.contains(&name.as_str()) => {
+                let text = |i: usize| match args.get(i).map(|a| &a.kind) {
+                    Some(Kind::Lit(Value::String(s))) => Some(s.clone()),
+                    _ => None,
+                };
+                if name == "unique_code" {
+                    let t = text(1).unwrap_or_default();
+                    let (e, f) = t.split_once('.').unwrap_or(("", ""));
+                    out.push((name.clone(), e.to_string(), f.to_string(), None));
+                } else {
+                    out.push((name.clone(), text(0).unwrap_or_default(), text(1).unwrap_or_default(), text(3)));
+                }
+                args.iter().for_each(|a| walk(a, out));
+            }
+            Kind::Lit(_) | Kind::Path(_) => {}
             Kind::List(items) | Kind::Call(_, items) => items.iter().for_each(|i| walk(i, out)),
             Kind::Not(x) | Kind::Neg(x) => walk(x, out),
             Kind::Bin(_, l, r) | Kind::In(l, r) => {
@@ -382,24 +559,36 @@ fn equal(a: &Value, b: &Value) -> bool {
 }
 
 pub fn eval(expr: &Expr, b: &Value) -> Result<Value, ExprError> {
-    ev(expr, b, &mut None)
+    ev(expr, b, &mut Cx { trace: None, finder: None })
+}
+
+/// `eval` where `find` and `count` are answered by `finder` (the host reads
+/// the records); with plain `eval` they are errors.
+pub fn eval_with(expr: &Expr, b: &Value, finder: &dyn Finder) -> Result<Value, ExprError> {
+    ev(expr, b, &mut Cx { trace: None, finder: Some(finder) })
 }
 
 pub fn eval_traced(expr: &Expr, b: &Value) -> (Result<Value, ExprError>, Vec<TraceStep>) {
-    let mut t = Some(vec![]);
-    let r = ev(expr, b, &mut t);
-    (r, t.unwrap_or_default())
+    let mut cx = Cx { trace: Some(vec![]), finder: None };
+    let r = ev(expr, b, &mut cx);
+    (r, cx.trace.unwrap_or_default())
 }
 
-fn ev(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Value, ExprError> {
+/// What one evaluation carries along: the trace (for Explain) and who answers `find` and `count`.
+struct Cx<'a> {
+    trace: Option<Vec<TraceStep>>,
+    finder: Option<&'a dyn Finder>,
+}
+
+fn ev(e: &Expr, b: &Value, tr: &mut Cx) -> Result<Value, ExprError> {
     let v = ev_inner(e, b, tr)?;
-    if let Some(t) = tr {
+    if let Some(t) = &mut tr.trace {
         t.push(TraceStep { source: e.text.clone(), value: v.clone() });
     }
     Ok(v)
 }
 
-fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Value, ExprError> {
+fn ev_inner(e: &Expr, b: &Value, tr: &mut Cx) -> Result<Value, ExprError> {
     match &e.kind {
         Kind::Lit(v) => Ok(v.clone()),
         Kind::Path(p) => {
@@ -509,6 +698,34 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Option<Vec<TraceStep>>) -> Result<Valu
             let pick = if ev(&args[0], b, tr)? == Value::Bool(true) { &args[1] } else { &args[2] };
             ev(pick, b, tr)
         }
+        Kind::Call(name, args) if name == "unique_code" => {
+            let target = match args.get(1).map(|a| &a.kind) {
+                Some(Kind::Lit(Value::String(t))) => t.clone(),
+                _ => return err("unique_code(): give the entity and field, e.g. Customer.customer_code"),
+            };
+            let (entity, field) = target.split_once('.').ok_or_else(|| ExprError("unique_code(): give the entity and field, e.g. Customer.customer_code".into()))?;
+            let name = ev(&args[0], b, tr)?;
+            let max = ev(&args[2], b, tr)?.as_f64().filter(|m| (2.0..=20.0).contains(m) && m.fract() == 0.0).ok_or_else(|| ExprError("unique_code(): the length must be a whole number from 2 to 20".into()))? as usize;
+            let tries = code_candidates(name.as_str().unwrap_or(""), max);
+            let Some(finder) = tr.finder else { return err("unique_code() reads other records, so it can be used only in an automation") };
+            let taken = finder.taken(entity, field, &tries)?;
+            match tries.into_iter().find(|c| !taken.contains(c)) {
+                Some(c) => Ok(json!(c)),
+                None => err(format!("unique_code(): the first {} codes for this name are all taken", CODE_TRIES)),
+            }
+        }
+        Kind::Call(name, args) if LOOKUPS.contains(&name.as_str()) => {
+            // the entity and field names were made text when it was parsed
+            let name_at = |i: usize| match args.get(i).map(|a| &a.kind) {
+                Some(Kind::Lit(Value::String(s))) => Ok(s.as_str()),
+                _ => err(format!("{name}(): give the entity and the field by name, e.g. {name}(Contact, email, sender)")),
+            };
+            let (entity, field) = (name_at(0)?, name_at(1)?);
+            let pick = if args.len() == 4 { Some(name_at(3)?) } else { None };
+            let value = ev(args.get(2).ok_or_else(|| ExprError(format!("{name}() takes 3 arguments")))?, b, tr)?;
+            let Some(finder) = tr.finder else { return err(format!("{name}() reads other records, so it can be used only in an automation")) };
+            finder.find(&Find { count: name == "count", entity, field, value: &value, pick })
+        }
         Kind::Call(name, args) => {
             let a: Vec<Value> = args.iter().map(|x| ev(x, b, tr)).collect::<Result<_, _>>()?;
             if let Some(v) = time::call(name, &a, b) {
@@ -548,6 +765,36 @@ fn call(name: &str, a: &[Value]) -> Result<Value, ExprError> {
             }
         }
         "coalesce" => Ok(a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null)),
+        // a plain mail address (not `Name <address>`, not a list)
+        "is_email" => Ok(json!(a[0].as_str().is_some_and(|x| !x.contains('<') && address(x).is_some()))),
+        "labelled" => match (&a[0], &a[1], &a[2]) {
+            (Value::Null, _, _) => Ok(Value::Null),
+            (Value::String(text), Value::String(label), Value::Array(labels)) => {
+                let labels: Vec<String> = labels.iter().filter_map(|l| l.as_str()).map(|l| l.trim().to_lowercase()).collect();
+                Ok(labelled(text, label, &labels).map(|v| json!(v)).unwrap_or(Value::Null))
+            }
+            _ => err("labelled(text, label, labels): text, a label, and the list of the form's labels"),
+        },
+        // the domain of an address, lower-cased; '' for anything that is not one
+        "domain" => match &a[0] {
+            Value::Null => Ok(json!("")),
+            Value::String(x) => Ok(json!(address(x).and_then(|t| t.split_once('@').map(|(_, d)| d.to_string())).unwrap_or_default())),
+            v => err(format!("domain() of {}", kind_of(v))),
+        },
+        // the addresses in a list written with commas or semicolons, each once, lower-cased
+        "addresses" => match &a[0] {
+            Value::Null => Ok(json!([])),
+            Value::String(x) => {
+                let mut out: Vec<String> = vec![];
+                for t in x.split([',', ';']).filter_map(address) {
+                    if !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+                Ok(json!(out))
+            }
+            v => err(format!("addresses() of {}", kind_of(v))),
+        },
         "trim" => { need(1)?; if a[0].is_null() { Ok(json!("")) } else { Ok(json!(s(0)?.trim())) } }
         "lower" => { need(1)?; Ok(json!(s(0)?.to_lowercase())) }
         "upper" => { need(1)?; Ok(json!(s(0)?.to_uppercase())) }
@@ -731,6 +978,8 @@ mod tests {
         assert!(!e.contains('[') && !e.contains("Acme"), "{e}");
         // quotes and backslashes still escape
         assert_eq!(r(r"'it\'s' + '\\'").unwrap(), json!("it's\\"));
+        // a line break and a tab
+        assert_eq!(r(r"'Hi\n\nBest regards,\tJoey'").unwrap(), json!("Hi\n\nBest regards,\tJoey"));
     }
 
     #[test]
@@ -756,6 +1005,109 @@ mod tests {
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "{p} took {:?}", t.elapsed());
         }
         assert!(parse(r"matches(t, '((((a{1,10}){1,10}){1,10}){1,10})')").unwrap_err().0.contains("not valid"), "too large once compiled");
+    }
+
+    #[test]
+    fn domain_and_addresses_read_mail_addresses() {
+        let r = |x: &str| eval(&parse(x).unwrap(), &json!({"n": null, "x": 5}));
+        assert_eq!(r("domain('Ana@Acme.COM')").unwrap(), json!("acme.com"));
+        assert_eq!(r("domain(' Ana Lee <ana@mail.acme.com> ')").unwrap(), json!("mail.acme.com"));
+        assert_eq!(r("domain('\"Lee, Ana\" <ana@acme.com>')").unwrap(), json!("acme.com"));
+        for bad in ["ana", "ana@", "@acme.com", "ana@acme", "ana@.com", "ana@acme.", "ana@@acme.com", "a b@acme.com", "ana@acme..com", "", "<>"] {
+            assert_eq!(r(&format!("domain('{bad}')")).unwrap(), json!(""), "{bad}");
+        }
+        assert_eq!(r("domain(n)").unwrap(), json!(""));
+        assert!(r("domain(x)").is_err());
+        assert_eq!(r("addresses('a@x.com, B <B@Y.com>; not one,, a@x.com ;c@z.org')").unwrap(), json!(["a@x.com", "b@y.com", "c@z.org"]));
+        assert_eq!(r("addresses('')").unwrap(), json!([]));
+        assert_eq!(r("addresses(n)").unwrap(), json!([]));
+        assert_eq!(r("len(addresses('nobody, @x.com'))").unwrap(), json!(0));
+        assert!(parse("domain()").unwrap_err().0.contains("takes 1 argument"));
+    }
+
+    struct Book;
+    impl Finder for Book {
+        fn find(&self, q: &Find) -> Result<Value, ExprError> {
+            Ok(json!(format!("{}:{}:{}:{}:{}", q.count, q.entity, q.field, q.value, q.pick.unwrap_or("-"))))
+        }
+        fn taken(&self, _: &str, _: &str, values: &[String]) -> Result<Vec<String>, ExprError> {
+            Ok(values.iter().filter(|v| ["AT", "AT2", "XX"].contains(&v.as_str())).cloned().collect())
+        }
+    }
+
+    #[test]
+    fn labelled_reads_a_value_under_its_label() {
+        let body = "Name\nDana Example\n\nEmail\n  dana@example.test  \nCompany\nPlanned use\nexploring\nMessage\nA visitor shared their Name and Company";
+        let b = json!({"body": body, "n": null});
+        let l = "['Name', 'Email', 'Company', 'Phone', 'Planned use', 'Message']";
+        let r = |label: &str| eval(&parse(&format!("labelled(body, '{label}', {l})")).unwrap(), &b).unwrap();
+        assert_eq!(r("Name"), json!("Dana Example"));
+        assert_eq!(r("Email"), json!("dana@example.test"), "spaces around a value go");
+        assert_eq!(r("Company"), Value::Null, "empty: the next line is the next label");
+        assert_eq!(r("Phone"), Value::Null, "not there");
+        assert_eq!(r("  planned USE "), json!("exploring"), "case and spaces of the label");
+        assert_eq!(r("Message"), json!("A visitor shared their Name and Company"), "the last label");
+        assert_eq!(r("Visitor"), Value::Null, "a word inside a longer line is not a label");
+        let last = json!({"body": "Name\nDana\nMessage\n"});
+        assert_eq!(eval(&parse(&format!("labelled(body, 'Message', {l})")).unwrap(), &last).unwrap(), Value::Null, "the text ends");
+        let twice = json!({"body": "Name\nFirst\nName\nSecond"});
+        assert_eq!(eval(&parse(&format!("labelled(body, 'Name', {l})")).unwrap(), &twice).unwrap(), json!("First"), "only the first counts");
+        assert_eq!(eval(&parse(&format!("labelled(n, 'Name', {l})")).unwrap(), &b).unwrap(), Value::Null);
+        assert!(eval(&parse("labelled(body, 'Name', 'Name')").unwrap(), &b).is_err(), "the labels are a list");
+    }
+
+    #[test]
+    fn is_email_is_one_plain_address() {
+        let r = |x: &str| eval(&parse(&format!("is_email({x})")).unwrap(), &json!({})).unwrap();
+        assert_eq!(r("'dana@example.test'"), json!(true));
+        assert_eq!(r("' Dana@Example.test '"), json!(true));
+        for bad in ["'dana'", "'dana@example'", "'Dana <dana@example.test>'", "'a@b.test, c@d.test'", "''", "null", "5"] {
+            assert_eq!(r(bad), json!(false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unique_code_comes_from_the_name_and_skips_codes_taken() {
+        let c = |n: &str, max: usize| code_candidates(n, max);
+        assert_eq!(c("Acme", 6)[0], "AC", "one word: its first letters, at least 2");
+        assert_eq!(c("Dana Example", 6)[0], "DE");
+        assert_eq!(c("Tan Ah Kow Trading Sdn Bhd Malaysia", 6)[0], "TAKTSB", "initials, at most the length");
+        assert_eq!(c("3M company", 6)[0], "3C");
+        assert_eq!(c("A", 6)[0], "XX", "too few letters: the fixed code");
+        assert_eq!(c("陈氏贸易", 6)[0], "XX", "no Latin letters: the same");
+        assert_eq!(c("", 6)[0], "XX");
+        assert_eq!(c("陈 Trading", 6)[0], "TR");
+        assert_eq!(&c("Tan Ah Kow Trading Sdn Bhd", 6)[1..3], ["TAKTS2", "TAKTS3"], "cut short to fit the number");
+        assert_eq!(c("Acme", 3)[9], "A10");
+        assert_eq!(c("Acme", 6), c("Acme", 6), "the same name, the same codes");
+        let b = json!({"a": "Acme Trading", "z": "Zeta Trading", "cn": "陈氏贸易"});
+        let r = |x: &str| eval_with(&parse(x).unwrap(), &b, &Book);
+        assert_eq!(r("unique_code(z, Customer.customer_code, 6)").unwrap(), json!("ZT"));
+        assert_eq!(r("unique_code(a, Customer.customer_code, 6)").unwrap(), json!("AT3"), "AT and AT2 are taken");
+        assert_eq!(r("unique_code(cn, Customer.customer_code, 6)").unwrap(), json!("XX2"));
+        assert!(r("unique_code(a, Customer.customer_code, 1)").is_err());
+        assert!(parse("unique_code(a, customer_code, 6)").is_err());
+        assert!(eval(&parse("unique_code(a, Customer.customer_code, 6)").unwrap(), &b).unwrap_err().0.contains("only in an automation"));
+        assert_eq!(finds(&parse("unique_code(a, Customer.customer_code, 6)").unwrap())[0].1, "Customer");
+    }
+
+    #[test]
+    fn find_and_count_name_an_entity_and_a_field_and_ask_the_host() {
+        let b = json!({"sender": "a@x.com"});
+        let r = |x: &str| eval_with(&parse(x).unwrap(), &b, &Book).unwrap();
+        assert_eq!(r("find(Contact, email, sender)"), json!("false:Contact:email:\"a@x.com\":-"));
+        assert_eq!(r("find(Contact, email, sender).customer"), json!("false:Contact:email:\"a@x.com\":customer"));
+        assert_eq!(r("count('Contact', 'email', lower(sender))"), json!("true:Contact:email:\"a@x.com\":-"));
+        // the names are not fields of the record
+        let e = parse("find(Contact, email, sender).customer == null").unwrap();
+        assert_eq!(references(&e).0, vec!["sender"]);
+        assert_eq!(paths(&e), vec![vec!["sender"]]);
+        assert_eq!(finds(&e), vec![("find".to_string(), "Contact".to_string(), "email".to_string(), Some("customer".to_string()))]);
+        assert!(!FUNCTIONS.contains(&"find"), "only automations provide it");
+        assert!(eval(&e, &b).unwrap_err().0.contains("only in an automation"));
+        assert!(parse("find(Contact.x, email, sender)").unwrap_err().0.contains("must be the name of an entity"));
+        assert!(parse("find(Contact, email, sender).a.b").unwrap_err().0.contains("one field"));
+        assert!(parse("count(Contact, email, sender).a").is_err());
     }
 
     #[test]

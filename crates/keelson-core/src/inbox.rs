@@ -142,7 +142,7 @@ pub fn check(contract: &Value) -> Vec<String> {
 fn may_decide(contract: &Value, edef: &Value, actor: &Actor) -> bool {
     access::may_ever(contract, edef, actor, "read")
         && access::may_ever(contract, edef, actor, "update")
-        && transitions(edef).iter().any(|t| approval_from(t).is_some() && approvals::may_move(contract, actor, t))
+        && transitions(edef).iter().any(|t| approval_from(t).is_some() && approvals::may_move_for(contract, edef, actor, t))
 }
 
 /// The decisions `actor` may make on `cur` (a stored record of `ent`) right now.
@@ -164,7 +164,7 @@ fn decisions(db: &Connection, contract: &Value, ent: &str, edef: &Value, actor: 
     for t in transitions(edef) {
         let Some(from) = approval_from(t) else { continue };
         let Some(to) = t.get("to").and_then(|x| x.as_str()) else { continue };
-        if !from.iter().any(|s| s == state) || !strs(t.get("from")).contains(&state) || !approvals::may_move(contract, actor, t) {
+        if !from.iter().any(|s| s == state) || !strs(t.get("from")).contains(&state) || !approvals::may_move_for(contract, edef, actor, t) {
             continue;
         }
         let inputs = strs(t.get("inputs"));
@@ -280,7 +280,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, query: &str) -> Res
             SCAN
         );
         let Ok(mut st) = db.prepare(&sql) else { continue };
-        let binds: Vec<crate::db::Param> = waiting.iter().map(|s| crate::db::ToParam::to_param(s)).collect();
+        let binds: Vec<crate::db::Param> = waiting.iter().map(crate::db::ToParam::to_param).collect();
         let rows: Vec<Value> = match st.query_map(binds, |r| Ok(record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?))) {
             Ok(rows) => rows.flatten().collect(),
             Err(_) => continue,
@@ -305,12 +305,16 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, query: &str) -> Res
             let mut r = crate::fresh(db, contract, &ent, edef, cur);
             access::strip(&mut r, &hide);
             let summary: Map<String, Value> = cols.iter().filter(|c| !hide.contains(*c) && c.as_str() != field && !in_label.contains(*c)).filter_map(|c| r.get(c).map(|v| (c.clone(), v.clone()))).collect();
-            found.push((r.clone(), json!({
+            let mut item = json!({
                 "entity": ent, "id": r["id"], "version": r["version"],
                 "label": label.as_deref().and_then(|t| labels::of(t, &r)),
                 "state": r.get(field), "waiting_since": r["updated_at"],
                 "summary": summary, "decisions": ds,
-            })));
+            });
+            if crate::connectors::sending::connector_of(edef).is_some() {
+                item["subject"] = json!(crate::connectors::sending::preview::subject(db, contract, actor, edef, &r));
+            }
+            found.push((r, item));
         }
     }
     // newest waiting first, across entities

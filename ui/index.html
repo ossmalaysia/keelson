@@ -446,7 +446,7 @@ addEventListener('online',()=>ui.appBanner('off',null));addEventListener('offlin
 // A sign-in gate in front of the site (Cloudflare Access, a company proxy) answers the API with a
 // redirect to its own sign-in page, which a request cannot show. The page then loads itself again
 // past the service worker (`?signin=`, see sw.js) so the gate's page shows; once a minute at most.
-function gateSignIn(){const last=+(sessionStorage.getItem('keelson.gate')||0);if(Date.now()-last<60000)return false;sessionStorage.setItem('keelson.gate',String(Date.now()));location.replace('/?signin='+Date.now()+location.hash);return true}
+function gateSignIn(){const last=Number(sessionStorage.getItem('keelson.gate')||0);if(Date.now()-last<60000)return false;sessionStorage.setItem('keelson.gate',String(Date.now()));location.replace('/?signin='+Date.now()+location.hash);return true}
 if(/[?&]signin=/.test(location.search))history.replaceState(null,'','/'+location.hash);
 async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,redirect:'manual'})}
  catch(x){ui.appBanner('off',offlineBanner);throw new Error('You’re offline: this was not '+(m==='GET'?'loaded':'saved')+'. Try again when the connection is back.')}ui.appBanner('off',null);

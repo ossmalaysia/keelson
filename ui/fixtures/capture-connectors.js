@@ -4,8 +4,9 @@
 // `browser_run_code_unsafe` with any Keelson server running whose contract has a connector
 // entity called Mail, signed in once as an owner (OWNER / PASSWORD below).
 // Writes connectors-<state>-<390|1280>-<light|dark>.png into OUT.
-async (page) => {
-  const OUT = '/tmp/keelson-connectors/';        // change me; must exist
+globalThis.captureConnectors = async (page) => {
+  const OUT = ''; // set to a folder of your own for the screenshots (it must exist)
+  if (!OUT) throw new Error('Set OUT to a folder for the screenshots first');
   const BASE = 'http://127.0.0.1:18470/';
   const OWNER = 'owner', PASSWORD = 'paste the password `keelson user add` printed';
   const log = [];

@@ -6,8 +6,9 @@
 // States: empty, several, after-run (one failure opened), form (filled in, with its text and a check),
 // trace (a trial of a rule), draft (a trial kept as a test case).
 // Writes tests-<state>-<390|1280>-<light|dark>.png into OUT.
-async (page) => {
-  const OUT = '/tmp/keelson-tests/';              // change me; must exist
+globalThis.captureTests = async (page) => {
+  const OUT = ''; // set to a folder of your own for the screenshots (it must exist)
+  if (!OUT) throw new Error('Set OUT to a folder for the screenshots first');
   const BASE = 'http://127.0.0.1:18470/';
   const OWNER = 'owner', PASSWORD = 'paste the password `keelson user add` printed';
   const log = [];

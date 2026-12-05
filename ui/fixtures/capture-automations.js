@@ -6,8 +6,9 @@
 // States: empty (no run failed), several (rules, some failed), after-again (Run again pressed on one),
 // paused (a rule paused), error (an action refused, shown inside its card).
 // Writes automations-<state>-<390|1280>-<light|dark>.png into OUT.
-async (page) => {
-  const OUT = '/tmp/keelson-automations/';         // change me; must exist
+globalThis.captureAutomations = async (page) => {
+  const OUT = ''; // set to a folder of your own for the screenshots (it must exist)
+  if (!OUT) throw new Error('Set OUT to a folder for the screenshots first');
   const BASE = 'http://127.0.0.1:18471/';
   const OWNER = 'boss', PASSWORD = 'paste the password you gave `keelson user add`';
   const log = [];

@@ -2,8 +2,9 @@
 // The API answers below are made up. No account is needed. The service worker is kept off and
 // each screen is loaded fresh (an address that differs only after # would not reload the page).
 // Writes related-<state>-<390|1280>-<light|dark>.png into OUT.
-async (page) => {
-  const OUT = '/tmp/keelson-related/'; // change me; must exist
+globalThis.captureRelated = async (page) => {
+  const OUT = ''; // set to a folder of your own for the screenshots (it must exist)
+  if (!OUT) throw new Error('Set OUT to a folder for the screenshots first');
   const BASE = 'http://127.0.0.1:18470/';
   const lists = { Account: { title: 'Account', label: 'name', list: ['name', 'city'],
     fields: { name: { type: 'text', title: 'Name' }, city: { type: 'text', title: 'City' } },

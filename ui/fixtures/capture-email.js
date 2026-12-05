@@ -1,8 +1,9 @@
 // Paste into the Playwright MCP tool browser_run_code_unsafe with a Keelson server running.
 // The API answers below are made up. No account or mailbox is needed.
 // Writes email-<state>-<390|1280>-<light|dark>.png into OUT.
-async (page) => {
-  const OUT = '/tmp/keelson-email/'; // change me; must exist
+globalThis.captureEmail = async (page) => {
+  const OUT = ''; // set to a folder of your own for the screenshots (it must exist)
+  if (!OUT) throw new Error('Set OUT to a folder for the screenshots first');
   const BASE = 'http://127.0.0.1:18470/';
   const entity = 'OutgoingMail';
   const from = 'sales@example.test', shared = 'billing@example.test', to = 'maya@example.test';

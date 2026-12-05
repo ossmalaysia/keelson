@@ -1,7 +1,7 @@
 // Paste into Playwright MCP browser_run_code_unsafe. Use a running Keelson server.
 // All API calls are faked; no account credentials or live records are needed.
 // Create OUT inside this worktree first. Captures 5 states x 2 widths x 2 themes.
-async (page) => {
+globalThis.captureSummaries = async (page) => {
   const BASE = 'http://127.0.0.1:18471/';
   const OUT = 'engine/ui/fixtures/summaries-captures/';
   const log = [], calls = [];

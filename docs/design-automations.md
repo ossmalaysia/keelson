@@ -71,6 +71,11 @@ All values are expressions (the guard/invariant language, lookups allowed).
 
 `if:` is checked when the run starts, against the record as it is then.
 
+A step may have its own `if:` (beside the action, not inside a `for_each`),
+worked out on the record as the earlier steps left it: not true, the step is
+passed over and the run goes on. So later steps can depend on what earlier
+ones did, e.g. `if: "customer == null"` after a step that may have set it.
+
 ### Actions (`do`, in order)
 
 | Action | Effect |
@@ -80,6 +85,119 @@ All values are expressions (the guard/invariant language, lookups allowed).
 | `move: name` | a lifecycle move on this record (or `record:` its `part_of` parent) |
 | `create: {entity, data}` | create a record |
 | `for_each: {entity, via, where, do}` | `update`, `move` or `notify` on each record of `entity` whose ref `via` points at this one (at most 50). Each record's actions are one transaction with a row in `_automation_children`, so none is made twice; a refusal undoes that record's actions, is recorded and the others go on; the run then fails naming them and "Run again" retries only those (one no longer reached is `skipped`). Without transactions (the Worker) the row counts each action as it is made, so a retry continues the record from the next one |
+
+### Finding records by a value
+
+In an automation's `if`, a step's `if` and the values of `update` and
+`create` (not a schedule's `for.where`, not inside a `for_each`, and not in an
+automation that sends notifications), three functions read other records:
+
+| Expression | Gives |
+|---|---|
+| `find(Contact, email, sender)` | the id of the one Contact whose `email` equals `sender`; null when none or several do |
+| `find(Contact, email, sender).customer` | the one `customer` of the Contacts that match (those with none set say nothing); null when none match or they differ |
+| `count(Contact, email, sender)` | how many Contacts match |
+
+For "there is none", write `count(...) == 0`: `find(...) == null` also holds
+when several match (two contacts with one address, a domain listed twice).
+
+- The value is text or a list of text (any of them): `find(Contact, email,
+  addresses(to)).customer` is the customer of the known contacts among the
+  recipients, null when they belong to two customers.
+- An `email` field is compared ignoring case and surrounding spaces (with its
+  own index on the lower-cased, trimmed text); any other field exactly.
+- As the automation's role: a record its `where` hides, or a field it may not
+  read (to match on or to give back), is not found.
+- Bounded: the field must be indexed (`index: true`, `unique`, `searchable`, a
+  `ref`, or an indexed computed field), or the contract is refused; one
+  lookup reads at most 200 records and matches at most 50 values (past
+  either, null: no answer rather than part of one); one run makes at most 20
+  lookups (past that, the run fails saying so).
+- A derived value to find by is an indexed computed field:
+  `email_domain: { type: text, expr: "domain(email)", index: true }`. Every
+  computed value is kept with the record when it is written; `index: true`
+  (only for `type: text`/`email` worked out from the record's own stored
+  fields, no clock, link or rollup) makes the kept value exact and indexed.
+  Records written before the field existed or its expression changed are
+  worked out again when the contract loads, once per expression.
+- Text helpers (everywhere): `domain(address)` (lower-cased, `''` for a
+  non-address) and `addresses(text)` (the addresses in a comma- or
+  semicolon-separated list, lower-cased, each once).
+- Checks: the entity, field and `.field` exist; the field is indexed; a
+  value found and stored (or deciding an `if`) is readable, entity and
+  field, by every role that can read the field it lands in. A `where` that
+  limits which of those records a reader sees is not required: which record
+  is found is decided by a value the written record already holds.
+
+### Named values (`let`)
+
+```yaml
+let:
+  labels: "['Name', 'Email', 'Company']"
+  email: "labelled(body, 'Email', labels)"
+  address: "lower(trim(email))"
+if: "is_email(email)"
+```
+
+`let` names values worked out once per run, on the record as it is when the
+run starts, before `if` and `do`, in the order written (a later name may use
+an earlier one). The automation's `if`, each step's `if` and every step's
+values read them by name. A name is lower-case letters, digits and `_`, and
+may not hide a field of the entity that fired, an `as:` name or a word of the
+language (`id`, `user`, `null`, a function). A `find` or `count` in a `let`
+counts once toward the run's 20 lookups however often the name is read. For
+the leak checks a name counts as the fields its expression reads (so
+`shares` still decides). Not in an automation that sends notifications. The
+change review lists the names when they are added or changed. The values are kept with the run: "Run again" after a later step failed uses the same values, not ones worked out again.
+
+### Naming a record a step makes
+
+`create: { entity: Customer, as: lead, data: {...} }` lets later steps read
+`lead.id` and `lead.<field>` (as the role may read it): create a Customer,
+then a Contact with `customer: "lead.id"`, then set fields on the record that
+fired. A create passed over by its `if` (or still to come) leaves `lead` a
+record with no values, so `lead.id` is null (`coalesce(lead.id, ...)`). The
+name and id are written with the step (`_automation_runs.named`), so a run
+that stops after it and is run again still knows the record. Values read
+from it are not leak-checked again: they were worked out by this
+automation's own expressions, checked where the record was made.
+
+### Text from a form, and codes
+
+- `labelled(body, 'Company', ['Name', 'Email', 'Company', 'Phone'])`: for
+  plain-text form mails (each label on its own line, its value on the next,
+  an empty value has no line): the next non-empty line after the first line
+  that is the label (case and surrounding spaces aside); null when that line
+  is one of the listed labels (the value was empty), the text ends, or the
+  label is absent. A longer line that only contains the word is not a label.
+- `is_email(x)`: one plain address (not `Name <a@b>`, not a list).
+- `unique_code(name, Customer.customer_code, 6)` (automations only):
+  capitals and digits from the name (initials, then the first word to reach
+  2; `XX` for a name with fewer Latin letters or digits, e.g. Chinese), at
+  most 6, then `AC2`, `AC3`, ... while taken (checked against every record,
+  not only those the role reads; 50 tries; one lookup). Deterministic for
+  the same data. The field must be `unique: true`: on one server writes are
+  made one at a time, so the code is checked and taken in one step. If a
+  record with that code appeared in between (another process), `unique`
+  refuses the create, the run fails, and "Run again" picks the next free
+  code. `unique` is a check before the insert, not a database constraint,
+  so two processes writing to one PostgreSQL database at the same instant
+  could both keep one code (as for any `unique` field).
+
+### Running once on existing records
+
+An automation with `when: { created: true }` can be run once on the records
+made before it: `keelson automation run-existing <name>`, `POST
+/api/v1/automations/{name}/existing` with `{"after": "<id>", "limit": 200}`
+(owner, page by page until `done`), or the MCP tool
+`run_automation_on_existing`. Each record gets an ordinary queued run (so: as
+the automation's role, `if` checked when it starts, each write audited as the
+automation, "Run again" for failures, its own chain), keyed (automation,
+definition fingerprint, record): repeating a page or the whole pass queues
+nothing twice, and a changed automation can be run over them again. Runs show
+`trigger: existing record` and `fired_by` the person; the reply counts this
+pass's runs by status. Other triggers are refused: for them "would the
+trigger accept this record" has no answer.
 
 ## How it runs
 
@@ -93,8 +211,19 @@ All values are expressions (the guard/invariant language, lookups allowed).
   with an account: user names have no `:`). The audit row records that actor
   and the run id; the run records the person whose change fired it.
   `current_user` cannot be filled by an automation: validation refuses an
-  automation whose move `set`s it or whose `create` target defaults to it, or
-  that writes a `type: user` field.
+  automation whose move `set`s it, that writes a `type: user` field, or
+  whose `create` target defaults a field to it unless the create's `data`
+  sets that field (`created_login: "null"`: left empty; an automation may
+  leave such a field empty on create even when its role may not write it).
+- **Sharing on purpose.** `shares: [body, sender]` on an automation names
+  fields of the entity that fired that it may copy into what it writes and
+  branch on, although some readers of what it writes cannot read them. Only
+  those fields are exempt from the copy and `if` checks; each must exist and
+  be read by the automation. Change review adds an access-change line: "<name>
+  now shares Mail.body and Mail.sender with everyone who can read the
+  Customer and Contact records it creates or changes" (or "no longer
+  shares"). The access overview (`GET /api/v1/access`) lists roles and
+  entities only, not automations, so it does not show it.
 - **The queue.** `_automation_runs`: automation, entity, record id, trigger,
   key, due_at, step (index of the last completed action), attempts, status
   (`queued`, `done`, `failed`, `cancelled`, `skipped`), error, error count,
@@ -152,9 +281,20 @@ flags a new or wider `run_as` grant as widening access.
 
 ## Admin
 
-Build → Automations: each automation, recent runs, failures with error and
-count, "Run again", and pause. `GET /api/v1/automations/runs?status=failed`,
-and the same over MCP.
+Build → Automations (plan: `docs/plans/automation-admin.md`): each rule with its
+run counts and pause, and the failed runs with the error, "Try the rule" and
+"Run again". All of it is on REST (`GET /api/v1/automations`,
+`GET /api/v1/automations/runs?status=failed`, `POST .../runs/{id}/retry`,
+`PUT /api/v1/automations/{name}/paused`, `POST /api/v1/automations/{name}/try`)
+and MCP (`list_automations`, `list_automation_runs`, `retry_automation_run`,
+`pause_automation`, `try_automation`).
+
+When a run ends as `failed` (after its retries), each owner gets a
+notification, "<rule> failed on one <entity>", linking to `#/Automations`,
+with the error cut to 200 characters (owners may read all data). Only the
+first failure of a burst alerts: none while another run of the same rule is
+still `failed`. The written steps for an AI client to find and fix a failed
+rule are in `skills/keelson/SKILL.md` ("A rule failed").
 
 ## Not in version 1
 
@@ -165,6 +305,10 @@ quotation's lines into an invoice (roadmap item 3). Purchase approval's
 exist.
 
 ## Built so far
+
+Finding records by a value, a step's own `if`, indexed computed fields and
+running once on existing records (see above) were added for filing mail
+(`docs/connectors.md`, "Filing mail").
 
 Change triggers (`created`, `changed`, `moves`), `if`, the four actions,
 the contract checks, the queue, the runner (native thread, `keelson dev`,

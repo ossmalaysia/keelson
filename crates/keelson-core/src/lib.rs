@@ -7,8 +7,10 @@ pub mod approvals;
 pub mod assets;
 pub mod auth;
 pub mod automations;
+pub mod cases;
 pub mod blocks;
 pub mod changes;
+pub mod connectors;
 pub mod db;
 pub mod display;
 pub mod documents;
@@ -19,6 +21,7 @@ pub mod import;
 pub mod inbox;
 pub mod labels;
 pub mod listing;
+pub mod views;
 pub mod lookups;
 pub mod mcp;
 pub mod numbering;
@@ -28,7 +31,9 @@ pub mod parts;
 pub mod pdf;
 pub mod push;
 pub mod pwa;
+pub mod related;
 pub mod remote_access;
+pub mod backups;
 pub mod search;
 pub mod users;
 
@@ -93,6 +98,11 @@ pub fn throttle_ip() -> Option<String> {
 thread_local! {
     /// A time fixed with `set_time`, instead of the platform's.
     static FIXED_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time fixed on this thread with `set_time`, if any.
+pub fn fixed_time() -> Option<u64> {
+    FIXED_TIME.with(std::cell::Cell::get)
 }
 
 /// Fixes the time on this thread (`None`: the platform's clock again). For
@@ -224,6 +234,8 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", params![]);
     }
     ddl.push_str(files::DDL);
+    ddl.push_str(connectors::DDL);
+    ddl.push_str(connectors::sending::DDL);
     ddl.push_str(numbering::DDL);
     ddl.push_str(assets::DDL);
     ddl.push_str(documents::DDL);
@@ -241,6 +253,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     // audit logs from before the client address was recorded
     let _ = db.execute(if db.is_postgres() { "ALTER TABLE _audit ADD COLUMN IF NOT EXISTS ip TEXT" } else { "ALTER TABLE _audit ADD COLUMN ip TEXT" }, params![]);
     documents::migrate(db);
+    connectors::migrate(db);
     // databases created by an earlier build of automations
     for m in automations::MIGRATIONS {
         let _ = db.execute(m, params![]);
@@ -248,12 +261,14 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     // date automations and schedules added or changed are armed from now
     automations::clock::sync(db, contract);
     ensure_indexes(db, contract);
+    refresh_stored(db, contract);
     Ok(())
 }
 
 /// The fields of an entity that get an index: links to other records (`ref`),
 /// `unique` and `searchable` fields, the lifecycle field, and any field marked
-/// `index: true`. These are the fields Keelson looks up by and people filter on.
+/// `index: true`, computed fields kept with the record included. These are the
+/// fields Keelson looks up by and people filter on.
 pub fn indexed_fields(edef: &Value) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for (name, f) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
@@ -262,12 +277,97 @@ pub fn indexed_fields(edef: &Value) -> Vec<String> {
             out.push(name.clone());
         }
     }
+    out.extend(stored_computed(edef));
     if let Some(lf) = edef.get("lifecycle").and_then(|l| l.get("field")).and_then(|f| f.as_str()) {
         if !out.iter().any(|n| n == lf) {
             out.push(lf.to_string());
         }
     }
     out
+}
+
+/// Computed fields marked `index: true`. Every computed value is kept with the
+/// record when it is written; one of these is worked out from the record's own
+/// stored fields only (no link, rollup or clock), so the kept value is always
+/// the value, and it gets an index: records can be found by it (`find` in
+/// automations). Records written before it existed or changed are brought up
+/// to date when the contract loads (`refresh_stored`).
+pub fn stored_computed(edef: &Value) -> Vec<String> {
+    edef.get("computed")
+        .and_then(|c| c.as_object())
+        .into_iter()
+        .flatten()
+        .filter(|(_, d)| d.get("index") == Some(&Value::Bool(true)) && d.get("expr").is_some())
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Contract checks for `index:` on a computed field.
+pub fn stored_computed_errors(ename: &str, edef: &Value, name: &str, cdef: &Value) -> Vec<String> {
+    let at = format!("{}.computed.{}.index", ename, name);
+    match cdef.get("index") {
+        None | Some(Value::Bool(false)) => return vec![],
+        Some(Value::Bool(true)) => {}
+        Some(_) => return vec![format!("{}: must be true or false", at)],
+    }
+    let Some(src) = cdef.get("expr").and_then(|e| e.as_str()) else { return vec![format!("{}: only a computed field with `expr` can be indexed, not a rollup", at)] };
+    let mut errs = vec![];
+    if !matches!(cdef.get("type").and_then(|t| t.as_str()), Some("text" | "email")) {
+        errs.push(format!("{}: an indexed computed field must be `type: text` or `type: email`", at));
+    }
+    if let Ok(ast) = keelson_expr::parse(src) {
+        let (_, calls) = keelson_expr::references(&ast);
+        for p in keelson_expr::paths(&ast) {
+            if p.len() > 1 || (edef.pointer(&format!("/fields/{}", p[0])).is_none() && !matches!(p[0].as_str(), "null" | "true" | "false")) {
+                errs.push(format!("{}: `{}` is not a stored field of {}; an indexed computed field is worked out from the record's own stored fields only, so its kept value never goes stale", at, p.join("."), ename));
+            }
+        }
+        for c in calls.iter().filter(|c| matches!(c.as_str(), "today" | "now")) {
+            errs.push(format!("{}: it uses {}(), so its kept value would go stale; an indexed computed field cannot depend on the time", at, c));
+        }
+    }
+    errs
+}
+
+/// Brings the kept value of each indexed computed field (`stored_computed`) up
+/// to date on records written before it existed or last changed: once per
+/// definition, remembered in `_stored_computed`; and, on every load, on
+/// records that have none (loaded by `keelson import`, which runs no rules). A derived value, like an
+/// index: the records' versions and audit are not touched.
+pub fn refresh_stored(db: &Connection, contract: &Value) {
+    let _ = db.execute_batch("CREATE TABLE IF NOT EXISTS _stored_computed (entity TEXT NOT NULL, field TEXT NOT NULL, expr TEXT NOT NULL, PRIMARY KEY (entity, field))");
+    for (ent, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+        for f in stored_computed(edef) {
+            let src = edef.pointer(&format!("/computed/{}/expr", f)).and_then(|e| e.as_str()).unwrap_or("").to_string();
+            let done: Option<String> = db.query_row("SELECT expr FROM _stored_computed WHERE entity = ?1 AND field = ?2", params![ent, f], |r| r.get(0)).ok();
+            // the expression unchanged: only records with no kept value (written around the rules, e.g. by `keelson import`), through the index
+            let sql = if done.as_deref() == Some(src.as_str()) {
+                format!("SELECT id, data FROM \"{}\" WHERE {} IS NULL", ent, db.data_field(&f))
+            } else {
+                format!("SELECT id, data FROM \"{}\"", ent)
+            };
+            let only: std::collections::BTreeSet<String> = [f.clone()].into_iter().collect();
+            let computed = keelson_engine::Computed::compile_only(edef, &only);
+            let rows: Vec<(String, String)> = match db.prepare(&sql) {
+                Ok(mut st) => st.query_map(params![], |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default(),
+                Err(_) => continue,
+            };
+            let mut ok = true;
+            for (id, data) in rows {
+                let Ok(mut rec) = serde_json::from_str::<Value>(&data) else { continue };
+                let before = rec.get(&f).cloned();
+                computed.apply(edef, &mut rec);
+                if rec.get(&f) != before.as_ref() {
+                    // only if the record was not written meanwhile (a write keeps the value itself)
+                    ok &= db.execute(&format!("UPDATE \"{}\" SET data = ?1 WHERE id = ?2 AND data = ?3", ent), params![rec.to_string(), id, data]).is_ok();
+                }
+            }
+            if ok && done.as_deref() != Some(src.as_str()) {
+                let _ = db.execute("DELETE FROM _stored_computed WHERE entity = ?1 AND field = ?2", params![ent, f]);
+                let _ = db.execute("INSERT INTO _stored_computed (entity, field, expr) VALUES (?1, ?2, ?3)", params![ent, f, src]);
+            }
+        }
+    }
 }
 
 /// The sets of fields an entity's `unique` says must be unique together:
@@ -331,6 +431,15 @@ pub fn ensure_indexes(db: &Connection, contract: &Value) {
                 eprintln!("keelson: could not create index on {}.{}: {}", ent, cols.join("+"), e);
             }
         }
+        // an indexed email field is also found ignoring case and spaces (`find` in automations)
+        for f in indexed_fields(edef).into_iter().filter(|f| lookups::email_field(edef, f)) {
+            let name = format!("{}_ci", index_name(ent, &f));
+            let sql = format!("CREATE INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({})", name, ent, lookups::match_sql(db, edef, &f));
+            if let Err(e) = db.execute(&sql, params![]) {
+                eprintln!("keelson: could not create index on {}.{}: {}", ent, f, e);
+            }
+            want.push((name, vec![f]));
+        }
         let mut want: Vec<String> = want.into_iter().map(|(n, _)| fit(n)).collect();
         for (name, expr) in db.list_indexes(ent, edef) {
             if let Err(e) = db.execute(&format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON \"{ent}\" ({expr})"), params![]) {
@@ -353,6 +462,16 @@ pub fn ensure_indexes(db: &Connection, contract: &Value) {
                 let _ = db.execute(&format!("DROP INDEX IF EXISTS \"{}\"", name), params![]);
             }
         }
+    }
+}
+
+/// The contract tests a request carries (`cases`: a list, or YAML text), if any.
+fn cases_in(b: &Map<String, Value>) -> Result<Option<Vec<Value>>, ApiErr> {
+    match b.get("cases") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => Ok(Some(a.clone())),
+        Some(Value::String(t)) => cases::parse(t).map(Some).map_err(|e| (422, "invalid_cases", e, Some("cases".to_string()))),
+        Some(_) => Err((422, "invalid_cases", "cases: a list of cases, or their YAML".to_string(), Some("cases".to_string()))),
     }
 }
 
@@ -386,7 +505,8 @@ pub fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Res
 }
 
 pub fn check_contract(c: &Value) -> Vec<String> {
-    let mut errs = vec![];
+    let mut errs = views::check(c);
+    errs.extend(related::check(c));
     if let Err(e) = timezone_offset(c) {
         errs.push(e);
     }
@@ -426,6 +546,28 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                                 if !ents.contains_key(target) {
                                     errs.push(format!("{}.{}: ref to unknown entity `{}`", name, fname, target));
                                 }
+                            }
+                        }
+                    }
+                }
+                for section in ["fields", "computed"] {
+                    for (fname, fdef) in def.get(section).and_then(Value::as_object).into_iter().flatten() {
+                        if let Some(currency) = fdef.get("currency") {
+                            let prefix = format!("{name}.{fname}");
+                            if fdef["type"] != "money" {
+                                errs.push(format!("{prefix}: currency is only allowed on money fields"));
+                            } else if let Some(field) = currency.as_str() {
+                                let target = def["fields"].get(field).or_else(|| def["computed"].get(field));
+                                let fixed_code = field.len() == 3 && field.bytes().all(|b| b.is_ascii_uppercase());
+                                match target {
+                                    // a fixed currency for every value (`currency: MYR`)
+                                    None if fixed_code => {}
+                                    None => errs.push(format!("{prefix}: currency `{field}` is not a field of {name} (name a field, or a fixed code such as MYR)")),
+                                    Some(f) if !matches!(f["type"].as_str(), Some("enum" | "text")) => errs.push(format!("{prefix}: currency `{field}` must be enum or text")),
+                                    _ => {}
+                                }
+                            } else {
+                                errs.push(format!("{prefix}: currency must name an enum or text field"));
                             }
                         }
                     }
@@ -572,7 +714,8 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
     }
     for (k, fdef) in fields {
         if creating && !out.contains_key(k) {
-            if let Some(d) = fdef.get("default") {
+            // `current_user` is a keyword, filled in (or left empty) by whoever creates the record
+            if let Some(d) = fdef.get("default").filter(|d| d.as_str() != Some("current_user")) {
                 out.insert(k.clone(), d.clone());
             }
         }
@@ -629,10 +772,8 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
                     return Err((422, "invalid_phone", format!("{} must be a phone number, such as +60 12-345 6789", label(k, fdef)), Some(k.clone())));
                 }
             }
-            "url" => {
-                if !val.as_str().map(|s| is_url(s.trim())).unwrap_or(false) {
-                    return Err((422, "invalid_url", format!("{} must be a web address starting with https://", label(k, fdef)), Some(k.clone())));
-                }
+            "url" if !val.as_str().map(|s| is_url(s.trim())).unwrap_or(false) => {
+                return Err((422, "invalid_url", format!("{} must be a web address starting with https://", label(k, fdef)), Some(k.clone())));
             }
             _ => {}
         }
@@ -736,6 +877,7 @@ pub fn work_out(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&s
 /// children (or a `where` on them) never reads a child's stale stored total.
 const ROLLUP_DEPTH: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str>, rec: &mut Value, depth: usize, link_depth: usize, only: Option<&std::collections::BTreeSet<String>>) {
     let contract = loader.contract;
     let Some(computed) = edef.get("computed").and_then(|c| c.as_object()) else { return };
@@ -902,6 +1044,10 @@ pub fn check_locked(ent: &str, edef: &Value, cur: &Value) -> Result<(), ApiErr> 
 /// taken out of the request before. A change of stage with no move leading
 /// there is left for the lifecycle check to refuse with its own message.
 pub fn check_lock_moves(ent: &str, edef: &Value, old: &Value, new: &Map<String, Value>) -> Result<(), ApiErr> {
+    check_lock_moves_as(ent, edef, old, new, None)
+}
+
+fn check_lock_moves_as(ent: &str, edef: &Value, old: &Value, new: &Map<String, Value>, actor: Option<&Actor>) -> Result<(), ApiErr> {
     if lock_of(edef, old) != Some(Lock::Moves) {
         return Ok(());
     }
@@ -928,7 +1074,7 @@ pub fn check_lock_moves(ent: &str, edef: &Value, old: &Value, new: &Map<String, 
         let before = old.get(k).unwrap_or(&Value::Null);
         // a file is the same file whether it is sent as an id or as its description
         let same = if edef.pointer(&format!("/fields/{}/type", k)).and_then(|t| t.as_str()) == Some("file") { files::ids_in(Some(v)) == files::ids_in(Some(before)) } else { same_value(v, before) };
-        if !same {
+        if !same && !actor.is_some_and(|a| connectors::sending::fills_result(a, edef, k, old, new)) {
             let fdef = edef.pointer(&format!("/fields/{}", k)).cloned().unwrap_or(Value::Null);
             return Err((409, "record_locked", format!("this {} is {} and {} can no longer be changed; {}", ent, state, label(k, &fdef), only), Some(k.clone())));
         }
@@ -1011,6 +1157,16 @@ pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, ede
     }
     approvals::protect_set_fields(edef, mv, old, &rec)?;
     numbering::protect(edef, old, &rec)?;
+    // a connector's fields: only the connector changes them
+    connectors::protect(edef, actor, old, &rec)?;
+    // every create path, not only POST: a connector entity's records come from its connector
+    if old.is_none() {
+        connectors::check_create(ent, edef, actor)?;
+    }
+    // the send move: the document attached and the mail answered must be ones this person may read
+    if connectors::sending::is_on(edef, mv) {
+        connectors::sending::check_refs(db, contract, edef, actor, &rec)?;
+    }
     // totals and the records read through links first, so guards and invariants can use them
     work_out(&loader, ent, edef, id, &mut rec);
     let mut v = keelson_engine::check_transition_as(edef, old, &rec, Some(&access::user_binding(contract, actor)));
@@ -1106,7 +1262,7 @@ pub fn needs_computed(edef: &Value, query: &str) -> bool {
             "q" => !v.trim().is_empty(),
             "sort" => computed.contains_key(v.trim_start_matches('-')),
             "limit" | "offset" => false,
-            field => computed.contains_key(field),
+            field => computed.contains_key(listing::filter_key(field).0),
         }
     })
 }
@@ -1127,6 +1283,12 @@ pub fn apply_query(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<
 
 /// `apply_query`, plus how many records matched before paging.
 pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<Value>, Option<usize>, usize), ApiErr> {
+    query_page_at(edef, query, items, 0, None).map(|(items, next, total, _)| (items, next, total))
+}
+
+/// The page, the next offset, the total and (keyset only) how many records
+/// were left out for an empty sort field.
+pub(crate) fn query_page_at(edef: &Value, query: &str, items: Vec<Value>, offset_min: i32, seek: Option<&listing::Seek>) -> Result<(Vec<Value>, Option<usize>, usize, usize), ApiErr> {
     let mut items = items;
     let mut limit: Option<usize> = None;
     let mut offset: usize = 0;
@@ -1168,39 +1330,51 @@ pub fn query_page(edef: &Value, query: &str, items: Vec<Value>) -> Result<(Vec<V
             sort = Some((field, desc));
             continue;
         }
-        if !declared(edef, &k) {
-            return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is not a field", k), Some(k)));
-        }
-        if is_file_field(edef, &k) {
-            return Err((400, "unknown_filter", format!("cannot filter on `{}`: it is a file field", k), Some(k)));
-        }
-        let v = filter_value(edef, &k, v);
-        items.retain(|r| match r.get(&k) {
-            Some(Value::String(s)) => *s == v,
-            Some(Value::Null) | None => v.is_empty(),
-            Some(other) => other.to_string() == v,
-        });
+        let v = listing::prepare_filter(edef, &k, v, offset_min)?;
+        items.retain(|r| listing::matches_filter(edef, &k, &v, r));
     }
-    if let Some((field, desc)) = sort {
-        // Numbers by value, everything else as text; records with no value go last either way.
+    // Numbers by value, everything else as text.
+    let value_cmp = |x: &Value, y: &Value| match (x.as_f64(), y.as_f64()) {
+        (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+        _ => x.as_str().map(String::from).unwrap_or_else(|| x.to_string()).cmp(&y.as_str().map(String::from).unwrap_or_else(|| y.to_string())),
+    };
+    let id_of = |r: &Value| r.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    // keyset (listing::Seek): only records with a value; ties by id, in the sort's direction
+    let before = items.len();
+    if let (Some(_), Some((field, _))) = (seek, &sort) {
+        items.retain(|r| r.get(field).is_some_and(|v| !v.is_null() && v.as_str() != Some("")));
+    }
+    let missing = before - items.len();
+    if let Some((field, desc)) = &sort {
+        // Records with no value go last either way.
         items.sort_by(|a, b| {
-            let (x, y) = (a.get(&field).filter(|v| !v.is_null()), b.get(&field).filter(|v| !v.is_null()));
+            let (x, y) = (a.get(field).filter(|v| !v.is_null()), b.get(field).filter(|v| !v.is_null()));
             let ord = match (x, y) {
                 (None, None) => return std::cmp::Ordering::Equal,
                 (None, Some(_)) => return std::cmp::Ordering::Greater,
                 (Some(_), None) => return std::cmp::Ordering::Less,
-                (Some(x), Some(y)) => match (x.as_f64(), y.as_f64()) {
-                    (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => x.as_str().map(String::from).unwrap_or_else(|| x.to_string()).cmp(&y.as_str().map(String::from).unwrap_or_else(|| y.to_string())),
-                },
+                (Some(x), Some(y)) => value_cmp(x, y),
             };
-            if desc { ord.reverse() } else { ord }
+            let ord = if seek.is_some() { ord.then_with(|| id_of(a).cmp(&id_of(b))) } else { ord };
+            if *desc { ord.reverse() } else { ord }
         });
     }
     let total = items.len();
+    if let (Some(listing::Seek { after: Some((v, after)), .. }), Some((field, desc))) = (seek, &sort) {
+        items.retain(|r| {
+            let ord = value_cmp(&r[field.as_str()], v).then_with(|| id_of(r).as_str().cmp(after.as_str()));
+            if *desc { ord.is_lt() } else { ord.is_gt() }
+        });
+    }
+    if seek.is_some() {
+        let more = limit.is_some_and(|n| items.len() > n);
+        items.truncate(limit.unwrap_or(usize::MAX));
+        let next = more.then_some(items.len());
+        return Ok((items, next, total, missing));
+    }
     let items: Vec<Value> = items.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
     let next = offset + items.len();
-    Ok((items, if limit.is_some() && next < total { Some(next) } else { None }, total))
+    Ok((items, if limit.is_some() && next < total { Some(next) } else { None }, total, missing))
 }
 
 /// Takes `labels=1` (or `true`) out of a query string. Like `q`, `sort`,
@@ -1258,9 +1432,8 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     let mut validated;
     let plan;
     let mut data;
-    let id: String;
     let mut old_rec: Option<Value> = None;
-    match target {
+    let id = match target {
         None => {
             validated = validate(edef, &input, None)?;
             plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
@@ -1268,7 +1441,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             if !access::can(db, contract, edef, actor, "create", &Value::Object(data.clone())) {
                 return Err(denied(&format!("create this {}", ent)));
             }
-            id = new_id();
+            new_id()
         }
         Some((rid, cur)) => {
             let empty = Map::new();
@@ -1285,20 +1458,38 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             validated = validate(edef, &input, Some(base))?;
             plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
             // in one of `lock_states`, a move and nothing else (before a number is taken)
-            check_lock_moves(ent, edef, &old, &validated)?;
+            check_lock_moves_as(ent, edef, &old, &validated, Some(actor))?;
             data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
-            old_rec = Some(old);
-            // the result must still be something this person is allowed to hold
-            if !access::can(db, contract, edef, actor, "update", &Value::Object(data.clone())) {
+            old_rec = Some(old.clone());
+            // the result must still be something this person is allowed to hold. A save that is only a
+            // lifecycle move (the stage and what the move fills in changed, nothing else) needs the
+            // result to stay readable, not editable: "edit while a draft" must not stop the move that
+            // ends the draft (submit), and a move cannot carry the record out of reach otherwise.
+            let result = Value::Object(data.clone());
+            let only_move = keelson_engine::find_move(edef, Some(&old), &result).is_some_and(|mv| {
+                let stage = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).unwrap_or("");
+                let set: Vec<&str> = mv.get("set").and_then(|s| s.as_object()).map(|s| s.keys().map(String::as_str).collect()).unwrap_or_default();
+                let inputs: Vec<&str> = mv.get("inputs").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+                {
+                    // an empty value is the same however it is written (no value, `[]`, `""`)
+                    let empty = |v: Option<&Value>| match v { None | Some(Value::Null) => true, Some(Value::Array(a)) => a.is_empty(), Some(Value::String(t)) => t.is_empty(), _ => false };
+                    fields.keys().all(|k| k == stage || set.contains(&k.as_str()) || inputs.contains(&k.as_str())
+                        || old.get(k) == data.get(k) || (empty(old.get(k)) && empty(data.get(k))))
+                }
+            });
+            if !access::can(db, contract, edef, actor, if only_move { "read" } else { "update" }, &result) {
                 return Err(denied(&format!("make this change to the {}", ent)));
             }
-            id = rid.to_string();
+            rid.to_string()
         }
-    }
+    };
     // a part: its parents' locks, and their rules as they will be after this write
     parts::before_write(db, contract, actor, ent, edef, &id, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
     // the move this write makes decides whether a number is due and which documents are kept
     let mv = keelson_engine::find_move(edef, old_rec.as_ref(), &Value::Object(data.clone())).cloned();
+    if !db.transactional() && connectors::sending::is_on(edef, mv.as_ref()) {
+        return Err((409, "send_unavailable", "Sending email needs the native Keelson server".into(), None));
+    }
     let creating = target.is_none();
     let numbered = numbering::due(edef, creating, mv.as_ref(), &data);
     // documents kept on this move: in a batch, made at its end from the records
@@ -1352,17 +1543,22 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
                         }
                     }
                 }
-                db.execute(
-                    &format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent),
-                    params![Value::Object(data).to_string(), now(), id],
-                )
-                .map_err(dberr)?;
+                let mut sql = format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent);
+                let mut args = params![Value::Object(data).to_string(), now(), id];
+                if edef.get("send").is_some() {
+                    sql.push_str(" AND version = ?4");
+                    args.extend(params![cur["version"].as_i64()]);
+                }
+                if db.execute(&sql, args).map_err(dberr)? == 0 && edef.get("send").is_some() {
+                    return Err((409, "conflict", "this record was changed by someone else; reload and try again".into(), None));
+                }
                 audit(db, ent, &id, "update");
             }
         }
         files::apply(db, ent, &id, &plan);
         // last: the automations this write fires, committed with it or not at all
         let version = target.and_then(|(_, cur)| cur.get("version").and_then(|v| v.as_i64())).map(|v| v + 1).unwrap_or(1);
+        connectors::sending::enqueue(db, ent, edef, &id, version, mv.as_ref(), actor)?;
         automations::on_write(db, contract, ent, &id, old_rec.as_ref(), &data, mv.as_ref(), version)
     });
     if !matches!(done, Ok(Ok(()))) {
@@ -1412,6 +1608,9 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         return Err((404, "not_found", "no such route".to_string(), None));
     }
     match (method, parts[2], parts.len()) {
+        ("POST", "summarize", 3) => { need(actor, Scope::Use)?; return Ok((200, views::summarize(db, contract, actor, &Value::Object(parse_body(body)?))?)) },
+        ("GET", "views", 3) => { need(actor, Scope::Use)?; return Ok((200, json!({"items": views::list(contract, actor)}))) },
+        ("GET", "views", 4) => { need(actor, Scope::Use)?; return Ok((200, views::run(db, contract, actor, parts[3], &views::query_args(query)?)?)) },
         ("GET", "audit", 3) => {
             // The whole log names every record id, actor and account change across all entities,
             // regardless of record read rules, so only an admin reads it.
@@ -1500,8 +1699,12 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         access::strip(&mut r, &hide);
         r
     };
+    // an automation creating a record leaves a field filled with the person creating it empty, even one its role may not write
+    let left_empty = |k: &str, v: &Value| {
+        method == "POST" && actor.name.starts_with("automation:") && (v.is_null() || v.as_str() == Some("")) && edef.pointer(&format!("/fields/{}/default", k)).and_then(|d| d.as_str()) == Some("current_user")
+    };
     let writes_blocked = |input: &Map<String, Value>| -> Result<(), ApiErr> {
-        match input.keys().find(|k| no_write.contains(*k)) {
+        match input.iter().find(|(k, v)| no_write.contains(*k) && !left_empty(k, v)).map(|(k, _)| k) {
             Some(k) => Err((403, "field_not_allowed", format!("your role does not allow you to set `{}`", k), Some(k.clone()))),
             None => Ok(()),
         }
@@ -1513,9 +1716,16 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
             }
             "POST" => {
                 let mut input = parse_body(body)?;
+                // records of a connector entity are made by its connector alone
+                connectors::check_create(ent, edef, actor)?;
                 writes_blocked(&input)?;
+                let own_connector = connectors::is_own(actor, edef);
                 for (k, d) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
                     if d.get("default").and_then(|x| x.as_str()) == Some("current_user") && !input.contains_key(k) {
+                        // the app itself, filling a connector entity: no person to name, so left empty
+                        if own_connector {
+                            continue;
+                        }
                         if actor.key {
                             return Err((422, "invalid_user", format!("{} is filled with the person creating the record, so someone signed in must create it, not an API key", label(k, d)), Some(k.clone())));
                         }
@@ -1562,6 +1772,8 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 if !access::can(db, contract, edef, actor, "delete", &cur) {
                     return Err(denied(&format!("delete this {}", ent)));
                 }
+                // removed at the source is kept and flagged, never deleted
+                connectors::check_delete(ent, edef)?;
                 check_locked(ent, edef, &cur)?;
                 parts::before_write(db, contract, actor, ent, edef, id, Some(&cur), None)?;
                 db.transaction(|| {
@@ -1636,6 +1848,22 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         // answered by http.rs, only for an admin's UI session on this machine (remote_access.rs).
         ("GET", ["remote-access"]) => Ok((200, remote_access::status(actor, false).map_err(|(c, code, m)| (c, code, m, None))?)),
         (_, ["remote-access", ..]) => Err((403, "local_only", remote_access::LOCAL_ONLY.to_string(), None)),
+        // ---- connectors: the native host's settings, status and sync (connectors/service.rs)
+        ("GET", ["connectors", ent, "sends"]) => Ok((200, connectors::sending::list(app, actor, ent, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
+        ("GET", ["connectors"]) => Ok((200, connectors::service::call(actor, &app.contract, "status", None, &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("PUT", ["connectors", ent, "settings"]) => Ok((200, connectors::service::call(actor, &app.contract, "settings", Some(ent), &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("POST", ["connectors", ent, action @ ("connect" | "disconnect")]) => Ok((200, connectors::service::call(actor, &app.contract, action, Some(ent), &Value::Object(parse_body(if body.trim().is_empty() { "{}" } else { body })?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("GET", ["connectors", ent, "connect"]) => Ok((200, connectors::service::call(actor, &app.contract, "connect_state", Some(ent), &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("GET", ["connectors", ent, "mailboxes"]) => {
+            // `?verify=<address>`: check one typed address on the spot
+            let verify = full.split_once('?').map(|x| x.1).unwrap_or("").split('&').find_map(|kv| kv.strip_prefix("verify=")).map(pct);
+            Ok((200, connectors::service::call(actor, &app.contract, "mailboxes", Some(ent), &json!({"verify": verify})).map_err(|(c, code, m)| (c, code, m, None))?))
+        }
+        ("POST", ["connectors", ent, action @ ("check" | "sync" | "reread")]) => Ok((200, connectors::service::call(actor, &app.contract, action, Some(ent), &Value::Object(parse_body(if body.trim().is_empty() { "{}" } else { body })?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("GET", ["backups"]) => Ok((200, backups::call(actor, "status", &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("PUT", ["backups", "settings"]) => Ok((200, backups::call(actor, "settings", &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("POST", ["backups", action @ ("run" | "check")]) => Ok((200, backups::call(actor, action, &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("POST", ["backups", "r2", action @ ("verify" | "buckets" | "create-bucket")]) => Ok((200, backups::call(actor, action, &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         // ---- notifications: the person's own list, and their browsers for Web Push (push.rs)
         ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),
@@ -1713,6 +1941,87 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             need(actor, Scope::Owner)?;
             Ok((200, automations::set_paused(&app.db, &app.contract, actor, name, &parse_body(body)?)?))
         }
+        // ---- the dry run of an automation, and a draft case from one (they quote stored values: admins)
+        ("POST", ["automations", name, "try"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let record = b.get("record").and_then(|r| r.as_str()).ok_or((422, "bad_request", "give `record`, the id of the record to try it on".to_string(), Some("record".to_string())))?;
+            let proposed = match b.get("contract").and_then(|c| c.as_str()) {
+                Some(yaml) => Some(changes::parse_and_check(yaml).map_err(|e| (422, "invalid_contract", e.join("; "), Some("contract".to_string())))?),
+                None => None,
+            };
+            Ok((200, automations::run::try_run(app, name, record, proposed)?))
+        }
+        ("POST", ["automations", name, "try", "case"]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let record = b.get("record").and_then(|r| r.as_str()).ok_or((422, "bad_request", "give `record`, the id of the record to try it on".to_string(), Some("record".to_string())))?;
+            Ok((200, cases::draft(app, name, record)?))
+        }
+        // ---- contract tests kept with the contract (cases.rs)
+        ("GET", ["tests"]) => {
+            need(actor, Scope::Build)?;
+            Ok((200, json!({"version": changes::current_version(&app.db), "items": changes::current_cases(&app.db)})))
+        }
+        ("POST", ["tests", "run"]) => {
+            need(actor, Scope::Build)?;
+            let b = if body.trim().is_empty() { Map::new() } else { parse_body(body)? };
+            let contract = match b.get("contract").and_then(|c| c.as_str()) {
+                Some(yaml) => changes::parse_and_check(yaml).map_err(|e| (422, "invalid_contract", e.join("; "), Some("contract".to_string())))?,
+                None => app.contract.clone(),
+            };
+            let kept = changes::current_cases(&app.db);
+            let chosen: Vec<Value> = match (b.get("case"), b.get("names").and_then(|n| n.as_array())) {
+                (Some(c), _) => vec![c.clone()],
+                (None, Some(names)) => kept.into_iter().filter(|k| names.contains(k.get("name").unwrap_or(&Value::Null))).collect(),
+                _ => kept,
+            };
+            Ok((200, cases::run_all(&contract, &chosen)))
+        }
+        ("GET", ["tests", name]) => {
+            need(actor, Scope::Build)?;
+            changes::current_cases(&app.db).into_iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some(*name)).map(|c| (200, c)).ok_or((404, "not_found", format!("no test named `{}`", name), None))
+        }
+        ("POST", ["tests", name, "run"]) => {
+            need(actor, Scope::Build)?;
+            let case = changes::current_cases(&app.db).into_iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some(*name)).ok_or((404, "not_found", format!("no test named `{}`", name), None))?;
+            Ok((200, cases::run_all(&app.contract, &[case])))
+        }
+        ("PUT", ["tests", name]) => {
+            need(actor, Scope::Owner)?;
+            let b = parse_body(body)?;
+            let mut case = b.get("case").cloned().ok_or((422, "bad_request", "give `case`".to_string(), Some("case".to_string())))?;
+            case["name"] = json!(name);
+            let errs = cases::check(&app.contract, &case);
+            if !errs.is_empty() {
+                return Err((422, "invalid_case", errs.join("; "), Some("case".to_string())));
+            }
+            let mut kept = changes::current_cases(&app.db);
+            match kept.iter_mut().find(|c| c.get("name").and_then(|n| n.as_str()) == Some(*name)) {
+                Some(c) => *c = case.clone(),
+                None => kept.push(case.clone()),
+            }
+            changes::set_cases(&app.db, &kept)?;
+            audit(&app.db, "_test", name, "save");
+            Ok((200, case))
+        }
+        ("DELETE", ["tests", name]) => {
+            need(actor, Scope::Owner)?;
+            let mut kept = changes::current_cases(&app.db);
+            let before = kept.len();
+            kept.retain(|c| c.get("name").and_then(|n| n.as_str()) != Some(*name));
+            if kept.len() == before {
+                return Err((404, "not_found", format!("no test named `{}`", name), None));
+            }
+            changes::set_cases(&app.db, &kept)?;
+            audit(&app.db, "_test", name, "delete");
+            Ok((200, json!({"deleted": name})))
+        }
+        ("POST", ["automations", name, "existing"]) => {
+            need(actor, Scope::Owner)?;
+            let b = if body.trim().is_empty() { Map::new() } else { parse_body(body)? };
+            Ok((200, automations::run_existing(&app.db, &app.contract, actor, name, &b)?))
+        }
         ("GET", ["access"]) => {
             need(actor, Scope::Build)?;
             Ok((200, access::summary(&app.contract)))
@@ -1747,7 +2056,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             let scope = Scope::parse(b.get("scope").and_then(|v| v.as_str()).unwrap_or("use")).ok_or((422, "invalid_scope", "scope must be use, build or owner".to_string(), Some("scope".to_string())))?;
             let roles = roles_from(&app.contract, &b)?;
-            let key = auth::create(&app.db, name, scope, &roles).map_err(|e| (422, "invalid_key", e, Some("name".to_string())))?;
+            let key = auth::create_for(&app.db, name, scope, &roles, actor.owner.as_deref().filter(|_| !actor.key)).map_err(|e| (422, "invalid_key", e, Some("name".to_string())))?;
             audit(&app.db, "_key", name, &format!("create with scope {}", scope.as_str()));
             Ok((201, json!({"name": name, "scope": scope.as_str(), "key": key})))
         }
@@ -1760,6 +2069,10 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             Ok((200, json!({"revoked": name})))
         }
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
+        ("GET", ["records", ent, id, "email"]) => Ok((200, connectors::sending::preview::get(app, actor, ent, id)?)),
+        // ---- related records on a record's page (related.rs)
+        ("GET", ["records", ent, id, "related"]) if !setup => { need(actor, Scope::Use)?; Ok((200, related::run_all(&app.db, &app.contract, actor, ent, id, full.split_once('?').map(|x| x.1).unwrap_or(""))?)) }
+        ("GET", ["records", ent, id, "related", section]) if !setup => { need(actor, Scope::Use)?; Ok((200, related::run_one(&app.db, &app.contract, actor, ent, id, section, full.split_once('?').map(|x| x.1).unwrap_or(""))?)) }
         // ---- the asset library and documents
         ("GET", ["assets"]) => Ok((200, assets::list(&app.db, &app.contract))),
         ("POST", ["assets", name, "restore"]) => Ok((200, assets::restore(app, actor, name, &parse_body(body)?)?)),
@@ -1767,7 +2080,10 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["meta"]) => {
             let mut m = access::contract_for(&app.contract, actor);
             // templates and layouts stay out of /meta: a screen needs a document's name and title, not how it is drawn
-            for (_, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+            for (name, e) in m.get_mut("entities").and_then(|e| e.as_object_mut()).into_iter().flatten() {
+                if connectors::sending::connector_of(&app.contract["entities"][name]).is_some() {
+                    e["sends"] = json!(true);
+                }
                 for (_, d) in e.get_mut("documents").and_then(|d| d.as_object_mut()).into_iter().flatten() {
                     if let Some(o) = d.as_object_mut() {
                         let pdf = o.contains_key("layout");
@@ -1785,6 +2101,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             }
             // names people see, the menu and list columns (display.rs)
             display::annotate(&app.contract, &mut m);
+            // each related section's title, kind and rows shown (related.rs)
+            related::annotate(&mut m);
             approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
@@ -1800,7 +2118,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["contract"]) => {
             need(actor, Scope::Build)?;
             let yaml = changes::current_yaml(&app.db).or_else(|| std::fs::read_to_string(&app.contract_path).ok()).unwrap_or_default();
-            Ok((200, json!({"version": changes::current_version(&app.db), "contract": yaml})))
+            Ok((200, json!({"version": changes::current_version(&app.db), "contract": yaml, "cases": changes::current_cases(&app.db)})))
         }
         ("GET", ["changes"]) => {
             need(actor, Scope::Build)?;
@@ -1809,7 +2127,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("POST", ["changes", "validate"]) => {
             need(actor, Scope::Build)?;
             let b = parse_body(body)?;
-            Ok((200, changes::report_for(changes::validate(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""))?, actor.all_data)))
+            let cases = cases_in(&b)?;
+            Ok((200, changes::report_for(changes::validate_with_tests(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""), cases.as_deref())?, actor.all_data)))
         }
         ("POST", ["changes"]) => {
             need(actor, Scope::Build)?;
@@ -1818,13 +2137,14 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             }
             let b = parse_body(body)?;
             let surface = CTX.with(|c| c.borrow().1.clone());
-            let chg = changes::propose(
+            let chg = changes::propose_with_cases(
                 &app.db,
                 &app.contract,
                 b.get("contract").and_then(|c| c.as_str()).unwrap_or(""),
                 b.get("summary").and_then(|c| c.as_str()).unwrap_or(""),
                 &actor.name,
                 &surface,
+                cases_in(&b)?,
             )?;
             Ok((201, changes::change_for(chg, actor.all_data)))
         }
@@ -2066,5 +2386,32 @@ mod list_query_tests {
         assert!((c.now_ms - unix_millis() as i64).abs() < 60_000);
         set_clock(&json!({}));
         assert_eq!(keelson_engine::clock().unwrap().offset_min, 0);
+    }
+}
+
+#[cfg(test)]
+mod currency_tests {
+    use super::*;
+
+    #[test]
+    fn money_currency_is_checked_for_stored_and_computed_fields() {
+        for section in ["fields", "computed"] {
+            let mut c = json!({"entities":{"Deal":{"fields":{"currency":{"type":"enum","values":["MYR","SGD"]}}}}});
+            c["entities"]["Deal"][section]["estimated_value"] = json!({"type":"money","currency":"currency"});
+            assert!(check_contract(&c).is_empty());
+            c["entities"]["Deal"]["fields"]["currency"]["type"] = json!("text");
+            assert!(check_contract(&c).is_empty());
+            c["entities"]["Deal"][section]["estimated_value"]["currency"] = json!("curr");
+            assert!(check_contract(&c).iter().any(|e| e.starts_with("Deal.estimated_value: currency `curr` is not a field of Deal")));
+            c["entities"]["Deal"][section]["estimated_value"]["currency"] = json!("MYR");
+            assert!(check_contract(&c).is_empty());
+            c["entities"]["Deal"][section]["estimated_value"]["currency"] = json!("currency");
+            c["entities"]["Deal"]["fields"]["currency"]["type"] = json!("number");
+            assert!(check_contract(&c).iter().any(|s| s.contains("must be enum or text")));
+            c["entities"]["Deal"][section]["estimated_value"]["type"] = json!("number");
+            assert!(check_contract(&c).iter().any(|s| s.contains("only allowed on money")));
+            c["entities"]["Deal"][section]["estimated_value"] = json!({"type":"money","currency":42});
+            assert!(check_contract(&c).iter().any(|s| s.contains("must name an enum or text")));
+        }
     }
 }

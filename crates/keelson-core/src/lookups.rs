@@ -204,6 +204,7 @@ pub struct Loader<'a> {
     /// Lists of children as stored, by entity, `via` field and parent id.
     kids: RefCell<HashMap<(String, String, String), Children>>,
     needed: RefCell<HashMap<String, Needed>>,
+    #[allow(clippy::type_complexity)]
     pub(crate) worked: RefCell<HashMap<(String, String, usize, usize, String), Value>>,
     /// A write not stored yet, seen as if it were: (entity, id, the record's
     /// data, or `None` for a delete). Used to check a parent's rules against
@@ -455,7 +456,7 @@ impl<'a> Loader<'a> {
     }
 }
 
-fn bound(tdef: &Value, rec: Value) -> Value {
+pub(crate) fn bound(tdef: &Value, rec: Value) -> Value {
     let mut b = keelson_engine::bindings(tdef, &rec);
     if let Some(o) = b.as_object_mut() {
         o.remove(CLOCK_KEY);
@@ -465,6 +466,184 @@ fn bound(tdef: &Value, rec: Value) -> Value {
         }
     }
     b
+}
+
+// ---- finding records by a value: `find` and `count`, in automations
+//
+// A lookup above follows a link the record holds; `find(Contact, email,
+// sender)` instead looks for the records whose field equals a value. Only an
+// automation run provides it (`keelson_expr::eval_with`), as its role, and
+// within bounds: an indexed field, a few hundred records read, a few dozen
+// lookups per run.
+
+/// The most `find` and `count` one automation run may make.
+pub const MAX_FINDS: usize = 20;
+
+/// The most records one `find` or `count` reads; past that it gives nothing.
+pub const MAX_MATCHES: usize = 200;
+
+/// The most values one `find` or `count` matches at once (a list of
+/// addresses); past that it gives nothing.
+pub const MAX_VALUES: usize = 50;
+
+/// Is `field` of `edef` an email field, matched ignoring case and the spaces around it?
+pub fn email_field(edef: &Value, field: &str) -> bool {
+    let t = edef.pointer(&format!("/fields/{}/type", field)).or_else(|| edef.pointer(&format!("/computed/{}/type", field)));
+    t.and_then(|t| t.as_str()) == Some("email")
+}
+
+/// Can records of `ename` be found by `field`? A stored field, or a computed
+/// one kept with the record (`index: true`), with an index. The error is for
+/// the contract check.
+pub fn findable(contract: &Value, ename: &str, field: &str) -> Result<(), String> {
+    let Some(edef) = entity(contract, ename) else { return Err(format!("`{}` is not an entity", ename)) };
+    if field == "id" {
+        return Ok(());
+    }
+    let stored = edef.pointer(&format!("/fields/{}", field)).is_some();
+    let computed = edef.pointer(&format!("/computed/{}", field)).is_some();
+    if !stored && !computed {
+        return Err(format!("`{}` is not a field of {}", field, ename));
+    }
+    if !crate::indexed_fields(edef).iter().any(|f| f == field) {
+        let how = if computed { "mark the computed field `index: true` (it is then kept with each record)" } else { "mark it `index: true`" };
+        return Err(format!("{}.{} has no index, so finding by it would read every {}; {}", ename, field, ename, how));
+    }
+    Ok(())
+}
+
+/// The SQL that reads `field` for matching: an email field lower-cased and
+/// trimmed (it has an index on exactly that, `ensure_indexes`).
+pub fn match_sql(db: &Connection, edef: &Value, field: &str) -> String {
+    if field == "id" {
+        return "id".into();
+    }
+    if email_field(edef, field) {
+        format!("lower(trim({}))", db.data_field(field))
+    } else {
+        db.data_field(field)
+    }
+}
+
+/// Answers `find` and `count` for an automation run: as `actor` (the
+/// automation's role), counting each against the run's `used`.
+pub struct Finding<'a> {
+    pub db: &'a Connection,
+    pub contract: &'a Value,
+    pub actor: &'a crate::auth::Actor,
+    pub used: &'a std::cell::Cell<usize>,
+}
+
+impl keelson_expr::Finder for Finding<'_> {
+    fn find(&self, q: &keelson_expr::Find) -> Result<Value, keelson_expr::ExprError> {
+        let fail = |m: String| Err(keelson_expr::ExprError(m));
+        let what = if q.count { "count" } else { "find" };
+        // past a bound there is no single answer: nothing, never part of one
+        let nothing = Value::Null;
+        self.used.set(self.used.get() + 1);
+        if self.used.get() > MAX_FINDS {
+            return fail(format!("{}(): one run may make at most {} lookups (find, count and unique_code)", what, MAX_FINDS));
+        }
+        let Some(edef) = entity(self.contract, q.entity) else { return fail(format!("{}(): `{}` is not an entity", what, q.entity)) };
+        // the values to match: text, or a list of text; the empty ones match nothing
+        let email = email_field(edef, q.field);
+        let norm = |s: &str| if email { s.trim().to_ascii_lowercase() } else { s.to_string() };
+        let mut values: Vec<String> = vec![];
+        match q.value {
+            Value::Null => {}
+            Value::String(s) => values.push(norm(s)),
+            Value::Array(a) => {
+                for v in a {
+                    match v {
+                        Value::Null => {}
+                        Value::String(s) => values.push(norm(s)),
+                        v => return fail(format!("{}(): the values to match must be text, not {}", what, keelson_expr::kind_of(v))),
+                    }
+                }
+            }
+            v => return fail(format!("{}(): the value to match must be text or a list of text, not {}", what, keelson_expr::kind_of(v))),
+        }
+        values.retain(|v| !v.is_empty());
+        values.sort();
+        values.dedup();
+        if values.is_empty() {
+            return Ok(if q.count { Value::from(0) } else { Value::Null });
+        }
+        if values.len() > MAX_VALUES {
+            return Ok(nothing);
+        }
+        // as the role: a record, or a field, it may not read is not found
+        let a = crate::access::hidden(self.contract, edef, self.actor);
+        let hidden = |f: &str| f != "id" && a.contains(f);
+        if !crate::access::may_ever(self.contract, edef, self.actor, "read") || hidden(q.field) || q.pick.is_some_and(hidden) {
+            return Ok(if q.count { Value::from(0) } else { Value::Null });
+        }
+        let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!(
+            "SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} IN ({}) ORDER BY id LIMIT {}",
+            q.entity,
+            match_sql(self.db, edef, q.field),
+            marks.join(", "),
+            MAX_MATCHES + 1
+        );
+        let params: Vec<crate::db::Param> = values.into_iter().map(crate::db::Param::Text).collect();
+        let rows: Vec<Value> = {
+            let mut st = self.db.prepare(&sql).map_err(|e| keelson_expr::ExprError(format!("{}(): {}", what, e.message)))?;
+            st.query_map(crate::db::Params(params), |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?)))
+                .map_err(|e| keelson_expr::ExprError(format!("{}(): {}", what, e.message)))?
+                .flatten()
+                .collect()
+        };
+        if rows.len() > MAX_MATCHES {
+            return Ok(nothing);
+        }
+        let found = crate::access::readable(&crate::access::Links::new(self.db, self.contract), edef, self.actor, rows);
+        if q.count {
+            crate::automations::run::trace(serde_json::json!({"kind": "lookup", "function": what, "entity": q.entity, "field": q.field, "value": q.value,
+                "matched": found.iter().filter_map(|r| r.get("id").cloned()).collect::<Vec<_>>(), "found": found.len()}));
+            return Ok(Value::from(found.len()));
+        }
+        let mut answers: Vec<Value> = vec![];
+        for r in &found {
+            let v = match q.pick {
+                None => r.get("id").cloned().unwrap_or(Value::Null),
+                Some(p) => r.get(p).cloned().unwrap_or(Value::Null),
+            };
+            // `find(...).field`: the records that have no value for it say nothing
+            if v.is_null() || v.as_str() == Some("") {
+                continue;
+            }
+            if !answers.contains(&v) {
+                answers.push(v);
+            }
+        }
+        let out = if answers.len() == 1 { answers.remove(0) } else { Value::Null };
+        crate::automations::run::trace(serde_json::json!({"kind": "lookup", "function": what, "entity": q.entity, "field": q.field, "value": q.value, "pick": q.pick,
+            "matched": found.iter().filter_map(|r| r.get("id").cloned()).collect::<Vec<_>>(), "found": out}));
+        Ok(out)
+    }
+
+    /// For `unique_code`: which of `values` are taken, among all the records
+    /// (not only those the role may read: a code must not repeat, and the
+    /// answer says only that a code is in use). One lookup.
+    fn taken(&self, entity: &str, field: &str, values: &[String]) -> Result<Vec<String>, keelson_expr::ExprError> {
+        let fail = |m: String| Err(keelson_expr::ExprError(m));
+        self.used.set(self.used.get() + 1);
+        if self.used.get() > MAX_FINDS {
+            return fail(format!("unique_code(): one run may make at most {} lookups (find, count and unique_code)", MAX_FINDS));
+        }
+        let Some(edef) = crate::lookups::entity(self.contract, entity) else { return fail(format!("unique_code(): `{}` is not an entity", entity)) };
+        if values.is_empty() {
+            return Ok(vec![]);
+        }
+        let col = match_sql(self.db, edef, field);
+        let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{}", i)).collect();
+        let sql = format!("SELECT DISTINCT {} FROM \"{}\" WHERE {} IN ({})", col, entity, col, marks.join(", "));
+        let params: Vec<crate::db::Param> = values.iter().cloned().map(crate::db::Param::Text).collect();
+        let mut st = self.db.prepare(&sql).map_err(|e| keelson_expr::ExprError(format!("unique_code(): {}", e.message)))?;
+        let rows = st.query_map(crate::db::Params(params), |r| r.get::<_, String>(0)).map_err(|e| keelson_expr::ExprError(format!("unique_code(): {}", e.message)))?;
+        Ok(rows.flatten().collect())
+    }
 }
 
 #[cfg(test)]

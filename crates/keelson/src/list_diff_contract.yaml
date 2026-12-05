@@ -1,3 +1,4 @@
+app: {timezone: "+08:00"}
 roles:
   boss: {title: Boss}
   own: {title: Own}
@@ -28,7 +29,10 @@ entities:
       title: {type: text, searchable: true, index: true}
       code: {type: text, unique: true}
       stage: {type: enum, values: [Open, Won, Lost], index: true}
-      amount: {type: money, index: true}
+      amount: {type: money, currency: currency, index: true}
+      currency: {type: enum, values: [MYR, SGD]}
+      qty: {type: number}
+      secret_text: {type: text, read: [boss]}
       due: {type: date, index: true}
       at: {type: datetime, index: true}
       flag: {type: bool}
@@ -38,6 +42,9 @@ entities:
       notes: {type: text}
       file: {type: file}
     computed:
+      copied_at: {type: datetime, expr: "at"}
+      copied_due: {type: date, expr: "due"}
+      copied_stage: {type: text, expr: "stage"}
       weighted: {type: money, expr: "amount * 2"}
       rate: {type: number, expr: "if(coalesce(secret, 0) > 100, 10, 5)"}
       lines: {type: number, rollup: {entity: Line, via: deal, op: count}}

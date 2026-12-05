@@ -113,6 +113,11 @@ pub fn set_store(store: Option<Rc<dyn FileStore>>) {
     STORE.with(|s| *s.borrow_mut() = store);
 }
 
+/// The file store set on this thread (to put it back after a dry run).
+pub fn current_store() -> Option<Rc<dyn FileStore>> {
+    store()
+}
+
 fn store() -> Option<Rc<dyn FileStore>> {
     STORE.with(|s| s.borrow().clone())
 }
@@ -128,7 +133,7 @@ fn audience(ddef: &Value) -> &str {
 
 /// Someone with no role at all: what a customer or supplier document may show.
 fn outsider() -> Actor {
-    Actor { key: false, name: String::new(), scope: Scope::Use, roles: vec![], all_data: false }
+    Actor { via: crate::auth::Via::Screen, client: None, owner: None, key: false, name: String::new(), scope: Scope::Use, roles: vec![], all_data: false }
 }
 
 /// The fields of `ent` a customer or supplier document leaves out whoever
@@ -1127,7 +1132,7 @@ pub fn keep_import(db: &Connection, contract: &Value, store: Option<&dyn FileSto
     let rec = get_one(db, ent, id).map_err(|e| e.2)?;
     let existing = frozen(db, ent, id, &k.doc, None);
     let next = existing.iter().map(|f| f.version).max().unwrap_or(0) + 1;
-    let issuer = Actor { key: false, name: k.kept_by.clone(), scope: Scope::Owner, roles: vec![], all_data: true };
+    let issuer = Actor { via: crate::auth::Via::Screen, client: None, owner: None, key: false, name: k.kept_by.clone(), scope: Scope::Owner, roles: vec![], all_data: true };
     let given = k.html.is_some() || k.pdf.is_some();
     if !given {
         if let Some(f) = existing.last() {
@@ -1350,6 +1355,37 @@ fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>)
     }
     out
 }
+
+/// The newest kept version of a declared document, preferring its PDF.
+pub(crate) fn newest_kept(app: &crate::App, ent: &str, id: &str, reader: Option<&Actor>) -> Result<(String, &'static str, Vec<u8>), String> {
+    let edef = &app.contract["entities"][ent];
+    let refused = || format!("You cannot read the {} attached by this email", ent);
+    if let Some(reader) = reader {
+        readable(&app.contract, &app.db, reader, ent, id).map_err(|_| refused())?;
+    }
+    let defs = defs(edef);
+    let mut st = app.db.prepare("SELECT doc, version FROM _documents WHERE entity = ?1 AND record_id = ?2 ORDER BY rendered_at DESC, version DESC, doc").map_err(|e| e.to_string())?;
+    let rows = st.query_map(params![ent, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
+    let kept = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?.into_iter().find(|(doc, _)| defs.contains_key(doc));
+    let Some((doc, version)) = kept else { return Err("Not issued yet: there is no kept document to send".into()) };
+    let missing = || "The kept document is missing or cannot be read".to_string();
+    let f = frozen(&app.db, ent, id, &doc, Some(version)).pop().ok_or_else(missing)?;
+    if reader.is_some_and(|reader| !may_open(&app.db, &app.contract, ent, edef, &defs[&doc], reader, &f)) {
+        return Err(refused());
+    }
+    let read = |fid: &str| app.files.as_ref().ok_or_else(missing)?.read(fid).map_err(|_| missing());
+    let (ext, mime, bytes) = if let Some(pdf) = &f.pdf {
+        ("pdf", "application/pdf", crate::assets::unbase64(pdf).ok_or_else(missing)?)
+    } else if let Some(fid) = &f.pdf_file_id {
+        ("pdf", "application/pdf", read(fid)?)
+    } else if let Some(html) = f.html {
+        ("html", "text/html", html.into_bytes())
+    } else {
+        ("html", "text/html", read(f.file_id.as_deref().ok_or_else(missing)?)?)
+    };
+    Ok((with_ext(&f.filename, ext), mime, bytes))
+}
+
 
 fn not_found(what: String) -> ApiErr {
     (404, "not_found", what, None)

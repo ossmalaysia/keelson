@@ -195,7 +195,7 @@ fn remote_private_subfolder_refuses_foreign_owner() {
     assert!(check_private_permissions(me.wrapping_add(1), 0o700).is_err());
 }
 
-fn ensure_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     if !dir.exists() {
         let mut b = std::fs::DirBuilder::new();
         b.recursive(true);
@@ -1023,7 +1023,7 @@ impl Manager {
                 std::thread::sleep(Duration::from_secs(2));
                 me.reconcile(false);
                 n += 1;
-                if n % 2 == 0 {
+                if n.is_multiple_of(2) {
                     me.write_state();
                 }
             }

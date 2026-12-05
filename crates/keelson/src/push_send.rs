@@ -111,6 +111,7 @@ impl Transport for Http {
 
 /// Sends what is due, a slice at a time. `lock`: the process's write lock,
 /// held only while the database is read and written, never during a send.
+#[cfg(test)]
 pub fn deliver(db: &Connection, transport: &dyn Transport, lock: Option<&std::sync::Mutex<()>>) -> usize {
     deliver_for(db, transport, lock, BUDGET_MS)
 }

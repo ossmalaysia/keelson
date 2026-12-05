@@ -1,0 +1,153 @@
+# Backups
+
+Settings → Backups stores encrypted copies in Cloudflare R2, any S3-compatible
+store, or a local/network folder. Configure backups before real data goes in.
+PostgreSQL needs its database tools. Cloudflare Workers have neither local
+files nor a long-running scheduler; the page explains this instead of offering
+setup.
+
+## Setup
+
+An owner chooses the provider and saves settings. For R2, **Connect Cloudflare**
+opens the token creation page with R2 edit and Account Settings read selected.
+Paste a user API token, verify it, choose an account, then list or create a
+bucket. Keelson derives the S3 access key from the verified token id and the
+S3 secret from SHA-256(token), encoded as lowercase hex. An account token is
+not supported by the user-token verification endpoint.
+
+For S3, supply endpoint origin, region, bucket, access key and secret. Select
+path-style addressing for stores that require it. For a folder, enter a path
+on the server (not the browser's computer). Use a separate disk or network
+mount for protection from disk loss. Check connection writes, reads and
+deletes a test object. Back up now uses the saved settings.
+
+Save the recovery key in a password manager when the dialog appears:
+**Without this key no one can open a backup. Store it in your password manager.**
+It is 32 random bytes encoded as `KBK1-` and thirteen groups of four uppercase
+RFC 4648 base32 characters, without `=` padding. Rotation shows a new key once;
+old archives still need the old key. Tokens, access keys, secrets and recovery
+keys are never returned by status or later settings updates. Blank credential
+fields preserve saved values. Only initial setup and explicit rotation return
+the newly generated recovery key.
+
+The server stores `backups/settings.json` and `backups/status.json` beside the
+database, with mode 0600 inside a private directory (0700 on Unix), using
+atomic file replacement. Settings include the recovery key for unattended
+runs. These files are not archive members; keep the recovery key separately.
+Do not add settings to git. The server user must own the files.
+
+## Schedule and status
+
+Daily time is **UTC**, independent of the app's display timezone. `keelson
+serve` checks once per minute, starting immediately. Once a backup succeeds
+today it will not run again automatically today. If yesterday's run was
+missed, startup catches up even before today's scheduled time. Failed runs
+retry on subsequent ticks. A process lock permits only one run or settings
+change at a time, including local CLI runs. Manual runs are permitted with
+the schedule off.
+
+Status records attempt, success, error, size in bytes, duration in milliseconds,
+next run and the newest N run results. A crash leaves an interrupted-attempt
+error visible. Provider-list failures are shown separately. Each failed run
+adds an in-app notification for owners; the first success after a failure
+adds a recovery notification. Pending notifications are retried on the next
+scheduler tick. Provider errors and file errors are replaced by plain messages
+without credentials. A state-file write failure is reported in the server log.
+
+Retention defaults to 30. Only this app's `keelson-<app>-<UTC
+YYYYMMDD-HHMMSS>.kbak` objects are considered. After a successful upload the
+oldest objects beyond N are deleted. An upload failure never triggers retention.
+A retention failure is a failed run, even though its new archive may exist.
+
+## REST and MCP
+
+All routes are beneath `/api/v1`. Reading status needs build or owner scope;
+all mutations and Cloudflare helpers need owner scope. Normal HTTP session,
+API-key and CSRF rules apply. Restore is CLI only.
+
+| Route | Purpose |
+|---|---|
+| `GET /backups` | Public settings, status and provider archive list |
+| `PUT /backups/settings` | Partial settings update; initial setup returns recovery key once |
+| `POST /backups/run` | Run now; returns archive name and size |
+| `POST /backups/check` | Check saved provider |
+| `POST /backups/r2/verify` | `{token}`; returns account ids/names, never token id or credentials |
+| `POST /backups/r2/buckets` | `{token, account}`; returns bucket names |
+| `POST /backups/r2/create-bucket` | `{token, account, bucket}`; creates a bucket |
+
+Settings fields: `provider` (`folder`, `s3`, `r2`), `path`, `endpoint`, `region`,
+`bucket`, `account`, `access_key`, `secret_key`, `token`, `path_style`, `enabled`,
+`time` (`HH:MM`, UTC), `keep` (positive number). `rotate_key: true` generates and returns
+a new recovery key. Clients cannot supply a recovery key in settings.
+
+MCP exposes `backup_status` for builders and owners, and `backup_now` for
+owners. Stdio MCP has the same scope checks. The UI is a client of these REST
+routes; it has no separate backup implementation.
+
+## CLI and restore
+
+```
+keelson backup --out /safe/local-copy
+keelson backup --to settings --db /srv/app/keelson.db --contract /srv/app/contract.yaml
+keelson backup list --db /srv/app/keelson.db
+keelson backup check --db /srv/app/keelson.db
+keelson backup --to folder:/mnt/backups --keep 30
+keelson backup decrypt /mnt/backups/keelson-app-20261203-020000.kbak --key <recovery-key> --out /scratch/opened
+keelson restore <name-or-file> --key <recovery-key> --out /scratch/restored
+```
+
+`--out` remains the original unencrypted consistent database/contract/files
+copy. `--to settings` uses the saved provider, key and retention and records
+status and notifications. `list`, `check` and restore by name default to saved
+settings, or accept `--to folder:…`, `--to s3` or `--to r2` with the existing
+provider options. `KEELSON_DATA_DIR`, `--db` and `--contract` locate the app.
+Direct S3 uses `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; direct R2 uses
+`CLOUDFLARE_API_TOKEN`. See `keelson backup --help` for provider flags.
+
+Decrypt and restore both authenticate, decompress and verify the archive into
+a new or empty folder. They refuse a non-empty destination and never replace
+the running app. After inspecting restored files, stop the old server and
+start `keelson serve --db /scratch/restored/keelson.db --contract
+/scratch/restored/contract.yaml`. The restored `files/` stays beside that
+database. Set up scheduling separately. Keep keys out of shell history.
+
+## Archive bytes (KBAK1)
+
+This is the existing Step 1 format; Step 3 does not change its bytes.
+
+Plaintext is POSIX ustar → gzip (flate2 default compression, level 6) →
+AES-256-GCM frames. Tar members are regular files: `keelson.db`,
+`contract.yaml`, `files/*`, then `manifest.json`. Headers and member padding
+are 512-byte aligned, and two zero blocks terminate tar. The JSON manifest
+contains `app`, `version`, `created_at`, `record_count`, `file_count` and
+`sha256` (member path → lowercase digest). Every member except the manifest
+itself is hashed. Symlinks and unsafe paths are refused.
+
+| Offset | Length | Meaning |
+|---|---:|---|
+| 0 | 5 | ASCII `KBAK1` |
+| 5 | 8 | First 8 bytes of SHA-256 of the decoded 32-byte recovery key |
+| 13 | 32 | Random salt, fresh for every archive |
+| 45 | variable | Frames below |
+
+Derive the 32-byte AES key with HKDF-SHA256: input key material = recovery
+key, salt = header salt, info = ASCII `KBAK1 AES-256-GCM`. This salt/HKDF
+extension to the original design prevents nonce reuse between archives
+using the same recovery key.
+
+Each frame is: 4-byte unsigned big-endian plaintext length, 1-byte final flag
+(0 or 1), that many ciphertext bytes, then a 16-byte GCM tag. Non-final chunks
+are exactly 1,048,576 bytes. The final chunk is shorter and may be empty.
+Counter starts at zero. The 12-byte nonce is four zero bytes followed by the
+8-byte unsigned big-endian counter. Associated data is the entire 45-byte
+file header, the 8-byte big-endian counter, then the 5-byte frame header.
+The file must end immediately after the authenticated final frame.
+
+To open without Keelson: decode the recovery key, verify its id, derive the
+AES key, authenticate each frame with its nonce/AAD, require a final frame
+and EOF, then decompress gzip and read tar safely. Verify all manifest hashes
+before using the data. Wrong keys, tampering, truncation, reordered chunks,
+unsafe paths and duplicate members fail closed.
+
+The operator's real R2 run and restore rehearsal remain release checks;
+automated tests use folders and in-process HTTP fakes, never the network.

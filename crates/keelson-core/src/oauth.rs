@@ -427,8 +427,14 @@ pub fn lookup(db: &Connection, bearer: &str) -> Option<Actor> {
     if !bearer.starts_with("kat_") {
         return None;
     }
-    let (actor, scope, expires): (String, String, i64) = db
-        .query_row("SELECT actor, scope, expires FROM _oauth_tokens WHERE hash = ?1 AND kind = 'access'", params![sha(bearer)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let (actor, scope, expires, client): (String, String, i64, Option<String>) = db
+        .query_row(
+            "SELECT t.actor, t.scope, t.expires, c.name FROM _oauth_tokens t
+             LEFT JOIN _oauth_clients c ON c.client_id = t.client_id
+             WHERE t.hash = ?1 AND t.kind = 'access'",
+            params![sha(bearer)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .ok()?;
     if expires < epoch() || !still_valid(db, &actor) {
         return None;
@@ -436,7 +442,7 @@ pub fn lookup(db: &Connection, bearer: &str) -> Option<Actor> {
     let role = users::list(db).into_iter().find(|u| u.0 == actor).and_then(|u| Scope::parse(&u.1))?;
     // An AI client can never approve (capped at build), but it sees the same
     // records as the person it acts for.
-    Some(Actor { key: false, roles: users::roles_of(db, &actor), all_data: role == Scope::Owner, name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
+    Some(Actor { via: crate::auth::Via::Api, owner: Some(actor.clone()), client, key: false, roles: users::roles_of(db, &actor), all_data: role == Scope::Owner, name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

@@ -36,8 +36,31 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Screen,
+    Mcp,
+    Api,
+    System,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::Mcp => "mcp",
+            Self::Api => "api",
+            Self::System => "system",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Actor {
+    pub via: Via,
+    pub owner: Option<String>,
+    /// The caller's client label, used only as descriptive context.
+    pub client: Option<String>,
     pub name: String,
     pub scope: Scope,
     /// Roles from the contract's `roles` section assigned to this person or key.
@@ -54,9 +77,11 @@ pub fn parse_roles(stored: Option<String>) -> Vec<String> {
 }
 
 pub fn ensure(db: &Connection) -> Result<(), String> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS _keys (name TEXT PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT, roles TEXT);")
+    db.execute_batch("CREATE TABLE IF NOT EXISTS _keys (name TEXT PRIMARY KEY, scope TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created_at TEXT, roles TEXT, created_by TEXT);")
         .map_err(|e| e.to_string())?;
     let _ = db.execute("ALTER TABLE _keys ADD COLUMN roles TEXT", params![]); // databases from before roles
+    let add_owner = if db.is_postgres() { "ALTER TABLE _keys ADD COLUMN IF NOT EXISTS created_by TEXT" } else { "ALTER TABLE _keys ADD COLUMN created_by TEXT" };
+    let _ = db.execute(add_owner, params![]);
     Ok(())
 }
 
@@ -70,6 +95,10 @@ fn hash(key: &str) -> String {
 
 /// Creates a key and returns the secret. Only its SHA-256 hash is stored.
 pub fn create(db: &Connection, name: &str, scope: Scope, roles: &[String]) -> Result<String, String> {
+    create_for(db, name, scope, roles, None)
+}
+
+pub fn create_for(db: &Connection, name: &str, scope: Scope, roles: &[String], owner: Option<&str>) -> Result<String, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
         return Err("key name must be letters, digits, '-', '_' or '.'".into());
     }
@@ -77,8 +106,8 @@ pub fn create(db: &Connection, name: &str, scope: Scope, roles: &[String]) -> Re
     getrandom::getrandom(&mut buf).map_err(|e| format!("no secure random source: {}", e))?;
     let key = format!("kl_{}", hex(&buf));
     db.execute(
-        "INSERT INTO _keys (name, scope, hash, created_at, roles) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![name, scope.as_str(), hash(&key), crate::now(), serde_json::to_string(roles).unwrap_or_default()],
+        "INSERT INTO _keys (name, scope, hash, created_at, roles, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![name, scope.as_str(), hash(&key), crate::now(), serde_json::to_string(roles).unwrap_or_default(), owner],
     )
     .map_err(|e| format!("cannot create key `{}`: {}", name, e))?;
     Ok(key)
@@ -99,11 +128,12 @@ pub fn revoke(db: &Connection, name: &str) -> usize {
 }
 
 /// Resolve an API key. `Err(())` = missing or wrong.
+#[allow(clippy::result_unit_err)]
 pub fn authenticate(db: &Connection, bearer: Option<&str>) -> Result<Actor, ()> {
     let key = bearer.ok_or(())?;
-    let (name, scope, roles): (String, String, Option<String>) = db
-        .query_row("SELECT name, scope, roles FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let (name, scope, roles, owner): (String, String, Option<String>, Option<String>) = db
+        .query_row("SELECT name, scope, roles, created_by FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|_| ())?;
     let scope = Scope::parse(&scope).ok_or(())?;
-    Ok(Actor { name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner, key: true })
+    Ok(Actor { via: Via::Api, owner, client: Some(name.clone()), name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner, key: true })
 }

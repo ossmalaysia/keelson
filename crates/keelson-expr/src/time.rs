@@ -165,18 +165,27 @@ fn fmt_utc(secs: i64) -> String {
     format!("{}T{:02}:{:02}:{:02}Z", fmt_date(days), sod / 3600, sod % 3600 / 60, sod % 60)
 }
 
+fn utc_seconds(s: &str) -> Option<i64> {
+    let p = parse(s.trim())?;
+    Some(p.days * 86400 + p.secs? - i64::from(p.offset?) * 60)
+}
+
 /// A datetime as Keelson stores it: UTC, `YYYY-MM-DDTHH:MM:SSZ`. Takes ISO
 /// 8601 with `Z` or an offset (`+08:00`), seconds and fractions optional
 /// (fractions are dropped). `None` for anything else, including a datetime
 /// with no zone, which cannot be placed in time.
 pub fn normalize_datetime(s: &str) -> Option<String> {
-    let p = parse(s.trim())?;
-    let secs = p.days * 86400 + p.secs? - p.offset? as i64 * 60;
+    let secs = utc_seconds(s)?;
     let year = civil_from_days(secs.div_euclid(86400)).0;
     if !(1..=9999).contains(&year) {
         return None;
     }
     Some(fmt_utc(secs))
+}
+
+/// Formats a datetime with a zone in the workspace's time zone.
+pub fn format_datetime(s: &str, offset_min: i32, pattern: &str) -> Option<String> {
+    Some(format(T::At(utc_seconds(s)?), i64::from(offset_min), pattern))
 }
 
 /// A point on the calendar: a whole day, or an instant.

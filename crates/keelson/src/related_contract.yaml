@@ -1,0 +1,83 @@
+app: {timezone: "+08:00"}
+roles:
+  boss: {title: Boss}
+  own: {title: Own}
+  clerk: {title: Clerk}
+entities:
+  Customer:
+    label: name
+    fields:
+      name: {type: text}
+      owner: {type: text}
+    access:
+      - {roles: [boss, clerk], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+    related:
+      deals: {title: Deals, entity: Deal, via: customer}
+      open: {title: Open deals, entity: Deal, via: customer, where: "status == 'OPEN' && owner in ['a', 'b']", sort: -value, limit: 3}
+      big: {entity: Deal, via: customer, where: "value > 10", sort: value}
+      costly: {entity: Deal, via: customer, where: "cost > 1"}
+      by_cost: {entity: Deal, via: customer, sort: -cost}
+      backed: {entity: Deal, via: backer}
+      notes: {entity: Note, via: customer}
+      story:
+        title: Story
+        limit: 4
+        timeline:
+          - {entity: Mail, via: customer, at: at, title: subject, text: preview, direction: direction}
+          - {entity: Visit, via: customer, at: day, title: note}
+          - {entity: Deal, via: customer, at: closed_at, title: title, where: "status != 'OPEN'"}
+          - {entity: Memo, via: customer, at: at, title: secret}
+      memos:
+        timeline:
+          - {entity: Memo, via: customer, at: at, title: secret}
+      mail:
+        timeline:
+          - {entity: Mail, via: customer, at: at, title: subject}
+  Deal:
+    label: title
+    fields:
+      title: {type: text}
+      status: {type: enum, values: [OPEN, WON, LOST]}
+      value: {type: number, index: true}
+      cost: {type: number, read: [boss]}
+      owner: {type: text}
+      customer: {type: ref, entity: Customer}
+      backer: {type: ref, entity: Customer, read: [boss]}
+      closed_at: {type: datetime}
+    computed:
+      doubled: {type: number, expr: "value * 2"}
+    access:
+      - {roles: [boss, clerk], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+  Note:
+    fields:
+      customer: {type: ref, entity: Customer}
+      body: {type: text}
+    access:
+      - {roles: [boss], allow: [read]}
+  Mail:
+    fields:
+      customer: {type: ref, entity: Customer}
+      at: {type: datetime, index: true}
+      subject: {type: text}
+      preview: {type: text}
+      direction: {type: enum, values: [IN, OUT]}
+      owner: {type: text}
+    access:
+      - {roles: [boss, clerk], allow: [read]}
+      - {roles: [own], allow: [read], where: "owner == user.name"}
+  Visit:
+    fields:
+      customer: {type: ref, entity: Customer}
+      day: {type: date, index: true}
+      note: {type: text}
+    access:
+      - {roles: [boss, clerk, own], allow: [read]}
+  Memo:
+    fields:
+      customer: {type: ref, entity: Customer}
+      at: {type: datetime, index: true}
+      secret: {type: text, read: [boss]}
+    access:
+      - {roles: [boss, clerk], allow: [read]}

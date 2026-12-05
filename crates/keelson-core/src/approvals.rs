@@ -39,7 +39,9 @@ use std::collections::BTreeSet;
 
 /// What a move's `set` may put in a field, and the field type each needs.
 /// A new value is one more entry here and one more arm in `set_value`.
-pub const SET_VALUES: [(&str, &str); 3] = [("current_user", "user"), ("today", "date"), ("now", "datetime")];
+pub const SET_VALUES: [(&str, &str); 5] = [
+    ("current_user", "user"), ("current_owner", "user"), ("current_client", "text"), ("today", "date"), ("now", "datetime"),
+];
 
 /// The value `keyword` stands for when `actor` makes a move at `now` (an
 /// ISO 8601 UTC timestamp, as `crate::now()` gives). `today` and `now` follow
@@ -54,6 +56,8 @@ pub fn set_value(keyword: &str, actor: &Actor, now: &str) -> Option<Value> {
     };
     match keyword {
         "current_user" => Some(json!(actor.name)),
+        "current_owner" => actor.owner.as_deref().map(Value::from),
+        "current_client" => Some(json!(actor.client)),
         "today" => from_clock("today()").or_else(|| Some(json!(now.get(..10).unwrap_or(now)))),
         "now" => from_clock("now()").or_else(|| keelson_expr::normalize_datetime(now).map(Value::from)),
         _ => None,
@@ -91,6 +95,18 @@ pub fn may_move(contract: &Value, actor: &Actor, t: &Value) -> bool {
     }
     let mine = access::effective(contract, &actor.roles);
     names(t.get("roles")).iter().any(|r| mine.contains(*r))
+}
+
+pub(crate) fn may_move_for(contract: &Value, edef: &Value, actor: &Actor, t: &Value) -> bool {
+    let roles = names(t.get("roles"));
+    let Some(connector) = crate::connectors::sending::connector_of(edef).filter(|_| roles.contains(&"connector")) else {
+        return may_move(contract, actor, t);
+    };
+    if crate::connectors::is_connector(actor) {
+        return actor.name == format!("connector:{}", connector);
+    }
+    let mine = access::effective(contract, &actor.roles);
+    (actor.all_data && roles != ["connector"]) || roles.iter().any(|r| *r != "connector" && mine.contains(*r))
 }
 
 /// "Only Sales manager or Director may approve".
@@ -164,7 +180,7 @@ fn own_value<'a>(edef: &'a Value, v: &str) -> Option<&'a Value> {
 pub fn apply(loader: &Loader, ent: &str, edef: &Value, id: Option<&str>, old: Option<&Value>, t: &Value, actor: &Actor, rec: &mut Value) -> Result<(), ApiErr> {
     let (db, contract) = (loader.db, loader.contract);
     let field = edef.pointer("/lifecycle/field").and_then(|f| f.as_str()).map(String::from);
-    if !may_move(contract, actor, t) {
+    if !may_move_for(contract, edef, actor, t) {
         return Err((403, "not_allowed", refusal(contract, edef, t), field));
     }
     let now = crate::now();
@@ -220,6 +236,9 @@ pub fn apply(loader: &Loader, ent: &str, edef: &Value, id: Option<&str>, old: Op
                 Some(name.clone()),
             ));
         }
+        if keyword == "current_owner" && !actor.owner.as_deref().is_some_and(|owner| users::exists(db, owner)) {
+            return Err((422, "invalid_user", "this call has no account to fill current_owner".into(), Some(name.clone())));
+        }
         let value = set_value(keyword, actor, &now).ok_or((500, "rule_error", format!("{}: `{}` is not a value a move can set", move_name(edef, t), keyword), Some(name.clone())))?;
         if let Some(o) = rec.as_object_mut() {
             o.insert(name.clone(), value);
@@ -243,7 +262,7 @@ pub fn annotate(contract: &Value, actor: &Actor, meta: &mut Value) {
                 s.retain(|k, _| !hide.contains(k));
             }
             if t.is_object() {
-                t["allowed"] = json!(may_move(contract, actor, orig));
+                t["allowed"] = json!(may_move_for(contract, edef, actor, orig));
             }
         }
     }
@@ -259,12 +278,15 @@ pub fn restricted_moves(contract: &Value) -> Value {
         let mut moves = Map::new();
         for t in transitions(edef).iter().filter(|t| t.get("roles").is_some()) {
             let listed = names(t.get("roles"));
-            let may: Vec<&String> = all_roles.iter().filter(|r| access::effective(contract, std::slice::from_ref(*r)).iter().any(|e| listed.contains(&e.as_str()))).collect();
+            let sends = crate::connectors::sending::connector_of(edef).is_some();
+            let may: Vec<&String> = all_roles.iter().filter(|r| access::effective(contract, std::slice::from_ref(*r)).iter().any(|e| !(sends && e == "connector") && listed.contains(&e.as_str()))).collect();
             let who: Vec<String> = listed.iter().map(|r| role_title(contract, r)).collect();
-            moves.insert(
-                move_name(edef, t),
-                json!({"from": t.get("from"), "to": t.get("to"), "roles": may, "who": if who.is_empty() { "admins only".to_string() } else { format!("{} (and admins)", who.join(" or ")) }}),
-            );
+            let who = match listed.as_slice() {
+                ["connector"] if sends => "connector only".into(),
+                [] => "admins only".into(),
+                _ => format!("{} (and admins)", who.join(" or ")),
+            };
+            moves.insert(move_name(edef, t), json!({"from": t.get("from"), "to": t.get("to"), "roles": may, "who": who}));
         }
         if !moves.is_empty() {
             out.insert(ename.clone(), Value::Object(moves));
@@ -273,13 +295,12 @@ pub fn restricted_moves(contract: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Every `user.<x>` path in an expression that is not `user.name` or
-/// `user.roles` (`user` alone included).
+/// Unknown `user.<x>` paths in a guard, including `user` alone.
 fn bad_user_paths(e: &keelson_expr::Expr, out: &mut Vec<String>) {
     use keelson_expr::Kind;
     match &e.kind {
         Kind::Path(p) if p.first().map(|s| s == "user").unwrap_or(false) => {
-            if !(p.len() == 2 && (p[1] == "name" || p[1] == "roles")) {
+            if !(p.len() == 2 && matches!(p[1].as_str(), "name" | "roles" | "via")) {
                 out.push(p.join("."));
             }
         }
@@ -300,7 +321,7 @@ pub fn check(contract: &Value) -> Vec<String> {
     for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
         for (i, t) in transitions(edef).iter().enumerate() {
             let at = format!("{}.lifecycle.{}", ename, t.get("name").and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| format!("transitions[{}]", i)));
-            check_roles(t, roles, &at, &mut errs);
+            check_roles(t, roles, crate::connectors::sending::connector_of(edef).is_some(), &at, &mut errs);
             check_set(contract, t, ename, edef, &at, &mut errs);
             check_guard_user(t, ename, edef, &at, &mut errs);
         }
@@ -316,12 +337,12 @@ fn copy_fits(from: &str, to: &str) -> bool {
     from == to || (NUMERIC.contains(&from) && NUMERIC.contains(&to)) || (to == "text" && TEXT.contains(&from))
 }
 
-fn check_roles(t: &Value, roles: Option<&Map<String, Value>>, at: &str, errs: &mut Vec<String>) {
+fn check_roles(t: &Value, roles: Option<&Map<String, Value>>, sends: bool, at: &str, errs: &mut Vec<String>) {
     match t.get("roles") {
         None => {}
         Some(Value::Array(a)) if a.is_empty() => errs.push(format!("{}.roles: list at least one role, or leave `roles` out to let anyone who may update the record make this move", at)),
         Some(Value::Array(a)) => {
-            let defined = |r: &str| roles.map(|d| d.contains_key(r)).unwrap_or(false);
+            let defined = |r: &str| (sends && r == "connector") || roles.map(|d| d.contains_key(r)).unwrap_or(false);
             for r in a.iter().filter(|r| !r.as_str().map(defined).unwrap_or(false)) {
                 errs.push(format!("{}.roles: `{}` is not a role defined under `roles`", at, r.as_str().unwrap_or("?")));
             }
@@ -436,7 +457,7 @@ fn check_guard_user(t: &Value, ename: &str, edef: &Value, at: &str, errs: &mut V
     let mut bad = vec![];
     bad_user_paths(&ast, &mut bad);
     for p in bad {
-        errs.push(format!("{}.guard: `{}` is not known; a guard can use `user.name` and `user.roles`", at, p));
+        errs.push(format!("{}.guard: `{}` is not known; a guard can use `user.name`, `user.roles` and `user.via`", at, p));
     }
     if keelson_expr::references(&ast).0.iter().any(|f| f == "user") && edef.pointer("/fields/user").is_some() {
         errs.push(format!("{}: a field cannot be called `user` when a guard uses `user` (the person making the move)", ename));
@@ -465,7 +486,7 @@ mod tests {
     }
 
     fn who(name: &str, roles: &[&str]) -> Actor {
-        Actor { key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
+        Actor { via: crate::auth::Via::Screen, client: None, owner: Some(name.into()), key: false, name: name.into(), scope: Scope::Use, roles: roles.iter().map(|r| r.to_string()).collect(), all_data: false }
     }
 
     fn approve(c: &Value) -> &Value {

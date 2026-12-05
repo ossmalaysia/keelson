@@ -226,7 +226,17 @@ pub fn upload(app: &App, actor: &Actor, raw_name: &str, raw_mime: &str, bytes: &
 /// The bytes of a file, with its description, if this caller may read it.
 /// Anything they may not read is "not found", the same as records.
 pub fn download(app: &App, actor: &Actor, id: &str) -> Result<(FileRow, Option<Vec<u8>>), ApiErr> {
+    let f = readable(app, actor, id)?;
     let store = app.files.as_ref().ok_or_else(not_configured)?;
+    let bytes = store.get(id).map_err(|e| (500, "file_store_error", format!("could not read the file: {}", e), None))?;
+    Ok((f, bytes))
+}
+
+/// The description of a file, if this caller may read it (what `download`
+/// checks, without reading the bytes). Anything they may not read is "not
+/// found", the same as a file that does not exist.
+pub fn readable(app: &App, actor: &Actor, id: &str) -> Result<FileRow, ApiErr> {
+    app.files.as_ref().ok_or_else(not_configured)?;
     let missing = || (404, "not_found", format!("file `{}` not found", id), None);
     let f = row(&app.db, id).ok_or_else(missing)?;
     if f.detached {
@@ -248,8 +258,64 @@ pub fn download(app: &App, actor: &Actor, id: &str) -> Result<(FileRow, Option<V
             return Err(missing());
         }
     }
-    let bytes = store.get(id).map_err(|e| (500, "file_store_error", format!("could not read the file: {}", e), None))?;
-    Ok((f, bytes))
+    Ok(f)
+}
+
+thread_local! {
+    /// The host's cap on one upload (`KEELSON_MAX_UPLOAD_MB`), for uploads
+    /// that do not arrive as a raw request body (MCP `upload_file`).
+    static UPLOAD_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(DEFAULT_UPLOAD_MAX) };
+}
+
+/// `KEELSON_MAX_UPLOAD_MB` when a host does not say otherwise: 10 MB.
+pub const DEFAULT_UPLOAD_MAX: u64 = 10 * 1024 * 1024;
+
+/// The host sets its upload cap, in bytes, on the thread that answers requests.
+pub fn set_upload_max(bytes: u64) {
+    UPLOAD_MAX.with(|m| m.set(bytes));
+}
+
+/// The upload cap in bytes on this thread.
+pub fn upload_max() -> u64 {
+    UPLOAD_MAX.with(|m| m.get())
+}
+
+/// Strict standard base64 (`+` and `/`; the URL-safe `-` and `_` are taken
+/// too). Line breaks and spaces are ignored and the `=` padding is optional,
+/// but anything else (another character, a lone character left over, padding
+/// in the middle) is `None`.
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let body_len = clean.iter().rposition(|b| *b != b'=').map(|p| p + 1).unwrap_or(0);
+    let pad = clean.len() - body_len;
+    if pad > 2 || (pad > 0 && clean.len() % 4 != 0) || body_len % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body_len * 3 / 4);
+    for chunk in clean[..body_len].chunks(4) {
+        let mut n = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            n |= val(*b)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 /// What a record write does to files once it has been saved.
@@ -294,7 +360,7 @@ pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, act
             Some(x) => is_ref(x),
         };
         if !shape_ok {
-            return Err((422, "invalid_file", format!("{} takes a file id from POST /api/v1/files{}", label(name, def), if multiple { ", or a list of them" } else { "" }), Some(name.clone())));
+            return Err((422, "invalid_file", format!("{} takes a file id from POST /api/v1/files (MCP upload_file){}", label(name, def), if multiple { ", or a list of them" } else { "" }), Some(name.clone())));
         }
         let new_ids = ids_in(data.get(name));
         let old_ids = ids_in(old.and_then(|o| o.get(name)));
@@ -308,7 +374,7 @@ pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, act
         let max_bytes = def.get("max_mb").and_then(|m| m.as_f64()).map(|mb| (mb * 1024.0 * 1024.0) as i64);
         let mut metas = vec![];
         for id in &new_ids {
-            let unknown = || err("invalid_file", format!("{}: file `{}` was not found; upload it first with POST /api/v1/files", label(name, def), id));
+            let unknown = || err("invalid_file", format!("{}: file `{}` was not found; upload it first with POST /api/v1/files (MCP upload_file)", label(name, def), id));
             let f = row(db, id).ok_or_else(unknown)?;
             let here = own_id.is_some() && f.record_id.as_deref() == own_id && f.entity.as_deref() == Some(ent) && f.field.as_deref() == Some(name.as_str()) && !f.detached;
             if !here {
@@ -426,6 +492,20 @@ mod tests {
         assert_eq!(check_field("D.f", &json!({"type": "file", "max_mb": 0})).len(), 1);
         assert_eq!(check_field("D.f", &json!({"type": "file", "multiple": "yes"})).len(), 1);
         assert_eq!(check_field("D.f", &json!({"type": "file", "unique": true})).len(), 1);
+    }
+
+    #[test]
+    fn base64_is_decoded_strictly() {
+        for s in [&b""[..], b"f", b"fo", b"foo", b"foob", b"\xff\x00\x10\xfb\xef"] {
+            let enc = crate::assets::base64(s);
+            assert_eq!(decode_base64(&enc).unwrap(), s);
+            assert_eq!(decode_base64(enc.trim_end_matches('=')).unwrap(), s, "padding is optional");
+        }
+        assert_eq!(decode_base64("Zm9v\r\nYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("-_8=").unwrap(), decode_base64("+/8=").unwrap(), "URL-safe letters");
+        for bad in ["Z", "Zm9vY", "Zm9v!", "Zg=Zg==", "Zg===", "Zm9=v", "Zg="] {
+            assert_eq!(decode_base64(bad), None, "{bad}");
+        }
     }
 
     #[test]

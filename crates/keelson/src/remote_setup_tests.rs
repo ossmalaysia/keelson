@@ -207,7 +207,7 @@ fn mcp_reads_the_status_and_cannot_change_it() {
     let r = mcp(&mut t, &b_key, json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "remote_access_status", "arguments": {}}}));
     assert!(r["error"].is_object(), "{}", r);
     // no change through the core router either (what MCP and batch use)
-    let actor = auth::Actor { name: "ops".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: true };
+    let actor = auth::Actor { via: keelson_core::auth::Via::Api, client: Some("ops".into()), owner: None, name: "ops".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: true };
     for (m, p) in [("POST", "/api/v1/remote-access/quick"), ("POST", "/api/v1/remote-access/off"), ("GET", "/api/v1/remote-access/login")] {
         let e = keelson_core::route(&mut t.s.app, &actor, m, p, "{}").unwrap_err();
         assert_eq!((e.0, e.1), (403, "local_only"), "{} {}", m, p);

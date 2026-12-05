@@ -1043,6 +1043,7 @@ fn ext_of(mime: &str) -> Option<&'static str> {
 /// when they are a kind Keelson recognises (PNG, JPEG, WebP, GIF, PDF), else
 /// the declared one (`content_type:`, or a `data:` URL's), else none (the
 /// import goes by the name's extension).
+#[allow(clippy::type_complexity)]
 fn source_bytes(v: &Val, from: &FileFrom, declared: Option<String>, max: usize) -> Result<(Vec<u8>, Option<String>, Option<String>), String> {
     let too_big = |n: usize| format!("the file is {:.1} MB, larger than the {:.1} MB limit (KEELSON_MAX_UPLOAD_MB)", n as f64 / 1048576.0, max as f64 / 1048576.0);
     let mut declared = declared;

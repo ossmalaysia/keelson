@@ -77,7 +77,7 @@ fn workspace() -> W {
 }
 
 fn root() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some("root".into()), name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 impl W {

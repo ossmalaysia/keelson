@@ -1,0 +1,102 @@
+app: { title: Email sends, timezone: '+08:00' }
+roles:
+  clerk: { title: Clerk }
+entities:
+  OutgoingMail:
+    label: "{stage} email"
+    send:
+      connector: test.mail
+      on: send
+      results: { sent: Sent, failed: Failed, unknown: Unknown }
+      recipients: { entity: Recipient, address: email, kind: kind }
+      cc_fields: [copied_email]
+      to_fields: [extra_to]
+    fields:
+      stage: { type: enum, default: Draft, values: [Draft, Sending, Sent, Failed, Unknown] }
+      mailbox: { type: email, to: from }
+      subject: { type: text, to: subject }
+      draft: { type: text }
+      body: { type: text, to: text, compute: "draft + '!' " }
+      signature: { type: text, to: signature_html }
+      copy: { type: email }
+      extra_to: { type: email }
+      files: { type: file, multiple: true, to: attachments }
+      document: { type: ref, entity: Issued, to: attach_document }
+      reply: { type: ref, entity: IncomingMail, to: reply_to }
+      owner: { type: user }
+      error: { type: text, from: error }
+      at: { type: datetime, from: sent_at }
+      message_id: { type: text, from: internet_message_id }
+    computed:
+      copied_email: { type: email, expr: copy }
+    access:
+      - { roles: [clerk], allow: [all] }
+    lifecycle:
+      field: stage
+      initial: Draft
+      lock_states: [Sending, Unknown]
+      transitions:
+        - { name: send, from: [Draft, Failed], to: Sending, guard: "user.via == 'screen'" }
+        - { name: sent, from: [Sending], to: Sent, roles: [connector], guard: "user.via == 'system'" }
+        - { name: failed, from: [Sending], to: Failed, roles: [connector] }
+        - { name: unknown, from: [Sending], to: Unknown, roles: [connector] }
+        - { name: recovered_sent, from: [Unknown], to: Sent, roles: [connector] }
+        - { name: recovered_failed, from: [Unknown], to: Failed, roles: [connector] }
+  Recipient:
+    fields:
+      mail: { type: ref, entity: OutgoingMail, required: true, part_of: true }
+      email: { type: email }
+      kind: { type: enum, values: [TO, CC] }
+    access:
+      - { roles: [clerk], allow: [all] }
+  IncomingMail:
+    source: { connector: microsoft365.mail }
+    fields:
+      message_id: { type: text, from: internet_message_id }
+      conversation: { type: text, from: thread }
+      kind: { type: enum, values: [IN, OUT], from: direction }
+      sender: { type: email, from: from }
+      sender_name: { type: text, from: from_name }
+      received: { type: datetime, from: at }
+      body: { type: text, from: text }
+      recipients: { type: text, from: to }
+      title: { type: text, from: subject }
+      customer: { type: text }
+    access:
+      - { roles: [clerk], allow: [read], where: "customer == 'ours'" }
+  Issued:
+    fields:
+      stage: { type: enum, default: Draft, values: [Draft, Issued] }
+      detail: { type: text }
+    access:
+      - { roles: [clerk], allow: [read], where: "detail != 'secret'" }
+    lifecycle:
+      field: stage
+      initial: Draft
+      transitions:
+        - { name: issue, from: [Draft], to: Issued }
+    documents:
+      notice:
+        template: "<p>{{ record.detail }}</p>"
+        freeze_on: issue
+  Owned:
+    fields:
+      stage: { type: enum, default: Draft, values: [Draft, Saved] }
+      owner: { type: user }
+    lifecycle:
+      field: stage
+      initial: Draft
+      transitions:
+        - { name: save, from: [Draft], to: Saved, set: { owner: current_owner } }
+  ClientLabel:
+    fields:
+      stage: { type: enum, default: Draft, values: [Draft, Saved] }
+      client_label: { type: text }
+    lifecycle:
+      field: stage
+      initial: Draft
+      transitions:
+        - name: save
+          from: [Draft]
+          to: Saved
+          set: { client_label: current_client }

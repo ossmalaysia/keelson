@@ -79,7 +79,7 @@ fn only_an_admin_changes_assets() {
     // through MCP: list only
     let (_, tools) = t.json(&builder, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let names: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
-    assert!(names.contains(&"list_assets".to_string()) && !names.iter().any(|n| n.contains("upload") || n.contains("restore")), "{:?}", names);
+    assert!(names.contains(&"list_assets".to_string()) && !names.iter().any(|n| (n.contains("asset") && n != "list_assets") || n.contains("restore")), "{:?}", names);
     let (_, out) = t.json(&builder, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_assets", "arguments": {}}}));
     assert_eq!(out["result"]["isError"], json!(false));
 }

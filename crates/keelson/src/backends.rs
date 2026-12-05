@@ -426,7 +426,7 @@ mod tests {
         .unwrap();
         keelson_core::ensure_tables(&db, &v1).unwrap();
         assert_eq!(index_names(&db, "Company"), vec!["kx_Company_name"]);
-        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email", "kx_Contact_region"]);
+        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email", "kx_Contact_email_ci", "kx_Contact_region"]);
         assert_eq!(index_names(&db, "Deal"), vec!["kx_Deal_stage"]);
 
         // The lookups Keelson makes use the index rather than reading every row.
@@ -441,7 +441,8 @@ mod tests {
         .unwrap();
         keelson_core::ensure_tables(&db, &v2).unwrap();
         assert!(index_names(&db, "Company").is_empty());
-        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email"]);
+        // an indexed email field is also found ignoring case (`find` in automations): a second index
+        assert_eq!(index_names(&db, "Contact"), vec!["kx_Contact_company", "kx_Contact_email", "kx_Contact_email_ci"]);
         assert!(index_names(&db, "Deal").is_empty());
     }
 }

@@ -55,11 +55,11 @@ fn setup() -> (Db, Value) {
 }
 
 fn who(name: &str, roles: &[&str]) -> Actor {
-    Actor { name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some(name.into()), name: name.into(), scope: Scope::Use, roles: roles.iter().map(ToString::to_string).collect(), all_data: false, key: false }
 }
 
 fn admin() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some("root".into()), name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 const PR: &str = "/api/v1/records/PurchaseRequest";
@@ -136,7 +136,7 @@ fn a_move_fills_its_set_fields_over_the_client_and_without_write_permission() {
 fn an_api_key_carries_roles_but_cannot_fill_current_user() {
     let (db, c) = setup();
     let id = submitted(&db, &c, &who("sam", &["staff"]), 100);
-    let key = Actor { name: "erp-sync".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
+    let key = Actor { via: keelson_core::auth::Via::Api, client: Some("erp-sync".into()), owner: None, name: "erp-sync".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
     let e = patch(&db, &c, &key, &id, json!({"status": "Approved"})).unwrap_err();
     assert_eq!((e.0, e.1.as_str()), (422, "invalid_user"), "{}", e.2);
     assert!(e.2.contains("not an API key"), "{}", e.2);
@@ -190,7 +190,7 @@ fn what_a_move_filled_cannot_be_rewritten_afterwards() {
 fn a_key_named_like_a_person_is_still_a_key() {
     let (db, c) = setup();
     let id = submitted(&db, &c, &who("sam", &["staff"]), 100);
-    let key = Actor { name: "mei".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
+    let key = Actor { via: keelson_core::auth::Via::Api, client: Some("mei".into()), owner: None, name: "mei".into(), scope: Scope::Use, roles: vec!["manager".into()], all_data: false, key: true };
     let e = patch(&db, &c, &key, &id, json!({"status": "Approved"})).unwrap_err();
     assert_eq!((e.0, e.1.as_str()), (422, "invalid_user"), "{}", e.2);
 }

@@ -50,7 +50,7 @@
  /* component sizes (section 3 names these; never write the number) */
  --size-card-image:84px;--size-dot:6px;--size-check:18px;--size-counter:18px;--size-chip-h:22px;--size-avatar-sm:20px;--size-avatar-md:28px;--size-rail-tile:28px;
  --size-toggle-w:36px;--size-toggle-h:20px;--size-spinner:16px;--size-handle-w:36px;--size-handle-h:4px;--size-list-item:60px;
- --bar-w:3px;--bar-w-lg:4px}
+ --share:0%;--email-height:var(--space-8);--bar-w:3px;--bar-w-lg:4px}
 :root[data-theme=dark]{color-scheme:dark;
  --color-bg:#0f1217;--color-surface:#171b21;--color-surface-sunken:#1e232b;--color-surface-raised:#20262f;
  --color-overlay:rgba(0,0,0,.6);--color-hover:#232a34;--color-selected:var(--blue-900d);--color-paper:#ffffff;
@@ -125,7 +125,7 @@
 .card-image{display:block;width:100%;height:auto;background:var(--color-surface-sunken);border-radius:var(--radius-sm);margin-bottom:var(--space-3)}.file-preview{width:var(--space-8);height:var(--space-8);object-fit:contain}.card[data-ui] pre,.banner pre{max-width:100%;overflow:auto}.card[data-ui] .link{overflow-wrap:anywhere}.dialog[data-ui] .dialog-header:has(.user){flex-direction:column;align-items:flex-start}
 
 .card[data-ui]{display:block;cursor:default;text-align:left;background:var(--color-surface);color:var(--color-text);border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-1);padding:var(--space-4);margin-bottom:var(--space-4);max-width:var(--measure-text)}.card.card-full{max-width:none}.card.card-flush{padding:0}.card.card-action{cursor:pointer}.card-header,.card-footer{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}.card-header{margin-bottom:var(--space-3)}.card-header h3{flex:1;margin:0;font-size:var(--text-lg);font-weight:var(--weight-semibold)}.card-footer{margin-top:var(--space-3)}.card-body{min-width:0}.file-control{display:block}
-.banner{display:flex;align-items:flex-start;gap:var(--space-2);border-left:var(--bar-w-lg) solid currentColor;border-radius:var(--radius-md);padding:var(--space-3);margin:0 0 var(--space-4)}.banner-stack .banner,.banner:last-child{margin-bottom:0}.banner-title{font-weight:var(--weight-semibold)}.banner-text{margin:0}.banner-content{flex:1;min-width:0}.banner-neutral-inverse{background:var(--color-toast-bg);color:var(--color-toast-text)}
+.banner{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--space-2);border-left:var(--bar-w-lg) solid currentColor;border-radius:var(--radius-md);padding:var(--space-3);margin:0 0 var(--space-4)}.banner-stack .banner,.banner:last-child{margin-bottom:0}.banner-title{font-weight:var(--weight-semibold)}.banner-text{margin:0}.banner-content{flex:1 1 var(--measure-menu);min-width:0}.banner-neutral-inverse{background:var(--color-toast-bg);color:var(--color-toast-text)}
 .banner-stack,.toast-stack{position:fixed;display:flex;flex-direction:column;gap:var(--space-2);left:50%;transform:translateX(-50%);width:min(var(--measure-toast),calc(100% - 2*var(--space-4)))}.banner-stack{bottom:0;padding-bottom:env(safe-area-inset-bottom);z-index:var(--z-banner)}.toast-stack{bottom:calc(var(--banner-stack-h,0) + var(--space-4));z-index:var(--z-toast)}.toast,.toast-info,.toast-danger{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2) var(--space-4);background:var(--color-toast-bg);color:var(--color-toast-text);border-radius:var(--radius-md);box-shadow:var(--shadow-2);max-width:min(var(--measure-toast),calc(100vw - 2*var(--space-4)))}.toast .btn{color:inherit}
 .empty[data-ui]{text-align:center;padding:var(--space-8) var(--space-4);white-space:normal}.empty[data-ui]>.icon,.empty-text{color:var(--color-text-muted)}.empty-title{font-size:var(--text-lg);font-weight:var(--weight-semibold)}
 .skeleton-group,.skeleton-rows{display:grid;gap:var(--space-3)}.skeleton{height:var(--text-xs);border-radius:var(--radius-sm);background:var(--color-surface-sunken);animation:ui-shimmer calc(var(--dur-base)*6) linear infinite}.skeleton-cards .skeleton{height:var(--size-list-item)}.skeleton-record .skeleton:nth-child(even){width:60%}@keyframes ui-shimmer{50%{opacity:.4}}
@@ -135,11 +135,12 @@
 .menu-wrap{position:relative;display:inline-block}.menu{position:absolute;right:0;bottom:100%;display:flex;flex-direction:column;min-width:var(--measure-menu);width:max-content;max-width:calc(100vw - 2*var(--space-4));background:var(--color-surface-raised);padding:var(--space-1);border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-2);z-index:var(--z-popover)}.menu-item[data-ui]{display:flex;align-items:center;gap:var(--space-2);border:0;border-radius:var(--radius-sm);background:transparent;color:var(--color-text);min-height:var(--control-h-md);padding:0 var(--space-3);text-align:left}.menu-item.menu-item-danger{color:var(--color-danger-text)}
 /* Table and ListItem */
 .table-wrap[data-ui]{overflow:auto;border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-1);margin-bottom:var(--space-4)}.table-wrap[data-ui].tall{max-height:calc(100dvh - var(--size-table-offset));min-height:var(--size-table-min)}.table[data-ui]{width:100%;border-collapse:separate;border-spacing:0}.table[data-ui] :is(th,td){padding:var(--space-2) var(--space-3);border-bottom:var(--border-w) solid var(--color-border);max-width:var(--measure-cell);overflow:hidden;text-overflow:ellipsis;font-size:var(--text-md)}.table[data-ui] thead:where(.table-head) th{font-size:var(--text-sm);font-weight:var(--weight-semibold);background:var(--color-surface-sunken);color:var(--color-text-muted);position:sticky;top:0;z-index:var(--z-sticky)}.table .num{text-align:right;font-variant-numeric:tabular-nums}.table-clickable tbody:where(.table-body) tr:where(.table-row){cursor:pointer}.table .table-empty{white-space:normal}.th-sort[data-ui]{border:0;padding:0;min-height:var(--control-h-md);background:transparent;color:inherit;display:inline-flex;gap:var(--space-1);align-items:center;font-weight:inherit}.table :focus-visible,.list-item:focus-visible,.menu-item:focus-visible{outline-offset:calc(-1*var(--focus-offset))}
+.table-bar{display:block;width:var(--share);height:var(--size-handle-h);border-radius:var(--radius-sm);background:var(--color-accent);margin-top:var(--space-1)}
 .list{overflow:hidden;list-style:none;margin:0 0 var(--space-4);padding:0;border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-1)}.list-item[data-ui]{display:flex;align-items:center;gap:var(--space-3);width:100%;min-height:var(--size-list-item);padding:var(--space-2) var(--space-3);border:0;border-bottom:var(--border-w) solid var(--color-border);border-radius:0;background:var(--color-surface);color:var(--color-text);text-align:left;text-decoration:none}.list-item-main{flex:1;min-width:0}.list-item-title,.list-item-sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.list-item-title{font-size:var(--text-lg);font-weight:var(--weight-semibold)}.list-item-sub{font-size:var(--text-sm);color:var(--color-text-muted)}.list-item-side{display:flex;flex-direction:column;align-items:flex-end;gap:var(--space-1);max-width:48%}.list-item-amount{font-weight:var(--weight-semibold);font-variant-numeric:tabular-nums}.list-item:active{background:var(--color-hover)}
 /* PageHeader, Toolbar and ActionBar */
-.page-header{display:flex;flex-direction:column;gap:var(--space-2);margin-bottom:var(--space-4)}.page-header-row,.toolbar,.action-bar,.action-bar-group,.breadcrumbs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}.page-header-row h2{flex:1;margin:0;font-size:var(--text-xl);font-weight:var(--weight-bold);overflow-wrap:anywhere}.toolbar{margin-bottom:var(--space-4)}.toolbar>.field:first-child{width:var(--measure-search);max-width:100%}.toolbar{align-items:flex-end}.toolbar .chip:has(.btn-icon){height:auto;min-height:var(--size-chip-h);max-width:100%;white-space:normal;overflow-wrap:anywhere}.toolbar .chip>.btn-icon{flex-shrink:0}.toolbar>.input{width:var(--measure-search);max-width:100%}.toolbar-actions{margin-left:auto;display:flex;gap:var(--space-2)}.action-bar{margin-top:var(--space-4)}.action-bar-group:last-child{margin-left:auto}.action-bar-more{display:none}.breadcrumbs{font-size:var(--text-sm)}.breadcrumbs a{position:relative}.breadcrumbs-current{display:inline}
+.page-header{display:flex;flex-direction:column;gap:var(--space-2);margin-bottom:var(--space-4)}.page-header-row,.toolbar,.action-bar,.action-bar-group,.breadcrumbs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}.page-header-row h2{flex:1;margin:0;font-size:var(--text-xl);font-weight:var(--weight-bold);overflow-wrap:anywhere}.toolbar{margin-bottom:var(--space-4)}.card-body>.toolbar:last-child{margin-bottom:0}.toolbar>.field:first-child{width:var(--measure-search);max-width:100%}.toolbar{align-items:flex-end}.toolbar .chip:has(.btn-icon){height:auto;min-height:var(--size-chip-h);max-width:100%;white-space:normal;overflow-wrap:anywhere}.toolbar .chip>.btn-icon{flex-shrink:0}.toolbar>.input{width:var(--measure-search);max-width:100%}.toolbar-actions{margin-left:auto;display:flex;gap:var(--space-2)}.action-bar{margin-top:var(--space-4)}.action-bar-group:last-child{margin-left:auto}.action-bar-more{display:none}.breadcrumbs{font-size:var(--text-sm)}.breadcrumbs a{position:relative}.breadcrumbs-current{display:inline}
 /* Sidebar / Drawer component layout. */
-#side>.user .avatar{flex-shrink:0}#side>.user{flex-wrap:nowrap;flex-shrink:0;margin:0 var(--space-4) var(--space-2);font-size:var(--text-sm);min-width:0;white-space:nowrap;overflow:hidden}.nav-footer{margin-top:auto;padding:var(--space-3) var(--space-4) 0;display:flex;flex-direction:column;gap:var(--space-2)}.nav-footer .segmented .btn{flex:1;padding-inline:var(--space-2)}.nav-footer>.link{font-size:var(--text-xs)}.nav-search{margin:0 var(--space-3) var(--space-2);flex-shrink:0}.nav-search .btn-label{flex:1;text-align:left}.nav-item{flex-shrink:0}.nav-item-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nav-tile{flex-shrink:0;font-size:var(--text-xs);font-weight:var(--weight-semibold)}.nav-tile.nav-tile-icon{background:transparent}.nav-item:focus-visible{outline-offset:calc(-1*var(--focus-offset))}.nav-group-label{width:calc(100% - 2*var(--space-2));margin-inline:var(--space-2);text-align:left}.nav-group-label .icon{flex-shrink:0}
+#side>.user .avatar{flex-shrink:0}#side>.user{flex-wrap:wrap;flex-shrink:0;margin:0 var(--space-4) var(--space-2);font-size:var(--text-sm);min-width:0;overflow-wrap:anywhere}#side>.user>small{flex-basis:100%;color:var(--color-text-muted);font-size:var(--text-xs)}.nav-footer{margin-top:auto;padding:var(--space-3) var(--space-4) 0;display:flex;flex-direction:column;gap:var(--space-2)}.nav-footer .segmented .btn{flex:1;padding-inline:var(--space-2)}.nav-footer>.link{font-size:var(--text-xs)}.nav-search{margin:0 var(--space-3) var(--space-2);flex-shrink:0}.nav-search .btn-label{flex:1;text-align:left}.nav-item{flex-shrink:0}.nav-item-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nav-tile{flex-shrink:0;font-size:var(--text-xs);font-weight:var(--weight-semibold)}.nav-tile.nav-tile-icon{background:transparent}.nav-item:focus-visible{outline-offset:calc(-1*var(--focus-offset))}.nav-group-label{width:calc(100% - 2*var(--space-2));margin-inline:var(--space-2);text-align:left}.nav-group-label .icon{flex-shrink:0}
 @media (min-width:769px){
  html.rail #side{width:var(--rail-w)}html.rail #side h1{flex-direction:column;margin:0 0 var(--space-2);gap:var(--space-2)}
  html.rail #side h1 span,html.rail .nav-item-label,html.rail .nav-group-label,html.rail #side>.user,html.rail .nav-search .btn-label,html.rail .nav-search kbd,html.rail .nav-footer{display:none}
@@ -182,7 +183,14 @@ html:not(.rail) #side .nav-item{gap:0}html:not(.rail) #side .nav-tile{display:co
 /* Read list: labels above values, with contract sections. */
 .read-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--measure-read)),1fr));gap:var(--space-3) var(--space-6);margin:0 0 var(--space-3)}
 .read-item{min-width:0}.read-item-full{grid-column:1/-1}.read-label{margin-bottom:var(--space-1);color:var(--color-text-muted);font-size:var(--text-sm)}.read-value{margin:0;min-width:0;overflow-wrap:anywhere}.read-item-full .read-value{white-space:pre-wrap}
-.read-section{margin-bottom:var(--space-3)}.read-section summary{cursor:pointer;font-weight:var(--weight-semibold);margin-bottom:var(--space-3)}.read-heading{margin:var(--space-3) 0 var(--space-2);font-size:var(--text-sm);text-transform:uppercase;letter-spacing:.05em;color:var(--color-text-muted)}.field-grid>.read-heading{grid-column:1/-1}
+.email-message{position:relative}
+.email-frame{display:block;width:100%;height:var(--email-height);border:var(--border-w) solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-paper);color-scheme:only light}
+.email-measure{display:flow-root;position:absolute;inset:var(--border-w) var(--border-w) auto;padding:var(--space-2);opacity:0;contain:paint;font:initial}
+.code-view{margin:0 0 var(--space-3);max-width:none}.code-line{display:block}.code-view mark{background:var(--color-warning-subtle);color:inherit}
+.tok-ln{display:inline-block;min-width:var(--space-7);margin-right:var(--space-3);color:var(--color-text-disabled);text-align:right;user-select:none}
+.tok-key{color:var(--color-info-text);font-weight:var(--weight-semibold)}.tok-str{color:var(--color-success-text)}.tok-num{color:var(--color-warning-text)}.tok-com{color:var(--color-text-muted)}
+.table td .read-section,.table td .read-section *,.table td .field-hint{white-space:normal}.read-section{margin-bottom:var(--space-3)}.read-section summary{cursor:pointer;font-weight:var(--weight-semibold);margin-bottom:var(--space-3)}
+.signin-code{margin:0;font:var(--weight-bold) var(--text-2xl)/var(--leading-normal) var(--mono);letter-spacing:.15em;overflow-wrap:anywhere}.read-heading{margin:var(--space-3) 0 var(--space-2);font-size:var(--text-sm);text-transform:uppercase;letter-spacing:.05em;color:var(--color-text-muted)}.field-grid>.read-heading{grid-column:1/-1}
 .card-body>.table-wrap,.card-body>div>.table-wrap{border:0;box-shadow:none}.dialog-footer>.action-bar{width:100%;margin:0}.action-bar-group:nth-child(3){margin-left:auto}
 /* primitives:end */
 
@@ -449,7 +457,7 @@ document.getElementById('burger').onclick=()=>{const open=document.body.classLis
 {const top=document.getElementById('top');let seen=null;const io=new IntersectionObserver(es=>{for(const e of es)top.classList.toggle('big',e.isIntersecting)});
  new MutationObserver(()=>{const h=main.querySelector('h2');if(h===seen)return;if(seen)io.unobserve(seen);seen=h;top.classList.remove('big');if(h)io.observe(h)}).observe(main,{childList:true,subtree:true})}document.getElementById('bk').onclick=closeMenu;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});matchMedia('(min-width:769px)').addEventListener('change',e=>{if(e.matches)closeMenu()});
-const PAGES={Changes:()=>changesPage(),Contract:()=>contractPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Remote:()=>remotePage(),Notifications:()=>notificationsPage(),Approvals:()=>approvalsPage()};
+const PAGES={Summaries:()=>summariesPage(),Changes:()=>changesPage(),Contract:()=>contractPage(),Tests:()=>testsPage(),Automations:()=>automationsPage(),Assets:()=>assetsPage(),Connect:()=>connectPage(),Settings:()=>settingsPage(),Backups:()=>backupsPage(),Connectors:()=>connectorsPage(),Remote:()=>remotePage(),Notifications:()=>notificationsPage(),Approvals:()=>approvalsPage()};
 function head(t){const h=$('h1'),b=ui.iconButton({icon:'collapse',label:'Collapse menu'});b.classList.add('nav-collapse','cbtn');
  const lab=()=>{const rail=root.classList.contains('rail'),label=rail?'Expand menu':'Collapse menu';b.title=label;b.setAttribute('aria-label',label);b.replaceChildren(ui.icon(rail?'expand':'collapse'))};lab();
  b.onclick=()=>{const r=root.classList.toggle('rail');ls.set('keelson.menu',r?'rail':'full');lab()};
@@ -458,10 +466,10 @@ function head(t){const h=$('h1'),b=ui.iconButton({icon:'collapse',label:'Collaps
 function foot(v){let c=ls.get('keelson.theme');if(c!=='light'&&c!=='dark')c='system';
  const d=ui.el('div','nav-footer',[ui.segmented({label:'Theme',options:[['system','System'],['light','Light'],['dark','Dark']],value:c,onChange:theme})]);
  if(v){const a=ui.link({href:'https://keelson.ossmalaysia.com/releases',label:'Keelson v'+v,external:true});a.title='Release notes';d.append(a)}return d}
-function nav(){const person=ui.user(me.actor,{role:ROLE[me.scope]||me.scope});person.title='Signed in';if((me.roles||[]).length)person.append(' · '+me.roles.join(', '));
+function nav(){const person=ui.user(me.actor,{role:ROLE[me.scope]||me.scope});person.title='Signed in';if((me.roles||[]).length)person.append($('small',0,me.roles.join(', ')));
  side.replaceChildren(head((meta.app&&(meta.app.title||meta.app.name))||'Keelson'),person);
  // Every item remains a link to its address, including in the rail.
- const icons={Approvals:'check',Notifications:'bell',Settings:'user',Remote:'external',Changes:'arrow-right',Contract:'file',Assets:'file',Connect:'external',Audit:'info','Sign out':'arrow-right','Install app':'plus'};
+ const icons={Summaries:'info',Approvals:'check',Notifications:'bell',Settings:'user',Backups:'file',Connectors:'external',Remote:'external',Changes:'arrow-right',Contract:'file',Assets:'file',Connect:'external',Audit:'info','Sign out':'arrow-right','Install app':'plus'};
  const item=(n,p,fn,t)=>{t=t||n;const a=ui.navItem({label:t,href:fn?'#':'#/'+n,icon:icons[n],current:n===cur&&!fn,count:['Approvals','Notifications'].includes(n)?0:undefined,onClick:e=>{closeMenu();if(fn){e.preventDefault();fn()}}});p.append(a);return a};
  // Keep fold memory and the phone's current-page group expansion.
  const grp=(k,label,fill,p,has)=>{const fk=(isPhone()?'p:':'')+k,shut=has?0:fk in fold?fold[fk]:isPhone()?1:0,g=ui.navGroup({key:k,label,open:!shut,onChange:open=>{fold[fk]=open?0:1;ls.set('keelson.fold',JSON.stringify(fold))}});
@@ -469,17 +477,17 @@ function nav(){const person=ui.user(me.actor,{role:ROLE[me.scope]||me.scope});pe
  const holds=it=>it.some(x=>x.entity?x.entity===cur:x.items&&holds(x.items));
  const sb=ui.button({label:'Search…',icon:'search',title:'Search and go to (/ or Ctrl+K)',onClick:()=>{closeMenu();palette()}});sb.classList.add('nav-search');sb.append($('kbd',0,'/'));side.append(sb);
  const ab=item('Approvals',side,null,'Approvals');ab.id='nva';ab.hidden=!inbox.can;paintInbox();
- const nb=item('Notifications',side,null,'Notifications');nb.id='nvn';paintCount();
+ const nb=item('Notifications',side,null,'Notifications');nb.id='nvn';paintCount();if(summaryViews.length)item('Summaries',side);
  // the menu as /meta gives it (`menu`: a tree, already in order); an older server: entities by `order`
  const tree=meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)}));
  const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p,holds(x.items))}};
  walk(tree,side);
- grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Assets','Connect','Audit'].includes(cur));
- grp('acct','Account',b=>{item('Settings',b);if(can('owner'))item('Remote',b,null,'Remote access');if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+ grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b);item('Tests',b);if(hasAutos)item('Automations',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Tests','Automations','Assets','Connect','Audit'].includes(cur));
+ grp('acct','Account',b=>{item('Settings',b);if(can('build'))item('Backups',b);if(can('build')&&connectorEntities().length)item('Connectors',b);if(can('owner'))item('Remote',b,null,'Remote access');if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
   item('Sign out',b,async()=>{if(!await leaveOk())return;dirty=false;
    // this device stops getting this person's notifications: the next person here must not see them
    try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
-   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})},null,cur==='Settings'||cur==='Remote');
+   try{await post('/auth/logout',{})}catch(e){}location.hash='';location.reload()})},null,cur==='Settings'||cur==='Remote'||cur==='Backups'||cur==='Connectors');
  side.append(foot(me.version))}
 // Lists come one page at a time; search and sort run on the server, so they cover every record.
 // Filters are the list endpoint's own `?field=value` (exact match); `filters` holds the ones picked.
@@ -515,10 +523,14 @@ async function show(n,q){q=q||new URLSearchParams();cur=n;filt=q.get('q')||'';of
  nav();ttl.textContent=n==='Remote'?'Remote access':PAGES[n]||n==='Audit'?n:etitle(n);document.title=ttl.textContent+' \u00b7 '+((meta.app&&(meta.app.title||meta.app.name))||'Keelson');main.replaceChildren($('p',{className:'mut'},'Loading…'));
  if(PAGES[n]){try{await PAGES[n]()}catch(e){main.replaceChildren($('p',{className:'er'},e.message))}return}
  main.replaceChildren(ui.skeleton({kind:isPhone()&&n!=='Audit'?'cards':'rows'}));
- try{await load()}catch(e){const errors=$('div');main.replaceChildren(errors);ui.formError(errors).set(e.message);return}
+ try{await load()}catch(e){if(cur!==n)return;const errors=$('div');main.replaceChildren(errors);ui.formError(errors).set(e.message);return}
+ // the person moved on (e.g. to Settings) while the list loaded: draw nothing for the old list
+ if(cur!==n||!meta.entities[n])return;
  render()}
 // One record on its own page (its address is #/Entity/<id>); `null`: a new one.
 async function openRecord(n,id){if(cur!==n){cur=n;sort=null;filt='';off=0;lim=0;filters={}}nav();ttl.textContent=etitle(n);main.replaceChildren($('p',{className:'mut'},'Loading…'));
+ // an address like #/Entity/new for an entity nobody may add to (one a connector fills): say so, rather than show a form that cannot be saved
+ if(!id&&meta.entities[n].can&&!meta.entities[n].can.create){main.replaceChildren(crumbs(n),ui.banner({tone:'info',text:'New '+etitle(n).toLowerCase()+' records cannot be added by hand here.'}));return}
  let rec=null;if(id)try{rec=await api('GET','/records/'+n+'/'+encodeURIComponent(id)+'?labels=1');for(const[e,m]of Object.entries(rec._labels||{}))labs[e]=Object.assign(labs[e]||{},m);delete rec._labels}
   catch(e){main.replaceChildren(crumbs(n),$('p',{className:'er'},e.message));return}
  await form(rec,n)}
@@ -637,6 +649,46 @@ async function changesPage(){const j=await api('GET','/changes');const er=ui.el(
    const act=async u=>{er.replaceChildren();try{await api('POST','/changes/'+c.id+'/'+u,{});meta=await api('GET','/meta');show('Changes')}catch(e){ui.formError(er).set(e.message);window.scrollTo(0,0)}};
    ok.onclick=()=>ui.busy(ok,()=>act('approve'));no.onclick=()=>ui.busy(no,()=>act('reject'));a.append(ok,no);b.querySelector('.card-body').append(a)}
   main.append(b)}}
+// The contract for reading: parts that fold, colours for names and values, line numbers and a search.
+// It follows the YAML's own layout (top-level names, then the names under them); nothing is parsed or changed.
+function contractRead(yaml){
+ const lines=yaml.split('\n'),secs=[];let sec={name:'Notes',own:[],items:[]},item=null,lead=[];
+ const flush=()=>{(item?item.lines:sec.own).push(...lead);lead=[]};
+ lines.forEach((l,i)=>{const top=/^([A-Za-z_][\w-]*):/.exec(l),sub=/^  ([^\s#-][^:]*):(\s|$)/.exec(l);
+  if(top){flush();if(sec.own.length||sec.items.length)secs.push(sec);sec={name:top[1],own:[i],items:[]};item=null}
+  else if(sub){item={name:sub[1],lines:[...lead,i]};lead=[];sec.items.push(item)}
+  else if(/^  #/.test(l)||!l.trim())lead.push(i);          // a comment above a name belongs to that name
+  else{flush();(item?item.lines:sec.own).push(i)}});
+ flush();if(sec.own.length||sec.items.length)secs.push(sec);
+ // names that hold only one line each (app: name, timezone) are shown as one block, not one fold per line
+ for(const s of secs)if(!s.items.some(x=>x.lines.length>3)){s.own=[...s.own,...s.items.flatMap(x=>x.lines)].sort((a,b)=>a-b);s.items=[]}
+ // \x22 and \x27 are the double and the single quote, written so that no quote sits inside the pattern
+ const tok=/(#.*$)|(\x22(?:[^\x22\\]|\\.)*\x22|\x27(?:[^\x27]|\x27\x27)*\x27)|(\b\d+(?:\.\d+)?\b)|\b(true|false|null)\b|([A-Za-z_][\w.-]*)(?=:(?:\s|$))/g;
+ const piece=(text,cls,needle)=>{const out=[];let rest=text;
+  while(needle){const at=rest.toLowerCase().indexOf(needle);if(at<0)break;if(at)out.push(rest.slice(0,at));out.push($('mark',0,rest.slice(at,at+needle.length)));rest=rest.slice(at+needle.length)}
+  if(rest)out.push(rest);return cls?[cls(out)]:out};
+ const com=k=>ui.el('span','tok-com',k),str=k=>ui.el('span','tok-str',k),num=k=>ui.el('span','tok-num',k),key=k=>ui.el('span','tok-key',k);
+ const line=(i,needle)=>{const l=lines[i],kids=[ui.el('span','tok-ln',String(i+1))];let at=0,m;tok.lastIndex=0;
+  while((m=tok.exec(l))){if(m.index>at)kids.push(...piece(l.slice(at,m.index),'',needle));kids.push(...piece(m[0],m[1]?com:m[2]?str:m[3]||m[4]?num:key,needle));at=m.index+m[0].length;if(m[1])break}
+  if(at<l.length)kids.push(...piece(l.slice(at),'',needle));return ui.el('span','code-line',kids)};
+ const block=(ids,needle)=>ui.el('pre','code-view',ids.map(i=>line(i,needle))),count=(n,one,many)=>n+' '+(n===1?one:many);
+ const host=ui.el('div',''),info=ui.el('p','field-hint',''),search=ui.input({type:'search',placeholder:'Search the contract…'});
+ const jump=ui.select({options:secs.flatMap(s=>s.items.length?s.items.map(x=>[s.name+'/'+x.name,s.name+' / '+x.name]):[[s.name,s.name]]),blank:true,blankLabel:'Jump to…'});
+ const fold=(key,label,count,open,kids)=>{const d=$('details',{className:'read-section',open});d.dataset.key=key;d.append($('summary',0,label+' · '+count),...kids);return d};
+ const draw=()=>{const needle=search.value.trim().toLowerCase(),hit=i=>lines[i].toLowerCase().includes(needle);let found=0,places=0;host.replaceChildren();
+  for(const s of secs){const kids=[],own=s.own.filter(i=>!needle||hit(i));
+   if(s.items.length?own.length>1:own.length)kids.push(block(needle?own:s.own,needle));
+   for(const x of s.items){const n=needle?x.lines.filter(hit).length:0;if(needle&&!n)continue;found+=n;places++;kids.push(fold(s.name+'/'+x.name,x.name,needle?count(n,'match','matches'):count(x.lines.length,'line','lines'),!!needle,[block(x.lines,needle)]))}
+   if(needle&&!s.items.length){if(!own.length)continue;found+=own.length;places++}
+   if(needle&&s.items.length&&kids.length===(own.length>1?1:0)&&!own.length)continue;
+   if(!kids.length)continue;
+   host.append(fold(s.name,s.name,s.items.length?(needle?kids.length-(own.length>1?1:0):s.items.length)+' inside':count(s.own.length,'line','lines'),!!needle||!s.items.length&&s.own.length<40,kids))}
+  info.textContent=needle?(found?found+(found===1?' line matches':' lines match')+' in '+places+(places===1?' place.':' places.'):'Nothing in the contract matches.'):lines.length+' lines in '+secs.length+' parts. Open a part to read it, or search.'};
+ let timer;search.oninput=()=>{clearTimeout(timer);timer=setTimeout(draw,150)};
+ jump.control.onchange=()=>{const key=jump.control.value;if(!key)return;search.value='';draw();
+  for(const d of host.querySelectorAll('details'))if(key===d.dataset.key||key.startsWith(d.dataset.key+'/')){d.open=true;if(d.dataset.key===key)d.scrollIntoView({block:'start'})}jump.control.value=''};
+ const all=open=>()=>{for(const d of host.querySelectorAll('details'))d.open=open};
+ draw();return ui.el('div','',[ui.toolbar({search:ui.field({label:'Search the contract',control:search}).el,filters:[ui.field({label:'Jump to',control:jump}).el],actions:[ui.button({label:'Open all',onClick:all(true)}),ui.button({label:'Close all',onClick:all(false)})]}),info,host])}
 async function contractPage(){const c=await api('GET','/contract'),vs=await api('GET','/versions');
  const bar=ui.pageHeader({title:'Contract',actions:[ui.el('span','field-hint','Live version '+c.version)]});
  const ta=ui.textarea({value:c.contract,code:true}),sm=ui.input({placeholder:'Summary: what changes and why'}),out=$('div'),er=ui.el('div','');
@@ -644,7 +696,10 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
  chk.onclick=()=>ui.busy(chk,async()=>{er.replaceChildren();out.replaceChildren();try{out.append(reportBox(await api('POST','/changes/validate',{contract:ta.value})))}catch(e){ui.formError(er).set(e.message)}});
  pr.onclick=()=>ui.busy(pr,async()=>{er.replaceChildren();if(!sm.value.trim()){ui.formError(er).set('Add a one-line summary first.');return}
   try{await api('POST','/changes',{contract:ta.value,summary:sm.value.trim()});go('#/Changes')}catch(e){ui.formError(er).set(e.message)}});
- main.replaceChildren(bar,ui.el('p','field-hint','The contract is the app. Edit it here, check the impact, then propose the change for approval.'),ui.field({label:'Contract',control:ta}).el,row,er,out,$('h3',0,'Versions'));
+ // Read (parts that fold, colours, search) and Edit (the text itself); Read shows the text as it is in the editor
+ const reading=ui.el('div',''),editing=ui.el('div','',[ui.field({label:'Contract',control:ta}).el,row]);editing.hidden=true;reading.append(contractRead(ta.value));
+ const mode=ui.segmented({label:'How to show the contract',options:[['read','Read'],['edit','Edit']],value:'read',onChange:v=>{editing.hidden=v!=='edit';reading.hidden=v==='edit';if(v==='read')reading.replaceChildren(contractRead(ta.value))}});
+ main.replaceChildren(bar,ui.el('p','field-hint','The contract is the app. Read it here, or edit it, check the impact and propose the change for approval.'),ui.el('div','form-row',[mode]),reading,editing,er,out,$('h3',0,'Versions'));
  const versionRows=[];
  for(const v of vs.items){const tr=$('tr');tr.append($('td',0,'v'+v.version+(v.version===vs.current?' (live)':'')),$('td',0,when(v.applied_at)),$('td',0,v.applied_by||''),$('td',0,v.note||''));const td=$('td');
   if(v.version!==vs.current&&can('owner')){const b=ui.button({label:'Roll back to this',kind:'secondary',size:'md'});b.onclick=()=>ui.busy(b,async()=>{if(!await ui.confirm({title:'Make version '+v.version+' the live contract again? Data is not changed.',tone:'primary'}))return;
@@ -652,6 +707,624 @@ async function contractPage(){const c=await api('GET','/contract'),vs=await api(
   tr.append(td);versionRows.push([...tr.children])}
  main.append(ui.table({columns:['Version','Applied at','Applied by','Note','Actions'].map((title,key)=>({title,key})),rows:versionRows,empty:$('span'),cell:(r,c)=>r[c.key],cardsOnPhone:true}).el)}
 // Each render owns its polls: a detached page cannot update a later visit.
+// a size in the units people read: 512 B, 3.4 KB, 12.5 MB, 1.2 GB
+function bytes(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]}
+// Summaries use the startup catalogue; visiting other pages never reruns a view.
+let summaryViews=[];
+async function summariesPage(){
+ const page=ui.el('div',''),q=new URLSearchParams(location.hash.split('?')[1]||''),from=ui.input({type:'date',value:q.get('from')||''}),to=ui.input({type:'date',value:q.get('to')||''});
+ page.append(ui.pageHeader({title:'Summaries'}),ui.el('p','field-hint','Worked out now from the records you can see. Ask your AI client for charts.'),ui.el('div','form-row',[ui.field({label:'From',control:from}).el,ui.field({label:'To',control:to}).el]));main.replaceChildren(page);
+ const active=()=>cur==='Summaries'&&page.isConnected;
+ const change=()=>{const p=new URLSearchParams();if(from.value)p.set('from',from.value);if(to.value)p.set('to',to.value);go('#/Summaries'+(p.size?'?'+p:''))};from.onchange=to.onchange=change;
+ const params=v=>{const p=new URLSearchParams();if(v.date)for(const k of ['from','to'])if(q.get(k))p.set(k,q.get(k));return p};
+ const endpoint=(v,p)=>'/views/'+encodeURIComponent(v.name)+(p.size?'?'+p:'');
+ const say=e=>ui.banner({tone:'danger',text:e.message});
+ const drill=async(v,r,errors)=>{
+  errors.replaceChildren();const p=params(v);for(const g of v.group_by||[])p.set('group.'+g,JSON.stringify(r[g]??null));
+  try{const data=await api('GET',endpoint(v,p));if(!active())return;
+   if(!Array.isArray(data.records))throw new Error('This server cannot open records for an ungrouped summary.');
+   const body=ui.el('div','',ui.skeleton({kind:'rows'})),sheet=ui.sheet({title:v.label,body});
+   const ids=data.records.slice(0,500),labels={};
+   // The list screen cannot represent this record set. Fetch access-checked labels in batches of 50.
+   try{for(let i=0;i<ids.length;i+=50){if(!sheet.el.isConnected)return;const lp=new URLSearchParams({'id.in':ids.slice(i,i+50).join(','),labels:'1',limit:'50',fields:'id'}),j=await api('GET','/records/'+encodeURIComponent(v.on)+'?'+lp);Object.assign(labels,j._labels?.[v.on]||{})}
+    if(!sheet.el.isConnected)return;
+    body.replaceChildren(...ids.map(id=>ui.el('p','field-hint',ui.link({href:'#/'+encodeURIComponent(v.on)+'/'+encodeURIComponent(id),label:labels[id]||String(id),onClick:()=>sheet.close()}))));
+    if(!ids.length)body.append(ui.empty({title:'Nothing in this period.'}));if(data.truncated)body.append(ui.el('p','field-hint','and more'));
+   }catch(e){if(sheet.el.isConnected){body.replaceChildren(...ids.map(id=>ui.el('p','field-hint',ui.link({href:'#/'+encodeURIComponent(v.on)+'/'+encodeURIComponent(id),label:String(id),onClick:()=>sheet.close()}))),say(e));if(data.truncated)body.append(ui.el('p','field-hint','and more'))}}
+  }catch(e){if(active())errors.replaceChildren(say(e))}
+ };
+ await Promise.all(summaryViews.map(async v=>{
+  const card=ui.card({title:v.label}),body=card.querySelector('.card-body'),content=ui.el('div','',ui.skeleton({kind:'rows'})),errors=ui.el('div','');
+  body.append(ui.el('p','field-hint',[v.description,v.date?'':'All time'].filter(Boolean).join(' · ')));body.append(errors,content);page.append(card);
+  try{const data=await api('GET',endpoint(v,params(v)));if(!active())return;
+   const groups=data.group_by||[],measures=(data.measures||[]).filter(m=>!m.hidden),rows=data.rows||[],first=measures[0];
+   const field=m=>fdef(v.on,/^sum\(([^)]+)\)$/.exec(m.of||'')?.[1]),currency=m=>{const f=field(m);return f?.type==='money'&&groups.includes(f.currency)?f.currency:null};
+   // Partition even count bars by every grouped money currency before finding maxima.
+   const currencies=[...new Set(measures.map(currency).filter(Boolean))];if(groups.includes('currency')&&!currencies.includes('currency'))currencies.push('currency');
+   const key=r=>JSON.stringify(currencies.map(k=>r[k]??null)),maxima=new Map();
+   for(const r of rows)maxima.set(key(r),Math.max(maxima.get(key(r))||0,Number(r[first?.name])||0));
+   const words=s=>{s=String(s).replace(/_/g,' ');return s.charAt(0).toUpperCase()+s.slice(1)},colName=k=>{const b=/^(month|day)\(([^)]+)\)$/.exec(k);if(b)return words(fieldName(v.on,b[2]))+(b[1]==='month'?' (month)':' (day)');return words(fieldName(v.on,k))};
+   const columns=[...groups.map(key=>({key,title:colName(key)})),...measures.map(m=>({key:m.name,title:words(m.name),num:true}))];
+   const cell=(r,c)=>{const value=r[c.key];if(groups.includes(c.key)){
+     if(value==null)return'None';if(/^month\(/.test(c.key)){const [y,m]=String(value).split('-');return new Date(Number(y),Number(m)-1,1).toLocaleDateString(undefined,{month:'short',year:'numeric'})}
+     if(/^day\(/.test(c.key))return day(value);const f=fdef(v.on,c.key);if(f?.type==='ref')return r[c.key+'_label']||String(value);if(f?.type==='enum')return humanEnum(String(value));return fmt(c.key,value,v.on)}
+    const m=measures.find(m=>m.name===c.key),f=field(m),code=currency(m)&&r[currency(m)];let text=value==null?'None':m.of==='count()'?Number(value).toLocaleString(undefined,{maximumFractionDigits:0}):f?.type==='money'?money(Number(value)):Number(value).toLocaleString();
+    if(f?.type==='money'&&code&&value!=null){try{text=new Intl.NumberFormat(undefined,{['style']:'currency',currency:code}).format(Object.is(value,-0)?0:value)}catch(e){text=String(code)+' '+money(Number(value))}}
+    if(m!==first)return text;const bar=ui.el('span','table-bar',[],{'aria-hidden':true}),max=maxima.get(key(r))||0;bar.style.setProperty('--share',(max?Math.max(0,Number(value)||0)/max*100:0)+'%');return ui.el('span','',[text,bar])};
+   const table=ui.table({columns,rows,cell,cardsOnPhone:true,onRowHref:()=>location.hash,empty:ui.empty({title:'Nothing in this period.'})});
+   table.el.querySelectorAll('tbody tr').forEach((tr,i)=>{const a=tr.querySelector('a');if(a)a.onclick=e=>{e.preventDefault();drill({...v,group_by:groups},rows[i],errors)}});
+   let note=data.records+' records · as of '+when(data.as_of);for(const m of measures){const empty=rows.reduce((n,r)=>n+(Number(r[m.name+'_empty'])||0),0);if(empty)note+=' · '+empty+' without '+m.name.replace(/_/g,' ')}
+   if(data.truncated)note+=' · Showing '+rows.length+' of '+data.groups_total+' groups';content.replaceChildren(table.el,ui.el('p','field-hint',note));
+  }catch(e){if(active())content.replaceChildren(say(e))}
+ }));
+}
+
+async function backupsPage(){
+ const page=ui.el('div',''),er=ui.el('div','');page.append(ui.pageHeader({title:'Backups'}),er);main.replaceChildren(page);
+ const active=()=>cur==='Backups'&&page.isConnected;
+ const run=(button,fn)=>ui.busy(button,async()=>{er.replaceChildren();try{await fn()}catch(e){if(active())ui.formError(er).set(e.message)}});
+ const s=await api('GET','/backups');if(!active())return;
+ if(!s.available){page.append(ui.banner({tone:'info',text:s.note}));return}
+ const box=title=>{const card=ui.card({title});page.append(card);return card.querySelector('.card-body')};
+ const status=box('Status'),st=s.status||{};if(s.running)status.append(ui.banner({tone:'info',text:'Backup in progress.'}));
+ status.append(ui.el('p','field-hint',st.last_success?'Last backup: '+when(st.last_success)+' · '+bytes(st.size||0)+' · took '+Math.max(1,Math.round((st.duration_ms||0)/1000))+' s':'Never backed up yet.'),ui.el('p','field-hint','Next backup: '+(st.next_run?new Date(st.next_run).toLocaleString():'daily backups are off')));
+ for(const message of [st.last_error,s.list_error])if(message)status.append(ui.banner({tone:'danger',text:message}));
+ if(can('owner')){
+  const actions=ui.el('div','form-row'),now=ui.button({label:'Back up now',kind:'primary'}),check=ui.button({label:'Check connection'});actions.append(now,check);status.append(actions);now.disabled=check.disabled=!s.configured||s.running;
+  now.onclick=()=>run(now,async()=>{await api('POST','/backups/run',{});if(active())await backupsPage()});
+  check.onclick=()=>run(check,async()=>{await api('POST','/backups/check',{});ui.toast('Backup connection works.')});
+  const settings=s.settings||{},form=box('Provider and schedule'),provider=ui.select({options:[['r2','Cloudflare R2'],['s3','S3-compatible store'],['folder','Local or network folder']],value:settings.provider||'r2'}),fields=ui.el('div',''),schedule=ui.el('div','form-row');
+  const inputs={},field=(label,name,type='text')=>{const input=ui.input({type,value:type==='password'?'':settings[name]||'',...(type==='password'?{autocomplete:'new-password'}:{})});inputs[name]=input;return ui.field({label,control:input}).el};
+  const row=(...children)=>ui.el('div','form-row',children),folder=row(field('Folder path','path')),s3=row(field('Endpoint','endpoint'),field('Region','region'),field('Access key','access_key','password'),field('Secret key','secret_key','password'));
+  const bucket=row(field('Bucket','bucket')),account=ui.select({options:settings.account?[[settings.account,settings.account]]:[],value:settings.account||''});
+  const connect=ui.link({href:s.token_url,label:'Create a Cloudflare token',external:true}),verify=ui.button({label:'Verify token'}),list=ui.button({label:'Show my buckets'}),create=ui.button({label:'Create bucket'});
+  const buckets=ui.select({options:settings.bucket?[[settings.bucket,settings.bucket]]:[],value:settings.bucket||''}),newBucket=ui.input({placeholder:'e.g. '+((meta.app&&meta.app.name)||'app')+'-backups'});
+  const step=(n,text,...rest)=>ui.el('div','',[ui.el('p','field-label',n+'. '+text),...rest]);
+  const r2=ui.el('div','',[
+   step(1,'Create a token in Cloudflare with R2 access (the page opens with it pre-selected), then paste it here.',ui.el('p','field-hint',[connect]),row(field('Cloudflare API token','token','password'),verify)),
+   step(2,'Choose the Cloudflare account.',row(ui.field({label:'Account',control:account}).el,list)),
+   step(3,'Choose a bucket, or create a new one.',row(ui.field({label:'Existing bucket',control:buckets}).el),row(ui.field({label:'New bucket name',control:newBucket}).el,create))]);
+  buckets.control.onchange=()=>inputs.bucket.value=buckets.control.value;
+  verify.onclick=()=>run(verify,async()=>{const v=await api('POST','/backups/r2/verify',{token:inputs.token.value});account.control.replaceChildren(...v.accounts.map(a=>$('option',{value:a.id},a.name)));ui.toast('Token verified. Choose an account.');});
+  list.onclick=()=>run(list,async()=>{const v=await api('POST','/backups/r2/buckets',{token:inputs.token.value,account:account.control.value});buckets.control.replaceChildren(...v.buckets.map(b=>$('option',{value:b},b)));if(v.buckets.length){inputs.bucket.value=v.buckets[0];buckets.control.value=v.buckets[0]}else ui.toast('No buckets yet: create one below.')});
+  create.onclick=()=>run(create,async()=>{const name=newBucket.value.trim();await api('POST','/backups/r2/create-bucket',{token:inputs.token.value,account:account.control.value,bucket:name});buckets.control.append($('option',{value:name},name));buckets.control.value=name;inputs.bucket.value=name;newBucket.value='';ui.toast('Bucket created and chosen.')});
+  let pathStyle=!!settings.path_style,enabled=!!settings.enabled;
+  const style=ui.toggle({label:'Path-style S3 addressing',checked:pathStyle,onChange:v=>pathStyle=v}),daily=ui.toggle({label:'Daily backups',checked:enabled,onChange:v=>enabled=v}),time=ui.input({type:'time',value:settings.time||'02:00'}),keep=ui.input({type:'number',min:1,value:settings.keep||30});
+  schedule.append(ui.field({label:'Daily time',hint:'In the app\'s time zone'+(meta.app&&meta.app.timezone?' ('+meta.app.timezone+')':''),control:time}).el,ui.field({label:'Keep newest backups',control:keep}).el);
+  const draw=()=>{const p=provider.control.value;folder.hidden=p!=='folder';s3.hidden=p!=='s3';r2.hidden=p!=='r2';bucket.hidden=p!=='s3';style.hidden=p!=='s3'};provider.control.onchange=draw;
+  fields.append(folder,s3,r2,bucket,style);form.append(row(ui.field({label:'Provider',control:provider}).el),fields,ui.el('div','form-row',[daily]),schedule,ui.el('p','field-hint','Leave credential fields blank to keep saved credentials. A missed daily backup runs when the server next starts.'));
+  const save=ui.button({label:'Save settings',kind:'primary'}),rotate=ui.button({label:'Rotate recovery key'});form.append(row(save,rotate));rotate.disabled=!s.configured;draw();
+  const showKey=async result=>{if(!result.recovery_key)return;const key=ui.input({value:result.recovery_key,readOnly:true}),copy=ui.button({label:'Copy'}),done=ui.button({label:'I stored the key',kind:'primary'}),d=ui.dialog({title:'Store your recovery key',dismissible:false,body:[ui.banner({tone:'warning',text:'Without this key no one can open a backup. Store it in your password manager.'}),ui.field({label:'Recovery key',control:key}).el],actions:[copy,done]});copy.onclick=()=>ui.busy(copy,async()=>{try{await navigator.clipboard.writeText(key.value);ui.toast('Recovery key copied.')}catch(e){key.focus();key.select();ui.toast('Select and copy the recovery key.')}});done.onclick=()=>d.close();await d.result;key.value='';delete result.recovery_key};
+  save.onclick=()=>run(save,async()=>{const body={provider:provider.control.value,enabled,time:time.value,keep:Number(keep.value),'path_style':pathStyle,account:account.control.value};for(const[k,input]of Object.entries(inputs))body[k]=input.value;try{const result=await api('PUT','/backups/settings',body);await showKey(result);if(active())await backupsPage()}finally{for(const k of ['token','access_key','secret_key']){inputs[k].value='';body[k]=''}}});
+  rotate.onclick=()=>run(rotate,async()=>{if(!await ui.confirm({title:'Rotate recovery key?',message:'Old backups still need the old key. Store the new key for future backups.'}))return;await showKey(await api('PUT','/backups/settings',{rotate_key:true}));});
+ }
+ const archives=box('Backups at the provider');archives.append(ui.table({columns:[{key:'name',title:'Backup'},{key:'created_at',title:'Date'},{key:'size',title:'Size'}],rows:s.backups||[],cell:(r,c)=>c.key==='size'?bytes(r.size||0):c.key==='created_at'?when(r.created_at):String(r[c.key]),empty:ui.el('p','field-hint','No backups yet.'),cardsOnPhone:true}).el);
+ const history=box('Recent runs');history.append(ui.table({columns:[{key:'created_at',title:'Attempt'},{key:'error',title:'Result'}],rows:st.runs||[],cell:(r,c)=>c.key==='error'?(r.error||'Succeeded'):when(r.created_at),empty:ui.el('p','field-hint','No runs yet.'),cardsOnPhone:true}).el);
+}
+
+// Build > Tests keeps a case as text (YAML) that people may write by hand. The few shapes a case uses are
+// written and read here, with no library: block lists and maps, { flow } and [ flow ], quoted or plain words, | blocks, notes.
+function caseText(cases){
+ const plain=/^[A-Za-z0-9_][A-Za-z0-9 _.@/+-]*$/,reserved=/^(true|false|null|yes|no|on|off|~|[-+]?\d[\d_.]*([eE][-+]?\d+)?)$/i;
+ const scalar=v=>v==null?'null':typeof v==='string'?(v.trim()===v&&plain.test(v)&&!reserved.test(v)&&!/ #/.test(v)?v:JSON.stringify(v)):String(v);
+ const key=k=>scalar(String(k));
+ const flow=v=>Array.isArray(v)?'['+v.map(flow).join(', ')+']':v&&typeof v==='object'?(Object.keys(v).length?'{ '+Object.entries(v).map(([k,x])=>key(k)+': '+flow(x)).join(', ')+' }':'{}'):scalar(v);
+ const multi=v=>typeof v==='string'&&v.includes('\n');
+ const hasNewline=v=>multi(v)||(v&&typeof v==='object'&&Object.values(v).some(hasNewline));
+ const fits=(v,room)=>!hasNewline(v)&&flow(v).length<=room;
+ const lines=(v,pad)=>{const out=[],add=(label,x,ind)=>{
+   if(multi(x)){out.push(ind+label+': |'+(x.endsWith('\n')?'':'-'));for(const l of x.replace(/\n$/,'').split('\n'))out.push(l?ind+'  '+l:'')}
+   else if(x&&typeof x==='object'&&!(Array.isArray(x)?!x.length:!Object.keys(x).length)&&!fits(x,88-ind.length)){out.push(ind+label+':');out.push(...lines(x,ind+'  '))}
+   else out.push(ind+label+': '+flow(x))};
+  if(Array.isArray(v)){for(const x of v){if(x&&typeof x==='object'&&!Array.isArray(x)&&!fits(x,88-pad.length)){const sub=lines(x,pad+'  ');sub[0]=pad+'- '+sub[0].slice(pad.length+2);out.push(...sub)}else out.push(pad+'- '+flow(x))}}
+  else for(const[k,x]of Object.entries(v))add(key(k),x,pad);return out};
+ return lines(cases,'').join('\n')+'\n'}
+function caseRead(text){
+ const rows=[];text.replace(/\r/g,'').split('\n').forEach((raw,i)=>{rows.push({n:i+1,raw,ind:raw.length-raw.trimStart().length,text:raw.trim()})});
+ let at=0;const fail=(n,why)=>{throw new Error('Line '+n+': '+why)};
+ const cut=s=>{let q='';for(let i=0;i<s.length;i++){const c=s[i];if(q){if(c==='\\'&&q==='"')i++;else if(c===q)q=''}else if(c==='"'||c==="'"){if(i===0||/[\s:,[{]/.test(s[i-1]))q=c}else if(c==='#'&&(i===0||/\s/.test(s[i-1])))return s.slice(0,i).trimEnd()}return s};
+ const word=(s,n)=>{if(s===''||s==='~'||s==='null')return null;if(s==='true')return true;if(s==='false')return false;
+  if(/^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(s))return Number(s);
+  if(s[0]==='"'){try{return JSON.parse(s)}catch(e){fail(n,'a quoted word is not closed: '+s)}}
+  if(s[0]==="'"){if(s.length<2||s.at(-1)!=="'")fail(n,'a quoted word is not closed: '+s);return s.slice(1,-1).replace(/''/g,"'")}
+  return s};
+ const inline=(s,n)=>{let p=0;const ws=()=>{while(s[p]===' ')p++};
+  const value=stop=>{ws();const c=s[p];
+   if(c==='{'){p++;const o={};ws();if(s[p]==='}'){p++;return o}
+    for(;;){ws();const k=token(':');ws();if(s[p]!==':')fail(n,'expected ":" after '+k);p++;o[k]=value(',}');ws();if(s[p]===','){p++;continue}if(s[p]==='}'){p++;return o}fail(n,'expected "," or "}"')}}
+   if(c==='['){p++;const a=[];ws();if(s[p]===']'){p++;return a}
+    for(;;){a.push(value(',]'));ws();if(s[p]===','){p++;continue}if(s[p]===']'){p++;return a}fail(n,'expected "," or "]"')}}
+   return word(raw(stop),n)};
+  const raw=stop=>{ws();const from=p,c=s[p];if(c==='"'||c==="'"){p++;while(p<s.length&&s[p]!==c){if(c==='"'&&s[p]==='\\')p++;else if(c==="'"&&s[p]==="'"&&s[p+1]==="'")p++;p++}if(p>=s.length)fail(n,'a quoted word is not closed');p++;return s.slice(from,p)}
+   while(p<s.length&&!stop.includes(s[p]))p++;return s.slice(from,p).trim()};
+  const token=stop=>{const t=raw(stop);return t[0]==='"'||t[0]==="'"?word(t,n):t};
+  // a plain key stops at ":", a plain value at "," "}" "]" (a ":" inside a word is part of it)
+  const out=value(s.startsWith('{')||s.startsWith('[')?',}]':'');ws();if(p<s.length)fail(n,'unexpected "'+s.slice(p)+'"');return out};
+ const splitKey=(s,n)=>{let q='',i=0;if(s[0]==='"'||s[0]==="'"){q=s[0];i=1;while(i<s.length&&s[i]!==q){if(q==='"'&&s[i]==='\\')i++;i++}i++}
+  else{while(i<s.length&&!(s[i]===':'&&(i+1===s.length||s[i+1]===' ')))i++}
+  if(s[i]!==':'||(i+1<s.length&&s[i+1]!==' '))return null;const k=s.slice(0,i);return[k[0]==='"'||k[0]==="'"?word(k,n):k,s.slice(i+1).trim()]};
+ const next=()=>{while(at<rows.length&&(!rows[at].text||rows[at].text[0]==='#'))at++;return rows[at]};
+ const block=ind=>{const r=next();if(!r||r.ind<ind)return null;return r.text==='-'||r.text.startsWith('- ')?list(r.ind):map(r.ind)};
+ const child=(r,ind)=>{const n=next();if(n&&(n.ind>ind||(n.ind===ind&&(n.text==='-'||n.text.startsWith('- ')))))return block(n.ind);return null};
+ const scalarBlock=(r,head)=>{const out=[];let lead=-1;at++;
+  while(at<rows.length){const x=rows[at];if(x.text&&x.ind<=r.ind)break;if(x.text&&lead<0)lead=x.ind;out.push(x.text?x.raw.slice(Math.min(lead,x.ind)):'');at++}
+  while(out.length&&!out.at(-1))out.pop();return out.join('\n')+(head.endsWith('-')?'':'\n')};
+ const map=ind=>{const o={};for(;;){const r=next();if(!r||r.ind<ind)return o;if(r.ind>ind)fail(r.n,'this line is indented more than the ones before it');
+   if(r.text==='-'||r.text.startsWith('- '))return o;const kv=splitKey(cut(r.text),r.n);if(!kv)fail(r.n,'expected "name: value"');const[k,rest]=kv;if(k in o)fail(r.n,'"'+k+'" appears twice');
+   if(rest[0]==='|'){o[k]=scalarBlock(r,rest);continue}
+   at++;o[k]=rest===''?child(r,ind):inline(rest,r.n)}};
+ const list=ind=>{const a=[];for(;;){const r=next();if(!r||r.ind!==ind||!(r.text==='-'||r.text.startsWith('- ')))return a;const rest=cut(r.text.slice(1).trim());
+   if(rest===''){at++;a.push(child(r,ind))}
+   else if(splitKey(rest,r.n)&&rest[0]!=='{'){rows[at]={...r,ind:ind+2,text:rest,raw:' '.repeat(ind+2)+rest};a.push(map(ind+2))}
+   else{at++;a.push(inline(rest,r.n))}}};
+ for(const r of rows)if(r.text&&/^\t/.test(r.raw))fail(r.n,'indent with spaces, not tabs');
+ const first=next();if(!first)return[];const top=block(first.ind);const more=next();if(more)fail(more.n,'this line does not fit the lines above it');
+ return Array.isArray(top)?top:[top]}
+// Build > Tests: a case, and the trace of a dry run, in the words a person uses.
+// `names` maps an automation's name to the title the contract gives it; a record shows its label, with its id as a hover title.
+const fmtValue=v=>v==null?'nothing':Array.isArray(v)?v.map(fmtValue).join(', '):typeof v==='object'?JSON.stringify(v):String(v);
+const entityName=n=>meta.entities[n]?etitle(n):String(n);
+const fieldName=(e,f)=>{const d=meta.entities[e];return d&&((d.fields||{})[f]||(d.computed||{})[f]||{}).title||f};
+const recordRef=(e,id)=>{const l=lab(e,id);return ui.el('span','',l!==id?l:'a '+entityName(e)+' record',{title:id})};
+function caseWords(c,names){
+ const role=r=>((meta.roles||{})[r]||{}).title||r,who=a=>a&&(typeof a==='string'?(a==='connector'?'the connector':role(a)):a.user||(a.roles||[]).map(role).join(', '));
+ const acts=[].concat(c.when||[]).map(a=>{const k=Object.keys(a||{})[0],x=(a||{})[k]||{},by=who(x.as||c.as),e=entityName(x.entity);
+  return({create:'creates a '+e,update:'changes a '+e,delete:'deletes a '+e,move:'moves a '+e+(x.name?' ('+x.name+')':''),run:'runs the rule '+(names[x.automation]||x.automation)}[k]||'does something')+(by?' as '+by:'')});
+ const n=Object.entries(c.expect||{}).reduce((t,[k,v])=>t+(k==='count'?Object.keys(v||{}).length:k==='notified'||k==='failed_runs'?[].concat(v).length:k==='refused'?1:v&&typeof v==='object'?Object.keys(v).length:1),0);
+ return (acts.length?acts.join(', then ').replace(/^./,m=>m.toUpperCase())+'. ':'')+'Checks '+n+(n===1?' thing.':' things.')}
+function lookupWords(s){
+ const found=(s.matched||[]).length,e=entityName(s.entity),asked=fieldName(s.entity,s.field)+' is '+fmtValue(s.value);
+ if(s.function==='count')return 'Counted the '+e+' records whose '+asked+': '+found+'.';
+ const pick=s.pick&&fieldName(s.entity,s.pick),tail=s.found!=null?(pick?', its '+pick+' is ':', it is ')+(s.pick&&meta.entities[s.entity]?.fields?.[s.pick]?.entity?'a '+entityName(meta.entities[s.entity].fields[s.pick].entity)+' record':fmtValue(s.found)):found>1?', which do not agree, so it gives nothing':found===1&&pick?', but it has no '+pick:'';
+ return 'Looked for a '+e+' whose '+asked+': found '+(found||'none')+tail+'.'}
+function traceView(t,names){
+ const kids=[ui.banner({tone:'info',text:t.note||'A dry run: nothing was saved, and nothing was sent.'})],steps=t.steps||[],titleOf=a=>names[a]||a;
+ const verdict={done:['The rule would run','success'],skipped:['The rule would not run','neutral']}[t.status]||['The rule would fail','danger'];
+ kids.push(ui.el('p','field-label',[titleOf(t.automation)+' on ',recordRef(t.entity,t.record_id),' ',ui.chip({label:verdict[0],tone:verdict[1],dot:true})]));
+ if(t.error)kids.push(ui.banner({tone:'danger',title:'Why it would fail',text:t.error}));
+ const lets=steps.filter(s=>s.kind==='let');
+ if(lets.length){const dl=ui.el('dl','meta-list');for(const s of lets)dl.append(ui.el('div','',[$('dt',0,s.name),$('dd',0,fmtValue(s.value))]));kids.push(ui.el('p','field-label','Named values'),dl)}
+ const refOf=(en,f)=>{const d=((meta.entities[en]||{}).fields||{})[f];return d&&d.type==='ref'&&d.entity},
+  small=(en,fields)=>ui.table({columns:[{key:'field',title:'Field'},{key:'value',title:'Value'}],rows:Object.entries(fields||{}).map(([field,value])=>({field,value:refOf(en,field)&&typeof value==='string'&&value?recordRef(refOf(en,field),value):fmtValue(value)})),cell:(r,c)=>r[c.key],cardsOnPhone:true}).el;
+ const doing={create:'make a record',update:'change a record',move:'move a record',notify:'send a notification'};
+ const rows=steps.filter(s=>s.kind!=='let').map(s=>{
+  if(s.kind==='if')return{what:'The rule starts only when',detail:s.expression+' — '+(s.value===true?'yes':s.value===false?'no':'could not be worked out')};
+  if(s.kind==='step')return{what:'Step '+(s.step+1)+': '+(doing[s.action]||s.action),detail:s.ran?ui.chip({label:'Ran',tone:'success'}):ui.chip({label:'Skipped: '+String(s.why||'its condition is not true').replace(/\x60/g,''),tone:'neutral'})};
+  if(s.kind==='lookup')return{what:'Looked up',detail:lookupWords(s)};
+  if(s.kind==='write')return{what:ui.el('span','',s.action==='create'?['Would create a '+entityName(s.entity)]:[s.action==='move'?'Would move ':'Would change ',s.id&&s.id!==t.record_id?recordRef(s.entity,s.id):'the record itself']),detail:small(s.entity,s.fields)};
+  if(s.kind==='notify')return{what:'Would tell',detail:fmtValue(s.to)+': '+fmtValue(s.title)};
+  if(s.kind==='end')return{what:'It ended',detail:({done:'Finished',skipped:'Did not run',failed:'Failed'}[s.status]||s.status)+(s.note?': '+s.note:'')};
+  return{what:s.kind,detail:JSON.stringify(s)}});
+ kids.push(ui.el('p','field-label','What happens, in order'),ui.table({columns:[{key:'what',title:'Part of the rule'},{key:'detail',title:'What happens'}],rows,cell:(r,c)=>c.key==='detail'&&typeof r.detail==='string'?ui.el('p','field-hint',r.detail):r[c.key],cardsOnPhone:true,empty:ui.el('p','field-hint','Nothing happened.')}).el);
+ const then=t.would_then_run||[];
+ kids.push(ui.el('p','field-label','What would run next'),...(then.length?then.map(w=>ui.el('p','field-hint',[titleOf(w.automation)+' on ',recordRef(w.entity,w.record_id)])):[ui.el('p','field-hint','Nothing else would run.')]));
+ return ui.el('div','',kids)}
+// Build > Tests, first card: the kept test cases, each run on its own or all together. Results live only while the page is open.
+function testsCasesCard(ctx){
+ const card=ui.card({title:'Test cases'}),body=card.querySelector('.card-body'),er=ui.el('div',''),summary=ui.el('p','field-label',''),host=ui.el('div',''),owner=can('owner');
+ const runAll=ui.button({label:'Run all',kind:'primary'});
+ const totals=()=>{const seen=ctx.items.filter(c=>ctx.results.has(c.name)),ok=seen.filter(c=>ctx.results.get(c.name).passed).length,left=ctx.items.length-seen.length;
+  summary.textContent=!ctx.items.length?'':!seen.length?'Not run yet.':ok+' passed, '+(seen.length-ok)+' failed'+(left?', '+left+' not run':'')};
+ const run=(button,path)=>ui.busy(button,async()=>{er.replaceChildren();try{const r=await api('POST',path,{});for(const x of r.results)ctx.results.set(x.name,x);draw()}catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}});
+ const remove=(c,button)=>ui.busy(button,async()=>{er.replaceChildren();
+  if(!await ui.confirm({title:'Delete the test case “'+c.name+'”?',message:'It is removed from the tests kept with this app. A case that is also in a tests file comes back when the server restarts.',confirmLabel:'Delete',tone:'danger'}))return;
+  try{await api('DELETE','/tests/'+encodeURIComponent(c.name));ctx.items=ctx.items.filter(x=>x.name!==c.name);ctx.results.delete(c.name);draw()}catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}});
+ const detail=(c,r)=>{const d=$('details',{className:'read-section'});d.append($('summary',0,c.name));
+  if(c.notes)d.append(ui.el('p','field-hint',c.notes));
+  if(!r)d.append(ui.el('p','field-hint','Not run yet. Press Run to see how it goes.'));
+  else{if(!r.passed)d.append(ui.el('p','field-hint','It failed. What went wrong is under the table.'));
+   if(r.passed)d.append(ui.el('p','field-hint','Everything it checks was true.'));
+   if(r.refused)d.append(ui.el('p','field-hint','The action was refused: '+r.refused+'.'));
+   if((r.runs||[]).length){d.append(ui.el('p','field-label','Rules that ran'));
+    for(const x of r.runs)d.append(ui.el('p','field-hint',[(ctx.names[x.automation]||x.automation)+' on ',recordRef(x.entity,x.record_id),' — '+({done:'finished',failed:'failed',skipped:'did not run'}[x.status]||x.status)+(x.error?': '+x.error:'')]))}}
+  return d};
+ const cell=(c,col)=>{const r=ctx.results.get(c.name);
+  if(col.key==='name')return detail(c,r);
+  if(col.key==='what')return ui.el('p','field-hint',caseWords(c,ctx.names));
+  if(col.key==='result')return ui.chip({label:r?r.passed?'Passed':'Failed':'Not run',tone:r?r.passed?'success':'danger':'neutral',dot:true});
+  const go=ui.button({label:'Run',size:'sm',onClick:()=>run(go,'/tests/'+encodeURIComponent(c.name)+'/run')}),acts=[go];
+  if(owner){const edit=ui.button({label:'Edit',size:'sm',onClick:()=>ctx.edit(c)}),del=ui.button({label:'Delete',size:'sm',kind:'danger-secondary'});del.onclick=()=>remove(c,del);acts.push(edit,del)}
+  return ui.el('div','form-row',acts)};
+ const draw=()=>{totals();runAll.disabled=!ctx.items.length;
+  host.replaceChildren(ui.table({columns:[{key:'name',title:'Test case'},{key:'what',title:'What it does'},{key:'result',title:'Last result'},{key:'actions',title:'Actions'}],rows:ctx.items,cell,empty:ui.empty({title:'No test cases yet.',text:'Make one below, or try a rule on a real record and keep the trial.'}),cardsOnPhone:true}).el);
+  const failed=ctx.items.filter(c=>ctx.results.has(c.name)&&!ctx.results.get(c.name).passed);
+  if(failed.length){host.append(ui.el('p','field-label','What went wrong'));
+   for(const c of failed){const r=ctx.results.get(c.name);host.append(ui.el('p','field-label',c.name),...r.failures.map(f=>ui.banner({tone:'danger',text:String(f).replace(/\x60/g,'')})))}}};
+ runAll.onclick=()=>run(runAll,'/tests/run');
+ ctx.drawCases=draw;
+ ctx.changed=async()=>{ctx.items=(await api('GET','/tests')).items;draw()};
+ body.append(ui.el('p','field-hint','A test case sets up some records, does one thing and says what must be true afterwards. It runs in an empty copy of the app, so your records are never touched. Results are kept only while this page is open.'),ui.toolbar({actions:[runAll]}),summary,er,host);draw();return card}
+// Build > Tests, second card (owners): a form that writes the case as text. The text is what Check runs and Save keeps,
+// so a person may also write or change it by hand; the form then stops rewriting it until they ask it to.
+function testsNewCard(ctx){
+ const card=ui.card({title:'New test case'}),body=card.querySelector('.card-body'),er=ui.el('div',''),out=ui.el('div',''),title=card.querySelector('.card-title');
+ const entityOptions=Object.keys(meta.entities).map(n=>[n,entityName(n)]),heading=t=>ui.el('p','read-heading',t);
+ const asValue=s=>{const t=String(s).trim();return t===''||t==='null'?null:t==='true'?true:t==='false'?false:/^-?(0|[1-9]\d*)(\.\d+)?$/.test(t)?Number(t):t};
+ const givens=[],nameOf=i=>'r'+(i+1);
+ const recordNames=target=>givens.map((g,i)=>[nameOf(i),g.entity()]).filter(([,e])=>e===target).map(([n])=>n);
+ // rows of "field, value" for the kind of record the entity function gives; refresh() follows a change of that kind
+ let seq=0;
+ const pairs=(entityOf,addLabel)=>{
+  const list=ui.el('div',''),add=ui.button({label:addLabel,size:'sm',icon:'plus'}),el=ui.el('div','',[list,add]),rows=[];
+  const fieldsOf=()=>Object.entries((meta.entities[entityOf()]||{}).fields||{}).filter(([,f])=>f.type!=='file').map(([k,f])=>[k,f.title||k]);
+  const control=name=>{const f=((meta.entities[entityOf()]||{}).fields||{})[name];
+   if(f&&f.type==='enum')return ui.select({options:f.values.map(v=>[v,v]),blank:true});
+   const input=ui.input({placeholder:f&&f.type==='ref'?'The name of a record, such as r1':'Value'});
+   if(!f||f.type!=='ref')return input;
+   const names=$('datalist',{id:'ui-names-'+(++seq)});input.setAttribute('list',names.id);input.onfocus=()=>names.replaceChildren(...recordNames(f.entity).map(n=>$('option',{value:n})));
+   return{el:ui.el('span','',[input,names]),control:input}};
+  const addRow=()=>{const quiet=rows.length>0,sel=ui.select({options:fieldsOf(),blank:true,blankLabel:'Choose a field'}),holder=ui.el('div',''),drop=ui.iconButton({icon:'close',label:'Remove this field'});
+   const row={sel,holder,value:null,el:ui.el('div','form-row',[ui.field({label:'Field',control:sel,hideLabel:quiet}).el,holder,drop])};
+   const fill=()=>{row.value=control(sel.control.value);holder.replaceChildren(ui.field({label:'Value',control:row.value,hideLabel:quiet}).el)};fill();
+   sel.control.addEventListener('change',fill);
+   drop.onclick=()=>{rows.splice(rows.indexOf(row),1);row.el.remove();el.dispatchEvent(new Event('change',{bubbles:true}))};
+   rows.push(row);list.append(row.el)};
+  add.onclick=()=>{addRow();el.dispatchEvent(new Event('change',{bubbles:true}))};
+  return{el,add:addRow,
+   read:()=>Object.fromEntries(rows.filter(r=>r.sel.control.value).map(r=>[r.sel.control.value,asValue((r.value.control||r.value).value)])),
+   refresh:()=>{const options=fieldsOf();for(const r of rows){const was=r.sel.control.value;r.sel.control.replaceChildren(new Option('Choose a field',''),...options.map(([k,l])=>new Option(l,k)));r.sel.control.value=options.some(o=>o[0]===was)?was:'';if(r.sel.control.value!==was){r.sel.control.dispatchEvent(new Event('change'))}}}}};
+ // the form
+ const name=ui.input({placeholder:'What this test case shows'}),form=ui.el('div','');
+ const givenHost=ui.el('div',''),addGiven=ui.button({label:'Add a record that exists first',icon:'plus'});
+ const addGivenBlock=()=>{const sel=ui.select({options:entityOptions,blank:true,blankLabel:'Choose a kind of record'}),drop=ui.iconButton({icon:'close',label:'Remove this record'}),tag=ui.el('p','field-label','');
+  const g={entity:()=>sel.control.value,pairs:pairs(()=>sel.control.value,'Add a field'),tag};
+  g.el=ui.el('div','',[tag,ui.el('div','form-row',[ui.field({label:'Kind of record',control:sel}).el,drop]),g.pairs.el]);g.pairs.add();
+  drop.onclick=()=>{givens.splice(givens.indexOf(g),1);g.el.remove();form.dispatchEvent(new Event('change',{bubbles:true}))};
+  givens.push(g);givenHost.append(g.el);form.dispatchEvent(new Event('change',{bubbles:true}))};
+ addGiven.onclick=addGivenBlock;
+ const kind=ui.select({options:[['create','Create a record'],['update','Change a record'],['delete','Delete a record'],['move','Make a move on a record'],['run','Run a rule on a record']],value:'create'});
+ const entity=ui.select({options:entityOptions,blank:true,blankLabel:'Choose a kind of record'}),rule=ui.select({options:ctx.autos.map(a=>[a.name,a.title+' ('+entityName(a.entity)+')']),blank:true,blankLabel:'Choose a rule'});
+ const which=ui.select({blank:true,blankLabel:'Choose a record'}),step=ui.select({blank:true,blankLabel:'Choose a move'}),who=ui.select({blank:true});
+ const f=(label,control)=>ui.field({label,control}),entityF=f('Kind of record',entity),ruleF=f('Rule',rule),whichF=f('Which record',which),stepF=f('Which move',step),whoF=f('Who does it',who);
+ const actEntity=()=>kind.control.value==='run'?((ctx.autos.find(a=>a.name===rule.control.value)||{}).entity||''):entity.control.value;
+ const whenPairs=pairs(actEntity,'Add a field'),whenHead=heading('Fields and values'),expectPairs=pairs(actEntity,'Add a field');
+ const whichHint=ui.el('p','field-hint','Which record to act on is one of the records that exist first.');
+ const refused=ui.select({options:[['','It works'],['not_allowed','It is refused: the person may not do it'],['not_found','It is refused: the person cannot see the record'],['guard_failed','It is refused: a condition on the move is not met'],['read_only','It is refused: the field cannot be changed by them'],['invariant_failed','It is refused: the values break a rule']],value:''});
+ const counts=[],countHost=ui.el('div',''),addCount=ui.button({label:'Add a count',size:'sm',icon:'plus'});
+ const addCountRow=()=>{const sel=ui.select({options:entityOptions,blank:true,blankLabel:'Choose a kind of record'}),n=ui.input({type:'number',min:0,placeholder:'How many'}),drop=ui.iconButton({icon:'close',label:'Remove this count'}),quiet=counts.length>0;
+  const c={sel,n,el:ui.el('div','form-row',[ui.field({label:'Records of this kind',control:sel,hideLabel:quiet}).el,ui.field({label:'Should number',control:n,hideLabel:quiet}).el,drop])};
+  drop.onclick=()=>{counts.splice(counts.indexOf(c),1);c.el.remove();form.dispatchEvent(new Event('change',{bubbles:true}))};counts.push(c);countHost.append(c.el)};
+ addCount.onclick=()=>{addCountRow();form.dispatchEvent(new Event('change',{bubbles:true}))};
+ // what is shown follows the kind of action and the records chosen
+ const paint=()=>{const k=kind.control.value,e=actEntity(),def=meta.entities[e]||{};
+  entityF.el.hidden=k==='run';ruleF.el.hidden=k!=='run';whichF.el.hidden=whichHint.hidden=k==='create';stepF.el.hidden=k!=='move';whenPairs.el.hidden=whenHead.hidden=k==='delete'||k==='run';
+  whenHead.textContent=k==='move'?'What the move asks for, if anything':k==='update'?'Fields it changes, and their new values':'Fields it is made with';
+  givens.forEach((g,i)=>{g.tag.textContent='Record '+nameOf(i)});
+  const keep=(s,options)=>{const was=s.control.value;s.control.replaceChildren(...options.map(([v,l])=>new Option(l,v)));s.control.value=options.some(o=>o[0]===was)?was:''};
+  keep(which,[['','Choose a record'],...givens.map((g,i)=>[nameOf(i),nameOf(i)+' · '+(g.entity()?entityName(g.entity()):'kind not chosen')])]);
+  keep(step,[['','Choose a move'],...(((def.lifecycle||{}).transitions)||[]).map(t=>[t.name,t.title||t.name])]);
+  keep(who,[['','An administrator, who may do everything'],...Object.entries(meta.roles||{}).map(([r,d])=>[r,(d&&d.title)||r]),...(def.source?[['connector','The connector, as a synced record is made']]:[])]);
+  for(const p of [...givens.map(g=>g.pairs),whenPairs,expectPairs])p.refresh()};
+ const build=()=>{const k=kind.control.value,e=actEntity();if(k==='run'?!rule.control.value:!e)return null;
+  const c={name:name.value.trim()},given={};
+  givens.forEach((g,i)=>{if(!g.entity())return;(given[g.entity()]=given[g.entity()]||[]).push({id:nameOf(i),...g.pairs.read()})});
+  if(Object.keys(given).length)c.given=given;
+  const data=whenPairs.read(),act=k==='run'?{automation:rule.control.value}:{entity:e};
+  if(k!=='create'&&which.control.value)act.id=which.control.value;if(k==='move'&&step.control.value)act.name=step.control.value;
+  if(who.control.value)act.as=who.control.value;if(k!=='delete'&&k!=='run'&&Object.keys(data).length)act.data=data;
+  c.when={[k]:act};
+  const want={},fields=expectPairs.read(),howMany=Object.fromEntries(counts.filter(x=>x.sel.control.value&&x.n.value!=='').map(x=>[x.sel.control.value,Number(x.n.value)]));
+  if(refused.control.value)want.refused=refused.control.value;if(Object.keys(fields).length)want[e]=fields;if(Object.keys(howMany).length)want.count=howMany;
+  c.expect=want;return c};
+ form.append(ui.field({label:'Name',hint:'A sentence a colleague can read, such as “a mail from a known contact is filed to that contact’s customer”.',control:name}).el,
+  heading('Records that exist first'),givenHost,ui.el('div','form-row',[addGiven]),
+  heading('What happens'),ui.el('div','form-row',[f('What is done',kind).el,entityF.el,ruleF.el]),ui.el('div','form-row',[whichF.el,stepF.el,whoF.el]),whichHint,whenHead,whenPairs.el,
+  heading('What should be true afterwards'),ui.el('div','form-row',[f('The action',refused).el]),ui.el('p','field-label','Fields of the record it acted on'),expectPairs.el,ui.el('p','field-label','How many records there should be'),countHost,addCount);
+ // the text: a code view to read, a box to write in; the form writes it until it is changed by hand
+ const ta=ui.textarea({code:true}),view=ui.el('pre','code-view',''),reading=ui.el('div','',[view]),editing=ui.el('div','',[ui.field({label:'The case as text',control:ta}).el]);editing.hidden=true;ta.spellcheck=false;
+ let edited=false;const note=ui.el('div',''),paintView=()=>{view.textContent=ta.value||'Nothing yet. Fill in the form above, or write a case in the text box.'};
+ const say=(text,again)=>{note.replaceChildren(...(text?[ui.banner({tone:'info',text,action:again?ui.button({label:'Use the form again',size:'sm',onClick:()=>{edited=false;title.textContent='New test case';tell()}}):null})]:[]))};
+ const tell=()=>{if(edited)return;const c=build();ta.value=c?caseText([c]):'';paintView();say('')};
+ form.addEventListener('change',()=>{paint();tell()});form.addEventListener('input',tell);
+ ta.addEventListener('input',()=>{if(!edited){edited=true;say('You changed the text by hand. The form above no longer rewrites it.',true)}paintView()});
+ const mode=ui.segmented({label:'How to show the text',options:[['read','Read'],['edit','Edit']],value:'read',onChange:v=>{reading.hidden=v==='edit';editing.hidden=v!=='edit';paintView()}});
+ const fold=$('details',{className:'read-section'});fold.append($('summary',0,'As text'),ui.el('p','field-hint','The form writes the case as text. Check and Save use this text, so you may also write it yourself.'),ui.el('div','form-row',[mode]),note,reading,editing);
+ // Check runs the text without keeping it; Save keeps it under the name in the text
+ const one=()=>{let cs;try{cs=caseRead(ta.value)}catch(e){throw new Error('The text could not be read. '+e.message)}
+  if(cs.length!==1)throw new Error(cs.length?'The text holds '+cs.length+' cases. Check and save one at a time.':'There is no case yet. Fill in the form, or write one as text.');return cs[0]};
+ const check=ui.button({label:'Check',onClick:()=>ui.busy(check,async()=>{er.replaceChildren();out.replaceChildren();
+  try{const x=(await api('POST','/tests/run',{case:one()})).results[0];
+   out.append(x.passed?ui.banner({tone:'info',title:'It passed',text:'Everything it checks was true. Nothing was saved.'}):ui.el('div','',[ui.el('p','field-label','It did not pass. Nothing was saved.'),...x.failures.map(m=>ui.banner({tone:'danger',text:String(m).replace(/\x60/g,'')}))]))}
+  catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}})});
+ const save=ui.button({label:'Save',kind:'primary',onClick:()=>ui.busy(save,async()=>{er.replaceChildren();out.replaceChildren();
+  try{const c=one();if(!String(c.name||'').trim())throw new Error('Give the test case a name first. It is the first line of the text.');
+   await api('PUT','/tests/'+encodeURIComponent(c.name),{case:c});ctx.results.delete(c.name);await ctx.changed();ui.toast('Saved the test case “'+c.name+'”.')}
+  catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}})});
+ // Edit on a kept case: its text goes in the box, and Save replaces the case of that name
+ ctx.edit=c=>{edited=true;ta.value=caseText([c]);paintView();title.textContent='Edit test case';say('You are editing “'+c.name+'”. Save replaces it. Change the name in the text to keep both.',true);fold.open=true;mode.querySelector('[data-value=edit]').click();card.scrollIntoView({block:'start'})};
+ body.append(form,fold,ui.toolbar({actions:[check,save]}),er,out);addGivenBlock();whenPairs.add();expectPairs.add();paint();tell();return card}
+// Build > Tests, third card (owners): what a rule would do to one real record, step by step with nothing saved,
+// and a trial kept as a test case once the person has seen it with made-up names and addresses.
+function testsTryCard(ctx){
+ const card=ui.card({title:'Try a rule'}),body=card.querySelector('.card-body'),er=ui.el('div',''),out=ui.el('div',''),draft=ui.el('div','');
+ const rule=ui.select({options:ctx.autos.map(a=>[a.name,a.title+' ('+entityName(a.entity)+')']),blank:true,blankLabel:'Choose a rule'}),pickHost=ui.el('div','');
+ const tryIt=ui.button({label:'Try the rule',kind:'primary'}),keep=ui.button({label:'Save as a test case'});let picker=null,tried=null;
+ const autoOf=()=>ctx.autos.find(a=>a.name===rule.control.value);
+ const showDraft=d=>{const r=d.replaced||{},said=[[r.words,'names and words'],[r.addresses,'mail addresses'],[r.domains,'mail domains'],[r.ids,'record ids']].filter(x=>x[0]).map(x=>x[0]+' '+x[1]);
+  const name=ui.input({value:d.case.name||''}),save=ui.button({label:'Save the test case',kind:'primary'});
+  save.onclick=()=>ui.busy(save,async()=>{er.replaceChildren();const n=name.value.trim();
+   if(!n){er.append(ui.banner({tone:'danger',text:'Give the test case a name first.'}));return}
+   try{await api('PUT','/tests/'+encodeURIComponent(n),{case:{...d.case,name:n}});ctx.results.delete(n);await ctx.changed();draft.replaceChildren(ui.banner({tone:'info',text:'Saved the test case “'+n+'”. It is in the list at the top of this page.'}));ui.toast('Saved the test case “'+n+'”.')}
+   catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}});
+  draft.replaceChildren(ui.el('p','field-label','The draft test case'),
+   ui.banner({tone:'info',text:(said.length?'Made-up values replaced '+said.join(', ')+'. ':'Nothing needed replacing. ')+'Nothing is saved until you press Save.'}),
+   ...(d.differences||[]).map(x=>ui.banner({tone:'warning',title:'The draft differs from the real run',text:x})),
+   ui.el('pre','code-view',caseText([d.case])),ui.el('div','form-row',[ui.field({label:'Name of the test case',control:name}).el,save]))};
+ const paintPicker=preset=>{out.replaceChildren();draft.replaceChildren();er.replaceChildren();const a=autoOf();tryIt.disabled=!preset;
+  picker=a?ui.refPicker({entity:a.entity,value:preset||'',onChange:v=>{tryIt.disabled=!v}}):null;
+  pickHost.replaceChildren(a?ui.field({label:'The '+entityName(a.entity)+' to try it on',control:picker}).el:ui.el('p','field-hint','Choose a rule first, then the record to try it on.'))};
+ rule.control.onchange=()=>paintPicker();
+ tryIt.onclick=()=>ui.busy(tryIt,async()=>{er.replaceChildren();out.replaceChildren();draft.replaceChildren();const a=autoOf(),id=picker.value;
+  try{const t=await api('POST','/automations/'+encodeURIComponent(a.name)+'/try',{record:id});tried={name:a.name,id};out.append(traceView(t,ctx.names),ui.toolbar({actions:[keep]}))}
+  catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}});
+ keep.onclick=()=>ui.busy(keep,async()=>{er.replaceChildren();draft.replaceChildren();
+  try{showDraft(await api('POST','/automations/'+encodeURIComponent(tried.name)+'/try/case',{record:tried.id}))}
+  catch(e){er.append(ui.banner({tone:'danger',text:e.message}))}});
+ body.append(ui.el('p','field-hint','See what a rule would do to a real record, step by step. Nothing is saved or sent.'),ui.el('div','form-row',[ui.field({label:'Rule',control:rule}).el]),pickHost,ui.toolbar({actions:[tryIt]}),er,out,draft);paintPicker();
+ // sent here from Build > Automations: the rule and record are chosen, and the trial runs at once
+ const preset=triedPreset;triedPreset=null;if(preset&&ctx.autos.some(a=>a.name===preset.rule)){rule.control.value=preset.rule;paintPicker(preset.id);tryIt.click()}
+ return card}
+async function testsPage(){
+ const page=ui.el('div','');main.replaceChildren(page);
+ const active=()=>cur==='Tests'&&page.isConnected;
+ const[list,autos]=await Promise.all([api('GET','/tests'),api('GET','/automations')]);if(!active())return;
+ const ctx={items:list.items,results:new Map(),autos:autos.items,names:Object.fromEntries(autos.items.map(a=>[a.name,a.title]))};
+ page.append(ui.pageHeader({title:'Tests',actions:[ui.el('span','field-hint','Kept with version '+list.version)]}),testsCasesCard(ctx));
+ if(can('owner'))page.append(testsNewCard(ctx),testsTryCard(ctx));else page.append(ui.el('p','field-hint','Only an admin makes test cases or tries a rule on a record.'))}
+// Build > Automations: which rules have failed and why, with "Run again" and a way into Tests to try the rule on that record.
+// Built only on GET /automations, GET /automations/runs, POST /automations/runs/{id}/retry and PUT /automations/{name}/paused.
+// `triedPreset` is read once by the Tests page's "Try a rule" card, which then shows the rule and record chosen and runs it.
+let triedPreset=null,hasAutos=false;
+function triggerWords(a){const e=entityName(a.entity),fw=(en,f)=>{const n=fieldName(en,f);return n===f?f.replace(/_/g,' '):n},t=String(a.trigger||''),ch=/^changed (.+)$/.exec(t),to=/^moves to (.+)$/.exec(t),mv=/^moves (.+)$/.exec(t),dt=/^(.+) (before|after) (\S+)$/.exec(t);
+ if(t==='created')return'When a '+e+' is created';
+ if(t==='changed')return'When a '+e+' changes';
+ if(ch)return'When a '+e+' changes: '+ch[1].split(', ').map(f=>fw(a.entity,f)).join(', ');
+ if(to)return'When a '+e+' moves to '+humanEnum(to[1]);
+ if(mv){const m=(((meta.entities[a.entity]||{}).lifecycle||{}).transitions||[]).find(x=>x.name===mv[1]);return'When a '+e+' is moved: '+((m&&m.title)||mv[1])}
+ if(t.startsWith('every '))return'Every '+t.slice(6);
+ if(dt)return dt[1]+' '+dt[2]+' a '+e+'’s '+fw(a.entity,dt[3]);
+ if(t.startsWith('on '))return'On a '+e+'’s '+fw(a.entity,t.slice(3));
+ return e+': '+t}
+async function automationsPage(){
+ const owner=can('owner'),page=ui.el('div','');
+ page.append(ui.pageHeader({title:'Automations'}));main.replaceChildren(page);
+ const active=()=>cur==='Automations'&&page.isConnected;
+ const rulesCard=ui.card({title:'Rules'}),failedCard=ui.card({title:'Failed runs'}),rulesBody=rulesCard.querySelector('.card-body'),failedBody=failedCard.querySelector('.card-body'),rulesEr=ui.el('div',''),failedEr=ui.el('div','');
+ let rules=[],runs=[],total=0;
+ const titleOf=name=>(rules.find(r=>r.name===name)||{}).title||name;
+ const say=e=>ui.banner({tone:'danger',text:e.message});
+ // a record is named by its label; the runs list gives only ids, so the labels are read once per record (at most 30)
+ const labels=async()=>{const seen=new Set(),todo=[];for(const r of runs){const k=r.entity+'/'+r.record_id;if(!seen.has(k)&&meta.entities[r.entity]&&!(labs[r.entity]||{})[r.record_id]&&todo.length<30){seen.add(k);todo.push(r)}}
+  await Promise.all(todo.map(async r=>{try{const j=await api('GET','/records/'+encodeURIComponent(r.entity)+'/'+encodeURIComponent(r.record_id)+'?labels=1&fields=id');for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)}catch(e){}}))};
+ const toggle=(r,b)=>ui.busy(b,async()=>{rulesEr.replaceChildren();
+  if(!r.paused&&!await ui.confirm({title:'Pause “'+r.title+'”?',message:'It stops running until you resume it. Runs that are already waiting stay waiting.',confirmLabel:'Pause',tone:'primary'}))return;
+  try{await api('PUT','/automations/'+encodeURIComponent(r.name)+'/paused',{paused:!r.paused});ui.toast(r.paused?'“'+r.title+'” is running again.':'“'+r.title+'” is paused.');await refresh()}
+  catch(e){if(active())rulesEr.append(say(e))}});
+ const again=(r,b)=>ui.busy(b,async()=>{failedEr.replaceChildren();
+  try{await api('POST','/automations/runs/'+encodeURIComponent(r.id)+'/retry',{});ui.toast('“'+titleOf(r.automation)+'” will run again on that record.');await refresh()}
+  catch(e){if(active())failedEr.append(say(e))}});
+ const tryIt=r=>{triedPreset={rule:r.automation,id:r.record_id};go('#/Tests')};
+ const hint=()=>ui.banner({tone:'info',text:'When a rule fails, owners are notified. You can also ask your AI client to check failed rules and propose a fix.'});
+ const paintRules=()=>{
+  if(!rules.length){rulesBody.replaceChildren(hint(),rulesEr,ui.empty({title:'This app has no rules yet.',text:'Rules are written in the contract (Build > Contract).'}));return}
+  const columns=[{key:'title',title:'Rule'},{key:'fires',title:'Runs when'},{key:'done',title:'Done',num:true},{key:'skipped',title:'Skipped',num:true},{key:'failed',title:'Failed',num:true},...(owner?[{key:'act',title:'Actions'}]:[])];
+  const cell=(r,c)=>{const n=k=>(r.runs||{})[k]||0;
+   if(c.key==='title')return ui.el('div','',[ui.el('p','field-hint',r.title),r.paused?ui.chip({label:'Paused',tone:'warning'}):null]);
+   if(c.key==='fires')return ui.el('p','field-hint',triggerWords(r));
+   if(c.key==='failed')return n('failed')?ui.chip({label:String(n('failed')),tone:'danger'}):'0';
+   if(c.key==='act'){const b=ui.button({label:r.paused?'Resume':'Pause',kind:'secondary',size:'sm'});b.onclick=()=>toggle(r,b);return b}
+   return String(n(c.key))};
+  rulesBody.replaceChildren(hint(),rulesEr,ui.table({columns,rows:rules,cell,cardsOnPhone:true}).el)};
+ const paintFailed=()=>{
+  if(!runs.length){failedBody.replaceChildren(failedEr,ui.empty({title:'No rule has failed.',text:'If one does, it appears here with the step that stopped and why, and owners are told.'}));return}
+  const columns=[{key:'rule',title:'Rule'},{key:'record',title:'Record'},{key:'step',title:'Step'},{key:'error',title:'What went wrong'},{key:'when',title:'When'},{key:'attempts',title:'Attempts',num:true},...(owner?[{key:'act',title:'Actions'}]:[])];
+  const cell=(r,c)=>{
+   if(c.key==='rule')return ui.el('p','field-hint',titleOf(r.automation));
+   if(c.key==='record'){const l=lab(r.entity,r.record_id),w=l!==r.record_id?l:'a '+entityName(r.entity)+' record';return meta.entities[r.entity]?ui.link({href:'#/'+encodeURIComponent(r.entity)+'/'+encodeURIComponent(r.record_id),label:w}):w}
+   if(c.key==='step')return'Step '+(r.step+1);
+   if(c.key==='error')return ui.el('p','field-hint',r.error?String(r.error).replace(/\x60/g,''):'No message was recorded.');
+   if(c.key==='when')return when(r.updated_at||r.created_at);
+   if(c.key==='attempts')return String(r.attempts);
+   const t=ui.button({label:'Try the rule',size:'sm'}),a=ui.button({label:'Run again',kind:'secondary',size:'sm'});t.onclick=()=>tryIt(r);a.onclick=()=>again(r,a);return ui.el('div','form-row',[t,a])};
+  failedBody.replaceChildren(failedEr,ui.table({columns,rows:runs,cell,cardsOnPhone:true}).el,...(total>runs.length?[ui.el('p','field-hint','Showing the newest '+runs.length+' of '+total+'.')]:[]),...(owner?[]:[ui.el('p','field-hint','Only an admin can run a rule again or try it on a record.')]))};
+ const refresh=async()=>{const[a,f]=await Promise.all([api('GET','/automations'),api('GET','/automations/runs?status=failed&limit=100')]);if(!active())return;
+  rules=a.items||[];runs=f.items||[];total=f.total!=null?f.total:runs.length;hasAutos=rules.length>0;await labels();if(!active())return;paintRules();paintFailed()};
+ await refresh();if(!active())return;page.append(rulesCard,failedCard)}
+// Settings > Connectors: one section per entity that reads or sends through a connector.
+// Everyone with build scope sees the status; only an owner changes the connection or starts a sync.
+const connectorEntities=()=>Object.keys(meta.entities).filter(n=>meta.entities[n].source||meta.entities[n].sends);
+function emailLog(entity,path,active){
+ const rows=[],columns=[['when','When'],['record','Record'],['mailbox','Mailbox'],['to','To'],['state','Status'],['error','Error']].map(([key,title])=>({key,title}));
+ const table=ui.table({columns,cardsOnPhone:true,empty:ui.el('p','field-hint','No email attempts to show.'),cell:(r,c)=>{
+  if(c.key==='when')return when(r.when);
+  if(c.key==='record')return meta.entities[entity]?ui.link({href:'#/'+entity+'/'+encodeURIComponent(r.record),label:r.label&&r.label!==r.record?r.label:'Open email'}):'Email';
+  if(c.key==='to')return (r.recipients?.to||[]).join(', ');
+  if(c.key==='state')return emailState(r.state);
+  return r[c.key]||'';
+ }});
+ const errors=ui.el('div',''),loading=ui.skeleton({lines:2}),more=ui.button({label:'Load more'});let offset=0;
+ table.el.hidden=more.hidden=true;
+ const card=ui.card({title:'Email log',body:[errors,loading,table.el],footer:[more]});
+ const load=()=>ui.busy(more,async()=>{errors.replaceChildren();try{
+  const j=await api('GET',path+'/sends?limit=25&offset='+offset);if(!active())return;
+  rows.push(...j.items);offset=j.next_offset;table.setRows(rows);table.el.hidden=false;more.hidden=offset==null;
+ }catch(e){if(active()){errors.append(ui.banner({tone:'danger',text:e.message}));more.hidden=false}}
+ finally{loading.remove()}});
+ more.onclick=load;load();return card;
+}
+function emailState(state,label){
+ const [name,tone]=({queued:['Queued','neutral'],sending:['Sending','info'],sent:['Sent','success'],failed:['Failed','danger'],unknown:['Unknown','warning']})[state]||[label,'neutral'];
+ return ui.chip({label:label||name,tone,dot:true});
+}
+function signedInAs(account){const a=account||{};return 'Signed in as '+(a.name||a.address||'a Microsoft account')+(a.name&&a.address?' ('+a.address+')':'')}
+async function connectorsPage(){
+ const page=ui.el('div','');page.append(ui.pageHeader({title:'Connectors'}));main.replaceChildren(page);
+ const active=()=>cur==='Connectors'&&page.isConnected;
+ const say=s=>s?(/^\S*@/.test(s)?s:s.charAt(0).toUpperCase()+s.slice(1))+(/[.!?]$/.test(s)?'':'.'):s;
+ const s=await api('GET','/connectors');if(!active())return;
+ if(!s.available)page.append(ui.banner({tone:'info',text:s.note||'Connectors need the Keelson server and cannot run here.'}));
+ if(!s.connectors.length){page.append(ui.empty({title:'No connectors here.'}));return}
+ const painters={};let polling=false;
+ const tick=async()=>{if(polling)return;polling=true;try{for(let i=0;i<150&&active();i++){await new Promise(r=>setTimeout(r,i?3000:1500));if(!active())break;const r=await api('GET','/connectors');let busy=false;for(const c of r.connectors){if(painters[c.entity])painters[c.entity](c);if(c.running)busy=true}if(!busy)break}}catch(e){}finally{polling=false}};
+ const counts=o=>o?o.created+' new, '+o.updated+' updated, '+(o.unchanged!=null?o.unchanged+' unchanged, ':'')+o.removed+' removed, '+o.failed+' failed':'';
+ const step=(n,text,detail)=>ui.el('div','',[ui.el('p','field-label',n+'. '+text),ui.el('p','field-hint',detail)]);
+ for(const c0 of s.connectors){
+  const E=meta.entities[c0.entity],sends=!!E?.sends,sendOnly=sends&&!E?.source,path='/connectors/'+encodeURIComponent(c0.entity);
+  const card=ui.card({title:etitle(c0.entity)}),body=card.querySelector('.card-body'),chip=ui.el('span','',[]),status=ui.el('div',''),er=ui.el('div','');
+  card.querySelector('.card-header').append(chip);body.append(status);
+  const part=(title,...kids)=>ui.card({title,body:kids});
+  const log=()=>{if(sends)page.append(emailLog(c0.entity,path,active))};
+  const run=(button,fn)=>ui.busy(button,async()=>{er.replaceChildren();try{await fn()}catch(e){if(active())er.append(ui.banner({tone:'danger',text:say(e.message)}))}});
+  const paint=c=>{
+   if(sendOnly){
+    chip.replaceChildren(ui.chip({label:c.connected?'Signed in':'Signed out',tone:c.connected?'success':'neutral',dot:true}));
+    status.replaceChildren(...(c.reason?[ui.banner({tone:'warning',text:say(c.reason)})]:[]));return;
+   }
+   const ready=c.syncs&&!c.reason;chip.replaceChildren(ui.chip({label:c.running?'Syncing now':ready?'Syncing':'Not syncing',tone:c.running?'info':ready?'success':'neutral',dot:true}));
+   const rows=[];
+   if(c.running)rows.push(ui.banner({tone:'info',text:'A sync is running now.'}));
+   if(c.rereading)rows.push(ui.banner({tone:'info',text:c.rereading+' still to read again. About 100 are read on each sync.'}));
+   if(c.reason)rows.push(ui.banner({tone:'warning',title:'Not syncing',text:say(c.reason)}));
+   if(c.syncs){const dl=ui.el('dl','meta-list'),pair=(k,v)=>dl.append(ui.el('div','',[$('dt',0,k),$('dd',0,v)]));
+    pair('Last sync',c.last_success?when(c.last_success):'Never yet');if(c.last_run&&c.last_run!==c.last_success)pair('Last attempt',when(c.last_run));
+    pair('Next sync',c.next_run?when(c.next_run):c.enabled&&!c.reason?'Waiting for the server':'Not scheduled');
+    if(c.last_counts)pair('Last run',counts(c.last_counts));
+    if(c.totals)pair('In total',c.totals.created+' new, '+c.totals.updated+' updated, '+c.totals.removed+' removed, '+c.totals.failed+' failed');rows.push(dl)}
+   if(c.last_error)rows.push(ui.banner({tone:'danger',title:'The last sync failed',text:say(c.last_error)}));
+   if(c.failed_count){const n=c.failed_count;rows.push(ui.el('p','field-label','Items that could not be saved ('+n+')'),ui.table({columns:[{key:'box',title:'Mailbox'},{key:'error',title:'What went wrong'},{key:'at',title:'When'}],rows:(c.failed_items||[]).map(f=>({box:$('span',{title:f.id},String(f.id).includes('|')?String(f.id).split('|')[0]:'This mailbox'),error:say(f.error),at:f.at?when(f.at):''})),cell:(r,k)=>r[k.key],cardsOnPhone:true}).el);
+    if(n>(c.failed_items||[]).length)rows.push(ui.el('p','field-hint','Showing the first '+(c.failed_items||[]).length+'. Each one is tried again when it changes at the source, or when you press Sync now.'))}
+   // an alert about failed items may be read after they have synced: say so, rather than show nothing
+   else if(c.totals&&c.totals.failed)rows.push(ui.el('p','field-label','Items that could not be saved'),ui.el('p','field-hint','Nothing is failing now. Items that failed earlier have synced since.'));
+   status.replaceChildren(...rows)};
+  painters[c0.entity]=paint;paint(c0);
+  if(c0.connector!=='microsoft365.mail'){body.append(ui.el('p','field-hint',sends?'This connector has no settings to change here.':'This connector ('+c0.connector+') has no settings to change here.'));page.append(card);log();continue}
+  if(!can('owner')){
+   if(sends&&c0.connected)body.append(ui.el('p','field-label',signedInAs(c0.account)));
+   body.append(ui.el('p','field-hint',sendOnly?'Only an owner can change the connection or sender choices.':'Only an owner can change the connection or start a sync.'));
+   page.append(card);log();continue;
+  }
+  const st=c0.settings||{},inputs={},field=(label,name,opts={})=>{const input=ui.input({type:opts.type||'text',value:opts.type==='password'?'':st[name]==null?'':st[name],placeholder:opts.placeholder,...(opts.type==='password'?{autocomplete:'new-password'}:{autocomplete:'off'}),...(opts.props||{})});inputs[name]=input;return ui.field({label,hint:opts.hint,control:input}).el};
+  const row=(...children)=>ui.el('div','form-row',children),startWas=st.start_date?String(st.start_date).slice(0,10):'';
+  const reload=async()=>{if(active())await connectorsPage()};
+  // ---- Sign in with Microsoft (the default): no secret, a code typed at Microsoft's address
+  const conn=ui.el('div',''),boxes=ui.el('div','');
+  let waiting=false;
+  const kindLabel=k=>k==='group'?'Group mailbox':'User mailbox';
+  const signIn=(admin,b)=>run(b,async()=>{const r=await api('POST',path+'/connect',admin?{admin:true}:{});paintConn(r);watch()});
+  const watch=async()=>{if(waiting)return;waiting=true;try{for(let i=0;i<600&&active();i++){await new Promise(r=>setTimeout(r,2000));if(!active())break;const r=await api('GET',path+'/connect');if(r.state!=='waiting'){paintConn(r);if(r.state==='connected'||r.state==='needs_admin'){ui.toast('Connected to Microsoft.');await reload()}break}}}catch(e){}finally{waiting=false}};
+  const paintConn=r=>{const rows=[];
+   if(r.state==='waiting'){
+    const code=ui.el('p','signin-code',r.user_code),copy=ui.button({label:'Copy code',size:'sm'});
+    copy.onclick=()=>ui.busy(copy,async()=>{try{await navigator.clipboard.writeText(r.user_code);ui.toast('Code copied.')}catch(e){ui.toast('Select the code and copy it.')}});
+    rows.push(ui.el('p','field-label',r.admin?'Waiting for an administrator to sign in':'Waiting for you to sign in'),
+     ui.el('p','field-hint',['1. Open ',ui.link({href:r.verification_uri,label:r.verification_uri,external:true})]),
+     ui.el('p','field-hint','2. Type this code, then sign in as the account that can open the mailbox:'),row(code,copy),
+     ui.el('p','field-hint','This page updates by itself when you have signed in. The code works until '+when(r.expires_at)+'.'));
+    const cancel=ui.button({label:'Cancel',kind:'ghost'});cancel.onclick=()=>run(cancel,async()=>{await api('POST',path+'/disconnect',{});await reload()});rows.push(row(cancel))}
+   else if(r.state==='connected'||r.state==='needs_admin'){
+    const a=r.account||{};rows.push(ui.el('p','field-label',sends?signedInAs(a):'Connected as '+(a.name||a.address||'a Microsoft account')+(a.name&&a.address?' ('+a.address+')':'')));
+    if(c0.reconnect_needed&&!sendOnly)rows.push(ui.banner({tone:'danger',title:'Sign in again',text:'Microsoft no longer accepts the saved sign-in (a changed password, or a sign-in unused for a long time). Connect again to go on syncing.'}));
+    const adminBtn=ui.button({label:'Sign in as an administrator',size:'sm'});adminBtn.onclick=()=>signIn(true,adminBtn);
+    if(r.state==='needs_admin')rows.push(ui.banner({tone:'warning',title:'An administrator must sign in once',text:'A group mailbox can only be read after a Microsoft 365 administrator signs in here once and approves group access.',action:adminBtn}));
+    const again=ui.button({label:sends?'Sign in again':'Connect again'}),off=ui.button({label:'Disconnect',kind:'danger-secondary'});
+    again.onclick=()=>signIn(false,again);off.onclick=()=>run(off,async()=>{if(!await ui.confirm({title:'Disconnect from Microsoft?',message:sendOnly?'Sending stops until someone signs in again.':'Syncing stops until someone signs in again. Records already saved are kept.',confirmLabel:'Disconnect',tone:'danger'}))return;await api('POST',path+'/disconnect',{});await reload()});
+    rows.push(row(...(sends||c0.reconnect_needed?[again]:[]),off))}
+   else{
+    if(r.state==='failed')rows.push(ui.banner({tone:'danger',text:r.message||'The sign-in did not finish.'}));
+    if(c0.signin_ready===false){
+     const id=ui.input({value:st.signin_client_id||'',autocomplete:'off',placeholder:'00000000-0000-0000-0000-000000000000'}),keep=ui.button({label:'Save app ID',kind:'primary'});
+     keep.onclick=()=>run(keep,async()=>{await api('PUT',path+'/settings',{signin_client_id:id.value.trim()});ui.toast('App ID saved.');await reload()});
+     rows.push(ui.banner({tone:'info',title:'One step before you can sign in',text:'Sign-in needs the ID of a Microsoft app registered for it. It is the Application (client) ID shown in Microsoft Entra, and it is not a secret.'}),
+      row(ui.field({label:'Microsoft app (client) ID',control:id}).el),row(keep))}
+    else{const go=ui.button(sends?{label:'Sign in',kind:'primary'}:{label:'Sign in with Microsoft',kind:'primary'});go.onclick=()=>signIn(false,go);
+     rows.push(row(ui.el('p','field-hint',sendOnly?'Use a Microsoft account that may send from your mailboxes.':'Sign in as an account that can open the mailbox. Nothing secret is typed here: Microsoft gives this server a sign-in it renews by itself.')),row(go))}}
+   conn.replaceChildren(...rows)};
+  // ---- the mailboxes: chosen after signing in; each is checked before it is saved
+  const paintBoxes=()=>{const chosen=(c0.mailboxes||[]).map(m=>m.address),rows=sendOnly?[]:[ui.el('h4','read-heading','Mailboxes')];
+   if(!(c0.mailboxes||[]).length)rows.push(row(ui.el('p','field-hint','No mailbox chosen yet.')));
+   const save=async(list,b)=>run(b,async()=>{await api('PUT',path+'/settings',{mailboxes:list});ui.toast('Mailboxes saved.');await reload()});
+   const boxRows=(c0.mailboxes||[]).map(m=>{const rm=ui.button({label:'Remove',size:'sm',kind:'danger-secondary'});rm.onclick=()=>save(chosen.filter(x=>x!==m.address),rm);
+    return{address:m.address,kind:ui.chip({label:kindLabel(m.kind),tone:m.kind==='group'?'info':'neutral'}),read:m.error?'Cannot be read: '+m.error:m.last_success?when(m.last_success):'Not read yet',act:rm}});
+   if(boxRows.length)rows.push(ui.table({columns:[['address','Mailbox'],['kind','Kind'],...(!sendOnly?[['read','Last read']]:[]),['act','Actions']].map(([key,title])=>({key,title})),rows:boxRows,empty:$('span'),cell:(r,c)=>r[c.key],cardsOnPhone:true}).el);
+   const pick=ui.el('div',''),open=ui.button({label:'Choose mailboxes'});rows.push(row(open),pick);
+   open.onclick=()=>run(open,async()=>{const r=await api('GET',path+'/mailboxes');const picks=[];
+    const items=(r.choices||[]).filter(c=>!sendOnly||c.kind!=='group').map(c=>{const box=ui.checkbox({label:c.address+(c.own?' (your own mailbox)':'')+(c.kind==='group'?' · group'+(c.needs_admin?': needs an administrator\'s sign-in':''):''),checked:chosen.includes(c.address)});picks.push([c.address,box.control]);return box});
+    const typed=ui.input({type:'email',placeholder:'shared@example.com',autocomplete:'off'}),check=ui.button({label:'Check'}),said=ui.el('div','');
+    check.onclick=()=>run(check,async()=>{said.replaceChildren();const v=typed.value.trim();if(!v)return;try{const k=await api('GET',path+'/mailboxes?verify='+encodeURIComponent(v));said.append(ui.banner({tone:'success',text:k.address+' can be read ('+kindLabel(k.kind).toLowerCase()+').'}));const box=ui.checkbox({label:k.address,checked:true});picks.push([k.address,box.control]);pick.insertBefore(box,typedRow)}catch(e){if(e.err&&e.err.code==='needs_admin'){const admin=ui.button({label:'Sign in as an administrator',size:'sm'});admin.onclick=()=>signIn(true,admin);said.append(ui.banner({tone:'warning',title:'This mailbox needs one more sign-in',text:say(e.message),action:admin}))}else said.append(ui.banner({tone:'danger',text:say(e.message)}))}});
+    const typedRow=ui.el('div','',[row(ui.field({label:'Another mailbox',control:typed}).el,check),row(ui.el('p','field-hint',r.shared_hint||'Shared mailboxes cannot be listed by Microsoft; type the address.'))]),keep=ui.button({label:'Save mailboxes',kind:'primary'});
+    keep.onclick=()=>save([...new Set(picks.filter(([,c])=>c.checked).map(([a])=>a))],keep);
+    pick.replaceChildren(...items,...(r.groups_note?[ui.el('p','field-hint',r.groups_note)]:[]),typedRow,said,row(keep))});
+   boxes.replaceChildren(...rows)};
+  const signinBox=ui.el('div','',[er,conn]);
+  if(c0.auth==='app'&&c0.settings&&c0.settings.client_secret_set){signinBox.append(ui.el('p','field-hint','Connected with an app registration (see Advanced). Connecting with Microsoft sign-in instead replaces it.'))}
+  paintConn(c0.connected?{state:!sendOnly&&(c0.mailboxes||[]).some(m=>m.kind==='group')&&!c0.group_access?'needs_admin':'connected',account:c0.account}:{state:'not_connected'});
+  if(c0.connected||c0.auth==='app'&&!sendOnly)paintBoxes();
+  // A sign-in already waiting may have started before the page was opened.
+  if(c0.auth==='signin'||!c0.connected)api('GET',path+'/connect').then(r=>{if(r.state==='waiting'&&active()){paintConn(r);watch()}}).catch(()=>{});
+  const sendFrom=()=>{
+   const allowed=new Set((st.send_from||[]).map(a=>a.toLowerCase()));
+   const choices=(c0.can_send_from||[]).map(address=>[address,ui.checkbox({label:address,checked:allowed.has(address.toLowerCase())})]);
+   const save=ui.button({label:'Save sender choices',kind:'primary'}),feedback=ui.el('div','');
+   save.onclick=()=>ui.busy(save,async()=>{feedback.replaceChildren();try{
+    const send_from=choices.filter(([,box])=>box.control.checked).map(([address])=>address);
+    await api('PUT',path+'/settings',{send_from});ui.toast('Sender choices saved.');await reload();
+   }catch(e){if(active())feedback.append(ui.banner({tone:'danger',text:say(e.message)}))}});
+   return choices.length?part('Send from',feedback,...choices.map(([,box])=>box),row(save)):part('Send from',ui.el('p','field-hint','No sender addresses are available.'));
+  };
+  if(sendOnly){page.append(card,part('Connection',signinBox),sendFrom());log();
+   if(c0.connected)page.append(part('Mailboxes',boxes));
+   continue;
+  }
+  // ---- when to read: the same for both ways of connecting
+  let enabled=!!st.enabled;const toggle=ui.toggle({label:'Enabled',checked:enabled,onChange:v=>enabled=v});
+  const schedule=ui.el('div','',[
+   row(field('Start date','start_date',{type:'date'}),field('Check every (minutes)','interval_minutes',{type:'number',props:{min:1,max:1440}})),
+   row(ui.el('p','field-hint','Mail older than the start date is never read. Nothing syncs until a start date is set.')),
+   ui.el('div','form-row',[toggle])]);
+  inputs.start_date.value=startWas;
+  const save=ui.button({label:'Save settings',kind:'primary'}),check=ui.button({label:'Check connection'}),sync=ui.button({label:'Sync now'}),result=ui.el('div','');
+  sync.disabled=check.disabled=!c0.syncs||!!c0.reason;
+  schedule.append(row(save));
+  save.onclick=()=>run(save,async()=>{const b={interval_minutes:Number(inputs.interval_minutes.value),enabled};if(inputs.start_date.value!==startWas)b.start_date=inputs.start_date.value;
+   await api('PUT',path+'/settings',b);ui.toast('Settings saved.');await reload()});
+  check.onclick=()=>run(check,async()=>{result.replaceChildren();const r=await api('POST',path+'/check',{});result.append(ui.banner({tone:r.ok?'success':'danger',text:r.message||(r.ok?'The connection works.':'The connection failed.')}))});
+  sync.onclick=()=>run(sync,async()=>{await api('POST',path+'/sync',{});ui.toast('Sync started.');tick()});
+  // ---- Advanced: an app registration of the business's own (tenant, client, secret), and an own app for sign-in
+  const adv=$('details',{className:'read-section'});
+  const appSave=ui.button({label:'Connect with this app registration'}),ownSave=ui.button({label:'Use this app for sign-in'});
+  const appMailbox=c0.auth==='app'&&(c0.mailboxes||[])[0]?c0.mailboxes[0].address:'';
+  adv.append($('summary',0,'Advanced: connect with an app registration'),
+   ui.el('p','field-hint','For a business that registers its own app in Microsoft Entra and gives it a secret. Sign-in above needs none of this.'),
+   ui.el('h4','read-heading','App registration'),
+   row(field('Tenant ID','tenant_id'),field('Client ID','client_id')),
+   row(field('Client secret','client_secret',{type:'password',hint:st.client_secret_set?'Leave blank to keep the saved secret':'Paste the secret value from Microsoft Entra'}),field('Mailbox address','mailbox',{placeholder:'shared@example.test'})),
+   row(appSave),
+   ui.el('h4','read-heading','Your own app for sign-in'),
+   ui.el('p','field-hint','Sign-in uses the built-in Keelson app unless you enter your own: a public client app registration with "Allow public client flows" turned on.'),
+   row(field('Sign-in client ID','signin_client_id'),field('Sign-in tenant','signin_tenant',{placeholder:'organizations'})),row(ownSave));
+  inputs.mailbox.value=appMailbox;
+  appSave.onclick=()=>run(appSave,async()=>{const b={auth:'app',tenant_id:inputs.tenant_id.value,client_id:inputs.client_id.value};
+   if(inputs.client_secret.value)b.client_secret=inputs.client_secret.value;if(inputs.mailbox.value.trim())b.mailboxes=[inputs.mailbox.value.trim()];
+   try{await api('PUT',path+'/settings',b)}finally{inputs.client_secret.value='';b.client_secret=''}ui.toast('Connected with the app registration.');await reload()});
+  ownSave.onclick=()=>run(ownSave,async()=>{await api('PUT',path+'/settings',{signin_client_id:inputs.signin_client_id.value.trim(),signin_tenant:inputs.signin_tenant.value.trim()||'organizations'});ui.toast('Saved.');await reload()});
+  const guide=$('details',{className:'read-section'});guide.append($('summary',0,'How to set up an app registration'),
+   step(1,'Register an app in Microsoft Entra.','In the Microsoft Entra admin center, open App registrations and choose New registration. Give it a name you will recognise, and leave it as a single-tenant app.'),
+   step(2,'Give it permission to read mail.','Open API permissions, choose Add a permission, Microsoft Graph, Application permissions, and add Mail.Read. Then choose Grant admin consent.'),
+   step(3,'Limit it to the one mailbox.','Mail.Read alone reaches every mailbox in your company. Use RBAC for Applications in Exchange Online (or, in older tenants, New-ApplicationAccessPolicy) so the app can read only this mailbox.'),
+   step(4,'Create a secret and paste the details here.','Open Certificates & secrets and create a client secret; copy its value straight away. Paste the tenant ID, client ID, secret and mailbox address above, then set a start date, switch Enabled on and save, and press Check connection.'));
+  adv.append(guide);
+  // read every item again from the source (after a connector update); never counted as a failure
+  const reread=ui.button({label:'Read all again'});reread.disabled=sync.disabled;
+  reread.onclick=()=>run(reread,async()=>{
+   if(!await ui.confirm({title:'Read all '+etitle(c0.entity).toLowerCase()+' again?',message:'Each item is fetched again from the source and its record refreshed, about 100 per sync. Nothing is deleted, and nothing is counted as failed.',confirmLabel:'Read all again'}))return;
+   const r=await api('POST',path+'/reread',{});ui.toast(r.marked+' to read again.');tick()});
+  body.append(row(sync,check,reread),result);
+  adv.querySelector('summary').textContent='Connect with an app registration, or use your own app for sign-in';
+  page.append(card,part('Connection',signinBox,boxes),part('Schedule',schedule),part('Advanced',adv));
+  if(sends){page.append(sendFrom());log()}
+ }
+ if(s.connectors.some(c=>c.running))tick()}
+
 async function remotePage(){const page=$('div'),bar=ui.pageHeader({title:'Remote access'}),er=ui.el('div','');
  page.append(bar,er,ui.el('p','field-hint','Reach this app from phones and other places through a Cloudflare Tunnel. Nothing is reachable from outside unless you turn it on.'));main.replaceChildren(page);
  const active=()=>cur==='Remote'&&page.isConnected,link=(u,t)=>ui.link({href:u,label:t||u,external:true});
@@ -692,6 +1365,7 @@ async function remotePage(){const page=$('div'),bar=ui.pageHeader({title:'Remote
  flow.append(ui.el('p','field-hint','Loading…'));try{login=await api('GET','/remote-access/login');if(active()){drawLogin();pollLogin()}}catch(e){if(active()){ui.formError(er).set(e.message);drawLogin()}}
 }
 async function settingsPage(){const bar=ui.pageHeader({title:'Settings'});const er=ui.el('div','');main.replaceChildren(bar,er);
+ if(can('build'))main.append(ui.card({title:'Backups',body:ui.link({href:'#/Backups',label:'Manage backups'})}));
  const run=async(f)=>{er.replaceChildren();try{await f();show('Settings')}catch(e){ui.formError(er).set(e.message);window.scrollTo(0,0)}};
  const sel=(options,value)=>ui.select({options,value});
  const roles=[['use','Staff: work with records'],['build','Builder: also propose changes'],['owner','Admin: also approve changes and manage access']];
@@ -713,13 +1387,20 @@ async function settingsPage(){const bar=ui.pageHeader({title:'Settings'});const 
  ua.onclick=()=>ui.busy(ua,()=>run(()=>api('POST','/users',{name:un.value.trim(),password:up.value,role:ur.control.value})));r1.append(ui.field({label:'User name',control:un}).el,ui.field({label:'Temporary password (10+ characters)',control:up}).el,ui.field({label:'Access',control:ur}).el,ua);ub.append(ui.table({columns:['Name','Access','Roles','Actions'].map((title,key)=>({title,key})),rows:peopleRows,empty:$('span'),cell:(r,c)=>r[c.key],cardsOnPhone:true}).el,r1);
  if(croles.length)ub.append(ui.el('p','field-hint','Roles are defined in this app\'s contract. They decide which records and fields a person can see and change. Admins see everything.'));main.append(ubCard);
  if(croles.length){const abCard=ui.card({title:'Who can do what'}),ab=abCard.querySelector('.card-body');try{const a=await api('GET','/access');
-   for(const[r,d]of Object.entries(a.roles)){ab.append($('b',0,(d.title||r)+(d.includes.length>1?' (includes '+d.includes.filter(x=>x!==r).join(', ')+')':'')));const u=ui.el('dl','meta-list');
-    for(const[e,x]of Object.entries(d.entities)){const parts=['read','create','update','delete'].map(k=>k+': '+x[k]);if(x.hidden_fields.length)parts.push('hidden: '+x.hidden_fields.join(', '));if(x.read_only_fields.length)parts.push('read-only: '+x.read_only_fields.join(', '));
-     if(['read','create','update','delete'].every(k=>String(x[k]).startsWith('yes (no'))&&!x.hidden_fields.length)continue;u.append(ui.el('div','',[$('dt',0,e),$('dd',0,parts.join(' · '))]))}
-    if(!u.children.length)u.append($('dt',0,''),$('dd',0,'No restrictions beyond the open entities.'));ab.append(u)}
-   const mv=Object.entries(a.restricted_moves||{});if(mv.length){ab.append($('b',0,'Moves only some roles may make'));const u=ui.el('dl','meta-list');
-    for(const[e,ms]of mv){for(const[n,x]of Object.entries(ms)){u.append(ui.el('div','',[$('dt',0,e+' — '+n),$('dd',0,'('+[x.from||[]].flat().join(', ')+' → '+x.to+'): '+x.who)]))}}
-    ab.append(u)}
+   // one folded section per role: a table of the entities it is limited on
+   const mark=v=>{const s=String(v);return s.startsWith('yes')?'Yes':s==='no'?'No':'Some'},cond=v=>{const s=String(v);return s.startsWith('yes')||s==='no'?'':s.replace(/^only where /,'')};
+   for(const[r,d]of Object.entries(a.roles)){const rows=[],none=[];
+    for(const[e,x]of Object.entries(d.entities)){if(['read','create','update','delete'].every(k=>String(x[k]).startsWith('yes (no'))&&!x.hidden_fields.length)continue;
+     if(['read','create','update','delete'].every(k=>String(x[k])==='no')){none.push((meta.entities[e]&&meta.entities[e].title)||e);continue}
+     const lim=[...new Set(['read','create','update','delete'].map(k=>cond(x[k])).filter(Boolean))].map(c=>'Some = only where '+c);if(x.hidden_fields.length)lim.push('Hidden: '+x.hidden_fields.join(', '));if(x.read_only_fields.length)lim.push('Read-only: '+x.read_only_fields.join(', '));
+     rows.push({entity:(meta.entities[e]&&meta.entities[e].title)||e,read:mark(x.read),create:mark(x.create),update:mark(x.update),delete:mark(x.delete),limits:lim.join(' · ')||'—'})}
+    const sec=$('details',{className:'read-section'});sec.append($('summary',0,(d.title||r)+(d.includes.length>1?' (includes '+d.includes.filter(x=>x!==r).join(', ')+')':'')+' · '+(rows.length||none.length?[rows.length?rows.length+' with limits':'',none.length?none.length+' not visible':''].filter(Boolean).join(', '):'no limits')));
+    if(rows.length)sec.append(ui.table({columns:[['entity','Records'],['read','See'],['create','Add'],['update','Change'],['delete','Delete'],['limits','Limits']].map(([key,title])=>({key,title})),rows,empty:$('span'),cell:(row,c)=>c.key==='limits'?$('span',{title:row.limits},row.limits):row[c.key],cardsOnPhone:true}).el);
+    else if(!none.length)sec.append(ui.el('p','field-hint','No restrictions beyond the open entities.'));
+    if(none.length)sec.append(ui.el('p','field-hint','Cannot see: '+none.join(', ')+'.'));ab.append(sec)}
+   const mv=Object.entries(a.restricted_moves||{});if(mv.length){const rows=[];
+    for(const[e,ms]of mv){for(const[n,x]of Object.entries(ms)){rows.push({entity:(meta.entities[e]&&meta.entities[e].title)||e,move:n,path:[x.from||[]].flat().join(', ')+' → '+x.to,who:x.who})}}
+    const sec=$('details',{className:'read-section'});sec.append($('summary',0,'Moves only some roles may make · '+rows.length),ui.table({columns:[['entity','Records'],['move','Move'],['path','From → to'],['who','Who']].map(([key,title])=>({key,title})),rows,empty:$('span'),cell:(row,c)=>row[c.key],cardsOnPhone:true}).el);ab.append(sec)}
    ab.append(ui.el('p','field-hint',a.note))}catch(e){ab.append(ui.banner({tone:'danger',text:e.message}))}main.append(abCard)}
  const kbCard=ui.card({title:'API keys'}),kb=kbCard.querySelector('.card-body');kb.append(ui.el('p','field-hint','For scripts and integrations that cannot sign in. A key is shown once, when it is created.'));
  const keyRows=[];
@@ -746,17 +1427,25 @@ async function explain(rec,box,ent){ent=ent||cur;try{const j=await api('GET','/e
   if(!cs.length&&!iv.length)d.append(ui.banner({tone:'info',text:'Nothing here is worked out, and no rules apply.'}));box.replaceChildren(card)}catch(e){box.replaceChildren();ui.formError(box).set(e.message)}}
 // A record's documents: each opens in the viewer (a draft until it is issued), with every issued version listed.
 // A layout document opens as the PDF Keelson draws (its HTML a click away); a template as HTML.
-async function documents(rec,box,ent){ent=ent||cur;try{const j=await api('GET','/documents/'+ent+'/'+rec.id);const card=ui.card(),d=card.querySelector('.card-body');
+async function documents(rec,box,ent){ent=ent||cur;try{const j=await api('GET','/documents/'+ent+'/'+rec.id);const cards=[];
   // a link opens the document in a viewer on this page; ctrl/cmd-click still opens a tab
   const open=(u,t,pdf,label)=>{const a=ui.link({href:u,label,external:true});a.onclick=e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();viewDoc(u,t+' · '+a.textContent,pdf)};return a};
   const q=(x,p)=>{const v=[p,x.pdf?'format=pdf':''].filter(Boolean).join('&');return A+x.url.slice(A.length)+(v?'?'+v:'')};
-  for(const x of j.items){const h=ui.toolbar(),o=open(q(x,''),x.title,x.pdf,'Open '+x.title+(x.pdf?' (PDF)':'')+(x.versions.length?'':' (draft)'));
-   h.append($('b',0,x.title),ui.chip({label:x.audience}),o);if(x.pdf){const dl=ui.link({href:q(x,''),label:'Download PDF'});dl.download='';h.append(dl)}if(x.pdf){const w=open(A+x.url.slice(A.length),x.title,false,'HTML');h.append(w)}
-   if(x.versions.length){const p=open(q(x,'preview=1'),x.title,x.pdf,'Draft from the record as it is now');h.append(p)}d.append(h);
-   if(x.versions.length){const u=$('ul');for(const v of x.versions.slice().reverse()){const li=$('li'),a=open(q(x,'version='+v.version),x.title,x.pdf,'Version '+v.version);
-     li.append(a,$('span',{className:'mut'},' · issued '+when(v.rendered_at)+' by '+(v.rendered_by||'?')));u.append(li)}d.append(u)}
-   else if(x.freeze_on)d.append(ui.banner({tone:'info',text:'Kept for good when the record makes the move "'+x.freeze_on+'".'}))}
-  if(j.items.some(x=>!x.pdf))d.append(ui.banner({tone:'info',text:'An HTML template document: print it from the browser (Save as PDF) for a PDF.'}));box.replaceChildren(card)}catch(e){box.replaceChildren();ui.formError(box).set(e.message)}}
+  const save=(u,label)=>{const a=ui.link({href:u,label});a.download='';return a};
+  // One card per document: who it is for, its issued versions as a table, then what can be opened now.
+  for(const x of j.items){const card=ui.card({title:x.title}),d=card.querySelector('.card-body'),n=x.versions.length;
+   d.append(ui.el('p','field-hint',x.audience==='internal'?'For staff only.':'Sent to the customer.'));
+   if(n){const rows=x.versions.slice().reverse().map((v,i)=>({...v,latest:i===0}));
+    d.append(ui.table({columns:[{key:'version',title:'Version'},{key:'issued',title:'Issued'},{key:'by',title:'By'},{key:'open',title:''}],rows,cardsOnPhone:true,
+     cell:(v,c)=>c.key==='version'?'Version '+v.version+(v.latest?' (current)':''):c.key==='issued'?when(v.rendered_at):c.key==='by'?(v.imported?'Brought in from the old system':(v.rendered_by||'')):
+      v.may_open===false?'':ui.el('span','',[open(q(x,'version='+v.version),x.title,x.pdf,'Open'),' ',x.pdf?save(q(x,'version='+v.version),'Download'):''])}).el);
+    // a draft of an issued document shows what a re-issue would print
+    d.append(ui.toolbar({filters:[open(q(x,'preview=1'),x.title,x.pdf,'Preview with today\'s details')]}))}
+   else{const mv=(((meta.entities[ent]||{}).lifecycle||{}).transitions||[]).find(t=>t.name===x.freeze_on),step=x.freeze_on&&String((mv&&mv.title)||humanEnum(x.freeze_on)).replace(/^./,c=>c.toUpperCase());
+    d.append(ui.el('p','field-hint','Not issued yet: this is a draft.'+(step?' It is kept for good at the step "'+step+'".':'')));
+    const links=[open(q(x,''),x.title,x.pdf,'Open draft')];if(x.pdf)links.push(save(q(x,''),'Download draft'));d.append(ui.el('p','',links.flatMap((l,i)=>i?[' ',l]:[l])))}
+   if(!x.pdf)d.append(ui.el('p','field-hint','Print it from the browser (Save as PDF) for a PDF.'));cards.push(card)}
+  box.replaceChildren(...cards)}catch(e){box.replaceChildren();ui.formError(box).set(e.message)}}
 // The document viewer: the document in a frame over the page, with Print (the
 // browser's print, which can save a PDF) and a link to open it in its own tab.
 // An HTML frame runs no script: the document's own policy forbids it and so does `sandbox`.
@@ -833,6 +1522,87 @@ function readVal(ent,k,f,v){const s=fmt(k,v,ent);
 // `back`: what to open after a save or delete (the header, for one of its lines)
 // An existing record opens as a read view (label and value rows) with an Edit button; `opts.edit` opens
 // the form, `opts.ro` (a header's line when its header is locked) the read view over the page.
+function emailFrame(html){
+ const frame=ui.el('iframe','email-frame',[],{sandbox:'',title:'Email message',srcdoc:html});
+ const measure=ui.el('div','email-measure',[],{inert:'','aria-hidden':'true'}),shadow=measure.attachShadow({mode:'closed'});
+ // An opaque frame cannot report its height. Measure a passive copy at the same width.
+ const template=$('template');template.innerHTML=html;
+ const tags=new Set('div p span br hr b strong i em a img table tbody tr td'.split(' '));
+ const attrs='width height cellpadding cellspacing border align valign colspan rowspan alt'.split(' '),rules=[];
+ function copy(node){
+  if(node.nodeType===Node.TEXT_NODE)return document.createTextNode(node.data);
+  if(!tags.has(node.localName))return null;
+  const el=$(node.localName);
+  for(const name of attrs)if(node.hasAttribute(name))el.setAttribute(name,node.getAttribute(name));
+  const css=node.getAttribute('style');
+  if(css&&!/[{}]/.test(css)){
+   el.dataset.emailNode=rules.length;
+   rules.push('[data-email-node="'+rules.length+'"]{'+css+'}');
+  }
+  if(node.localName==='img'&&/^https:\/\//i.test(node.getAttribute('src')||'')){
+   el.referrerPolicy='no-referrer';el.src=node.getAttribute('src');
+  }
+  for(const child of node.childNodes){const item=copy(child);if(item)el.append(item)}
+  return el;
+ }
+ for(const child of template.content.childNodes){const item=copy(child);if(item)shadow.append(item)}
+ const sheet=new CSSStyleSheet();sheet.replaceSync(rules.join('\n'));shadow.adoptedStyleSheets=[sheet];
+ const observer=new ResizeObserver(()=>{
+  if(!measure.isConnected){observer.disconnect();return}
+  frame.style.setProperty('--email-height',Math.ceil(measure.getBoundingClientRect().height+frame.offsetHeight-frame.clientHeight)+'px');
+ });
+ observer.observe(measure);
+ return ui.el('div','email-message',[frame,measure]);
+}
+function emailCard(entity,id){
+ const content=ui.el('div','',ui.skeleton({lines:3})),card=ui.card({title:'Email',body:content});
+ const load=()=>api('GET','/records/'+entity+'/'+encodeURIComponent(id)+'/email').then(m=>{
+  if(!card.isConnected)return;
+  const info=ui.el('dl','read-list'),pair=(label,value,full=false)=>info.append(ui.el('div',full?'read-item read-item-full':'read-item',[
+   ui.el('dt','read-label',label),ui.el('dd','read-value',value||'—')]));
+  pair('From',m.from_name?[m.from_name,m.from?' <'+m.from+'>':'']:m.from);
+  pair('To',m.to.join(', '));pair('Cc',m.cc.join(', '));pair('Subject',m.subject,true);
+  if(m.attachments.length)pair('Attachments',m.attachments.map(a=>ui.el('div','',a.name+' ('+bytes(a.size)+')')),true);
+  const result=Object.entries(meta.entities[entity]?.send?.results||{}).find(([,stage])=>stage===m.stage)?.[0];
+  if(m.stage)pair('Status',emailState(result,humanEnum(String(m.stage))));
+  if(m.sent_at)pair('Sent at',when(m.sent_at));
+  const warning=m.problems.length?ui.banner({tone:'warning',title:'This email cannot go yet'}):null;
+  if(warning)warning.querySelector('.banner-text').replaceWith(ui.el('ul','banner-text',m.problems.map(p=>ui.el('li','',p))));
+  content.replaceChildren(info,...[warning,m.error?ui.banner({tone:result==='unknown'?'warning':'danger',text:m.error}):null,emailFrame(m.html)].filter(Boolean));
+ }).catch(e=>{if(card.isConnected)content.replaceChildren(ui.banner({tone:'danger',title:'Email preview could not be loaded',text:e.message}))});
+ return {card,load};
+}
+// Related records on a record's page (/meta `related`, GET /records/{E}/{id}/related): one card per
+// section, loaded after the page shows. A list is a short table with "See all"; a timeline runs newest
+// first and pages by the cursor the server gives ("Load more").
+function relatedCards(ent,rec){const secs=Object.entries(meta.entities[ent].related||{});if(!secs.length)return null;
+ const el=ui.el('div','',[],{'data-related':''}),parts={},merge=j=>{for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m)};
+ for(const[name,s]of secs){const body=ui.el('div','',ui.skeleton({lines:3})),card=ui.card({title:s.title||name,body,full:true});parts[name]={s,body,card};el.append(card)}
+ const none=s=>ui.el('p','field-hint','No '+String(s.title||'records').toLowerCase()+' yet.');
+ const list=(s,sec)=>{const L=s.entity,d=meta.entities[L],rows=sec.items||[],total=sec.total??rows.length;if(!d||!total)return[none(s)];
+  const keys=(d.list&&d.list.length?d.list:Object.keys(d.fields)).filter(k=>k!==s.via).slice(0,4);
+  const columns=keys.map(k=>{const f=fdef(L,k);return{key:k,title:ftitle(L,k),num:!!f&&['number','money'].includes(f.type)}});
+  const out=[ui.table({columns,rows,cell:(x,c)=>fdef(L,c.key)?.type==='enum'&&x[c.key]!=null?humanEnum(String(x[c.key])):fmt(c.key,x[c.key],L),onRowHref:x=>'#/'+L+'/'+encodeURIComponent(x.id),cardsOnPhone:true}).el];
+  // "See all" opens the ordinary list filtered by the link; a section with its own `where` shows only its count
+  if(total>rows.length)out.push(ui.el('p','field-hint',['Showing '+rows.length+' of '+total.toLocaleString()+'. ',s.where?null:ui.link({href:'#/'+L+'?'+new URLSearchParams({[s.via]:rec.id}),label:'See all'})]));
+  return out};
+ const item=(s,it)=>{const src=(s.timeline||[]).find(x=>x.entity===it.entity)||{},title=it.title!=null&&it.title!==''?fmt(src.title,it.title,it.entity):labs[it.entity]?.[it.id]||etitle(it.entity);
+  // the date first, so a narrow screen that cuts the line still shows when it happened
+  const sub=[fdef(it.entity,src.at)?.type==='date'?day(it.at):when(it.at),etitle(it.entity),it.text!=null&&it.text!==''?humanEnum(fmt(src.text,it.text,it.entity)):null].filter(Boolean).join(' · ');
+  return ui.el('li','',ui.listItem({title,subtitle:sub,chip:it.direction?{label:humanEnum(String(it.direction))}:null,href:'#/'+it.entity+'/'+encodeURIComponent(it.id)}))};
+ const timeline=(name,s,sec)=>{const total=sec.total??(sec.items||[]).length;if(!total)return[none(s)];
+  const ul=ui.el('ul','list card-flush'),more=ui.el('div');let cursor=sec.next_cursor||null,shown=0;
+  const add=items=>{let first=null;for(const it of items){const li=item(s,it);first=first||li.firstChild;ul.append(li)}shown+=items.length;return first};
+  const pager=()=>more.replaceChildren(ui.loadMore({shown,total:cursor?total:shown,onMore:async()=>{
+   const j=await api('GET','/records/'+ent+'/'+encodeURIComponent(rec.id)+'/related/'+name+'?'+new URLSearchParams({limit:String(s.limit||10),cursor}));
+   merge(j);cursor=j.next_cursor||null;const first=add(j.items||[]);pager();return first}}));
+  add(sec.items||[]);pager();return[ul,more]};
+ const load=()=>api('GET','/records/'+ent+'/'+encodeURIComponent(rec.id)+'/related').then(j=>{if(!el.isConnected)return;merge(j);
+  const got=new Map((j.sections||[]).map(x=>[x.name,x]));
+  for(const[name,{s,body,card}]of Object.entries(parts)){const sec=got.get(name);if(!sec){card.remove();continue}
+   body.replaceChildren(...(sec.error?[ui.banner({tone:'danger',title:'This part could not be loaded',text:sec.error.message||''})]:sec.kind==='timeline'?timeline(name,s,sec):list(s,sec)))}
+ }).catch(e=>{if(el.isConnected)el.replaceChildren(ui.banner({tone:'danger',title:'Related records could not be loaded',text:e.message}))});
+ return{el,load}}
 async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=opts||{};const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle,cando=E.can||{create:true,update:true,delete:true};
  // a record opens on its own page; a header's line (`back`) opens over its header
  const modal=!!back,view=!!rec&&(modal?!!opts.ro:!opts.edit);dirty=false;
@@ -842,11 +1612,13 @@ async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=o
  const st=rec&&lc?rec[lc.field]:lc&&lc.initial,fin=!!(rec&&lc&&lc.lock_terminal&&(lc.terminal||[]).includes(st)),held=!fin&&!!(rec&&lc&&(lc.lock_states||[]).includes(st));
  // the moves this person may make from here (from /meta: `allowed`), one button per place it leads
  const seen=new Set(),moves=rec&&lc&&!fin?(lc.transitions||[]).filter(t=>(t.from||[]).includes(st)&&t.allowed!==false&&!seen.has(t.to)&&seen.add(t.to)):[];
- const name=rec?((labs[ent]||{})[rec.id]||String(rec.id)):'New '+etitle(ent).toLowerCase();
+ const label=rec&&labs[ent]?.[rec.id],name=rec?(E.sends&&(!label||label===rec.id)?'Email':label||String(rec.id)):'New '+etitle(ent).toLowerCase();
  const fm=$('form',{className:modal?((E.parts||[]).length?'wide':''):'page'}),inp={},errs={},fl={},wrap={};fm.noValidate=true;
  const canEdit=!!rec&&cando.update&&!fin&&!held;
  if(modal)fm.append($('h3',0,(view?'':rec?'Edit ':'New ')+etitle(ent)));
  else fm.append(ui.pageHeader({crumbs:[{label:etitle(ent),href:listState[ent]||'#/'+ent},{label:rec?name:'New'}],title:name,chip:rec&&lc&&st!=null?{label:humanEnum(String(st)),tone:ui.toneFor(ent,lc.field,st),dot:true}:null,actions:view&&canEdit?[ui.button({label:'Edit',onClick:()=>{dirty=false;form(rec,ent,fixed,back,{edit:true})}})]:[]}));
+ const email=rec&&E.sends&&!modal?emailCard(ent,rec.id):null;
+ if(email)fm.append(email.card);
  // `form` in the contract: the fields shown, in that order; a move's `inputs` are asked for when the move is made
  const fv=E.form,mvin=new Set(((lc&&lc.transitions)||[]).flatMap(t=>t.inputs||[])),onlyIn=k=>fv&&!fv.includes(k)&&mvin.has(k),shown=k=>!fv||fv.includes(k)||mvin.has(k)||k in fixed;
  const order=(o,isc)=>{const ks=Object.keys(o).filter(k=>isc?(!fv||fv.includes(k)):shown(k));return fv?ks.sort((a,b)=>(fv.indexOf(a)<0?1e9:fv.indexOf(a))-(fv.indexOf(b)<0?1e9:fv.indexOf(b))):ks};
@@ -883,6 +1655,8 @@ async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=o
  if(view&&!modal&&rec){const b=ui.button({label:'Explain',title:'How each worked-out value and rule came out'});b.onclick=()=>ui.busy(b,()=>explain(rec,xb,ent));tools.push(b)}
  if(delOK&&!(modal&&view)){const b=ui.button({label:'Delete',kind:'danger-secondary'});b.onclick=()=>ui.busy(b,delFn);destructive.push(b)}
  const acts=ui.actionBar({moves:moveButtons,tools,destructive,close:ca,closeOnPhone:!(view&&!modal)});fm.append(g,acts,xb);
+ // the records that link here (`related` sections), below its fields and lines, on its own page only
+ const related=view&&!modal&&rec?relatedCards(ent,rec):null;if(related)fm.insertBefore(related.el,acts);
  // its lines (entities whose `part_of` link points here, from /meta `parts`), edited from this form
  if(rec)for(const pt of E.parts||[])if(meta.entities[pt.entity])fm.insertBefore(await linesBox(ent,rec,pt,fin||held),g);
  // what the form sends: the fields that can be changed (undefined: leave out of a new record)
@@ -910,7 +1684,7 @@ async function form(rec,ent,fixed,back,opts){ent=ent||cur;fixed=fixed||{};opts=o
    catch(er){if(!ins.length){fail(er);return}msg=er.err||er.message}}}
  fm.addEventListener('input',()=>{dirty=true});fm.addEventListener('change',()=>{dirty=true});
  if(modal){const heading=fm.querySelector('h3'),title=heading.textContent;heading.remove();const size=fm.classList.contains('wide')?'lg':'md';acts.remove();ui.dialog({id:'ov',title,body:[...fm.children],actions:[acts],form:fm,size,beforeClose:async()=>{if(!await leaveOk())return false;dirty=false;return true}})}
- else{main.replaceChildren(fm);ttl.textContent=rec?etitle(ent):name;document.title=name+' · '+etitle(ent)}}
+ else{main.replaceChildren(fm);email?.load();related?.load();ttl.textContent=rec?etitle(ent):name;document.title=name+' · '+etitle(ent)}}
 // The fields a move asks for (its `inputs`), in a dialog; the server's answer (a guard's message) is shown in it.
 // Resolves to { field: value } or null when cancelled. Used by a record's moves and by the approval inbox.
 function askInputs(ent,t,ins,msg,prev,rec){const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle;rec=rec||{};const fm=$('form'),ii={},fieldViews={},body=[];fm.noValidate=true;
@@ -940,7 +1714,7 @@ async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('o
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append(ui.chip({label:n}));body.append(d)}
   c.onclick=()=>ui.busy(c,async()=>{er.replaceChildren();try{await api('POST','/workspace',{template:x.id});await start()}catch(e){ui.formError(er).set(e.message)}});g.append(c)}
  main.replaceChildren(ui.pageHeader({title:'Start a workspace'}),ui.el('p','field-hint','Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
+async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();summaryViews=[];try{summaryViews=(await api('GET','/views')).items||[]}catch(e){}if(can('build'))try{hasAutos=((await api('GET','/automations')).items||[]).length>0}catch(e){}poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  route()}catch(e){if(!navigator.onLine||e instanceof TypeError||/offline/.test(e.message)){ui.appBanner('off',offlineBanner);const b=$('button',{className:'p'},'Try again');b.onclick=()=>location.reload();main.replaceChildren($('h2',0,'You\u2019re offline'),$('p',{className:'mut'},'This app shows only what the server sends; nothing is kept on this device. Connect, then try again.'),b);return}main.textContent='Failed to load: '+e.message}}
 // Installable: the service worker keeps only the page, so the installed app opens and can say it is offline.
@@ -956,7 +1730,7 @@ async function openUrl(u){const m=/^\/?(#\/.*)$/.exec(u||'');if(await leaveOk())
 const updateBanner=()=>({tone:'info',text:'A new version is available — ',action:ui.button({label:'Reload',onClick:async()=>{if(await leaveOk())location.reload()}})});
 if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='update-available')ui.appBanner('update-bar',updateBanner());if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
 const keyBytes=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');const b=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(b,c=>c.charCodeAt(0))};
-async function pushBox(){const p=ui.el('p','field-hint'),acts=ui.toolbar({}),errors=$('div'),er=ui.formError(errors),d=ui.card({title:'On this device',body:[p,acts,errors]});
+async function pushBox(){const p=ui.el('p','field-hint'),acts=ui.toolbar({}),errors=$('div'),er=ui.formError(errors),d=ui.card({title:'On this device',body:[p,errors,acts]});
  const ios=/iP(hone|ad|od)/.test(navigator.userAgent),standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
  let k={};try{k=await api('GET','/push/key')}catch(e){}
  if(!k.public_key){p.textContent='This server does not send push notifications. They are listed here; the bell shows how many are new.';return d}
@@ -988,12 +1762,12 @@ async function pollInbox(){if(!meta||meta.setup)return;try{const j=await api('GE
 async function approvalsPage(){const j=await api('GET','/inbox?limit=200');inbox={n:j.count,can:j.can_approve};paintInbox();for(const[e,m]of Object.entries(j._labels||{}))labs[e]=Object.assign(labs[e]||{},m);
  const bar=ui.pageHeader({title:['Approvals',ui.counter(j.count)]}),errors=$('div'),er=ui.formError(errors),list=$('div');let primaryUsed=false;
  for(const it of j.items){const E=meta.entities[it.entity];if(!E)continue;
-  const name=it.label||etitle(it.entity)+' '+it.id,a=ui.link({href:'#/'+it.entity+'/'+encodeURIComponent(it.id),label:name});a.title='Open '+name;
+  const name=E.sends?(it.subject||'Email with no subject'):it.label||etitle(it.entity)+' '+it.id,a=ui.link({href:'#/'+it.entity+'/'+encodeURIComponent(it.id),label:name});a.title='Open '+name;
   const sub=ui.el('dl','meta-list');
-  for(const[k,v]of Object.entries(it.summary||{})){const value=fmt(k,v,it.entity);if(value)sub.append(ui.el('div','',[ui.el('dt','',ftitle(it.entity,k)),ui.el('dd','',value)]))}
+  if(!E.sends)for(const[k,v]of Object.entries(it.summary||{})){const value=fmt(k,v,it.entity);if(value)sub.append(ui.el('div','',[ui.el('dt','',ftitle(it.entity,k)),ui.el('dd','',value)]))}
   const acts=[];let first=true;
-  for(const d of it.decisions){const negative=NEG.test(d.name||d.title),primary=first&&!d.inputs.length&&!negative&&!primaryUsed,b=ui.button({label:d.title+(d.inputs.length?'\u2026':''),kind:negative?'danger-secondary':primary?'primary':'secondary',onClick:()=>decide(it,d,b)});if(primary)primaryUsed=true;first=false;acts.push(b)}
-  list.append(ui.card({title:a,actions:[ui.chip({label:humanEnum(String(it.state)),tone:ui.toneFor(it.entity,E.lifecycle?.field,it.state),dot:true})],body:[ui.el('p','field-hint',etitle(it.entity)+' waiting since '+ago(it.waiting_since)),sub],footer:acts}))}
+  if(!E.sends)for(const d of it.decisions){const negative=NEG.test(d.name||d.title),primary=first&&!d.inputs.length&&!negative&&!primaryUsed,b=ui.button({label:d.title+(d.inputs.length?'\u2026':''),kind:negative?'danger-secondary':primary?'primary':'secondary',onClick:()=>decide(it,d,b)});if(primary)primaryUsed=true;first=false;acts.push(b)}
+  list.append(ui.card({title:a,actions:[ui.chip({label:humanEnum(String(it.state)),tone:ui.toneFor(it.entity,E.lifecycle?.field,it.state),dot:true})],body:[ui.el('p','field-hint',etitle(it.entity)+' waiting since '+ago(it.waiting_since)),E.sends?null:sub],footer:acts.length?acts:null}))}
  if(!j.items.length)list.append(ui.empty({title:inbox.can?'Nothing is waiting for your approval.':'Your roles do not approve anything in this app.'}));
  if(j.truncated&&j.items.length<j.count)list.append(ui.el('p','field-hint','Showing the newest '+j.items.length+' of '+j.count+'.'));
  main.replaceChildren(bar,errors,list);
@@ -1018,7 +1792,7 @@ function palette(){if(overlays.some(d=>d.el.id==='pal'))return;
   inp.setAttribute('aria-activedescendant',items.length?'pr'+sel:'');const c=ul.children[sel];if(c)c.scrollIntoView({block:'nearest'})}
  async function pickIt(){const x=items[sel];if(!x)return;close();if(await leaveOk()){dirty=false;go(x.h)}}
  const menu=[];const walk=(a,p)=>{for(const x of a){if(x.entity)menu.push({t:x.title,k:p||'List',h:'#/'+x.entity});else walk(x.items||[],(p?p+' / ':'')+x.title)}};walk(meta.menu||menuEntities().map(([n])=>({entity:n,title:etitle(n)})),'');
- for(const p of(inbox.can?['Approvals']:[]).concat(['Notifications','Settings','Assets','Connect'],can('owner')?['Remote']:[]).concat(can('build')?['Changes','Contract']:[],can('owner')?['Audit']:[]))menu.push({t:p==='Remote'?'Remote access':p,k:'Page',h:'#/'+p});
+ for(const p of(inbox.can?['Approvals']:[]).concat(['Notifications','Settings','Assets','Connect'],can('owner')?['Remote']:[]).concat(can('build')?['Changes','Contract','Backups'].concat(connectorEntities().length?['Connectors']:[]):[],can('owner')?['Audit']:[]))menu.push({t:p==='Remote'?'Remote access':p,k:'Page',h:'#/'+p});
  async function find(){const q=inp.value.trim().toLowerCase(),my=++seq;items=menu.filter(m=>!q||m.t.toLowerCase().includes(q)).slice(0,q?8:12);sel=0;draw();
   if(q.length<2)return;clearTimeout(tm);tm=setTimeout(async()=>{try{const j=await api('GET','/search?'+new URLSearchParams({q,limit:'20'}));if(my!==seq)return;
    for(const r of j.items){const v=r.match&&r.match.value;items.push({t:r.label||v||r.id,k:etitle(r.entity)+(r.label&&v&&!r.label.includes(v)?' · '+ftitle(r.entity,r.match.field)+': '+v:''),h:'#/'+r.entity+'/'+encodeURIComponent(r.id)})}

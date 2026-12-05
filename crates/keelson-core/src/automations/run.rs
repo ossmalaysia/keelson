@@ -56,6 +56,8 @@ struct Run {
     depth: i64,
     fired_by: Option<String>,
     def_hash: Option<String>,
+    /// The records its `create ... as: <name>` steps made: name → {entity, id}.
+    named: Map<String, Value>,
 }
 
 /// One request an action makes.
@@ -142,11 +144,21 @@ fn may_start(app: &App, run: &Run, started: &mut std::collections::HashMap<Strin
 }
 
 fn due_runs(app: &App, limit: usize) -> Vec<Run> {
-    let sql = "SELECT id, automation, entity, record_id, step, attempts, error, error_count, root, depth, fired_by, def_hash FROM _automation_runs \
+    let sql = "SELECT id, automation, entity, record_id, step, attempts, error, error_count, root, depth, fired_by, def_hash, named FROM _automation_runs \
                WHERE status = 'queued' AND due_at <= ?1 AND automation NOT IN (SELECT name FROM _automation_settings WHERE paused = 1) \
                ORDER BY due_at, id LIMIT ?2";
+    runs_where(app, sql, params![unix_millis() as i64, limit as i64])
+}
+
+/// The queued run with this key, paused or not (a dry run's).
+fn run_by_key(app: &App, key: &str) -> Option<Run> {
+    let sql = "SELECT id, automation, entity, record_id, step, attempts, error, error_count, root, depth, fired_by, def_hash, named FROM _automation_runs WHERE \"key\" = ?1 AND ?2 = ?2";
+    runs_where(app, sql, params![key, 0i64]).into_iter().next()
+}
+
+fn runs_where(app: &App, sql: &str, p: Vec<crate::db::Param>) -> Vec<Run> {
     let Ok(mut st) = app.db.prepare(sql) else { return vec![] };
-    st.query_map(params![unix_millis() as i64, limit as i64], |r| {
+    st.query_map(p, |r| {
         Ok(Run {
             id: r.get(0)?,
             automation: r.get(1)?,
@@ -160,13 +172,43 @@ fn due_runs(app: &App, limit: usize) -> Vec<Run> {
             depth: r.get(9)?,
             fired_by: r.get(10)?,
             def_hash: r.get(11)?,
+            named: r.get::<_, Option<String>>(12)?.and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok()).unwrap_or_default(),
         })
     })
     .map(|rows| rows.flatten().collect())
     .unwrap_or_default()
 }
 
-fn run_one(app: &App, mut run: Run) -> End {
+thread_local! {
+    /// A dry run's trace (`try_run`): what each step did, collected here while it runs.
+    static TRACE: std::cell::RefCell<Option<Vec<Value>>> = const { std::cell::RefCell::new(None) };
+    /// The run being made on this thread: the role its `find` and `count` read
+    /// as, and how many it has made (`lookups::MAX_FINDS`).
+    static FINDING: std::cell::RefCell<Option<(Actor, std::cell::Cell<usize>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Adds an event to the dry run's trace, when one is being collected.
+pub(crate) fn trace(event: Value) {
+    TRACE.with(|t| {
+        if let Some(v) = t.borrow_mut().as_mut() {
+            v.push(event);
+        }
+    });
+}
+
+fn tracing() -> bool {
+    TRACE.with(|t| t.borrow().is_some())
+}
+
+fn run_one(app: &App, run: Run) -> End {
+    let who = get(&app.contract, &run.automation).map(|d| actor(&run.automation, d));
+    FINDING.with(|f| *f.borrow_mut() = who.map(|w| (w, std::cell::Cell::new(0))));
+    let end = run_steps(app, run);
+    FINDING.with(|f| *f.borrow_mut() = None);
+    end
+}
+
+fn run_steps(app: &App, mut run: Run) -> End {
     let contract = &app.contract;
     let def = get(contract, &run.automation).filter(|d| entity_of(d) == run.entity);
     let edef = contract.get("entities").and_then(|e| e.get(&run.entity));
@@ -180,12 +222,32 @@ fn run_one(app: &App, mut run: Run) -> End {
         return end(app, &run, "cancelled", Some(format!("the automation was changed after this run had made {} of its actions", run.step)));
     }
     let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
+    // `let`: named values, worked out once, on the record as it is when the run starts, and kept
+    // with the run, so a run made again after it stopped sees the same values
+    let lets = match run.named.get(LETS).and_then(|l| l.as_object()) {
+        Some(kept) if begun => kept.clone(),
+        _ => match named_values(app, &run.entity, edef, &rec, def) {
+            Ok(l) => {
+                if !l.is_empty() {
+                    run.named.insert(LETS.into(), Value::Object(l.clone()));
+                    let _ = app.db.execute("UPDATE _automation_runs SET named = ?2 WHERE id = ?1", params![run.id, Value::Object(run.named.clone()).to_string()]);
+                }
+                l
+            }
+            Err(e) => return fail(app, &run, (422, "rule_error", e, None)),
+        },
+    };
+    let rec = with_lets(rec, &lets);
     if !begun {
         // not started: it runs the definition as it is now, and is held to it
         let h = def_hash(def);
         let _ = app.db.execute("UPDATE _automation_runs SET def_hash = ?2 WHERE id = ?1 AND step = 0", params![run.id, h]);
         run.def_hash = Some(h);
-        match condition(app, &run.entity, edef, &rec, def) {
+        let held = condition(app, &run.entity, edef, &rec, def);
+        if let Some(src) = def.get("if").and_then(|i| i.as_str()) {
+            trace(json!({"kind": "if", "expression": src, "value": held.as_ref().ok()}));
+        }
+        match held {
             Ok(true) => {}
             Ok(false) => return end(app, &run, "skipped", Some("its `if` was not true when the run started".into())),
             Err(e) => return fail(app, &run, (422, "rule_error", e, None)),
@@ -198,8 +260,42 @@ fn run_one(app: &App, mut run: Run) -> End {
             let msg = format!("stopped: the automations started by one change may make at most {} writes", MAX_WRITES);
             return fail(app, &run, (422, "too_many_writes", msg, None));
         }
-        // each action sees the record as the actions before it left it
+        // each action sees the record as the actions before it left it, and the records earlier steps made (`as:`)
         let Some(rec) = load(app, &run.entity, edef, &run.record_id) else { return end(app, &run, "skipped", Some("the record no longer exists".into())) };
+        let rec = with_lets(with_named(app, def, &run, &who, rec), &lets);
+        // a step's own `if`: not true, the step is passed over (it still counts as made, so it is never weighed again)
+        let kind = ["update", "move", "create", "notify", "for_each"].into_iter().find(|k| action.get(*k).is_some()).unwrap_or("?");
+        if let Some(src) = action.get("if").and_then(|c| c.as_str()) {
+            let held = truth(app, &run.entity, edef, &rec, src, "the step's `if`");
+            if tracing() {
+                let why = match &held {
+                    Ok(true) => "its `if` is true".to_string(),
+                    Ok(false) => "its `if` is not true".to_string(),
+                    Err(e) => e.clone(),
+                };
+                trace(json!({"kind": "step", "step": i, "action": kind, "ran": held == Ok(true), "if": src, "value": held.as_ref().ok(), "why": why}));
+            }
+            match held {
+                Ok(true) => {}
+                Ok(false) => {
+                    let n = app.db.execute(
+                        "UPDATE _automation_runs SET step = ?2, updated_at = ?3 WHERE id = ?1 AND step = ?4 AND status = 'queued'",
+                        params![run.id, i as i64 + 1, crate::now(), i as i64],
+                    );
+                    match n {
+                        Ok(1) => {}
+                        Ok(_) => return End::Finished,
+                        Err(e) => return fail(app, &run, crate::dberr(e)),
+                    }
+                    run.step = i as i64 + 1;
+                    continue;
+                }
+                Err(e) => return fail(app, &run, (422, "rule_error", e, None)),
+            }
+        }
+        if action.get("if").is_none() {
+            trace(json!({"kind": "step", "step": i, "action": kind, "ran": true, "why": "it has no `if`"}));
+        }
         // the linked records, each on its own
         if let Some(fe) = action.get("for_each") {
             match for_each(app, &run, &who, i as i64, def, &rec, fe) {
@@ -225,17 +321,72 @@ fn run_one(app: &App, mut run: Run) -> End {
             Ok(r) => r,
             Err(msg) => return fail(app, &run, (422, "rule_error", msg, None)),
         };
-        if let Err(e) = execute(app, &run, &who, i as i64, &req) {
-            return match e.1 {
-                // another runner made this step: it carries on with the run
-                "run_moved_on" => End::Finished,
-                "fetch_needed" => End::Fetch,
-                _ => fail(app, &run, e),
-            };
+        let name = action.pointer("/create/as").and_then(|n| n.as_str());
+        trace(json!({"kind": "write", "step": i, "action": match req.method { "POST" => "create", _ => if action.get("move").is_some() { "move" } else { "update" } },
+            "entity": req.path.trim_start_matches("/api/v1/records/").split('/').next().unwrap_or(""),
+            "id": req.path.trim_start_matches("/api/v1/records/").split('/').nth(1), "fields": req.body, "as": name}));
+        match execute(app, &run, &who, i as i64, &req, name) {
+            Ok(Some(made)) => {
+                run.named.insert(name.unwrap_or_default().to_string(), made);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return match e.1 {
+                    // another runner made this step: it carries on with the run
+                    "run_moved_on" => End::Finished,
+                    "fetch_needed" => End::Fetch,
+                    _ => fail(app, &run, e),
+                }
+            }
         }
         run.step = i as i64 + 1;
     }
     end(app, &run, "done", None)
+}
+
+/// Where a run keeps its `let` values, beside the records its steps named.
+const LETS: &str = "$let";
+
+/// An automation's `let`: each name's value, in the order written, each
+/// seeing the ones before it.
+fn named_values(app: &App, ent: &str, edef: &Value, rec: &Value, def: &Value) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (name, src) in def.get("let").and_then(|l| l.as_object()).into_iter().flatten() {
+        let v = eval(app, ent, edef, &with_lets(rec.clone(), &out), src.as_str().unwrap_or("null")).map_err(|e| format!("let {}: {}", name, e))?;
+        trace(json!({"kind": "let", "name": name, "expression": src, "value": v}));
+        out.insert(name.clone(), v);
+    }
+    Ok(out)
+}
+
+fn with_lets(mut rec: Value, lets: &Map<String, Value>) -> Value {
+    if let Some(o) = rec.as_object_mut() {
+        for (k, v) in lets {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    rec
+}
+
+/// The record that fired with, under each name an earlier `create ... as:`
+/// step gives, the record it made, as the run's role may read it; a name
+/// whose step was passed over (or is still to come) is a record with no
+/// values, so `lead.id` is null.
+fn with_named(app: &App, def: &Value, run: &Run, who: &Actor, mut rec: Value) -> Value {
+    for a in def.get("do").and_then(|d| d.as_array()).into_iter().flatten() {
+        let (Some(name), Some(ent)) = (a.pointer("/create/as").and_then(|n| n.as_str()), a.pointer("/create/entity").and_then(|n| n.as_str())) else { continue };
+        let Some(tdef) = app.contract.pointer(&format!("/entities/{}", ent)) else { continue };
+        let made = run.named.get(name).and_then(|m| m.get("id")).and_then(|i| i.as_str()).and_then(|id| load(app, ent, tdef, id));
+        let mut found = match made {
+            Some(r) if crate::access::can(&app.db, &app.contract, tdef, who, "read", &r) => crate::visible(tdef, r),
+            _ => serde_json::json!({ "id": null }),
+        };
+        crate::access::strip(&mut found, &crate::access::hidden(&app.contract, tdef, who));
+        if let Some(o) = rec.as_object_mut() {
+            o.insert(name.to_string(), crate::lookups::bound(tdef, found));
+        }
+    }
+    rec
 }
 
 /// The record as rules see it (totals, computed values, links), or `None` if it is gone.
@@ -245,11 +396,19 @@ fn load(app: &App, ent: &str, edef: &Value, id: &str) -> Option<Value> {
     Some(rec)
 }
 
-/// Works expression `src` out on the record, with the links it reads.
+/// Works expression `src` out on the record, with the links it reads. During
+/// a run, `find` and `count` read records as the run's role.
 fn eval(app: &App, ent: &str, edef: &Value, rec: &Value, src: &str) -> Result<Value, String> {
     let mut r = rec.clone();
     Loader::new(&app.db, &app.contract).attach_for(ent, edef, &mut r, 0, Some(src));
-    keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &keelson_engine::bindings(edef, &r))).map_err(|e| format!("`{}` could not be worked out: {}", src, e.0))
+    let b = keelson_engine::bindings(edef, &r);
+    let out = keelson_expr::parse(src).and_then(|e| {
+        FINDING.with(|f| match f.borrow().as_ref() {
+            Some((who, used)) => keelson_expr::eval_with(&e, &b, &crate::lookups::Finding { db: &app.db, contract: &app.contract, actor: who, used }),
+            None => keelson_expr::eval(&e, &b),
+        })
+    });
+    out.map_err(|e| format!("`{}` could not be worked out: {}", src, e.0))
 }
 
 /// Is `src` (a schedule's `where`) true of `rec`, a record as stored?
@@ -261,10 +420,15 @@ pub(super) fn matches(app: &App, ent: &str, edef: &Value, mut rec: Value, src: &
 
 fn condition(app: &App, ent: &str, edef: &Value, rec: &Value, def: &Value) -> Result<bool, String> {
     let Some(src) = def.get("if").and_then(|i| i.as_str()) else { return Ok(true) };
+    truth(app, ent, edef, rec, src, "`if`")
+}
+
+/// An `if`: true, or not (false, or no value yet).
+fn truth(app: &App, ent: &str, edef: &Value, rec: &Value, src: &str, what: &str) -> Result<bool, String> {
     match eval(app, ent, edef, rec, src)? {
         Value::Bool(b) => Ok(b),
         Value::Null => Ok(false),
-        other => Err(format!("`if` must give true or false, but gave {}", keelson_expr::kind_of(&other))),
+        other => Err(format!("{} must give true or false, but gave {}", what, keelson_expr::kind_of(&other))),
     }
 }
 
@@ -312,7 +476,7 @@ fn request(app: &App, ent: &str, edef: &Value, rec: &Value, action: &Value) -> R
 /// state would make from where the record is now (the write path finds a move
 /// by its from and to states, so another move to the same state must not be
 /// the one it picks).
-fn named_move(tdef: &Value, tent: &str, field: &str, cur: &Value, name: &str) -> Result<Value, String> {
+pub(crate) fn named_move(tdef: &Value, tent: &str, field: &str, cur: &Value, name: &str) -> Result<Value, String> {
     let ts = tdef.pointer("/lifecycle/transitions").and_then(|t| t.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
     let t = ts.iter().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name)).ok_or_else(|| format!("`{}` is not a move of {}", name, tent))?;
     let to = t.get("to").cloned().unwrap_or(Value::Null);
@@ -330,19 +494,31 @@ fn named_move(tdef: &Value, tent: &str, field: &str, cur: &Value, name: &str) ->
 
 /// Makes one action and moves the run's step on, together. The writes the
 /// action makes fire further automations as part of this run's chain.
-fn execute(app: &App, run: &Run, who: &Actor, step: i64, req: &Req) -> Result<(), ApiErr> {
+/// A `create ... as: <name>` step (`name`) records the record it made with
+/// the step, so a run that stops after it still knows it; the record is
+/// returned as {entity, id}.
+fn execute(app: &App, run: &Run, who: &Actor, step: i64, req: &Req, name: Option<&str>) -> Result<Option<Value>, ApiErr> {
     let db = &app.db;
     set_chain(Some(Chain { root: run.root.clone(), depth: run.depth, fired_by: run.fired_by.clone() }));
     crate::set_ctx(&who.name, &format!("automation run {}", run.id));
-    let done = db.transaction(|| -> Result<(), ApiErr> {
-        handle(db, &app.contract, who, req.method, &req.path, &req.body.to_string())?;
+    let done = db.transaction(|| -> Result<Option<Value>, ApiErr> {
+        let (_, out) = handle(db, &app.contract, who, req.method, &req.path, &req.body.to_string())?;
+        let made = name.map(|_| json!({"entity": req.path.rsplit('/').next().unwrap_or(""), "id": out.get("id").cloned().unwrap_or(Value::Null)}));
+        let mut named = run.named.clone();
+        if let (Some(n), Some(m)) = (name, &made) {
+            named.insert(n.to_string(), m.clone());
+        }
+        let named_text = if named.is_empty() { None } else { Some(Value::Object(named).to_string()) };
         let n = db
-            .execute("UPDATE _automation_runs SET step = ?2, updated_at = ?3 WHERE id = ?1 AND step = ?4 AND status = 'queued'", params![run.id, step + 1, crate::now(), step])
+            .execute(
+                "UPDATE _automation_runs SET step = ?2, updated_at = ?3, named = ?5 WHERE id = ?1 AND step = ?4 AND status = 'queued'",
+                params![run.id, step + 1, crate::now(), step, named_text],
+            )
             .map_err(crate::dberr)?;
         if n != 1 {
             return Err((409, "run_moved_on", "another runner already made this step".into(), None));
         }
-        Ok(())
+        Ok(made)
     });
     set_chain(None);
     match done {
@@ -355,7 +531,11 @@ fn execute(app: &App, run: &Run, who: &Actor, step: i64, req: &Req) -> Result<()
 fn execute_notify(app: &App, run: &Run, step: i64, def: &Value, edef: &Value, rec: &Value, action: &Value) -> Result<(), ApiErr> {
     let db = &app.db;
     let done = db.transaction(|| -> Result<(), ApiErr> {
-        crate::push::notify(app, &run.automation, def, &run.entity, edef, rec, action)?;
+        // what decided it is sent: the automation's conditions, and the step's own `if`
+        trace(json!({"kind": "notify", "step": step, "to": action.pointer("/notify/to"), "title": action.pointer("/notify/title")}));
+        let mut deciding = crate::push::conditions(def);
+        deciding.extend(action.get("if").and_then(|c| c.as_str()).map(String::from));
+        crate::push::notify_deciding(app, &run.automation, &deciding, &run.entity, edef, rec, action)?;
         let n = db
             .execute("UPDATE _automation_runs SET step = ?2, updated_at = ?3 WHERE id = ?1 AND step = ?4 AND status = 'queued'", params![run.id, step + 1, crate::now(), step])
             .map_err(crate::dberr)?;
@@ -557,6 +737,7 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
 }
 
 fn end(app: &App, run: &Run, status: &str, note: Option<String>) -> End {
+    trace(json!({"kind": "end", "status": status, "note": note}));
     let _ = app.db.execute(
         "UPDATE _automation_runs SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1 AND status = 'queued' AND step = ?5",
         params![run.id, status, note.or_else(|| if status == "done" { None } else { run.error.clone() }), crate::now(), run.step],
@@ -568,6 +749,7 @@ fn end(app: &App, run: &Run, status: &str, note: Option<String>) -> End {
 /// remain, otherwise `failed`. The same error again adds to the count.
 fn fail(app: &App, run: &Run, e: ApiErr) -> End {
     let msg = format!("{} ({})", e.2, e.1);
+    trace(json!({"kind": "end", "status": "failed", "note": msg}));
     let count = if run.error.as_deref() == Some(msg.as_str()) { run.error_count + 1 } else { 1 };
     let attempts = run.attempts + 1;
     let retry = if transient(&e) { retry_delay(attempts) } else { None };
@@ -575,9 +757,112 @@ fn fail(app: &App, run: &Run, e: ApiErr) -> End {
         Some(ms) => ("queued", unix_millis() + ms),
         None => ("failed", unix_millis()),
     };
-    let _ = app.db.execute(
+    let ended = app.db.execute(
         "UPDATE _automation_runs SET status = ?2, error = ?3, error_count = ?4, attempts = ?5, due_at = ?6, updated_at = ?7 WHERE id = ?1 AND status = 'queued' AND step = ?8",
         params![run.id, status, msg, count, attempts, due as i64, crate::now(), run.step],
     );
+    if status == "failed" && matches!(ended, Ok(1)) {
+        alert_owners(app, run, &msg);
+    }
     End::Finished
+}
+
+/// A run ended as failed: each owner gets one notification, linking to Build >
+/// Automations, unless another run of the same automation is already failed
+/// (one alert per burst; it comes again once those are retried or settled).
+/// The error may quote stored values; owners may read all data, so it is
+/// included, cut short.
+fn alert_owners(app: &App, run: &Run, msg: &str) {
+    let others: i64 = app
+        .db
+        .query_row("SELECT COUNT(*) FROM _automation_runs WHERE automation = ?1 AND status = 'failed' AND id <> ?2", params![run.automation, run.id], |r| r.get(0))
+        .unwrap_or(0);
+    if others > 0 {
+        return;
+    }
+    let _ = crate::push::ensure(&app.db);
+    let rule = get(&app.contract, &run.automation).and_then(|d| d.get("title")).and_then(|t| t.as_str()).filter(|t| !t.is_empty()).unwrap_or(&run.automation).to_string();
+    let ent = app.contract.pointer(&format!("/entities/{}/title", run.entity)).and_then(|t| t.as_str()).filter(|t| !t.is_empty()).unwrap_or(&run.entity).to_string();
+    let title = format!("{} failed on one {}", rule, ent);
+    let short: String = if msg.chars().count() > 200 { format!("{}...", msg.chars().take(200).collect::<String>()) } else { msg.to_string() };
+    let body = format!("Ask your AI client to check it, or open Build > Automations to see why. The error: {}", short);
+    let owners: Vec<String> = app
+        .db
+        .prepare("SELECT name FROM _users WHERE role = 'owner'")
+        .and_then(|mut q| q.query_map(params![], |r| r.get::<_, String>(0)).map(|it| it.filter_map(|x| x.ok()).collect()))
+        .unwrap_or_default();
+    for name in owners {
+        let id = format!("automation-failed-{}-{}-{}", run.id, run.attempts + 1, name);
+        let _ = app.db.execute(
+            "INSERT INTO _notifications (id, \"user\", title, body, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING",
+            params![id, name, title, body, "#/Automations", crate::now()],
+        );
+    }
+}
+
+// ---- the dry run
+
+/// `POST /api/v1/automations/{name}/try` (and `keelson automation try`): runs
+/// one automation on one existing record and reports everything it would do,
+/// step by step, inside a transaction that is always rolled back. Nothing is
+/// kept: no record, audit row, run, notification or push; with no file store
+/// set, a document it would keep is reported, not made. Automations its writes
+/// would fire are listed under `would_then_run`, not run. Under `contract`
+/// (a proposed one) the tables it needs are made inside the same transaction.
+pub fn try_run(app: &mut App, name: &str, id: &str, contract: Option<Value>) -> Result<Value, ApiErr> {
+    if !app.db.transactional() {
+        return Err((409, "not_here", "a dry run needs a database that can undo a write; this one cannot (Cloudflare Worker)".into(), None));
+    }
+    let live = contract.map(|c| std::mem::replace(&mut app.contract, c));
+    let out = try_inner(app, name, id, live.is_some());
+    if let Some(c) = live {
+        app.contract = c;
+    }
+    out
+}
+
+fn try_inner(app: &App, name: &str, id: &str, proposed: bool) -> Result<Value, ApiErr> {
+    let def = super::get(&app.contract, name).ok_or((404, "not_found", format!("no automation named `{}`", name), None))?;
+    let ent = entity_of(def).to_string();
+    let saved_store = crate::documents::current_store();
+    let saved_ctx = crate::ctx();
+    crate::documents::set_store(None);
+    TRACE.with(|t| *t.borrow_mut() = Some(vec![]));
+    let mut found: Option<Result<Value, ApiErr>> = None;
+    let _ = app.db.transaction(|| -> Result<(), ()> {
+        found = Some((|| {
+            if proposed {
+                crate::ensure_tables(&app.db, &app.contract).map_err(|e| (422, "bad_contract", e, None::<String>))?;
+            } else {
+                // kept computed values the records lack (loaded by an import since the last start), as a start would fill them; undone too
+                crate::refresh_stored(&app.db, &app.contract);
+            }
+            get_one(&app.db, &ent, id).map_err(|_| (404, "not_found", format!("no {} `{}`", ent, id), None))?;
+            let key = format!("try/{}/{}/{}", name, id, crate::new_id());
+            let row = super::NewRun { name, def, entity: &ent, id, root: key.clone(), key: key.clone(), due_at: unix_millis() as i64, status: "queued", error: None, fired_by: Some(saved_ctx.0.clone()), depth: 1, trigger: Some("dry run".into()) };
+            super::insert_run(&app.db, &row)?;
+            let run = run_by_key(app, &key).ok_or((500, "db_error", "the dry run's row was not found".to_string(), None))?;
+            let run_id = run.id.clone();
+            run_one(app, run);
+            let (status, error): (String, Option<String>) = app.db.query_row("SELECT status, error FROM _automation_runs WHERE id = ?1", params![run_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(crate::dberr)?;
+            let mut then: Vec<Value> = vec![];
+            if let Ok(mut st) = app.db.prepare("SELECT automation, entity, record_id, \"trigger\" FROM _automation_runs WHERE root = ?1 AND id <> ?2 ORDER BY created_at, id") {
+                if let Ok(rows) = st.query_map(params![key, run_id], |r| Ok(json!({"automation": r.get::<_, String>(0)?, "entity": r.get::<_, String>(1)?, "record_id": r.get::<_, String>(2)?, "trigger": r.get::<_, String>(3)?}))) {
+                    then = rows.flatten().collect();
+                }
+            }
+            Ok(json!({"automation": name, "entity": ent, "record_id": id, "status": status, "error": error, "would_then_run": then, "linked_records": super::children(&app.db, &run_id, true)}))
+        })());
+        Err(()) // always undone
+    });
+    let steps = TRACE.with(|t| t.borrow_mut().take()).unwrap_or_default();
+    crate::documents::set_store(saved_store);
+    crate::set_ctx(&saved_ctx.0, &saved_ctx.1);
+    set_chain(None);
+    let _ = super::take_queued(); // what it queued was undone
+    let mut out = found.unwrap_or_else(|| Err((500, "db_error", "the dry run could not start a transaction".into(), None)))?;
+    out["steps"] = Value::Array(steps);
+    out["proposed"] = json!(proposed);
+    out["note"] = json!("A dry run: nothing was saved, and nothing was sent.");
+    Ok(out)
 }

@@ -422,7 +422,7 @@ fn ui_admin_tables_and_key_disclosure() {
         .split_once("function connectPage()").unwrap().0;
     for required in ["ui.field(", "ui.toggle(", "ui.prompt(", "ui.busy(",
         "['Name','Access','Roles','Actions']", "['Name','Access','Actions']",
-        "cardsOnPhone:true", "ui.el('dl','meta-list')",
+        "cardsOnPhone:true", "$('details',{className:'read-section'})", "'Cannot see: '",
         "kn.value=''", "tone:'warning',title:'Copy this key now',text:'It is not shown again.'",
         "navigator.clipboard.writeText(k.key)", "u.name===me.actor?'':rm",
         "if(!can('owner'))", "if(me.is_user)"] {
@@ -655,4 +655,193 @@ fn ui_no_literal_sizes() {
             }
         }
     }
+}
+
+#[test]
+fn ui_contract_page_reads_as_folding_coloured_parts_with_a_search() {
+    let page = UI.split_once("function contractRead(yaml){").unwrap().1.split_once("function bytes(n)").unwrap().0;
+    for part in ["ui.el('pre','code-view'", "ui.el('span','code-line'", "ui.el('span','tok-ln'", "ui.el('span','tok-key'", "ui.el('span','tok-str'",
+        "ui.el('span','tok-num'", "ui.el('span','tok-com'", "$('mark',0,", "className:'read-section'", "type:'search'", "blankLabel:'Jump to…'",
+        "label:'Open all'", "label:'Close all'", "options:[['read','Read'],['edit','Edit']]", "contractRead(ta.value)", "ui.textarea({value:c.contract,code:true})",
+        "'/changes/validate'", "api('POST','/changes'"] {
+        assert!(page.contains(part), "the contract page lacks: {part}");
+    }
+    assert!(!page.contains("innerHTML"), "the contract's text is never set as HTML");
+}
+
+#[test]
+fn ui_connectors_page_follows_the_backups_pattern() {
+    let pages = UI.split_once("const PAGES=").unwrap().1.split_once(';').unwrap().0;
+    assert!(pages.contains("Connectors:()=>connectorsPage()"));
+    // the menu item, like Backups, is for build scope and up
+    let nav = UI.split_once("function head(t)").unwrap().1.split_once("// Lists come one page").unwrap().0;
+    assert!(nav.contains("if(can('build')&&connectorEntities().length)item('Connectors',b)"));
+    assert!(nav.contains("cur==='Connectors'"), "the Account group opens on the page");
+    assert!(UI.contains("const connectorEntities=()=>Object.keys(meta.entities).filter(n=>meta.entities[n].source||meta.entities[n].sends)"));
+    let page = UI.split_once("async function connectorsPage(){").unwrap().1.split_once("async function remotePage(){").unwrap().0;
+    // the form and buttons are the owner's; status is for everyone who may open the page
+    assert!(page.contains("if(!can('owner'))"));
+    for call in ["api('GET','/connectors')", "path+'/settings',b)", "path+'/check',{}", "path+'/sync',{}", "path+'/connect'", "path+'/disconnect'", "path+'/mailboxes'", "path+'/mailboxes?verify='"] {
+        assert!(page.contains(call), "missing REST call: {call}");
+    }
+    // sign-in leads: Connect, the code shown large with a copy button and Microsoft's address, updating by itself
+    let signin = page.find("Sign in with Microsoft").unwrap();
+    assert!(signin < page.find("Advanced: connect with an app registration").unwrap(), "sign-in comes first; the app registration is under Advanced");
+    assert!(page.contains("label:'Sign in with Microsoft',kind:'primary'") && page.contains("'signin-code',r.user_code") && page.contains("navigator.clipboard.writeText(r.user_code)"));
+    assert!(page.contains("ui.link({href:r.verification_uri") && page.contains("This page updates by itself"));
+    assert!(page.contains("'Connected as '") && page.contains("label:'Disconnect'") && page.contains("kindLabel"));
+    assert!(page.contains("An administrator must sign in once") && page.contains("signIn(true,adminBtn)"), "a group: the administrator sign-in, offered");
+    assert!(page.contains("Shared mailboxes cannot be listed by Microsoft; type the address."));
+    assert!(page.contains("Sign-in client ID") && page.contains("signin_client_id"), "the operator's own client id, under Advanced");
+    assert!(UI.contains(".signin-code{"), "the code is large");
+    // a saved secret is never shown, and a blank one is not sent (the server keeps the saved one)
+    assert!(page.contains("type:'password'") && page.contains("if(inputs.client_secret.value)b.client_secret="));
+    assert!(page.contains("Leave blank to keep the saved secret"));
+    assert!(page.contains("Mail older than the start date is never read. Nothing syncs until a start date is set."));
+    // each part is its own card; a missing app ID is asked for in place; errors show inside the card
+    assert!(page.contains("part('Connection',signinBox,boxes),part('Schedule',schedule),part('Advanced',adv)"));
+    assert!(page.contains("c0.signin_ready===false") && page.contains("label:'Save app ID',kind:'primary'"));
+    assert!(page.contains("ui.el('dl','meta-list')") && page.contains("er.append(ui.banner({tone:'danger',text:say(e.message)}))"));
+    for step in ["Microsoft Entra", "Mail.Read", "Grant admin consent", "RBAC for Applications", "New-ApplicationAccessPolicy", "client secret"] {
+        assert!(page.contains(step), "setup guide lacks: {step}");
+    }
+    assert!(page.contains("className:'read-section'") && !page.contains("open:"), "the guide is folded");
+    assert!(!page.contains("style=\""), "no inline styles");
+}
+
+#[test]
+fn ui_tests_page_has_three_cards_and_uses_the_test_routes() {
+    let pages = UI.split_once("const PAGES=").unwrap().1.split_once(';').unwrap().0;
+    assert!(pages.contains("Tests:()=>testsPage()"));
+    // in the Build group beside Changes and Contract, for build scope and up; the group opens on the page
+    let nav = UI.split_once("function head(t)").unwrap().1.split_once("// Lists come one page").unwrap().0;
+    assert!(nav.contains("if(can('build')){item('Changes',b);item('Contract',b);item('Tests',b);if(hasAutos)item('Automations',b)}"));
+    assert!(nav.contains("['Changes','Contract','Tests','Automations','Assets','Connect','Audit'].includes(cur)"));
+    let page = UI.split_once("// Build > Tests: a case, and the trace of a dry run").unwrap().1.split_once("// Settings > Connectors:").unwrap().0;
+    // each topic is its own card; making a case and trying a rule are the owner's
+    for card in ["ui.card({title:'Test cases'})", "ui.card({title:'New test case'})", "ui.card({title:'Try a rule'})"] {
+        assert!(page.contains(card), "missing card: {card}");
+    }
+    assert!(page.contains("if(can('owner'))page.append(testsNewCard(ctx),testsTryCard(ctx))"));
+    assert!(page.contains("owner=can('owner')") && page.contains("if(owner){const edit="), "Edit and Delete are the owner's");
+    for call in ["api('GET','/tests')", "api('GET','/automations')", "api('POST',path,{})", "'/tests/run'", "'/tests/'+encodeURIComponent(c.name)+'/run'", "api('DELETE','/tests/'+encodeURIComponent(c.name))",
+        "api('POST','/tests/run',{case:one()})", "api('PUT','/tests/'+encodeURIComponent(c.name),{case:c})", "'/automations/'+encodeURIComponent(a.name)+'/try'", "'/try/case'", "api('PUT','/tests/'+encodeURIComponent(n),{case:{...d.case,name:n}})"] {
+        assert!(page.contains(call), "missing REST call: {call}");
+    }
+    // the list: a table of like things, a chip for the last result, Run on each row and Run all, a count, and a confirmed delete
+    assert!(page.contains("cardsOnPhone:true") && page.contains("label:'Run all'") && page.contains("label:'Run',size:'sm'"));
+    assert!(page.contains("'Passed':'Failed':'Not run'") && page.contains("' passed, '") && page.contains("' failed'"));
+    assert!(page.contains("ui.confirm({title:'Delete the test case") && page.contains("tone:'danger'"));
+    assert!(page.contains("Results are kept only while this page is open."), "results are not stored");
+    assert!(page.contains("results:new Map()"));
+    // a failure's sentences are shown under the table, full width, not inside the narrow first column
+    assert!(page.contains("ui.el('p','field-label','What went wrong')") && page.contains("r.failures.map(f=>ui.banner({tone:'danger',text:String(f)"));
+    assert!(!page.contains("for(const f of r.failures)d.append("), "failures inside the row again");
+    // plain words for the form's parts; no internal names such as given, when or expect as labels
+    for words in ["Records that exist first", "What happens", "What should be true afterwards", "Add a record that exists first", "As text"] {
+        assert!(page.contains(words), "missing words: {words}");
+    }
+    for internal in ["label:'Given'", "label:'When'", "label:'Expect'", "heading('given'", "heading('expect'"] {
+        assert!(!page.contains(internal), "an internal name as a label: {internal}");
+    }
+    // the form writes the text; the text is what Check runs and Save keeps; a hand edit stops the form rewriting it
+    assert!(page.contains("ui.textarea({code:true})") && page.contains("ui.el('pre','code-view'") && page.contains("className:'read-section'"));
+    assert!(page.contains("caseRead(ta.value)") && page.contains("caseText([c])") && page.contains("label:'Use the form again'"));
+    assert!(page.contains("label:'Check'") && page.contains("label:'Save',kind:'primary'"));
+    // the trial: pick a rule and a record with the record picker, show the trace, draft, then save only on Save
+    assert!(page.contains("ui.refPicker({entity:a.entity") && page.contains("tryIt.disabled=!v"), "Try waits for a record");
+    for words in ["Named values", "What happens, in order", "What would run next", "Looked for a ", "Ran", "'Skipped: '", "Nothing is saved until you press Save.", "label:'Save as a test case'", "label:'Save the test case'"] {
+        assert!(page.contains(words), "missing words: {words}");
+    }
+    assert!(page.contains("ui.el('dl','meta-list')"), "named values are a label and value list");
+    assert!(page.contains("The draft differs from the real run") && page.contains("Made-up values replaced "));
+    // errors appear inside the card that caused them; no inline styles, raw HTML or native dialogs
+    assert!(page.contains("er.append(ui.banner({tone:'danger',text:e.message}))"));
+    assert!(!page.contains("innerHTML") && !page.contains("style=\""));
+    // a record is named by its label (its id only as a hover title), and a rule by its title
+    assert!(page.contains("const recordRef=(e,id)=>") && page.contains("{title:id}") && page.contains("ctx.names[x.automation]"));
+}
+
+#[test]
+fn ui_automations_page_lists_rules_and_failed_runs() {
+    let pages = UI.split_once("const PAGES=").unwrap().1.split_once(';').unwrap().0;
+    assert!(pages.contains("Automations:()=>automationsPage()"));
+    // in the Build menu after Tests, only when the contract has rules (the start-up call sets hasAutos)
+    assert!(UI.contains("item('Tests',b);if(hasAutos)item('Automations',b)"));
+    assert!(UI.contains("hasAutos=((await api('GET','/automations')).items||[]).length>0"));
+    let page = UI.split_once("// Build > Automations: which rules have failed").unwrap().1.split_once("// Settings > Connectors:").unwrap().0;
+    for card in ["ui.card({title:'Rules'})", "ui.card({title:'Failed runs'})"] {
+        assert!(page.contains(card), "missing card: {card}");
+    }
+    // only the existing REST calls
+    for call in ["api('GET','/automations')", "api('GET','/automations/runs?status=failed&limit=100')", "'/automations/runs/'+encodeURIComponent(r.id)+'/retry'", "'/automations/'+encodeURIComponent(r.name)+'/paused',{paused:!r.paused}"] {
+        assert!(page.contains(call), "missing REST call: {call}");
+    }
+    // both tables turn into cards on a phone
+    assert_eq!(page.matches("cardsOnPhone:true").count(), 2);
+    // the hint, the empty state, the counts and the row actions
+    for words in ["When a rule fails, owners are notified. You can also ask your AI client to check failed rules and propose a fix.", "No rule has failed.", "title:'Done'", "title:'Skipped'", "title:'Failed'", "label:'Try the rule'", "label:'Run again'", "label:r.paused?'Resume':'Pause'", "tone:'danger'"] {
+        assert!(page.contains(words), "missing words: {words}");
+    }
+    // pausing asks first; running again refreshes both cards; errors stay inside the card
+    assert!(page.contains("if(!r.paused&&!await ui.confirm(") && page.contains("confirmLabel:'Pause'"));
+    assert!(page.contains("await refresh()") && page.contains("rulesEr.append(say(e))") && page.contains("failedEr.append(say(e))"));
+    // Pause, Resume and Run again are the owner's
+    assert!(page.contains("const owner=can('owner')") && page.contains("...(owner?[{key:'act',title:'Actions'}]:[])"));
+    // plain words: a rule by its title, a record by its label, backticks stripped, no internal names as labels
+    assert!(page.contains("titleOf(r.automation)") && page.contains("lab(r.entity,r.record_id)") && page.contains("replace(/\\x60/g,'')") && page.contains("'Step '+(r.step+1)"));
+    for internal in ["title:'automation'", "title:'Trigger'", "title:'Entity'", "title:'Status'", "title:'record_id'"] {
+        assert!(!page.contains(internal), "an internal name as a label: {internal}");
+    }
+    assert!(!page.contains("innerHTML") && !page.contains("style=\""));
+    // "Try the rule" hands a rule and a record to the Tests page's Try a rule card, which runs it once
+    assert!(page.contains("triedPreset={rule:r.automation,id:r.record_id};go('#/Tests')"));
+    let tests = UI.split_once("function testsTryCard(ctx){").unwrap().1.split_once("async function testsPage()").unwrap().0;
+    assert!(tests.contains("const preset=triedPreset;triedPreset=null;") && tests.contains("paintPicker(preset.id);tryIt.click()"));
+}
+
+#[test]
+fn ui_tests_page_reads_and_writes_cases_as_text_without_a_library() {
+    assert!(UI.contains("function caseText(cases){") && UI.contains("function caseRead(text){"));
+    // the round trip over an app's case files (KEELSON_CASES_DIR) is checked by `node --test ui/case-text.test.cjs`
+    let test = include_str!("../../../ui/case-text.test.cjs");
+    assert!(test.contains("caseRead(caseText(cases))"));
+}
+
+#[test]
+fn ui_honours_a_connector_entitys_marks() {
+    // /meta marks them (can.create and can.delete false, `from:` fields readonly); the screens obey
+    assert!(UI.contains("canNew=!aud&&(!e.can||e.can.create)"), "no New on the list");
+    assert!(UI.contains("delOK=!!rec&&cando.delete"), "no Delete on a record");
+    assert!(UI.contains("f.readonly||f.read_only"), "read-only fields are not editable");
+    assert!(UI.contains("!meta.entities[n].can.create"), "#/Entity/new is refused too");
+}
+
+#[test]
+fn ui_summaries_use_views_and_record_lists_only() {
+    assert!(UI.contains("Summaries:()=>summariesPage()"));
+    assert!(UI.contains("if(summaryViews.length)item('Summaries',side)"));
+    assert_eq!(UI.matches("api('GET','/views')").count(), 1);
+    let page = UI.split_once("async function summariesPage(){").unwrap().1
+        .split_once("async function backupsPage(){").unwrap().0;
+    for helper in ["pageHeader", "input", "field", "card", "table", "sheet", "skeleton", "banner"] {
+        assert!(page.contains(&format!("ui.{helper}(")), "{helper}");
+    }
+    assert!(page.contains("cardsOnPhone:true"));
+    assert!(page.contains("filter(m=>!m.hidden)"));
+    assert!(page.contains("JSON.stringify(r[g]??null)"));
+    assert!(page.contains("i+=50"));
+    assert!(page.contains("'id.in'"));
+    assert!(page.contains("labels:'1'"));
+    assert!(page.contains("maxima.get(key(r))"));
+    assert!(page.contains("go('#/Summaries'"));
+    assert!(page.contains("if(v.date)"));
+    assert!(page.contains("endpoint=(v,p)=>'/views/'"));
+    for call in page.split("api(").skip(1) {
+        assert!(call.starts_with("'GET',endpoint(v,p)") ||
+            call.starts_with("'GET',endpoint(v,params(v))") ||
+            call.starts_with("'GET','/records/'"), "unexpected API call: {call}");
+    }
+    assert_eq!(page.matches(".style.").count(), 1);
+    assert!(page.contains(".style.setProperty('--share',"));
 }

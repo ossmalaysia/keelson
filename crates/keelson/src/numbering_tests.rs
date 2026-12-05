@@ -37,7 +37,7 @@ fn setup() -> (Db, Value) {
 }
 
 fn root() -> Actor {
-    Actor { name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
+    Actor { via: keelson_core::auth::Via::Screen, client: None, owner: Some("root".into()), name: "root".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false }
 }
 
 type Res = Result<Value, (u16, String, String)>;

@@ -38,7 +38,8 @@
         "AI agents get guides over MCP (resources and prompts), and `keelson skills install --for all` installs them for the AI tools you use. `keelson asset put` uploads a logo or font from the command line.",
         "Only an admin can read the audit log; before, any signed-in person or key could read who changed what.",
         "An explicit `--db` is no longer sent to another database by a `DATABASE_URL` left in the shell.",
-        "Checking a large contract is much faster: a 26-entity sales contract took 8.4 s to validate and now takes 0.2 s (measured with `keelson validate`), and an unchanged contract is not checked again."
+        "Checking a large contract is much faster: a 26-entity sales contract took 8.4 s to validate and now takes 0.2 s (measured with `keelson validate`), and an unchanged contract is not checked again.",
+        "Behind a sign-in gate such as Cloudflare Access, the installed app opens the gate's sign-in page when that sign-in has run out, instead of saying it is offline."
       ]
     },
     {

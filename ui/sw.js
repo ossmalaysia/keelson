@@ -17,6 +17,9 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const r = e.request, u = new URL(r.url);
   if (r.method !== 'GET' || u.origin !== location.origin || NETWORK_ONLY.some(p => u.pathname.startsWith(p))) return;
+  // the page asked to load past the kept copy (`/?signin=`): a sign-in gate in front of the site
+  // must get the chance to show its own page, so this load goes to the network as it is
+  if (r.mode === 'navigate' && u.searchParams.has('signin')) return;
   if (r.mode === 'navigate' && u.pathname === '/') {
     const cached = caches.open(SHELL).then(c => c.match('/'));
     const fresh = cached.then(async old => {

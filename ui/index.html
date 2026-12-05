@@ -443,8 +443,14 @@ const offlineBanner={tone:'neutral-inverse',text:'You’re offline. Nothing show
 addEventListener('online',()=>ui.appBanner('off',null));addEventListener('offline',()=>ui.appBanner('off',offlineBanner));
 // meta holds the last response for this page/session. Default fetch caching
 // revalidates /meta using its ETag; never persist it in localStorage or Cache Storage.
-async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined})}
+// A sign-in gate in front of the site (Cloudflare Access, a company proxy) answers the API with a
+// redirect to its own sign-in page, which a request cannot show. The page then loads itself again
+// past the service worker (`?signin=`, see sw.js) so the gate's page shows; once a minute at most.
+function gateSignIn(){const last=+(sessionStorage.getItem('keelson.gate')||0);if(Date.now()-last<60000)return false;sessionStorage.setItem('keelson.gate',String(Date.now()));location.replace('/?signin='+Date.now()+location.hash);return true}
+if(/[?&]signin=/.test(location.search))history.replaceState(null,'','/'+location.hash);
+async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,redirect:'manual'})}
  catch(x){ui.appBanner('off',offlineBanner);throw new Error('You’re offline: this was not '+(m==='GET'?'loaded':'saved')+'. Try again when the connection is back.')}ui.appBanner('off',null);
+ if(r.type==='opaqueredirect'){if(gateSignIn())return new Promise(()=>{});throw new Error('The sign-in page in front of this site did not open. Reload the page to sign in again.')}
  if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});const who=await signing;
   // someone else signed in here: start again as them, rather than show what the last person had open
   if(me&&me.actor&&who&&who!==me.actor){location.reload();return new Promise(()=>{})}return api(m,u,b)}
@@ -1714,7 +1720,7 @@ async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('o
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append(ui.chip({label:n}));body.append(d)}
   c.onclick=()=>ui.busy(c,async()=>{er.replaceChildren();try{await api('POST','/workspace',{template:x.id});await start()}catch(e){ui.formError(er).set(e.message)}});g.append(c)}
  main.replaceChildren(ui.pageHeader({title:'Start a workspace'}),ui.el('p','field-hint','Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{const st=await(await fetch(A+'/auth/state')).json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();summaryViews=[];try{summaryViews=(await api('GET','/views')).items||[]}catch(e){}if(can('build'))try{hasAutos=((await api('GET','/automations')).items||[]).length>0}catch(e){}poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
+async function start(){try{const sr=await fetch(A+'/auth/state',{redirect:'manual'});if(sr.type==='opaqueredirect'&&gateSignIn())return;const st=await sr.json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();summaryViews=[];try{summaryViews=(await api('GET','/views')).items||[]}catch(e){}if(can('build'))try{hasAutos=((await api('GET','/automations')).items||[]).length>0}catch(e){}poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  route()}catch(e){if(!navigator.onLine||e instanceof TypeError||/offline/.test(e.message)){ui.appBanner('off',offlineBanner);const b=$('button',{className:'p'},'Try again');b.onclick=()=>location.reload();main.replaceChildren($('h2',0,'You\u2019re offline'),$('p',{className:'mut'},'This app shows only what the server sends; nothing is kept on this device. Connect, then try again.'),b);return}main.textContent='Failed to load: '+e.message}}
 // Installable: the service worker keeps only the page, so the installed app opens and can say it is offline.

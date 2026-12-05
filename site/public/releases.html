@@ -125,6 +125,7 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
         <li>Only an admin can read the audit log; before, any signed-in person or key could read who changed what.</li>
         <li>An explicit <code>--db</code> is no longer sent to another database by a <code>DATABASE_URL</code> left in the shell.</li>
         <li>Checking a large contract is much faster: a 26-entity sales contract took 8.4 s to validate and now takes 0.2 s (measured with <code>keelson validate</code>), and an unchanged contract is not checked again.</li>
+        <li>Behind a sign-in gate such as Cloudflare Access, the installed app opens the gate's sign-in page when that sign-in has run out, instead of saying it is offline.</li>
       </ul>
       <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.9">Downloads and checksums</a></p>
     </section>

@@ -2,7 +2,7 @@
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
   "releases": [
     {
-      "version": "0.0.8",
+      "version": "0.0.9",
       "date": "2026-12-06",
       "summary": "Quotations end to end, automations on dates and schedules, a Microsoft 365 mailbox synced into the app and email sent after a person approves it, backups, contract tests, summaries, related records, and moving an existing app onto Keelson.",
       "changes": [

@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 serde_json.workspace = true
 serde_yaml.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tiny_http = "0.12"
 keelson-core = { path = "../keelson-core" }
 keelson-expr = { path = "../keelson-expr" }

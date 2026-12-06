@@ -88,9 +88,14 @@ acting, other records, or time passing.
 13. **More field types and exact money.** Several-choice and tag fields, a
     percent field, and money stored as an exact decimal instead of a floating
     point number.
-14. **Attachment storage.** An S3-compatible store for servers without a local
-    disk, and removal of files no longer attached to a record after a
-    retention period.
+14. **Attachment storage.** An S3-compatible store (R2, S3 or any compatible
+    service) for servers without a local disk, and as an option on a local
+    install that needs more space than its own disk, set in `.env` or Settings,
+    with a one-time copy of the files already kept. Also: removal of files no
+    longer attached to a record after a retention period; one stored file
+    attached to more than one record (e.g. a mail attachment kept as a deal's
+    RFP) without a second copy; and search inside files (the text of PDF and
+    Word attachments), not only their names.
 
 15. **CI/CD for apps built on Keelson.** A Keelson app is its contract, so a
     pipeline checks the contract, tests its rules, and delivers it to the running

@@ -80,8 +80,11 @@ acting, other records, or time passing.
    stage and a simple dashboard, for teams without their own front-end.
 10. **Invitations, two-factor sign-in and password reset by email.** Adding a
     person sends them a welcome email with a one-time link to set their own
-    password, through the workspace's connected mailbox, instead of an admin
-    passing on a temporary password by hand; the same one-time links reset a
+    password, instead of an admin passing on a temporary password by hand.
+    This needs a workspace mail setting in the engine itself (Settings: which
+    connected mailbox, such as Microsoft 365, sends Keelson's own account
+    emails; off until an admin turns it on), separate from the email an app's
+    contract sends; the same one-time links reset a
     forgotten password. Two-factor sign-in for workspaces that are reachable
     from the internet, such as a Cloudflare Worker.
 11. **Malaysian e-invoicing.** Send invoices to LHDN MyInvois and show its

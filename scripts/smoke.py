@@ -79,6 +79,8 @@ def cli(*args):
 
 import atexit
 atexit.register(lambda: srv.kill())
+# no Wrangler on this test server, whatever the machine has
+os.environ["KEELSON_WRANGLER"] = os.path.join(d, "no-wrangler")
 srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)], stdout=subprocess.DEVNULL)
 for _ in range(50):
     try:
@@ -620,6 +622,21 @@ c, lst = http("GET", "/api/v1/changes"); pend = [x for x in lst["items"] if x["s
 check("production shows the proposal, not yet live", len(pend) == 1 and http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"})[0] == 422)
 c, r = http("POST", f"/api/v1/changes/{pend[0]['id']}/approve", {}); check("admin approves", c == 200)
 c, r = http("POST", "/api/v1/records/Deal", {"title": "t", "company": co["id"], "amount": 1, "source": "Event"}); check("production now accepts the new field", c == 201 and r["source"] == "Event")
+
+# --- Cloudflare sign-in for backups: the callback page is the app, and without a client id it is not offered
+st, hd, text = raw("GET", "/connect/callback?code=x&state=y")
+check("the sign-in callback serves the app page", st == 200 and "text/html" in hd.get("content-type", "") and "<script" in text)
+c, r = http("GET", "/api/v1/backups")
+if r.get("available"):
+    check("backups say whether Cloudflare sign-in is offered", r["cloudflare_signin"]["callback_path"] == "/connect/callback" and r["cloudflare_signin"]["connected"] is False)
+    c, r = http("POST", "/api/v1/backups/cloudflare/start", {"origin": BASE})
+    check("sign-in without a configured client is refused plainly", c == 400 and "not set up" in r["error"]["message"], r)
+    c, r = http("GET", "/api/v1/backups")
+    check("backups say whether this server's Wrangler login can be used", r["wrangler"]["available"] is False)
+    c, r = http("POST", "/api/v1/backups/r2/buckets", {"wrangler": True, "account": "0" * 32})
+    check("the Wrangler login without Wrangler is refused plainly", c == 400 and r["error"]["message"] == "Wrangler is not installed on this server", r)
+c, r = http("POST", "/api/v1/backups/cloudflare/start", {"origin": BASE}, anon=True)
+check("starting a sign-in needs a signed-in owner", c == 401)
 
 # --- contract-defined roles: who sees which records and which fields
 c, live = http("GET", "/api/v1/contract"); base_yaml = live["contract"]

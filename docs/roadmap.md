@@ -119,6 +119,21 @@ acting, other records, or time passing.
     behind a Cloudflare Tunnel, Cloudflare already provides HTTPS. Before merging:
     finish the security reviews and a real run against Let's Encrypt staging.
 
+17. **Signing in to more backup providers.** Sign in with Cloudflare for R2
+    backups is built (see [backups](backups.md)); a provider that only offers
+    keys keeps using keys (AWS S3). Next: a public Keelson Cloudflare OAuth
+    client with a verified domain, so an install needs no client of its own;
+    Google Drive and Microsoft OneDrive as backup providers with their own
+    sign-in, through the same sign-in layer.
+
+18. **Backups for apps deployed as a Cloudflare Worker.** A Worker needs no
+    sign-in or keys: it writes to R2 through a bucket binding in
+    `wrangler.toml`. A Durable Object alarm runs the nightly backup, exports
+    the workspace's SQLite, encrypts it with the same recovery key format and
+    keeps the last N copies, and Settings → Backups shows status and restore
+    as it does on a server. Cloudflare's own 30-day point-in-time recovery of
+    the Durable Object stays as a second line of defence.
+
 ## Recently done
 
 What each release added is in the [release notes](https://keelson.ossmalaysia.com/releases)

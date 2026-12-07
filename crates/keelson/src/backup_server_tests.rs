@@ -39,7 +39,7 @@ fn backup_scope_checks_and_worker_status() {
         keelson_core::backups::set_host(None);
         let status = keelson_core::backups::call(&actor, "status", &json!({}));
         assert_eq!(status.is_ok(), scope >= Scope::Build);
-        for action in ["settings", "run", "check", "verify", "buckets", "create-bucket"] {
+        for action in ["settings", "run", "check", "verify", "buckets", "create-bucket", "cloudflare-start", "cloudflare-finish", "cloudflare-disconnect"] {
             let err = keelson_core::backups::call(&actor, action, &json!({})).unwrap_err();
             assert_eq!(err.0, if scope == Scope::Owner {409} else {403});
         }
@@ -169,4 +169,70 @@ fn backup_cli_saved_settings_uses_the_saved_recovery_key() {
     let mut invalid = args;
     invalid.extend(["--out".into(), tmp.0.join("unused").to_str().unwrap().into()]);
     assert!(crate::backup_cli::run(&invalid, false).is_err());
+}
+
+#[test]
+fn backup_cloudflare_sign_in_settings_need_a_sign_in_and_keep_no_keys() {
+    let (tmp, m) = fixture();
+    let account = "0123456789abcdef0123456789abcdef";
+    let signin = json!({"provider":"r2","auth":"signin","account":account,"bucket":"app-backups"});
+    let e = m.call("settings", &signin).unwrap_err();
+    assert_eq!(e.2, "sign in to Cloudflare first");
+    let status = m.call("status", &json!({})).unwrap();
+    assert_eq!(status["cloudflare_signin"]["connected"], false);
+    assert_eq!(status["cloudflare_signin"]["callback_path"], "/connect/callback");
+    // without KEELSON_CLOUDFLARE_CLIENT_ID this server offers no sign-in
+    if std::env::var("KEELSON_CLOUDFLARE_CLIENT_ID").is_err() {
+        assert_eq!(status["cloudflare_signin"]["available"], false);
+        assert_eq!(m.call("cloudflare-start", &json!({"origin":"https://app.test"})).unwrap_err().2, "Cloudflare sign-in is not set up on this server");
+    }
+    assert_eq!(m.call("cloudflare-finish", &json!({"state":"made-up","code":"x"})).unwrap_err().2, "this sign-in has expired; start again");
+    let grant = tmp.0.join("backups").join("cloudflare.json");
+    crate::remote_access::write_private(&grant, &json!({"client_id":"c","access_token":"secret-access-token","refresh_token":"secret-refresh","expires_ms": u64::MAX / 2}).to_string()).unwrap();
+    let saved = m.call("settings", &json!({"provider":"r2","auth":"signin","account":account,"bucket":"app-backups","token":"secret-pasted","access_key":"k","secret_key":"s"})).unwrap();
+    assert_eq!(saved["settings"]["auth"], "signin");
+    assert_eq!(saved["settings"]["endpoint"], format!("https://{account}.r2.cloudflarestorage.com"));
+    let stored = fs::read_to_string(tmp.0.join("backups").join("settings.json")).unwrap();
+    for gone in ["secret-pasted", "\"access_key\":\"k\"", "\"secret_key\":\"s\""] { assert!(!stored.contains(gone), "{gone}"); }
+    let status = m.call("status", &json!({})).unwrap();
+    assert_eq!(status["cloudflare_signin"]["connected"], true);
+    let text = status.to_string();
+    for secret in ["secret-access-token", "secret-refresh"] { assert!(!text.contains(secret)); }
+    // a bad account is refused; a bucket name is checked when the provider is built
+    assert_eq!(m.call("settings", &json!({"account":"nope"})).unwrap_err().2, "invalid account");
+    // switching to a folder drops the sign-in mode
+    let folder = m.call("settings", &json!({"provider":"folder","path": tmp.0.join("copies")})).unwrap();
+    assert_eq!(folder["settings"]["auth"], "token");
+    m.call("cloudflare-disconnect", &json!({})).unwrap();
+    assert!(!grant.exists());
+    m.call("cloudflare-disconnect", &json!({})).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_wrangler_login_settings_check_wrangler_and_keep_no_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _) = fixture();
+    let account = "0123456789abcdef0123456789abcdef";
+    let program = tmp.0.join("wrangler");
+    let managed = |program: &std::path::Path| Manager::with_wrangler(tmp.0.join("contract.yaml").to_str().unwrap(), tmp.0.join("keelson.db").to_str().unwrap(), program.to_str().unwrap().into());
+    let m = managed(&program);
+    let logged_in = |yes: bool| {
+        let body = if yes { r#"echo '{"type":"oauth","token":"cf-wrangler-secret"}'"# } else { "exit 1" };
+        fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let settings = json!({"provider":"r2","auth":"wrangler","account":account,"bucket":"app-backups","token":"secret-pasted","access_key":"k","secret_key":"s"});
+    logged_in(false);
+    assert_eq!(m.call("status", &json!({})).unwrap()["wrangler"]["available"], true);
+    assert_eq!(m.call("settings", &settings).unwrap_err().2, "run wrangler login on this server first");
+    logged_in(true);
+    let saved = m.call("settings", &settings).unwrap();
+    assert_eq!(saved["settings"]["auth"], "wrangler");
+    let stored = fs::read_to_string(tmp.0.join("backups").join("settings.json")).unwrap();
+    for gone in ["secret-pasted", "cf-wrangler-secret", "\"access_key\":\"k\"", "\"secret_key\":\"s\""] { assert!(!stored.contains(gone), "{gone}"); }
+    assert!(!m.call("status", &json!({})).unwrap().to_string().contains("cf-wrangler-secret"));
+    let m = managed(&tmp.0.join("missing"));
+    assert_eq!(m.call("status", &json!({})).unwrap()["wrangler"]["available"], false);
+    assert_eq!(m.call("buckets", &json!({"wrangler":true,"account":account})).unwrap_err().2, "Wrangler is not installed on this server");
 }

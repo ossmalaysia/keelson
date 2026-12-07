@@ -4,12 +4,84 @@ Settings → Backups stores encrypted copies in Cloudflare R2, any S3-compatible
 store, or a local/network folder. Configure backups before real data goes in.
 PostgreSQL needs its database tools. Cloudflare Workers have neither local
 files nor a long-running scheduler; the page explains this instead of offering
-setup.
+setup. Backups for a Worker through an R2 binding are on the
+[roadmap](roadmap.md) (item 18); until then Cloudflare's 30-day point-in-time
+recovery of the Durable Object is the safety net there.
 
 ## Setup
 
-An owner chooses the provider and saves settings. For R2, **Connect Cloudflare**
-opens the token creation page with R2 edit and Account Settings read selected.
+An owner chooses the provider and saves settings. For R2 there are three ways
+to connect: **this server's Cloudflare login** (Wrangler), **Sign in with
+Cloudflare**, when the server has a Cloudflare OAuth client (below), or a
+pasted API token. Backups are set up once for the whole server, so on a server
+someone installs, the Wrangler login is the simplest.
+
+### This server's Cloudflare login (Wrangler)
+
+Whoever installs Keelson runs, once, on the server:
+
+```sh
+npx wrangler login        # or: wrangler login
+```
+
+In Settings → Backups the owner picks **Connect with: This server's
+Cloudflare login (Wrangler)**, then **Show my accounts**, picks the account and
+bucket, and saves. Keelson stores no token or key: before it uses R2 it runs
+`wrangler auth token --json`, which returns a current token and renews
+Wrangler's login on its own. Keelson asks again after five minutes.
+
+- Keelson runs `wrangler` from its PATH. A service started by launchd or
+  systemd often has a short PATH: set `KEELSON_WRANGLER` to the full path
+  (for example `/opt/homebrew/bin/wrangler`), and run the service as the user
+  who ran `wrangler login`, since Wrangler keeps its login in that user's home.
+- `CLOUDFLARE_API_TOKEN` in the service's environment also works: Wrangler
+  returns it instead of its login. A global API key (`CLOUDFLARE_API_KEY`) is
+  refused, since R2 needs a bearer token.
+- Uploads go through Cloudflare's REST API, with the same 300 MB cap as the
+  sign-in below.
+- To stop, run `wrangler logout` on the server, or switch the setting.
+
+### Sign in with Cloudflare
+
+The owner selects **Sign in with Cloudflare**, approves R2 access on
+Cloudflare's own page, and comes back to Settings → Backups to choose the
+account and bucket. Keelson uses the OAuth 2.0 authorization code flow with
+PKCE (S256); the browser carries only the one-time code, which the server
+exchanges once, within ten minutes of starting. The tokens stay on the
+server in `backups/cloudflare.json` (mode 0600, beside `settings.json`) and
+are never returned by status or settings.
+
+A sign-in has no S3 keys (R2's S3 API only accepts keys derived from an API
+token), so signed-in backups use the Cloudflare REST API for R2 objects
+(`/accounts/{account}/r2/buckets/{bucket}/objects`). Each run renews the
+short-lived access token with the refresh token and saves the renewal before
+using it, since Cloudflare may rotate refresh tokens. The REST API takes at
+most 300 MB in one upload: a larger archive fails with a message to connect
+with an API token instead. If Cloudflare stops renewing access (the
+authorization was revoked or has expired), runs fail and notify owners until
+someone signs in again. **Disconnect Cloudflare** revokes the refresh token
+(best effort) and deletes the saved tokens.
+
+Set up the client once per server:
+
+1. In the Cloudflare dashboard, **Manage Account → OAuth clients → Create
+   client**: authorization code grant, token authentication method `none`
+   (PKCE) or a client secret, scopes `account-settings.read`,
+   `workers-r2.write` and `offline_access`, and the redirect URL
+   `https://<your app address>/connect/callback`.
+2. Start the server with `KEELSON_CLOUDFLARE_CLIENT_ID` (and
+   `KEELSON_CLOUDFLARE_CLIENT_SECRET` for a client with a secret).
+   `KEELSON_CLOUDFLARE_SCOPES` overrides the scopes.
+
+A new client is private: only members of the Cloudflare account that created
+it can sign in. Making it public (any Cloudflare user) needs a verified domain
+and cannot be undone. A Cloudflare account administrator can also block
+outside OAuth apps; a pasted token still works then.
+
+### API token
+
+**Create a Cloudflare token** opens the token creation page with R2 edit and
+Account Settings read selected.
 Paste a user API token, verify it, choose an account, then list or create a
 bucket. Keelson derives the S3 access key from the verified token id and the
 S3 secret from SHA-256(token), encoded as lowercase hex. An account token is
@@ -67,15 +139,23 @@ API-key and CSRF rules apply. Restore is CLI only.
 
 | Route | Purpose |
 |---|---|
-| `GET /backups` | Public settings, status and provider archive list |
+| `GET /backups` | Public settings, status and provider archive list; `cloudflare_signin` and `wrangler.available` say which R2 connections this server offers |
 | `PUT /backups/settings` | Partial settings update; initial setup returns recovery key once |
 | `POST /backups/run` | Run now; returns archive name and size |
 | `POST /backups/check` | Check saved provider |
-| `POST /backups/r2/verify` | `{token}`; returns account ids/names, never token id or credentials |
-| `POST /backups/r2/buckets` | `{token, account}`; returns bucket names |
-| `POST /backups/r2/create-bucket` | `{token, account, bucket}`; creates a bucket |
+| `POST /backups/r2/verify` | `{token}`, `{wrangler: true}` or `{}` (saved sign-in); returns account ids/names, never token id or credentials |
+| `POST /backups/r2/buckets` | `{token, account}` (or `wrangler: true` / no token, as above); returns bucket names |
+| `POST /backups/r2/create-bucket` | `{token, account, bucket}` (or `wrangler: true` / no token, as above); creates a bucket |
+| `POST /backups/cloudflare/start` | `{origin}`; returns the Cloudflare sign-in `url` to open. The redirect is always `<origin>/connect/callback` |
+| `POST /backups/cloudflare/finish` | `{state, code}` from the callback; saves the sign-in, returns account ids/names |
+| `POST /backups/cloudflare/disconnect` | Revokes and deletes the saved sign-in |
 
-Settings fields: `provider` (`folder`, `s3`, `r2`), `path`, `endpoint`, `region`,
+Without `token`, the R2 `verify`, `buckets` and `create-bucket` helpers use the
+saved sign-in (`verify` then only lists accounts). `GET /backups` reports
+`cloudflare_signin` (`available`, `connected`, `callback_path`).
+
+Settings fields: `provider` (`folder`, `s3`, `r2`), `auth` (R2 only: `token`,
+`signin` or `wrangler`), `path`, `endpoint`, `region`,
 `bucket`, `account`, `access_key`, `secret_key`, `token`, `path_style`, `enabled`,
 `time` (`HH:MM`, UTC), `keep` (positive number). `rotate_key: true` generates and returns
 a new recovery key. Clients cannot supply a recovery key in settings.

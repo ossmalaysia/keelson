@@ -4,13 +4,42 @@ Settings → Backups stores encrypted copies in Cloudflare R2, any S3-compatible
 store, or a local/network folder. Configure backups before real data goes in.
 PostgreSQL needs its database tools. Cloudflare Workers have neither local
 files nor a long-running scheduler; the page explains this instead of offering
-setup.
+setup. Backups for a Worker through an R2 binding are on the
+[roadmap](roadmap.md) (item 18); until then Cloudflare's 30-day point-in-time
+recovery of the Durable Object is the safety net there.
 
 ## Setup
 
-An owner chooses the provider and saves settings. For R2 there are two ways
-to connect: **Sign in with Cloudflare**, when the server has a Cloudflare
-OAuth client (below), or a pasted API token.
+An owner chooses the provider and saves settings. For R2 there are three ways
+to connect: **this server's Cloudflare login** (Wrangler), **Sign in with
+Cloudflare**, when the server has a Cloudflare OAuth client (below), or a
+pasted API token. Backups are set up once for the whole server, so on a server
+someone installs, the Wrangler login is the simplest.
+
+### This server's Cloudflare login (Wrangler)
+
+Whoever installs Keelson runs, once, on the server:
+
+```sh
+npx wrangler login        # or: wrangler login
+```
+
+In Settings → Backups the owner picks **Connect with: This server's
+Cloudflare login (Wrangler)**, then **Show my accounts**, picks the account and
+bucket, and saves. Keelson stores no token or key: before it uses R2 it runs
+`wrangler auth token --json`, which returns a current token and renews
+Wrangler's login on its own. Keelson asks again after five minutes.
+
+- Keelson runs `wrangler` from its PATH. A service started by launchd or
+  systemd often has a short PATH: set `KEELSON_WRANGLER` to the full path
+  (for example `/opt/homebrew/bin/wrangler`), and run the service as the user
+  who ran `wrangler login`, since Wrangler keeps its login in that user's home.
+- `CLOUDFLARE_API_TOKEN` in the service's environment also works: Wrangler
+  returns it instead of its login. A global API key (`CLOUDFLARE_API_KEY`) is
+  refused, since R2 needs a bearer token.
+- Uploads go through Cloudflare's REST API, with the same 300 MB cap as the
+  sign-in below.
+- To stop, run `wrangler logout` on the server, or switch the setting.
 
 ### Sign in with Cloudflare
 
@@ -110,13 +139,13 @@ API-key and CSRF rules apply. Restore is CLI only.
 
 | Route | Purpose |
 |---|---|
-| `GET /backups` | Public settings, status and provider archive list |
+| `GET /backups` | Public settings, status and provider archive list; `cloudflare_signin` and `wrangler.available` say which R2 connections this server offers |
 | `PUT /backups/settings` | Partial settings update; initial setup returns recovery key once |
 | `POST /backups/run` | Run now; returns archive name and size |
 | `POST /backups/check` | Check saved provider |
-| `POST /backups/r2/verify` | `{token}`; returns account ids/names, never token id or credentials |
-| `POST /backups/r2/buckets` | `{token, account}`; returns bucket names |
-| `POST /backups/r2/create-bucket` | `{token, account, bucket}`; creates a bucket |
+| `POST /backups/r2/verify` | `{token}`, `{wrangler: true}` or `{}` (saved sign-in); returns account ids/names, never token id or credentials |
+| `POST /backups/r2/buckets` | `{token, account}` (or `wrangler: true` / no token, as above); returns bucket names |
+| `POST /backups/r2/create-bucket` | `{token, account, bucket}` (or `wrangler: true` / no token, as above); creates a bucket |
 | `POST /backups/cloudflare/start` | `{origin}`; returns the Cloudflare sign-in `url` to open. The redirect is always `<origin>/connect/callback` |
 | `POST /backups/cloudflare/finish` | `{state, code}` from the callback; saves the sign-in, returns account ids/names |
 | `POST /backups/cloudflare/disconnect` | Revokes and deletes the saved sign-in |
@@ -125,8 +154,8 @@ Without `token`, the R2 `verify`, `buckets` and `create-bucket` helpers use the
 saved sign-in (`verify` then only lists accounts). `GET /backups` reports
 `cloudflare_signin` (`available`, `connected`, `callback_path`).
 
-Settings fields: `provider` (`folder`, `s3`, `r2`), `auth` (R2 only: `token`
-or `signin`), `path`, `endpoint`, `region`,
+Settings fields: `provider` (`folder`, `s3`, `r2`), `auth` (R2 only: `token`,
+`signin` or `wrangler`), `path`, `endpoint`, `region`,
 `bucket`, `account`, `access_key`, `secret_key`, `token`, `path_style`, `enabled`,
 `time` (`HH:MM`, UTC), `keep` (positive number). `rotate_key: true` generates and returns
 a new recovery key. Clients cannot supply a recovery key in settings.

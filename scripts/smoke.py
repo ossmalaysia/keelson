@@ -79,6 +79,8 @@ def cli(*args):
 
 import atexit
 atexit.register(lambda: srv.kill())
+# no Wrangler on this test server, whatever the machine has
+os.environ["KEELSON_WRANGLER"] = os.path.join(d, "no-wrangler")
 srv = subprocess.Popen([BIN, "serve", "--contract", CONTRACT, *dbargs("main", DB), "--port", str(PORT)], stdout=subprocess.DEVNULL)
 for _ in range(50):
     try:
@@ -629,6 +631,10 @@ if r.get("available"):
     check("backups say whether Cloudflare sign-in is offered", r["cloudflare_signin"]["callback_path"] == "/connect/callback" and r["cloudflare_signin"]["connected"] is False)
     c, r = http("POST", "/api/v1/backups/cloudflare/start", {"origin": BASE})
     check("sign-in without a configured client is refused plainly", c == 400 and "not set up" in r["error"]["message"], r)
+    c, r = http("GET", "/api/v1/backups")
+    check("backups say whether this server's Wrangler login can be used", r["wrangler"]["available"] is False)
+    c, r = http("POST", "/api/v1/backups/r2/buckets", {"wrangler": True, "account": "0" * 32})
+    check("the Wrangler login without Wrangler is refused plainly", c == 400 and r["error"]["message"] == "Wrangler is not installed on this server", r)
 c, r = http("POST", "/api/v1/backups/cloudflare/start", {"origin": BASE}, anon=True)
 check("starting a sign-in needs a signed-in owner", c == 401)
 

@@ -199,3 +199,51 @@ fn r2_rest_check_writes_reads_and_deletes() {
     assert!(seen[0].url.contains("/objects/.keelson-check-"));
     assert_eq!(seen[0].url, seen[2].url);
 }
+
+// ---- the server's own Wrangler login
+
+#[cfg(unix)]
+fn fake_wrangler(dir: &std::path::Path, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_str().unwrap().into()
+}
+#[test]
+fn wrangler_answers_are_read_strictly() {
+    use crate::wrangler::parse;
+    assert_eq!(parse(br#"{"type":"oauth","token":"cf-oauth"}"#).unwrap(), "cf-oauth");
+    assert_eq!(parse(br#"{"type":"api_token","token":"cf-api"}"#).unwrap(), "cf-api");
+    assert_eq!(parse(br#"{"type":"api_key","key":"k","email":"e"}"#).unwrap_err().to_string(), "Wrangler uses a global API key; run wrangler login or set an API token");
+    for bad in [&b"Not logged in"[..], br#"{"type":"oauth","token":""}"#, br#"{"type":"oauth","token":"a b"}"#, br#"{"token":"x"}"#] {
+        assert_eq!(parse(bad).unwrap_err().to_string(), "run wrangler login on this server first");
+    }
+}
+#[cfg(unix)]
+#[test]
+fn wrangler_is_asked_for_a_token_and_its_failures_are_plain() {
+    let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
+    let ok = fake_wrangler(&tmp.0, "ok", r#"[ "$1 $2 $3" = "auth token --json" ] || exit 9; echo '{"type":"oauth","token":"cf-fresh"}'"#);
+    let out = fake_wrangler(&tmp.0, "out", "echo 'Not logged in.' >&2; exit 1");
+    assert!(crate::wrangler::available(&ok));
+    assert!(!crate::wrangler::available(tmp.0.join("missing").to_str().unwrap()));
+    assert!(!crate::wrangler::available("keelson-no-such-program"));
+    assert_eq!(crate::wrangler::token(&ok).unwrap(), "cf-fresh");
+    assert_eq!(crate::wrangler::token(&out).unwrap_err().to_string(), "run wrangler login on this server first");
+    assert_eq!(crate::wrangler::token(tmp.0.join("missing").to_str().unwrap()).unwrap_err().to_string(), "Wrangler is not installed on this server");
+}
+#[cfg(unix)]
+#[test]
+fn r2_rest_uses_the_wrangler_token_and_asks_again_only_after_a_while() {
+    let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
+    let count = tmp.0.join("count");
+    let program = fake_wrangler(&tmp.0, "w", &format!(r#"echo x >> '{}'; echo '{{"type":"oauth","token":"cf-wrangler"}}'"#, count.display()));
+    let stub = Stub::new(vec![(200, r#"{"success":true,"result":{}}"#), (200, r#"{"success":true,"result":{}}"#)]);
+    let p = Rest::with("http://127.0.0.1".into(), ACCOUNT.into(), "backups".into(), crate::backup_server::wrangler_token(program), stub.http()).unwrap();
+    p.delete("a.kbak").unwrap();
+    p.delete("b.kbak").unwrap();
+    let seen = stub.finish();
+    assert!(seen.iter().all(|r| r.header("Authorization") == "Bearer cf-wrangler"));
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+}

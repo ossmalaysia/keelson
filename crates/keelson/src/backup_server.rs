@@ -16,7 +16,8 @@ fn refusal(err: io::Error) -> Refusal {
         "Cloudflare sign-in is not set up on this server", "sign in to Cloudflare first", "sign in to Cloudflare again",
         "this sign-in has expired; start again", "sign-in was not completed", "the provider refused the sign-in",
         "sign in again: the provider refused to renew access", "sign in again: no refresh token was granted",
-        "invalid sign-in address", "too many sign-ins in progress; try again in a few minutes",
+        "invalid sign-in address", "Wrangler is not installed on this server", "Wrangler did not answer",
+        "run wrangler login on this server first", "Wrangler uses a global API key; run wrangler login or set an API token", "too many sign-ins in progress; try again in a few minutes",
         "backup is over 300 MB, the most a Cloudflare sign-in can upload; connect with a Cloudflare API token instead"];
     (400, "backup_failed", if safe.contains(&message.as_str()) { message } else {
         "Backup operation failed. Check the saved provider settings and local file permissions.".into()
@@ -72,7 +73,7 @@ impl Settings {
                 "access_key" => s.access_key = v.as_str().ok_or_else(|| error("invalid backup settings"))?.into(),
                 "secret_key" => s.secret_key = v.as_str().ok_or_else(|| error("invalid backup settings"))?.into(),
                 "token" => s.token = v.as_str().ok_or_else(|| error("invalid backup settings"))?.into(),
-                "auth" => s.auth = v.as_str().filter(|a| matches!(*a, "token" | "signin")).ok_or_else(|| error("invalid backup settings"))?.into(),
+                "auth" => s.auth = v.as_str().filter(|a| matches!(*a, "token" | "signin" | "wrangler")).ok_or_else(|| error("invalid backup settings"))?.into(),
                 "time" => s.time = v.as_str().ok_or_else(|| error("invalid backup settings"))?.into(),
                 "recovery_key" => s.recovery_key = v.as_str().ok_or_else(|| error("invalid backup settings"))?.into(),
                 "path_style" => s.path_style = v.as_bool().ok_or_else(|| error("invalid backup settings"))?,
@@ -86,11 +87,13 @@ impl Settings {
     }
     fn value(&self) -> Value { json!({"provider": self.provider, "path": self.path, "endpoint": self.endpoint, "region": self.region, "bucket": self.bucket, "account": self.account, "access_key": self.access_key, "secret_key": self.secret_key, "token": self.token, "auth": self.auth, "time": self.time, "recovery_key": self.recovery_key, "path_style": self.path_style, "enabled": self.enabled, "keep": self.keep, "enabled_at": self.enabled_at}) }
 
-    /// `root` is the private backups folder, where a Cloudflare sign-in is kept.
-    pub(crate) fn provider(&self, root: &Path) -> io::Result<Box<dyn Provider>> {
+    /// `root` is the private backups folder, where a Cloudflare sign-in is kept;
+    /// `wrangler` the program that holds this server's own Cloudflare login.
+    pub(crate) fn provider(&self, root: &Path, wrangler: &str) -> io::Result<Box<dyn Provider>> {
         match self.provider.as_str() {
             "folder" if !self.path.is_empty() => Ok(Box::new(backup::Folder(self.path.clone().into()))),
             "r2" if self.auth == "signin" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), signed_in_token(root.to_path_buf()))?)),
+            "r2" if self.auth == "wrangler" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), wrangler_token(wrangler.into()))?)),
             "s3" | "r2" => Ok(Box::new(S3::new(self.endpoint.clone(), self.region.clone(), self.bucket.clone(), Credentials { access: self.access_key.clone(), secret: self.secret_key.clone() }, self.path_style)?)),
             _ => Err(error("choose a backup provider")),
         }
@@ -145,10 +148,12 @@ fn next(s: &Settings, status: &Status, now: u64, off_ms: i64) -> Option<u64> {
         && !status.success_ms.is_some_and(|last| last >= yesterday);
     Some(if missed { now } else { (today + time).max(now) })
 }
-pub struct Manager { root: PathBuf, db: String, contract: String, signins: crate::signin::Signins }
+/// `wrangler` is the Wrangler program for the server's own Cloudflare login.
+pub struct Manager { root: PathBuf, db: String, contract: String, signins: crate::signin::Signins, wrangler: String }
 impl Manager {
-    pub fn new(contract: &str, db: &str) -> Arc<Self> {
-        Arc::new(Self { root: remote_access::Paths::for_server(contract, db).dir.join("backups"), db: db.into(), contract: contract.into(), signins: Default::default() })
+    pub fn new(contract: &str, db: &str) -> Arc<Self> { Self::with_wrangler(contract, db, crate::wrangler::command()) }
+    pub(crate) fn with_wrangler(contract: &str, db: &str, wrangler: String) -> Arc<Self> {
+        Arc::new(Self { root: remote_access::Paths::for_server(contract, db).dir.join("backups"), db: db.into(), contract: contract.into(), signins: Default::default(), wrangler })
     }
     fn prepare(&self) -> io::Result<()> {
         let parent = self.root.parent().unwrap_or(Path::new("."));
@@ -172,7 +177,7 @@ impl Manager {
     fn write_status(&self, state: &Status) -> io::Result<()> { save(&self.root.join("status.json"), &state.value()) }
     pub(crate) fn saved_provider(&self) -> io::Result<Box<dyn Provider>> {
         self.prepare()?;
-        self.settings()?.ok_or_else(|| error("set up backups first"))?.provider(&self.root)
+        self.settings()?.ok_or_else(|| error("set up backups first"))?.provider(&self.root, &self.wrangler)
     }
     /// The app's time zone (`app.timezone`, a fixed offset) in milliseconds from UTC; UTC when unreadable.
     fn offset_ms(&self) -> i64 {
@@ -185,9 +190,10 @@ impl Manager {
     }
     /// R2 keys for the saved settings: none with a sign-in, derived from a new pasted token, or kept.
     fn r2_credentials(&self, s: &mut Settings, old: Option<&Settings>) -> io::Result<()> {
-        if s.provider == "r2" && s.auth == "signin" {
-            // The sign-in replaces any pasted token: keep no key that is no longer used.
-            if read(&self.root.join(SIGNIN_FILE))?.is_none() { return Err(error("sign in to Cloudflare first")); }
+        if s.provider == "r2" && (s.auth == "signin" || s.auth == "wrangler") {
+            // A sign-in (ours or Wrangler's) replaces any pasted token: keep no key that is no longer used.
+            if s.auth == "signin" && read(&self.root.join(SIGNIN_FILE))?.is_none() { return Err(error("sign in to Cloudflare first")); }
+            if s.auth == "wrangler" { crate::wrangler::token(&self.wrangler)?; }
             if s.account.len() != 32 || !s.account.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(error("invalid account")); }
             s.token.clear(); s.access_key.clear(); s.secret_key.clear();
         } else if s.provider == "r2" && !old.is_some_and(|o| o.provider == "r2" && o.auth == "token" && o.token == s.token && o.account == s.account) {
@@ -225,7 +231,7 @@ impl Manager {
         if s.provider == "r2" {
             s.endpoint = format!("https://{}.r2.cloudflarestorage.com", s.account); s.region = "auto".into(); s.path_style = true;
         }
-        s.provider(&self.root)?;
+        s.provider(&self.root, &self.wrangler)?;
         let generated = old.is_none() || body["rotate_key"] == true;
         if generated { s.recovery_key = backup::key_text(&backup::random()?); }
         let mut status = self.state()?;
@@ -273,7 +279,7 @@ impl Manager {
         self.write_status(&status)?;
         let started = Instant::now();
         let result = (|| {
-            let provider = s.provider(&self.root)?;
+            let provider = s.provider(&self.root, &self.wrangler)?;
             let result = crate::backup_cli::publish(&self.db, &self.contract, provider.as_ref(), &backup::parse_key(&s.recovery_key)?)?;
             backup::retain(provider.as_ref(), &result.2, s.keep)?;
             Ok::<_, io::Error>(result)
@@ -317,12 +323,13 @@ impl Manager {
             "next_run": settings.as_ref().and_then(|s| next(s, &state, keelson_core::unix_millis(), self.offset_ms())).map(keelson_core::iso)
         }, "token_url": crate::backup_r2::token_url(), "backups": [],
             "cloudflare_signin": {"available": crate::signin::cloudflare().is_some(), "connected": read(&self.root.join(SIGNIN_FILE)).ok().flatten().is_some(),
-                "callback_path": crate::signin::CALLBACK}});
+                "callback_path": crate::signin::CALLBACK},
+            "wrangler": {"available": crate::wrangler::available(&self.wrangler)}});
         if let Some(s) = settings {
             out["settings"] = s.public();
             let listed = (|| {
                 let app = self.app()?;
-                Ok::<_, io::Error>(s.provider(&self.root)?.list()?.into_iter().filter(|(n, _)| backup::matches_app(n, &app)).map(|(name, size)| {
+                Ok::<_, io::Error>(s.provider(&self.root, &self.wrangler)?.list()?.into_iter().filter(|(n, _)| backup::matches_app(n, &app)).map(|(name, size)| {
                     let stamp = &name[name.len()-20..name.len()-5];
                     let date = format!("{}-{}-{}T{}:{}:{}Z", &stamp[..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13], &stamp[13..15]);
                     json!({"name": name, "size": size, "created_at": date})
@@ -368,8 +375,10 @@ impl Host for Manager {
             }
             "verify" | "buckets" | "create-bucket" => {
                 let pasted = body["token"].as_str().unwrap_or("");
-                // Without a pasted token, a signed-in owner lists and creates buckets with the sign-in.
-                let token = if pasted.is_empty() && read(&self.root.join(SIGNIN_FILE))?.is_some() {
+                // Without a pasted token: the server's Wrangler login when asked for, else our sign-in.
+                let token = if body["wrangler"] == json!(true) {
+                    crate::wrangler::token(&self.wrangler)?
+                } else if pasted.is_empty() && read(&self.root.join(SIGNIN_FILE))?.is_some() {
                     signed_in_token(self.root.clone())()?
                 } else { pasted.into() };
                 let cf = crate::backup_r2::Cloudflare::new(token);
@@ -408,6 +417,19 @@ fn signed_in_token(root: PathBuf) -> crate::backup_r2::Token {
         let renewed = crate::signin::refresh(&crate::backup_s3::Http::new(), &client, &grant, now)?;
         save_signin(&root, &client.id, &renewed)?;
         Ok(renewed.access)
+    })
+}
+
+/// A token from the server's Wrangler login, asked for again after five minutes
+/// (Wrangler's own tokens last about an hour and it renews them itself).
+pub(crate) fn wrangler_token(program: String) -> crate::backup_r2::Token {
+    let cached = std::sync::Mutex::new(None::<(String, std::time::Instant)>);
+    Box::new(move || {
+        let mut cached = cached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((token, at)) = cached.as_ref() { if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(token.clone()); } }
+        let token = crate::wrangler::token(&program)?;
+        *cached = Some((token.clone(), std::time::Instant::now()));
+        Ok(token)
     })
 }
 

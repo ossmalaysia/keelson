@@ -88,6 +88,7 @@ mod backup_server_tests;
 mod backup_s3;
 mod backup_r2;
 mod signin;
+mod wrangler;
 #[cfg(test)]
 mod signin_tests;
 #[cfg(test)]

@@ -207,3 +207,32 @@ fn backup_cloudflare_sign_in_settings_need_a_sign_in_and_keep_no_keys() {
     assert!(!grant.exists());
     m.call("cloudflare-disconnect", &json!({})).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn backup_wrangler_login_settings_check_wrangler_and_keep_no_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _) = fixture();
+    let account = "0123456789abcdef0123456789abcdef";
+    let program = tmp.0.join("wrangler");
+    let managed = |program: &std::path::Path| Manager::with_wrangler(tmp.0.join("contract.yaml").to_str().unwrap(), tmp.0.join("keelson.db").to_str().unwrap(), program.to_str().unwrap().into());
+    let m = managed(&program);
+    let logged_in = |yes: bool| {
+        let body = if yes { r#"echo '{"type":"oauth","token":"cf-wrangler-secret"}'"# } else { "exit 1" };
+        fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let settings = json!({"provider":"r2","auth":"wrangler","account":account,"bucket":"app-backups","token":"secret-pasted","access_key":"k","secret_key":"s"});
+    logged_in(false);
+    assert_eq!(m.call("status", &json!({})).unwrap()["wrangler"]["available"], true);
+    assert_eq!(m.call("settings", &settings).unwrap_err().2, "run wrangler login on this server first");
+    logged_in(true);
+    let saved = m.call("settings", &settings).unwrap();
+    assert_eq!(saved["settings"]["auth"], "wrangler");
+    let stored = fs::read_to_string(tmp.0.join("backups").join("settings.json")).unwrap();
+    for gone in ["secret-pasted", "cf-wrangler-secret", "\"access_key\":\"k\"", "\"secret_key\":\"s\""] { assert!(!stored.contains(gone), "{gone}"); }
+    assert!(!m.call("status", &json!({})).unwrap().to_string().contains("cf-wrangler-secret"));
+    let m = managed(&tmp.0.join("missing"));
+    assert_eq!(m.call("status", &json!({})).unwrap()["wrangler"]["available"], false);
+    assert_eq!(m.call("buckets", &json!({"wrangler":true,"account":account})).unwrap_err().2, "Wrangler is not installed on this server");
+}

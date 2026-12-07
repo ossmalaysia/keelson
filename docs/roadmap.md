@@ -119,6 +119,19 @@ acting, other records, or time passing.
     behind a Cloudflare Tunnel, Cloudflare already provides HTTPS. Before merging:
     finish the security reviews and a real run against Let's Encrypt staging.
 
+17. **Sign in with Cloudflare for R2 backups.** In Settings → Backups, an
+    owner signs in with Cloudflare (OAuth, like `wrangler login`) instead of
+    pasting an API token: pick the account, pick or create the bucket, done.
+    Nightly runs keep the sign-in's refresh token, get a short-lived access
+    token each run and upload through Cloudflare's R2 REST API (not the S3
+    API, which only accepts keys derived from an API token). Pasting a token
+    stays as the other way. Known costs: if the refresh token expires or is
+    revoked, runs fail (and notify) until an owner signs in again; check the
+    REST API's object size limit against archive size. Needs a public
+    Cloudflare OAuth client with a verified domain, and a fixed callback that
+    works for self-hosted installs on any domain. Before building: confirm the
+    R2 scopes, refresh-token lifetime and redirect rules with a private client.
+
 ## Recently done
 
 What each release added is in the [release notes](https://keelson.ossmalaysia.com/releases)

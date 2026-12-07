@@ -38,7 +38,7 @@ Anti-goals (a failure even if it works):
 
 ## 4. Approaches considered
 
-- **Cloudflare sign-in for bucket access:** not possible. `cloudflared login` only issues a tunnel certificate, and Cloudflare's OAuth for R2 is limited to its own tools. **Chosen instead: a guided API token.**
+- **Cloudflare sign-in for bucket access:** not possible when this was designed: `cloudflared login` only issues a tunnel certificate, and Cloudflare's OAuth was limited to its own tools. Cloudflare opened OAuth to third-party clients on 2026-06-03; a sign-in option is now on the roadmap (item 17). **Chosen for this build: a guided API token.**
   1. "Connect Cloudflare" opens the dashboard's create-token page with R2 edit pre-selected.
   2. The person pastes the token.
   3. Keelson verifies it (`GET /user/tokens/verify`), lists accounts and buckets, and creates a bucket if asked.

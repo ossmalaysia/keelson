@@ -1,9 +1,10 @@
-//! Cloudflare's user-token setup API. Only selected public fields leave here.
-use crate::backup::{hex, Result};
+//! Cloudflare's user-token setup API, and R2 over the Cloudflare REST API for
+//! a signed-in owner. Only selected public fields leave here.
+use crate::backup::{hex, private_file, random, Provider, Result};
 use crate::backup_s3::{encode, error, response_text, Credentials, Http, S3};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fs::File, io::{self, Read, Write}, path::Path};
 
 pub fn token_url() -> String {
     let permissions = r#"[{"key":"workers_r2","type":"edit"},{"key":"account_settings","type":"read"}]"#;
@@ -23,6 +24,9 @@ impl Cloudflare {
     }
     #[cfg(test)]
     pub fn stub(base: String, token: String, http: Http) -> Self { Self { base, token, http } }
+    /// For a signed-in owner: an OAuth access token works where a user token does,
+    /// except the user-token verify endpoint.
+    pub fn signed_in(access: String) -> Self { Self::new(access) }
     fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         if self.token.is_empty() || !self.token.bytes().all(|b| b.is_ascii_graphic()) { return Err(error("invalid Cloudflare token")); }
         let body = body.map(|v| v.to_string()).unwrap_or_default();
@@ -89,4 +93,93 @@ impl Cloudflare {
 }
 fn field(value: &Value, name: &str) -> Result<String> {
     value[name].as_str().map(String::from).ok_or_else(|| error("invalid Cloudflare response"))
+}
+
+/// The largest object the Cloudflare REST API accepts in one upload (300 MB).
+pub const REST_MAX: u64 = 300 * 1000 * 1000;
+/// Supplies a current access token, renewing (and saving) it when needed.
+pub type Token = Box<dyn Fn() -> Result<String> + Send + Sync>;
+/// R2 through `api.cloudflare.com` with a sign-in's access token: the S3 API
+/// only accepts keys derived from an API token, which a sign-in does not have.
+pub struct Rest { base: String, account: String, bucket: String, token: Token, http: Http }
+impl Rest {
+    pub fn new(account: String, bucket: String, token: Token) -> Result<Self> {
+        Self::with(String::from("https://api.cloudflare.com/client/v4"), account, bucket, token, Http::new())
+    }
+    pub fn with(base: String, account: String, bucket: String, token: Token, http: Http) -> Result<Self> {
+        self::account(&account)?;
+        if !(3..=63).contains(&bucket.len()) || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(error("invalid R2 bucket name"));
+        }
+        Ok(Self { base, account, bucket, token, http })
+    }
+    fn url(&self, key: Option<&str>) -> String {
+        let objects = format!("{}/accounts/{}/r2/buckets/{}/objects", self.base, self.account, self.bucket);
+        match key { Some(k) => format!("{objects}/{}", encode(k)), None => objects }
+    }
+    fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<ureq::Response> {
+        let token = (self.token)()?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) { return Err(error("sign in to Cloudflare again")); }
+        let auth = format!("Bearer {token}");
+        let mut headers = vec![("Authorization", auth.as_str())];
+        if let Some(t) = content_type { headers.push(("Content-Type", t)); }
+        let response = self.http.send(method, url, &headers, body).map_err(|_| error("Cloudflare request failed"))?;
+        if !(200..300).contains(&response.status()) { return Err(error("Cloudflare request failed")); }
+        Ok(response)
+    }
+    fn json(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<Value> {
+        let value: Value = serde_json::from_str(&response_text(self.send(method, url, content_type, body)?)?).map_err(|_| error("invalid Cloudflare response"))?;
+        if value["success"] != true { return Err(error("Cloudflare request failed")); }
+        Ok(value)
+    }
+    fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let value = self.json("PUT", &self.url(Some(name)), Some("application/octet-stream"), bytes)?;
+        if value["result"]["key"].as_str().is_some_and(|k| k != name) { return Err(error("invalid Cloudflare upload response")); }
+        Ok(())
+    }
+}
+impl Provider for Rest {
+    fn put(&self, name: &str, source: &Path) -> Result<()> {
+        let mut file = File::open(source).map_err(|_| error("cannot read backup for upload"))?;
+        let size = file.metadata().map_err(|_| error("cannot read backup size"))?.len();
+        if size > REST_MAX { return Err(error("backup is over 300 MB, the most a Cloudflare sign-in can upload; connect with a Cloudflare API token instead")); }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file).take(REST_MAX + 1).read_to_end(&mut bytes).map_err(|_| error("cannot read backup for upload"))?;
+        if bytes.len() as u64 != size { return Err(error("backup changed during upload")); }
+        self.upload(name, &bytes)
+    }
+    fn list(&self) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            let mut url = format!("{}?per_page=1000", self.url(None));
+            if !cursor.is_empty() { url.push_str(&format!("&cursor={}", encode(&cursor))); }
+            let value = self.json("GET", &url, None, &[])?;
+            for item in value["result"].as_array().ok_or_else(|| error("invalid Cloudflare objects response"))? {
+                out.push((field(item, "key")?, item["size"].as_u64().ok_or_else(|| error("invalid Cloudflare objects response"))?));
+            }
+            if value["result_info"]["is_truncated"] != true { break; }
+            cursor = value["result_info"]["cursor"].as_str().unwrap_or("").into();
+            if cursor.is_empty() || !seen.insert(cursor.clone()) { return Err(error("invalid Cloudflare objects pagination")); }
+        }
+        out.sort();
+        Ok(out)
+    }
+    fn get(&self, name: &str, dest: &Path) -> Result<()> {
+        let response = self.send("GET", &self.url(Some(name)), None, &[])?;
+        let mut file = private_file(dest).map_err(|_| error("cannot create backup download"))?;
+        let result = io::copy(&mut response.into_reader(), &mut file).and_then(|_| file.flush());
+        if result.is_err() { let _ = std::fs::remove_file(dest); }
+        result.map_err(|_| error("cannot download backup"))
+    }
+    fn delete(&self, name: &str) -> Result<()> { self.json("DELETE", &self.url(Some(name)), None, &[])?; Ok(()) }
+    fn check(&self) -> Result<()> {
+        let name = format!(".keelson-check-{}", hex(&random::<16>()?));
+        self.upload(&name, b"Keelson backup check").map_err(|_| error("cannot write to backup bucket"))?;
+        let read = self.send("GET", &self.url(Some(&name)), None, &[]).and_then(response_text);
+        let delete = self.delete(&name);
+        if read.ok().as_deref() != Some("Keelson backup check") { return Err(error("cannot read from backup bucket")); }
+        delete.map_err(|_| error("cannot delete from backup bucket"))
+    }
 }

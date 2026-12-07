@@ -1864,6 +1864,9 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("PUT", ["backups", "settings"]) => Ok((200, backups::call(actor, "settings", &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         ("POST", ["backups", action @ ("run" | "check")]) => Ok((200, backups::call(actor, action, &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         ("POST", ["backups", "r2", action @ ("verify" | "buckets" | "create-bucket")]) => Ok((200, backups::call(actor, action, &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
+        // Sign in with Cloudflare (OAuth): start returns the page to open; the browser comes back
+        // to /connect/callback, whose page sends the one-time code to finish.
+        ("POST", ["backups", "cloudflare", action @ ("start" | "finish" | "disconnect")]) => Ok((200, backups::call(actor, &format!("cloudflare-{action}"), &Value::Object(parse_body(if body.trim().is_empty() { "{}" } else { body })?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         // ---- notifications: the person's own list, and their browsers for Web Push (push.rs)
         ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),

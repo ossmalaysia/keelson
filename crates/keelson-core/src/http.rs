@@ -247,7 +247,7 @@ impl Server {
                 out.headers.push(("Cache-Control".into(), "no-store".into()));
             }
         } else if req.method == "GET" && out.status == 200
-            && (matches!(req.path.as_str(), "/" | "/index.html" | "/manifest.webmanifest" | "/app-icon.png") || asset(&req.path).is_some()) {
+            && (matches!(req.path.as_str(), "/" | "/index.html" | "/connect/callback" | "/manifest.webmanifest" | "/app-icon.png") || asset(&req.path).is_some()) {
             out.headers.push(("ETag".into(), format!("\"{:x}\"", Sha256::digest(&out.body))));
             revalidate(req, &mut out);
         }
@@ -323,7 +323,7 @@ impl Server {
         let mut serve_file: Option<String> = None;
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
             json_out(400, json!({"error": {"code": "bad_request", "message": "the request body must be UTF-8 text (JSON or a form)", "field": null}}))
-        } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html" || req.path == "/connect/callback") {
             // May be stored, but must be revalidated before reuse by the HTTP cache.
             headers.push(("Cache-Control".into(), "no-cache".into()));
             (200, "text/html; charset=utf-8", ui_page().into_bytes())

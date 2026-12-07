@@ -78,8 +78,12 @@ acting, other records, or time passing.
 
 9. **A fuller built-in screen.** Filter controls, saved views, a board by
    stage and a simple dashboard, for teams without their own front-end.
-10. **Two-factor sign-in and password reset by email.** For workspaces that
-    are reachable from the internet, such as a Cloudflare Worker.
+10. **Invitations, two-factor sign-in and password reset by email.** Adding a
+    person sends them a welcome email with a one-time link to set their own
+    password, through the workspace's connected mailbox, instead of an admin
+    passing on a temporary password by hand; the same one-time links reset a
+    forgotten password. Two-factor sign-in for workspaces that are reachable
+    from the internet, such as a Cloudflare Worker.
 11. **Malaysian e-invoicing.** Send invoices to LHDN MyInvois and show its
     validation QR code on the PDF. Builds on items 2, 4 and 6.
 12. **Easier contract editing.** Pick a field type from a list, autocomplete

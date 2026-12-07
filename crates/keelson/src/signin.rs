@@ -91,7 +91,7 @@ impl Signins {
         let state = hex(&random::<16>()?);
         let url = format!("{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={state}&code_challenge={challenge}&code_challenge_method=S256",
             client.authorize, encode(&client.id), encode(&redirect), encode(&client.scopes));
-        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         all.retain(|_, p| p.expires_ms > now_ms);
         if all.len() >= 32 { return Err(error("too many sign-ins in progress; try again in a few minutes")); }
         all.insert(state, Pending { client: client.clone(), verifier, redirect, expires_ms: now_ms + PENDING_MS });
@@ -99,7 +99,7 @@ impl Signins {
     }
     /// Finishes a sign-in once: the state is used up even when the exchange fails.
     pub fn finish(&self, http: &Http, state: &str, code: &str, now_ms: u64) -> Result<(Client, Grant)> {
-        let pending = self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(state)
+        let pending = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(state)
             .filter(|p| p.expires_ms > now_ms).ok_or_else(|| error("this sign-in has expired; start again"))?;
         if code.is_empty() || code.len() > 4096 { return Err(error("sign-in was not completed")); }
         let grant = exchange(http, &pending.client, &[("grant_type", "authorization_code"), ("code", code),

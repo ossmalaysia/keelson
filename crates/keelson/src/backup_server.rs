@@ -183,6 +183,25 @@ impl Manager {
         let value: Value = serde_yaml::from_slice(&fs::read(&self.contract)?).map_err(|_| error("cannot read contract"))?;
         Ok(crate::backup_cli::app_name(&value)?.into())
     }
+    /// R2 keys for the saved settings: none with a sign-in, derived from a new pasted token, or kept.
+    fn r2_credentials(&self, s: &mut Settings, old: Option<&Settings>) -> io::Result<()> {
+        if s.provider == "r2" && s.auth == "signin" {
+            // The sign-in replaces any pasted token: keep no key that is no longer used.
+            if read(&self.root.join(SIGNIN_FILE))?.is_none() { return Err(error("sign in to Cloudflare first")); }
+            if s.account.len() != 32 || !s.account.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(error("invalid account")); }
+            s.token.clear(); s.access_key.clear(); s.secret_key.clear();
+        } else if s.provider == "r2" && !old.is_some_and(|o| o.provider == "r2" && o.auth == "token" && o.token == s.token && o.account == s.account) {
+            let cf = crate::backup_r2::Cloudflare::new(s.token.clone());
+            let id = cf.verify()?;
+            let credentials = crate::backup_r2::credentials(&id, &s.token);
+            if s.account.len() != 32 || !s.account.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(error("invalid account")); }
+            s.access_key = credentials.access; s.secret_key = credentials.secret;
+        } else if s.provider == "r2" {
+            if let Some(old) = old { s.access_key = old.access_key.clone(); s.secret_key = old.secret_key.clone(); }
+        }
+        if s.provider != "r2" { s.auth = "token".into(); }
+        Ok(())
+    }
     fn update(&self, body: &Value) -> io::Result<Value> {
         self.prepare()?;
         let _lock = self.run_lock()?;
@@ -202,21 +221,7 @@ impl Manager {
         s.minute()?;
         if s.keep == 0 { return Err(error("retention must be a positive number")); }
         if s.enabled && !old.as_ref().is_some_and(|s| s.enabled) { s.enabled_at = keelson_core::unix_millis(); }
-        if s.provider == "r2" && s.auth == "signin" {
-            // The sign-in replaces any pasted token: keep no key that is no longer used.
-            if read(&self.root.join(SIGNIN_FILE))?.is_none() { return Err(error("sign in to Cloudflare first")); }
-            if s.account.len() != 32 || !s.account.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(error("invalid account")); }
-            s.token.clear(); s.access_key.clear(); s.secret_key.clear();
-        } else if s.provider == "r2" && !old.as_ref().is_some_and(|o| o.provider == "r2" && o.auth == "token" && o.token == s.token && o.account == s.account) {
-            let cf = crate::backup_r2::Cloudflare::new(s.token.clone());
-            let id = cf.verify()?;
-            let credentials = crate::backup_r2::credentials(&id, &s.token);
-            if s.account.len() != 32 || !s.account.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(error("invalid account")); }
-            s.access_key = credentials.access; s.secret_key = credentials.secret;
-        } else if s.provider == "r2" {
-            if let Some(old) = &old { s.access_key = old.access_key.clone(); s.secret_key = old.secret_key.clone(); }
-        }
-        if s.provider != "r2" { s.auth = "token".into(); }
+        self.r2_credentials(&mut s, old.as_ref())?;
         if s.provider == "r2" {
             s.endpoint = format!("https://{}.r2.cloudflarestorage.com", s.account); s.region = "auto".into(); s.path_style = true;
         }
@@ -380,6 +385,32 @@ impl Host for Manager {
     }
 }
 
+/// The Cloudflare sign-in, beside the settings: the client it belongs to and its tokens.
+const SIGNIN_FILE: &str = "cloudflare.json";
+fn save_signin(root: &Path, client_id: &str, grant: &crate::signin::Grant) -> io::Result<()> {
+    let mut v = grant.value();
+    v["client_id"] = json!(client_id);
+    save(&root.join(SIGNIN_FILE), &v)
+}
+/// A current access token for the saved sign-in, renewed (and the renewal saved
+/// before use, since providers rotate refresh tokens) when it is about to expire.
+fn signed_in_token(root: PathBuf) -> crate::backup_r2::Token {
+    let lock = std::sync::Mutex::new(());
+    Box::new(move || {
+        let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = root.join(SIGNIN_FILE);
+        let v = read(&path)?.ok_or_else(|| error("sign in to Cloudflare first"))?;
+        let grant = crate::signin::Grant::parse(&v)?;
+        let now = keelson_core::unix_millis();
+        if grant.fresh(now) { return Ok(grant.access); }
+        let client = crate::signin::cloudflare().ok_or_else(|| error("Cloudflare sign-in is not set up on this server"))?;
+        if v["client_id"].as_str() != Some(client.id.as_str()) { return Err(error("sign in to Cloudflare again")); }
+        let renewed = crate::signin::refresh(&crate::backup_s3::Http::new(), &client, &grant, now)?;
+        save_signin(&root, &client.id, &renewed)?;
+        Ok(renewed.access)
+    })
+}
+
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
@@ -393,30 +424,4 @@ mod schedule_tests {
         // with the app in UTC it is 2026-12-04 02:00 UTC
         assert_eq!(next(&s, &st, now, 0), Some(1_796_349_600_000));
     }
-}
-
-/// The Cloudflare sign-in, beside the settings: the client it belongs to and its tokens.
-const SIGNIN_FILE: &str = "cloudflare.json";
-fn save_signin(root: &Path, client_id: &str, grant: &crate::signin::Grant) -> io::Result<()> {
-    let mut v = grant.value();
-    v["client_id"] = json!(client_id);
-    save(&root.join(SIGNIN_FILE), &v)
-}
-/// A current access token for the saved sign-in, renewed (and the renewal saved
-/// before use, since providers rotate refresh tokens) when it is about to expire.
-fn signed_in_token(root: PathBuf) -> crate::backup_r2::Token {
-    let lock = std::sync::Mutex::new(());
-    Box::new(move || {
-        let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let path = root.join(SIGNIN_FILE);
-        let v = read(&path)?.ok_or_else(|| error("sign in to Cloudflare first"))?;
-        let grant = crate::signin::Grant::parse(&v)?;
-        let now = keelson_core::unix_millis();
-        if grant.fresh(now) { return Ok(grant.access); }
-        let client = crate::signin::cloudflare().ok_or_else(|| error("Cloudflare sign-in is not set up on this server"))?;
-        if v["client_id"].as_str() != Some(client.id.as_str()) { return Err(error("sign in to Cloudflare again")); }
-        let renewed = crate::signin::refresh(&crate::backup_s3::Http::new(), &client, &grant, now)?;
-        save_signin(&root, &client.id, &renewed)?;
-        Ok(renewed.access)
-    })
 }

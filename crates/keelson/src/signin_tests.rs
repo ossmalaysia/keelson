@@ -213,10 +213,13 @@ fn fake_wrangler(dir: &std::path::Path, name: &str, script: &str) -> String {
 #[test]
 fn wrangler_answers_are_read_strictly() {
     use crate::wrangler::parse;
+    let banner: &[u8] = b"Cloudflare agent skills are available for: Claude Code, Codex, Aider...\n";
+    let oauth = b"{\n  \"type\": \"oauth\",\n  \"token\": \"cf-oauth\"\n}\n";
+    assert_eq!(parse(&[banner, oauth].concat()).unwrap(), "cf-oauth");
     assert_eq!(parse(br#"{"type":"oauth","token":"cf-oauth"}"#).unwrap(), "cf-oauth");
     assert_eq!(parse(br#"{"type":"api_token","token":"cf-api"}"#).unwrap(), "cf-api");
     assert_eq!(parse(br#"{"type":"api_key","key":"k","email":"e"}"#).unwrap_err().to_string(), "Wrangler uses a global API key; run wrangler login or set an API token");
-    for bad in [&b"Not logged in"[..], br#"{"type":"oauth","token":""}"#, br#"{"type":"oauth","token":"a b"}"#, br#"{"token":"x"}"#] {
+    for bad in [banner, &b"Not logged in"[..], br#"{"type":"oauth","token":""}"#, br#"{"type":"oauth","token":"a b"}"#, br#"{"token":"x"}"#] {
         assert_eq!(parse(bad).unwrap_err().to_string(), "run wrangler login on this server first");
     }
 }

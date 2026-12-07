@@ -51,7 +51,9 @@ pub fn token(program: &str) -> Result<String> {
 /// Wrangler's answer: `{"type":"oauth"|"api_token","token":"..."}`. A global
 /// API key (`{"type":"api_key",...}`) cannot call the R2 API as a bearer token.
 pub fn parse(out: &[u8]) -> Result<String> {
-    let v: Value = serde_json::from_slice(out).map_err(|_| error("run wrangler login on this server first"))?;
+    let start = out.iter().position(|&b| b == b'{')
+        .ok_or_else(|| error("run wrangler login on this server first"))?;
+    let v: Value = serde_json::from_slice(&out[start..]).map_err(|_| error("run wrangler login on this server first"))?;
     match v["type"].as_str() {
         Some("oauth" | "api_token") => {}
         Some("api_key") => return Err(error("Wrangler uses a global API key; run wrangler login or set an API token")),

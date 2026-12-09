@@ -810,8 +810,7 @@ any failure rolls the transaction back (`422 merge_refused`).
 
 Surface: `POST /api/v1/records/{Entity}/{keep}/merge {drop}` previews (read
 of both records, update on both, and one of the merge `roles` or an
-all-data person not using a key; the preview lists by id only records the caller may
-read, counts the rest as `hidden`, and leaves out fields the caller may not read) and returns a `confirm_token` (10 minutes, single use,
+all-data person not using a key) and returns a `confirm_token` (10 minutes, single use,
 stored as its SHA-256 in `_merge_tokens`, bound to the actor, the key,
 entity, both ids and the plan's digest). `{drop, confirm_token}` confirms:
 spent first, the plan recomputed, `409 stale_preview` when its digest
@@ -819,6 +818,11 @@ differs; keys get `403 person_required`. Each merge is logged in `_merges
 (id, entity, keep_id, drop_id, at, actor, surface, plan)`. Not on hosts
 without transactions (`501 merge_not_supported`). Meta: `can.merge`.
 Contract cases: `when: {merge: {entity, id, drop, as?}}`.
+
+The preview and result use read access before the merge, count unreadable moves
+as `hidden` per link, and count omitted collapses in `hidden_collapses` by child
+entity if either record is unreadable. They omit matching `value`s when the key
+or a field it uses is hidden and use `null` for hidden labels.
 
 ### 4.13 Tests
 

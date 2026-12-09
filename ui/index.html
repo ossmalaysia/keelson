@@ -1676,9 +1676,14 @@ async function mergeInto(rec,ent,name){const E=meta.entities[ent],et=etitle(ent)
   out.append(ui.table({columns:[['f','Field'],['keep',p.keep.label||name],['drop',(p.drop.label||drop)+' (duplicate)'],['after','After the merge']].map(([key,title])=>({key,title})),rows,cardsOnPhone:true,
    cell:(r,c)=>c.key==='f'?ftitle(ent,r.f):c.key==='keep'?val(r.f,k[r.f]):c.key==='drop'?val(r.f,x[r.f]):r.changed?$('b',0,val(r.f,r.after)):val(r.f,r.after)}).el);
   const said=[];for(const m of p.moves||[])said.push(m.count+' '+etitle(m.entity).toLowerCase()+(m.count===1?' record':' records')+' linked through '+ftitle(m.entity,m.field).toLowerCase()+(m.count===1?' moves':' move')+' to '+(p.keep.label||name)+(m.hidden?' ('+m.hidden+' of them you cannot see)':'')+'.');
-  for(const c of p.collapse||[])said.push(etitle(c.entity)+' “'+(c.plan?.drop?.label||c.from)+'” becomes one with “'+(c.plan?.keep?.label||c.into)+'”: both have '+ftitle(c.entity,c.key).toLowerCase()+' '+c.value+'.');
+  const describeCollapses=plan=>{
+   for(const c of plan.collapse||[]){const match=c.value==null?'':': both have '+ftitle(c.entity,c.key).toLowerCase()+' '+c.value;
+    said.push(etitle(c.entity)+' “'+(c.plan?.drop?.label||c.from)+'” becomes one with “'+(c.plan?.keep?.label||c.into)+'”'+match+'.');
+    if(c.plan)describeCollapses(c.plan)}
+   for(const[e,n]of Object.entries(plan.hidden_collapses||{}))said.push(n+' '+etitle(e).toLowerCase()+(n===1?' merge involves':' merges involve')+' records you cannot see.');
+  };describeCollapses(p);
+  if(!said.length)said.push('Nothing links to the duplicate.');
   if(p.drop_action==='delete')said.push('The duplicate is then deleted.');else said.push('The duplicate stays, marked: '+Object.entries(p.drop_action?.set||{}).map(([f,v])=>ftitle(ent,f)+' “'+(txt(f,v)||'(empty)')+'”').join(', ')+'.');
-  if(!(p.moves||[]).length&&!(p.collapse||[]).length)said.unshift('Nothing links to the duplicate.');
   const u=$('ul');for(const s of said)u.append($('li',0,s));out.append(ui.card({title:'What the merge does',body:[u],full:true}));
   if((p.warnings||[]).length)out.append(ui.banner({tone:'warning',title:'Before you merge',text:p.warnings.join(' ')}));
   if(p.can_confirm){token=p.confirm_token;go_.disabled=false}else out.append(ui.banner({tone:'info',text:'Only a person signed in can confirm a merge; a key can only preview it.'}))

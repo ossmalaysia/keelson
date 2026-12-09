@@ -5,6 +5,22 @@ bins, stock by bin, receiving, putaway, picking, shipping, cycle counts and
 stock adjustments. Pick it in the gallery ("Warehouse") or run
 `keelson init --template wms`.
 
+## Screenshots
+
+Taken on this template with sample data (receiver, picker, supervisor and manager users), for review and demos. Retake them when the template or the screens change.
+
+| | |
+|---|---|
+| ![Create the admin](screenshots/01-admin-sign-up.png) First sign-in creates the admin | ![Choose the template](screenshots/02-choose-template.png) The gallery offers Warehouse |
+| ![Goods receipts](screenshots/03-goods-receipts.png) Goods receipts | ![Goods receipt](screenshots/06-goods-receipt.png) A received GRN with a short line |
+| ![GRN PDF](screenshots/07-goods-receipt-pdf.png) The GRN document | ![Stock by bin](screenshots/04-stock-by-bin.png) Stock by bin: on hand, reserved, available |
+| ![Product](screenshots/05-product-stock.png) A product with its stock by bin | ![Outbound order](screenshots/08-outbound-order.png) A released order and its pick task |
+| ![Pick list on a phone](screenshots/09-phone-pick-list.png) A picker's list on a phone | ![Scan and confirm](screenshots/10-phone-scan-confirm.png) Scan the bin and item, give the quantity |
+| ![Approvals](screenshots/11-approvals-inbox.png) A supervisor's approvals inbox | ![Ledger](screenshots/12-stock-ledger.png) The stock movement ledger |
+| ![Summaries](screenshots/13-summaries.png) Summaries: stock by product, movements by day | |
+
+Two things in them change once the engine changes below merge: the location name drops its trailing number (labels through a link), and empty totals show `0`, not `-0`.
+
 ## What is in it
 
 | Area | Entities |

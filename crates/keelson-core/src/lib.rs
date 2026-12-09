@@ -2294,6 +2294,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/badge.png" => Some(("image/png", include_bytes!("../../../ui/assets/badge.png"))),
         "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
+        "/assets/template-wms.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-wms.jpg"))),
         // pdf.js (vendor/pdfjs), loaded by the screen's PDF viewer only when a PDF is opened;
         // the version is in the path, so a new one is fetched at once
         "/assets/pdfjs-5.7.284/pdf.min.mjs" => Some(("text/javascript", include_bytes!("../../../vendor/pdfjs/pdf.min.mjs"))),

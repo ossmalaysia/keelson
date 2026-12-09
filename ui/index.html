@@ -335,6 +335,8 @@ const ICONS={
  alert:'M12 2L1 22h22zm-1 6h2v7h-2zm0 9h2v2h-2z',info:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 4h2v2h-2zm0 4h2v8h-2z',lock:'M6 10V7a6 6 0 0 1 12 0v3h2v12H4V10zm2 0h8V7a4 4 0 0 0-8 0z',external:'M14 2h8v8h-2V6l-9 9-2-2 9-9h-4zM2 6h8v2H4v12h12v-6h2v8H2z',
  'sort-asc':'M12 3l6 6h-5v12h-2V9H6z','sort-desc':'M11 3h2v12h5l-6 6-6-6h5z',collapse:'M2 3h2v18H2zm14 1 2 2-6 6 6 6-2 2-8-8z',expand:'M2 3h2v18H2zm8 1 8 8-8 8-2-2 6-6-6-6z',file:'M4 2h10l6 6v14H4zm10 2v6h4V9zM7 13v2h10v-2zm0 4v2h10v-2z',user:'M12 2a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM3 22v-3a9 6 0 0 1 18 0v3z','arrow-right':'M13 3l9 9-9 9-2-2 6-6H2v-2h15l-6-6z'
 };
+// built-in templates with a card image (ui/assets/template-<id>.jpg)
+const TEMPLATE_IMAGES=['crm','wms'];
 const NEG=/^(decline|reject|withdraw|cancel|delete|discard|void|abandon|lose|lost|remove|expire|fail|refuse|deny)/i;
 let uiId=0;
 const overlays=[],inertBefore=new Map();
@@ -2137,7 +2139,7 @@ async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],
 async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('owner')){main.replaceChildren(ui.pageHeader({title:'Not set up yet'}),ui.el('p','field-hint','An admin needs to choose a template for this workspace first.'));return}
  const er=$('div');let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){ui.formError(er).set(e.message)}
  const g=ui.el('div','field-grid');
- for(const x of t){const c=ui.card(),body=c.querySelector('.card-body');c.classList.add('card-action');c.tabIndex=0;c.setAttribute('role','button');c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();c.click()}};if(x.id==='crm'||x.empty)body.append($('img',{className:'card-image',src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));body.append($('b',0,x.empty?'Empty workspace':x.title),ui.el('p','field-hint',x.description||''));if(x.version&&!x.empty)body.append(ui.el('p','field-hint','Version '+x.version));
+ for(const x of t){const c=ui.card(),body=c.querySelector('.card-body');c.classList.add('card-action');c.tabIndex=0;c.setAttribute('role','button');c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();c.click()}};if(x.empty||TEMPLATE_IMAGES.includes(x.id))body.append($('img',{className:'card-image',src:'/assets/template-'+(x.empty?'empty':x.id)+'.jpg',alt:''}));body.append($('b',0,x.empty?'Empty workspace':x.title),ui.el('p','field-hint',x.description||''));if(x.version&&!x.empty)body.append(ui.el('p','field-hint','Version '+x.version));
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append(ui.chip({label:n}));body.append(d)}
   c.onclick=()=>ui.busy(c,async()=>{er.replaceChildren();try{await api('POST','/workspace',{template:x.id});await start()}catch(e){ui.formError(er).set(e.message)}});g.append(c)}
  main.replaceChildren(ui.pageHeader({title:'Start a workspace'}),ui.el('p','field-hint','Choose a template, or start from an empty workspace.'),g,er)}

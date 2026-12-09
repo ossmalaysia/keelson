@@ -946,7 +946,8 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         let out = match op {
             "latest" | "earliest" => pick.map(|p| p.2).unwrap_or(Value::Null),
             "count" => json!(count),
-            "sum" => json!(values.iter().sum::<f64>()),
+            // `Sum` for f64 starts at -0.0, so a total of nothing would show as "-0"
+            "sum" => json!(values.iter().fold(0.0, |a, b| a + b)),
             "min" => values.iter().cloned().reduce(f64::min).map(|v| json!(v)).unwrap_or(Value::Null),
             "max" => values.iter().cloned().reduce(f64::max).map(|v| json!(v)).unwrap_or(Value::Null),
             "avg" if !values.is_empty() => json!(values.iter().sum::<f64>() / values.len() as f64),

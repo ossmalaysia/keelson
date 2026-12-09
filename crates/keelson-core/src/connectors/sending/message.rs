@@ -22,6 +22,11 @@ pub struct Attachment {
     pub name: String,
     pub mime: String,
     pub bytes: Vec<u8>,
+    /// Where the person previewing the email opens this file: set only in a preview, and only
+    /// after the file was read as that person (a file they may not read is a problem instead).
+    pub url: Option<String>,
+    /// The label of the field it comes from ("Attach quotation", "Other attachments").
+    pub from: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,14 +145,16 @@ impl<'a> Draft<'a> {
             match text(def, "to") {
                 "attachments" => for fid in files::ids_in(self.values.get(f)) {
                     match files::download(app, file_reader, &fid) {
-                        Ok((file, Some(bytes))) => msg.attachments.push(Attachment { name: file.name, mime: file.mime, bytes }),
+                        Ok((file, Some(bytes))) => msg.attachments.push(Attachment {
+                            url: preview.then(|| format!("/api/v1/files/{}", file.id)), name: file.name, mime: file.mime, bytes, from: label(def, f) }),
                         _ if preview => problem("An attachment is missing or cannot be read".into())?,
                         _ => problem(format!("Attachment `{}` is missing or cannot be read", fid))?,
                     }
                 },
                 "attach_document" if !text(&self.values, f).is_empty() => {
                     match documents::newest_kept(app, target, text(&self.values, f), preview.then_some(file_reader)) {
-                        Ok((name, mime, bytes)) => msg.attachments.push(Attachment { name, mime: mime.into(), bytes }),
+                        Ok((name, mime, bytes, url)) => msg.attachments.push(Attachment {
+                            name, mime: mime.into(), bytes, url: preview.then_some(url), from: label(def, f) }),
                         Err(error) => problem(error)?,
                     }
                 }
@@ -194,6 +201,10 @@ impl<'a> Draft<'a> {
         msg.reply_to = history.reply;
         Ok((self.message, intended))
     }
+}
+
+fn label(def: &Value, field: &str) -> String {
+    def["label"].as_str().or(def["title"].as_str()).unwrap_or(field).to_string()
 }
 
 fn recipients(app: &App, entity: &str, id: &str, send: &Value, values: &Value, reader: Option<&Actor>) -> Result<(Recipients, bool), String> {

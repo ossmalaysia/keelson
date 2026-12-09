@@ -6,7 +6,7 @@ It is a command-line tool only; there is no API for it.
 
 ```
 keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
-               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs] [--actor <name>]
 ```
 
 It works on the database directly. Stop the server first if you can: while
@@ -34,6 +34,29 @@ One JSON object per line (JSON Lines). Empty lines are skipped.
 | `version` | whole number, 1 or more. Default: 1 |
 | `data` | the record's fields |
 | `documents` | documents already issued in the old system, kept as final ([below](#documents-already-issued)) |
+| `merge` | `true`: change a record that is already there, setting only the fields in `data` ([below](#changing-records-already-imported-merge-lines)) |
+
+### Changing records already imported (merge lines)
+
+A line with `"merge": true` changes a record that already exists instead of
+adding one: only the fields in `data` are set, every other field keeps its
+value (fields set in Keelson since the first import included). Its version
+goes up by one, `created_at` is kept and `updated_at` is the one given or
+now. A file field it gives (new files, or null to empty it) lets go of the
+files that field held (other fields keep theirs); `documents` adds kept versions as on any line. Use it
+to bring later changes from the old system into records that were imported
+before and may have been worked on since (a top-up before a switch-over).
+
+```json
+{"entity":"Quotation","id":"9a2e...","merge":true,"data":{"status":"ACCEPTED","decided_at":"2026-12-05T00:22:05Z"}}
+```
+
+A merge line needs an `id` and refuses `created_at` and `version`. It needs
+no `--replace`, and it fails (with nothing written) when there is no record
+with that id. As on every line, no rules run (no lifecycle check, no
+invariants, no automations); the value types, `unique` fields and numbers
+are checked against the whole record, and a number it sets raises its
+series. The audit log records `import merge: <fields>`.
 
 ## What is kept, what is checked
 
@@ -149,6 +172,9 @@ opens for whoever may read every field its audience is shown.
   skipped, each with a warning, instead of failing.
 - `--check-refs`: list `ref` values that point at no record. They are reported,
   not refused; the records listed cannot be edited until the ref is fixed.
+- `--actor <name>`: the name the audit log gives the import's writes and the
+  files it stores (default `local`), e.g. `--actor topup`. It is only a label:
+  whoever runs the command already holds the database.
 
 ## Databases
 

@@ -369,11 +369,16 @@ fn ui_navigation_topbar_focus_and_counters() {
 
 #[test]
 fn ui_inbox_labels_money_and_decisions() {
-    let inbox = UI.split_once("async function approvalsPage()").unwrap().1
+    let inbox = UI.split_once("async function approvalsPage(again)").unwrap().1
         .split_once("// Search and go to").unwrap().0;
+    // an item of a kind the open screen does not know: read the contract again, never leave the page blank
+    assert!(inbox.contains("if(!again&&j.items.some(it=>!meta.entities[it.entity])){await reloadMeta();"));
+    assert!(!inbox.contains("if(!E)continue;"), "an unknown kind is shown with a Refresh, not skipped");
     for required in ["ui.card(", "ui.counter(j.count)", "ui.el('dl','meta-list')",
         "ui.el('dt','',ftitle(it.entity,k))", "ui.el('dd','',value)",
         "fmt(k,v,it.entity)", "humanEnum(String(it.state))", "ui.toneFor(it.entity,E.lifecycle?.field,it.state)",
+        "\n  for(const[k,v]of Object.entries(it.summary||{})){if(E.sends&&k==='created_at')continue;",
+        "E.sends&&!sub.children.length?null:sub", "if(!E.sends)for(const d of it.decisions)",
         "!primaryUsed", "negative?'danger-secondary'", "ui.formError(errors)"] {
         assert!(inbox.contains(required), "missing inbox contract: {required}");
     }
@@ -382,12 +387,27 @@ fn ui_inbox_labels_money_and_decisions() {
 }
 
 #[test]
+fn ui_offers_a_refresh_when_a_newer_screen_or_contract_is_live() {
+    // the page knows the build it was served with, and the open screen compares it with whoami's
+    assert!(UI.contains("<meta name=\"keelson-build\" content=\"__BUILD__\">"));
+    assert!(UI.contains("async function poll(){if(!meta||document.hidden)return;pollInbox();checkLive();"));
+    assert!(UI.contains("w.build!==BUILD") && UI.contains("w.contract_version!==me.contract_version"));
+    // Refresh drops the kept copy of the page first, or the service worker would answer with the old one
+    assert!(UI.contains("if(k.startsWith('keelson-shell-'))await (await caches.open(k)).delete('/')"));
+    // the menu's foot names the contract version; applying or rolling back a change reads it again
+    assert!(UI.contains("side.append(foot(me.version,me.contract_version))"));
+    assert!(!UI.contains("meta=await api('GET','/meta');show("), "after a change, me is read again too");
+}
+
+#[test]
 fn ui_notifications_unread_and_push_toggle() {
     let notices = UI.split_once("async function notificationsPage()").unwrap().1
         .split_once("// The approval inbox").unwrap().0;
-    for required in ["ui.pageHeader(", "ui.card({flush:true,body:list})", "'notice-item'",
-        "if(!n.read_at)", "a.dataset.unread=''", "'field-label is-sr','Unread'", "ui.empty(",
-        "'/notifications/read-all'", "encodeURIComponent(n.id)+'/read'", "openUrl(n.url)"] {
+    for required in ["ui.pageHeader(", "ui.card({flush:true,body:[list,none,more]})", "'notice-item'",
+        "if(!n.read_at)", "it.dataset.unread=''", "'field-label is-sr','Unread'", "ui.empty(",
+        "'/notifications/read-all'", "'/notifications/clear-read'", "encodeURIComponent(id)+'/'+how", "openUrl(n.url)",
+        "group=1&limit='+NOTICE_PAGE", "'unread=1':'read=1'", "label:'Clear read'", "'Show earlier'", "n.read_at?'clear':'read'",
+        "ui.iconButton({icon:'close'", "swipeAside(it,dismiss)"] {
         assert!(notices.contains(required), "missing notification contract: {required}");
     }
     assert!(UI.contains(".notice-item[data-unread]::before"));
@@ -658,6 +678,24 @@ fn ui_no_literal_sizes() {
 }
 
 #[test]
+fn ui_changes_page_pages_and_loads_reports_on_open() {
+    let pages = UI.split_once("const PAGES=").unwrap().1.split_once(';').unwrap().0;
+    assert!(pages.contains("Changes:()=>changesPage()"));
+    let page = UI.split_once("async function changesPage(){").unwrap().1.split_once("function contractRead(yaml){").unwrap().0;
+    for part in ["LIM=25", "'/changes?limit='+LIM+'&offset='+offset", "my!==seq||!active()", "Math.ceil(j.total/LIM)-1",
+        "if(j.total>LIM)host.append(ui.pager(", "pageSize:LIM", "host.focus({preventScroll:true})", "host.scrollIntoView({block:'start'})",
+        "ui.card(", "ui.el('details','read-section'", "'Show details'", "details.open=proposed", "details.ontoggle=async",
+        "if(!details.open||loading||loaded", "ui.skeleton()", "encodeURIComponent(c.id)", "api('GET',path+'?contract=0')",
+        "reportBox(report)", "t.passed===false", "t.failures", "ui.formError(content).set", "loaded=true"] {
+        assert!(page.contains(part), "the changes page lacks: {part}");
+    }
+    let details = page.find("await api('GET',path+'?contract=0')").unwrap();
+    assert!(details < page.find("if(report&&proposed&&can('owner'))").unwrap());
+    assert!(!page.contains("innerHTML"), "report and test text must be rendered as text");
+    assert!(UI.contains("section('Pager with page number',ui.pager("));
+}
+
+#[test]
 fn ui_contract_page_reads_as_folding_coloured_parts_with_a_search() {
     let page = UI.split_once("function contractRead(yaml){").unwrap().1.split_once("function bytes(n)").unwrap().0;
     for part in ["ui.el('pre','code-view'", "ui.el('span','code-line'", "ui.el('span','tok-ln'", "ui.el('span','tok-key'", "ui.el('span','tok-str'",
@@ -675,7 +713,7 @@ fn ui_connectors_page_follows_the_backups_pattern() {
     assert!(pages.contains("Connectors:()=>connectorsPage()"));
     // the menu item, like Backups, is for build scope and up
     let nav = UI.split_once("function head(t)").unwrap().1.split_once("// Lists come one page").unwrap().0;
-    assert!(nav.contains("if(can('build')&&connectorEntities().length)item('Connectors',b)"));
+    assert!(nav.contains("if(can('owner')||(can('build')&&connectorEntities().length))item('Connectors',b)"));
     assert!(nav.contains("cur==='Connectors'"), "the Account group opens on the page");
     assert!(UI.contains("const connectorEntities=()=>Object.keys(meta.entities).filter(n=>meta.entities[n].source||meta.entities[n].sends)"));
     let page = UI.split_once("async function connectorsPage(){").unwrap().1.split_once("async function remotePage(){").unwrap().0;
@@ -710,6 +748,32 @@ fn ui_connectors_page_follows_the_backups_pattern() {
 }
 
 #[test]
+fn ui_background_jobs_banner_card_and_record_notice_use_their_scoped_status() {
+    assert!(UI.find("id=\"jobs-banner\"").unwrap() < UI.find("id=\"top\"").unwrap());
+    let jobs = UI.split_once("function paintJobs(jobs){").unwrap().1.split_once("function emailLog").unwrap().0;
+    for part in ["can('owner')&&jobs?.state==='stalled'", "if(!can('owner'))", "api('GET','/connectors/jobs')",
+        "title:'Background jobs'", "cardsOnPhone:true", "api('POST','/connectors/jobs/restart',{})"] {
+        assert!(jobs.contains(part), "missing {part}");
+    }
+    let record = UI.split_once("function queuedEmailNotice").unwrap().1.split_once("// The fields a move asks for").unwrap().0;
+    for part in ["Waiting · sending stalled", "r.$sending?.stalled_since", "r.$sending.queued_at", "tone:'warning'",
+        "can('owner')?['Tell an admin or see '", "if(E.sends&&chip"] {
+        assert!(record.contains(part), "missing {part}");
+    }
+    for private in ["last_error", "disk_free_bytes", "queue.waiting", "OutgoingMail"] { assert!(!record.contains(private)); }
+}
+
+#[test]
+fn ui_audit_log_list_is_drawn_after_it_loads() {
+    // show() skips drawing a list the person has left, and one for an unknown entity;
+    // the Audit log is a list that is not an entity, so that check must let it through
+    // (it once stayed on the loading skeleton for good)
+    let show = UI.split_once("async function show(n,q)").unwrap().1.split_once("// One record on its own page").unwrap().0;
+    assert!(show.contains("if(cur!==n||(n!=='Audit'&&!meta.entities[n]))return;\n render()}"));
+    assert!(!show.contains("if(cur!==n||!meta.entities[n])return;"), "Audit is never stopped by the entity check");
+}
+
+#[test]
 fn ui_tests_page_has_three_cards_and_uses_the_test_routes() {
     let pages = UI.split_once("const PAGES=").unwrap().1.split_once(';').unwrap().0;
     assert!(pages.contains("Tests:()=>testsPage()"));
@@ -723,20 +787,24 @@ fn ui_tests_page_has_three_cards_and_uses_the_test_routes() {
         assert!(page.contains(card), "missing card: {card}");
     }
     assert!(page.contains("if(can('owner'))page.append(testsNewCard(ctx),testsTryCard(ctx))"));
-    assert!(page.contains("owner=can('owner')") && page.contains("if(owner){const edit="), "Edit and Delete are the owner's");
+    assert!(page.contains("owner=can('owner')") && page.contains("if(owner)acts.push(ui.menu({trigger:ui.iconButton({icon:'more'") && page.contains("{label:'Edit',onClick:()=>ctx.edit(c)},{label:'Delete',danger:true"), "Edit and Delete are the owner's, in the row's More menu");
     for call in ["api('GET','/tests')", "api('GET','/automations')", "api('POST',path,{})", "'/tests/run'", "'/tests/'+encodeURIComponent(c.name)+'/run'", "api('DELETE','/tests/'+encodeURIComponent(c.name))",
         "api('POST','/tests/run',{case:one()})", "api('PUT','/tests/'+encodeURIComponent(c.name),{case:c})", "'/automations/'+encodeURIComponent(a.name)+'/try'", "'/try/case'", "api('PUT','/tests/'+encodeURIComponent(n),{case:{...d.case,name:n}})"] {
         assert!(page.contains(call), "missing REST call: {call}");
     }
-    // the list: a table of like things, a chip for the last result, Run on each row and Run all, a count, and a confirmed delete
-    assert!(page.contains("cardsOnPhone:true") && page.contains("label:'Run all'") && page.contains("label:'Run',size:'sm'"));
-    assert!(page.contains("'Passed':'Failed':'Not run'") && page.contains("' passed, '") && page.contains("' failed'"));
+    // the list: one compact row per case (a details whose summary is a list item), a chip for the last result, Run on each row
+    // and Run all, a count, a search by name, All / Failed / Passed, 25 rows at a time, and a confirmed delete
+    assert!(page.contains("ui.el('ul','list test-list'") && page.contains("$('details',{className:'test-row'})") && page.contains("ui.el('summary','list-item'"));
+    assert!(page.contains("label:'Run all'") && page.contains("label:'Run',size:'sm'"));
+    assert!(page.contains("{passed:'Passed',failed:'Failed',none:'Not run'}") && page.contains("' passed, '") && page.contains("' failed'"));
+    assert!(page.contains("options:[['all','All'],['failed','Failed'],['passed','Passed']]") && page.contains("type:'search'") && page.contains("PAGE=25") && page.contains("ui.loadMore({shown,total:list.length"));
+    assert!(page.contains("filter=bad.length?'failed':'all'"), "after Run all, the failed ones are shown first");
     assert!(page.contains("ui.confirm({title:'Delete the test case") && page.contains("tone:'danger'"));
     assert!(page.contains("Results are kept only while this page is open."), "results are not stored");
     assert!(page.contains("results:new Map()"));
-    // a failure's sentences are shown under the table, full width, not inside the narrow first column
-    assert!(page.contains("ui.el('p','field-label','What went wrong')") && page.contains("r.failures.map(f=>ui.banner({tone:'danger',text:String(f)"));
-    assert!(!page.contains("for(const f of r.failures)d.append("), "failures inside the row again");
+    // a failure's sentences are shown as full-width banners in the opened row (no narrow table column any more)
+    assert!(page.contains("(r.failures||[]).map(f=>ui.banner({tone:'danger',text:String(f).replace(/\\x60/g,'')}))"));
+    assert!(!page.contains("cardsOnPhone:true,empty:ui.empty({title:'No test cases yet."), "the cases are a list, not a table");
     // plain words for the form's parts; no internal names such as given, when or expect as labels
     for words in ["Records that exist first", "What happens", "What should be true afterwards", "Add a record that exists first", "As text"] {
         assert!(page.contains(words), "missing words: {words}");
@@ -830,10 +898,28 @@ fn ui_summaries_use_views_and_record_lists_only() {
     assert!(page.contains("cardsOnPhone:true"));
     assert!(page.contains("filter(m=>!m.hidden)"));
     assert!(page.contains("JSON.stringify(r[g]??null)"));
-    assert!(page.contains("i+=50"));
+    // a drill-down is a table of the entity's list columns, a page (at most 50 ids) fetched when shown
+    assert!(page.contains("size=20"));
+    assert!(page.contains("ids.slice(from,from+size)"));
+    assert!(page.contains("listFields(ent).filter(k=>!fixed.has(k))"));
+    for helper in ["pager", "loadMore"] {
+        assert!(page.contains(&format!("ui.{helper}(")), "{helper}");
+    }
     assert!(page.contains("'id.in'"));
     assert!(page.contains("labels:'1'"));
     assert!(page.contains("maxima.get(key(r))"));
+    // a phone gets compact rows under a heading per currency; totals add cents within one currency, never when groups were cut
+    assert!(page.contains("else if(isPhone()&&lead)"));
+    assert!(page.contains("if(isPhone()&&!rows.length)"));
+    assert!(page.contains("ui.listItem({"));
+    assert!(page.contains("parts.set(key(r),[])"));
+    assert!(page.contains("Math.round((Number(r[k])||0)*100)"));
+    assert!(page.contains("data.truncated?null:"));
+    // a null group is named after its field, never "None"
+    assert!(page.contains("none=k=>'No '+colName(k).toLowerCase()"));
+    assert!(!page.contains("'None'"));
+    // the period bar shows only when a view has a date, and says which ones it bounds
+    assert!(page.contains("summaryViews.filter(v=>v.date)"));
     assert!(page.contains("go('#/Summaries'"));
     assert!(page.contains("if(v.date)"));
     assert!(page.contains("endpoint=(v,p)=>'/views/'"));

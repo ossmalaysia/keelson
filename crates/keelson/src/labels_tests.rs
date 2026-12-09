@@ -66,7 +66,7 @@ fn a_list_names_the_records_it_points_at_as_each_person_may_see_them() {
     assert_eq!(r["_labels"]["Customer"][&theirs], json!("Other Client"));
     assert_eq!(r["_labels"]["Secret"][&sec], json!("Project X"));
     assert_eq!(r["_labels"]["Deal"][&d1], json!("First deal"), "the listed records are named as well");
-    assert_eq!(r["items"][0]["customer"], json!(mine), "the values themselves stay ids");
+    assert_eq!(r["items"].as_array().unwrap().iter().find(|d| d["id"] == json!(d1)).unwrap()["customer"], json!(mine), "the values themselves stay ids");
 
     // sales: only the customer they may read, and no name made of a field they may not read
     let (_, r) = t.json(&sales, "GET", "/api/v1/records/Deal?labels=1", Value::Null);
@@ -101,7 +101,7 @@ fn a_list_names_the_records_it_points_at_as_each_person_may_see_them() {
     assert_eq!(m["entities"]["Secret"]["label"], Value::Null, "made from a field sales may not read");
 
     // MCP: the same names, for the page returned
-    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Deal", "labels": true, "limit": 1}}});
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Deal", "labels": true, "limit": 1, "filter": {"title": "First deal"}}}});
     let actor = crate::test_support::root();
     let out = keelson_core::mcp::handle(&mut t.s.app, &actor, &msg).unwrap();
     let body: Value = serde_json::from_str(out["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -158,4 +158,32 @@ fn the_contract_check_refuses_a_label_it_cannot_make() {
     bad("  Deal:\n    fields:\n", "  Deal:\n    label: customer\n    fields:\n", "Deal.label: `customer` is a link");
     bad("label: \"{code} {company_name}\"", "label: \"{code|fancy}\"", "unknown format");
     bad("label: \"{code} {company_name}\"", "label: \"{{just text}}\"", "names no field");
+}
+
+#[test]
+fn a_list_sorted_on_a_link_goes_by_the_name_it_points_at() {
+    let mut t = workspace(CRM);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    // made in an order that is neither by name nor by id
+    let zeta = post(&mut t, "Customer", json!({"owner": "sales", "company_name": "Zeta Trading"}));
+    let alpha = post(&mut t, "Customer", json!({"owner": "someone", "company_name": "alpha works"}));
+    let mid = post(&mut t, "Customer", json!({"owner": "sales", "company_name": "Mid Co"}));
+    for (title, c) in [("to mid", Some(&mid)), ("to zeta", Some(&zeta)), ("to nobody", None), ("to alpha", Some(&alpha))] {
+        post(&mut t, "Deal", json!({"title": title, "customer": c}));
+    }
+    let titles = |t: &mut T, who: &String, q: &str| -> Vec<String> {
+        let (c, r) = t.json(who, "GET", &format!("/api/v1/records/Deal?{q}"), Value::Null);
+        assert_eq!(c, 200, "{}", r);
+        r["items"].as_array().unwrap().iter().map(|d| d["title"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(titles(&mut t, &admin, "sort=customer"), ["to alpha", "to mid", "to zeta", "to nobody"], "by name, ignoring case; no link last");
+    assert_eq!(titles(&mut t, &admin, "sort=-customer"), ["to zeta", "to mid", "to alpha", "to nobody"]);
+    assert_eq!(titles(&mut t, &admin, "sort=customer&limit=2&offset=1"), ["to mid", "to zeta"]);
+    // a name the person may not read gives nothing away: it sorts as no name
+    for (q, first) in [("sort=customer", ["to mid", "to zeta"]), ("sort=-customer", ["to zeta", "to mid"])] {
+        let mut got = titles(&mut t, &sales, q);
+        assert_eq!(got[..2], first, "{q}");
+        got[2..].sort();
+        assert_eq!(got[2..], ["to alpha", "to nobody"], "{q}: both sort as no name");
+    }
 }

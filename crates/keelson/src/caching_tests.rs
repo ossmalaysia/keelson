@@ -5,7 +5,7 @@ use crate::documents_tests::{workspace, T, SAMPLE};
 fn caching_shell_validators_and_security_headers() {
     let mut t = workspace(SAMPLE);
     t.s.public_url = "https://localhost".into();
-    for path in ["/", "/index.html", "/manifest.webmanifest", "/assets/icon.png", "/assets/icon-512.png", "/assets/icon-maskable-512.png"] {
+    for path in ["/", "/index.html", "/manifest.webmanifest", "/assets/icon.png", "/assets/icon-512.png", "/assets/icon-maskable-512.png", "/assets/badge.png"] {
         let first = t.call("", "GET", path, vec![], &[]);
         assert_eq!(first.status, 200);
         let tag = T::header(&first, "ETag");

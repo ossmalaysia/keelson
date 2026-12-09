@@ -110,6 +110,100 @@ fn find_gives_the_one_record_and_nothing_for_none_or_several() {
 }
 
 #[test]
+fn find_and_count_match_a_number_field_by_number() {
+    let app = app("");
+    let id = post(&app, "FollowUpRule", json!({"step": 1, "days": 7}));
+    assert_eq!(find(&app, "find(FollowUpRule, step, 1)"), json!(id));
+    assert_eq!(find(&app, "find(FollowUpRule, step, 1).days"), json!(7));
+    assert_eq!(find(&app, "count(FollowUpRule, step, 1)"), json!(1));
+    assert_eq!(find_as(&app, "filer", "find(FollowUpRule, id, rule).days", json!({"rule": id})).unwrap(), json!(7));
+}
+
+#[test]
+fn a_lookup_can_work_out_the_number_to_match_from_the_record() {
+    let app = app("");
+    post(&app, "FollowUpRule", json!({"step": 2, "days": 7}));
+    post(&app, "FollowUpRule", json!({"step": 3, "days": 14}));
+    let src = "find(FollowUpRule, step, coalesce(attempts, 0) + 2).days";
+    for (attempts, days) in [(json!(0), 7), (Value::Null, 7), (json!(1), 14)] {
+        assert_eq!(find_as(&app, "filer", src, json!({"attempts": attempts})).unwrap(), json!(days));
+    }
+}
+
+#[test]
+fn a_number_lookup_matches_stored_integers_and_decimals() {
+    let app = app("");
+    let at = Some("2026-01-01T00:00:00Z");
+    insert_raw(&app.db, "FollowUpRule", "one", at, at, r#"{"step": 1.0, "days": 7}"#);
+    insert_raw(&app.db, "FollowUpRule", "fraction", at, at, r#"{"step": 1.25, "days": 14}"#);
+    insert_raw(&app.db, "FollowUpRule", "text", at, at, r#"{"step": "1", "days": 21}"#);
+    assert_eq!(find(&app, "find(FollowUpRule, step, 1)"), json!("one"));
+    assert_eq!(find(&app, "count(FollowUpRule, step, 1)"), json!(1));
+    assert_eq!(find(&app, "find(FollowUpRule, step, 1.25).days"), json!(14));
+    assert_eq!(find(&app, "find(FollowUpRule, step, '1')"), Value::Null);
+    assert_eq!(find(&app, "count(FollowUpRule, step, '1')"), json!(0));
+}
+
+#[test]
+fn a_number_lookup_uses_only_numbers_in_a_list() {
+    let app = app("");
+    let id = post(&app, "FollowUpRule", json!({"step": 1, "days": 7}));
+    post(&app, "FollowUpRule", json!({"step": 2, "days": 14}));
+    assert_eq!(find(&app, "find(FollowUpRule, step, [1, 1.0, null, '2', ''])"), json!(id));
+    assert_eq!(find(&app, "count(FollowUpRule, step, [1, 2, 1, null, '3'])"), json!(2));
+    assert_eq!(find(&app, "find(FollowUpRule, step, 99)"), Value::Null);
+    assert_eq!(find(&app, "count(FollowUpRule, step, 99)"), json!(0));
+    assert_eq!(find(&app, "find(FollowUpRule, step, '1')"), Value::Null);
+    assert_eq!(find(&app, "count(FollowUpRule, step, '1')"), json!(0));
+    assert_eq!(find(&app, "find(FollowUpRule, step, [null, ''])"), Value::Null);
+    assert_eq!(find(&app, "count(FollowUpRule, step, [null, ''])"), json!(0));
+}
+
+#[test]
+fn a_lookup_rejects_numbers_on_text_fields_and_invalid_value_types() {
+    let app = app("");
+    let e = find_as(&app, "filer", "find(Contact, code, 1)", json!({})).unwrap_err();
+    assert!(e.contains("Contact.code holds text") && e.contains("must be text, not a number"), "{e}");
+    let e = find_as(&app, "filer", "find(FollowUpRule, step, true)", json!({})).unwrap_err();
+    assert!(e.contains("must be a number") && e.contains("true or false"), "{e}");
+    let e = find_as(&app, "filer", "count(FollowUpRule, step, [1, [2]])", json!({})).unwrap_err();
+    assert!(e.contains("not a list"), "{e}");
+    let e = find_as(&app, "filer", "count(FollowUpRule, step, candidate)", json!({"candidate": {"step": 1}})).unwrap_err();
+    assert!(e.contains("not an object"), "{e}");
+}
+
+#[test]
+fn a_number_lookup_reads_as_its_role() {
+    let app = app("");
+    post(&app, "FollowUpRule", json!({"step": 1, "days": 7}));
+    assert_eq!(find_as(&app, "outsider", "find(FollowUpRule, step, 1)", json!({})).unwrap(), Value::Null);
+    assert_eq!(find_as(&app, "outsider", "count(FollowUpRule, step, 1)", json!({})).unwrap(), json!(0));
+}
+
+#[test]
+fn a_number_lookup_limits_the_distinct_numbers() {
+    let app = app("");
+    post(&app, "FollowUpRule", json!({"step": 1, "days": 7}));
+    let src = "count(FollowUpRule, step, steps)";
+    let mut steps: Vec<Value> = (1..=50).map(Value::from).collect();
+    steps.push(json!(1.0));
+    assert_eq!(find_as(&app, "filer", src, json!({"steps": steps})).unwrap(), json!(1));
+    steps.push(json!(51));
+    assert_eq!(find_as(&app, "filer", src, json!({"steps": steps})).unwrap(), Value::Null);
+}
+
+#[test]
+fn an_automation_stores_a_value_found_by_number() {
+    let app = app(&on_mail("update: { set: { hits: \"find(FollowUpRule, step, coalesce(hits, 0) + 1).days\" } }"));
+    post(&app, "FollowUpRule", json!({"step": 1, "days": 7}));
+    let m = post(&app, "Mail", json!({"subject": "hello"}));
+    assert_eq!(run(&app), 1);
+    let r = &runs(&app)[0];
+    assert_eq!(r["status"], "done", "{r}");
+    assert_eq!(get(&app, "Mail", &m)["hits"], json!(7));
+}
+
+#[test]
 fn an_email_field_is_found_ignoring_case_and_spaces_and_other_text_exactly() {
     let app = app("");
     let w = world(&app);

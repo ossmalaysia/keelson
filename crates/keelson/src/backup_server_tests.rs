@@ -1,7 +1,10 @@
-use crate::{backup::Scratch, backup_server::Manager};
+use crate::{backup::Scratch, backup_s3::Http, backup_server::Manager};
 use keelson_core::{backups::Host, auth::{Actor, Scope}};
-use serde_json::json;
-use std::fs;
+use serde_json::{json, Value};
+use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{self, Receiver, Sender}}, time::Duration};
+
+struct ResetTime;
+impl Drop for ResetTime { fn drop(&mut self) { keelson_core::set_time(None); } }
 
 fn fixture() -> (Scratch, std::sync::Arc<Manager>) {
     let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
@@ -65,10 +68,193 @@ fn backup_failure_recorded_notifies_and_recovery_notifies() {
     assert_eq!(count, 0);
 }
 #[test]
+fn backup_status_caches_folder_list_until_a_run_settings_or_check() {
+    let (tmp, m) = fixture();
+    let _reset = ResetTime;
+    let now = 1_796_292_000_000;
+    keelson_core::set_time(Some(now));
+    let path = tmp.0.join("copies");
+    fs::create_dir(&path).unwrap();
+    let add = |name: &str| fs::write(path.join(name), b"copy").unwrap();
+    add("keelson-test-20260101-000000.kbak");
+    add("keelson-other-20260101-000000.kbak");
+    m.call("settings", &json!({"path":path})).unwrap();
+    let backups = || m.call("status", &json!({})).unwrap()["backups"].as_array().unwrap().clone();
+    assert_eq!(backups().len(), 1);
+    add("keelson-test-20260102-000000.kbak");
+    assert_eq!(backups().len(), 1);
+    assert_eq!(m.run(true).unwrap()["skipped"], true);
+    assert_eq!(backups().len(), 1);
+    m.run(false).unwrap();
+    assert_eq!(backups().len(), 3);
+
+    add("keelson-test-20260103-000000.kbak");
+    m.call("settings", &json!({})).unwrap();
+    assert_eq!(backups().len(), 4);
+    add("keelson-test-20260104-000000.kbak");
+    m.call("check", &json!({})).unwrap();
+    assert_eq!(backups().len(), 5);
+
+    let contract = tmp.0.join("contract.yaml");
+    let other = Manager::new(contract.to_str().unwrap(), tmp.0.join("keelson.db").to_str().unwrap());
+    keelson_core::set_time(Some(now + 1_000));
+    other.run(false).unwrap();
+    assert_eq!(backups().len(), 6);
+    add("keelson-other-20260102-000000.kbak");
+    fs::write(contract, "app:\n  name: other\nentities: {}\n").unwrap();
+    let listed = backups();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "keelson-other-20260101-000000.kbak");
+}
+
+#[test]
+fn backup_status_retries_a_failed_folder_list() {
+    let (tmp, m) = fixture();
+    let path = tmp.0.join("copies");
+    m.call("settings", &json!({"path":path})).unwrap();
+    let status = || m.call("status", &json!({})).unwrap();
+    let failed = status();
+    assert_eq!(failed["list_error"], "Cannot list backups. Check the provider connection.");
+    assert!(failed.get("listed_at").is_none());
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keelson-test-20260101-000000.kbak"), b"copy").unwrap();
+    let listed = status();
+    assert!(listed.get("list_error").is_none());
+    assert_eq!(listed["backups"][0]["name"], "keelson-test-20260101-000000.kbak");
+}
+
+const LIST_WAIT: Duration = Duration::from_secs(5);
+const LISTED_AT: u64 = 1_796_292_000_000;
+const OLD_ARCHIVE: &str = "keelson-test-20260101-000000.kbak";
+const NEW_ARCHIVE: &str = "keelson-test-20260102-000000.kbak";
+type ListReply = Option<(u64, &'static str)>;
+
+fn with_blocked_archive_lists(test: impl FnOnce(&Arc<Manager>, Receiver<Sender<ListReply>>)) {
+    let (_tmp, manager) = fixture();
+    let _reset = ResetTime;
+    manager.call("settings", &json!({"provider":"s3","endpoint":"http://example.test","bucket":"backups",
+        "access_key":"test-access","secret_key":"test-secret","path_style":true})).unwrap();
+    let (requests, started) = mpsc::channel();
+    let first = AtomicBool::new(true);
+    Http::with_stub(Arc::new(move |method, url, _, _| {
+        assert_eq!(method, "GET");
+        assert!(url.ends_with("?list-type=2"));
+        let reply = if first.swap(false, Relaxed) {
+            Some((LISTED_AT, OLD_ARCHIVE))
+        } else {
+            let (reply, response) = mpsc::channel();
+            requests.send(reply).unwrap();
+            response.recv_timeout(LIST_WAIT).unwrap()
+        };
+        let Some((time, name)) = reply else { return Err(std::io::Error::other("test list failure")); };
+        keelson_core::set_time(Some(time));
+        let body = format!("<ListBucketResult><Contents><Key>{name}</Key><Size>4</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>");
+        Ok(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).parse().unwrap())
+    }), || test(&manager, started));
+}
+
+fn backup_status(manager: &Manager) -> Value { manager.call("status", &json!({})).unwrap() }
+
+#[test]
+fn backup_status_serves_stale_archives_during_one_refresh() {
+    with_blocked_archive_lists(|m, started| {
+        let first = backup_status(m);
+        assert_eq!(first["backups"][0]["name"], OLD_ARCHIVE);
+        assert_eq!(first["listed_at"], keelson_core::iso(LISTED_AT));
+        m.age_archive_list();
+        assert_eq!(backup_status(m), first);
+        let refresh = started.recv_timeout(LIST_WAIT).unwrap();
+        for _ in 0..3 { assert_eq!(backup_status(m), first); }
+        refresh.send(Some((LISTED_AT + 1_000, NEW_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(2), 2);
+        let updated = backup_status(m);
+        assert_eq!(updated["backups"][0]["name"], NEW_ARCHIVE);
+        assert_eq!(updated["listed_at"], keelson_core::iso(LISTED_AT + 1_000));
+    });
+}
+
+#[test]
+fn backup_status_keeps_stale_archives_after_a_failed_refresh() {
+    with_blocked_archive_lists(|m, started| {
+        let first = backup_status(m);
+        m.age_archive_list();
+        assert_eq!(backup_status(m), first);
+        started.recv_timeout(LIST_WAIT).unwrap().send(None).unwrap();
+        assert_eq!(m.wait_for_archive_listings(2), 2);
+
+        let failed = backup_status(m);
+        assert_eq!(failed["backups"], first["backups"]);
+        assert_eq!(failed["listed_at"], first["listed_at"]);
+        assert_eq!(failed["list_error"], "Cannot list backups. Check the provider connection.");
+        started.recv_timeout(LIST_WAIT).unwrap().send(Some((LISTED_AT + 1_000, NEW_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(3), 3);
+        let updated = backup_status(m);
+        assert_eq!(updated["backups"][0]["name"], NEW_ARCHIVE);
+        assert!(updated.get("list_error").is_none());
+    });
+}
+
+#[test]
+fn backup_status_retries_after_an_archive_refresh_panics() {
+    with_blocked_archive_lists(|m, started| {
+        let first = backup_status(m);
+        m.age_archive_list();
+        assert_eq!(backup_status(m), first);
+        // Closing the reply channel makes the fake provider panic.
+        drop(started.recv_timeout(LIST_WAIT).unwrap());
+        assert_eq!(m.wait_for_archive_listings(2), 2);
+        let failed = backup_status(m);
+        assert_eq!(failed["backups"], first["backups"]);
+        assert!(failed["list_error"].is_string());
+        started.recv_timeout(LIST_WAIT).unwrap().send(Some((LISTED_AT + 1_000, NEW_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(3), 3);
+        assert_eq!(backup_status(m)["backups"][0]["name"], NEW_ARCHIVE);
+    });
+}
+
+#[test]
+fn backup_clear_obsoletes_an_in_flight_refresh() {
+    with_blocked_archive_lists(|m, started| {
+        let first = backup_status(m);
+        m.age_archive_list();
+        assert_eq!(backup_status(m), first);
+        let obsolete = started.recv_timeout(LIST_WAIT).unwrap();
+        m.call("cloudflare-disconnect", &json!({})).unwrap();
+
+        let manager = m.clone();
+        let waiting = std::thread::spawn(Http::inherit_stub(move || backup_status(&manager)));
+        started.recv_timeout(LIST_WAIT).unwrap().send(Some((LISTED_AT + 1_000, NEW_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(2), 3);
+        let current = waiting.join().unwrap();
+        assert_eq!(current["backups"][0]["name"], NEW_ARCHIVE);
+        m.age_archive_list();
+        assert_eq!(backup_status(m), current);
+        let refresh = started.recv_timeout(LIST_WAIT).unwrap();
+
+        obsolete.send(Some((LISTED_AT + 2_000, OLD_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(3), 4);
+        assert_eq!(backup_status(m), current);
+        refresh.send(Some((LISTED_AT + 3_000, NEW_ARCHIVE))).unwrap();
+        assert_eq!(m.wait_for_archive_listings(4), 4);
+        assert_eq!(backup_status(m)["listed_at"], keelson_core::iso(LISTED_AT + 3_000));
+    });
+}
+
+#[test]
+fn backup_warming_fills_the_archive_list_before_status() {
+    with_blocked_archive_lists(|m, _| {
+        m.warm_at_start();
+        assert_eq!(m.wait_for_archive_listings(1), 1);
+        let warmed = backup_status(m);
+        assert_eq!(warmed["backups"][0]["name"], OLD_ARCHIVE);
+        assert_eq!(warmed["listed_at"], keelson_core::iso(LISTED_AT));
+        assert_eq!(m.wait_for_archive_listings(1), 1);
+    });
+}
+
+#[test]
 fn backup_schedule_once_per_day_and_missed_day() {
-    struct Reset;
-    impl Drop for Reset { fn drop(&mut self) { keelson_core::set_time(None); } }
-    let _reset = Reset;
+    let _reset = ResetTime;
     let (tmp, m) = fixture();
     let day = 20000 * 86400000;
     keelson_core::set_time(Some(day));
@@ -235,4 +421,101 @@ fn backup_wrangler_login_settings_check_wrangler_and_keep_no_keys() {
     let m = managed(&tmp.0.join("missing"));
     assert_eq!(m.call("status", &json!({})).unwrap()["wrangler"]["available"], false);
     assert_eq!(m.call("buckets", &json!({"wrangler":true,"account":account})).unwrap_err().2, "Wrangler is not installed on this server");
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_status_caches_wrangler_token_and_r2_list() {
+    use std::{os::unix::fs::PermissionsExt, sync::{Mutex, atomic::AtomicUsize}};
+    let (tmp, _) = fixture();
+    let program = tmp.0.join("wrangler");
+    fs::write(&program, r#"#!/bin/sh
+echo x >> "$0.count"
+cat "$0.token"
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = tmp.0.join("wrangler.token");
+    let log_in = || fs::write(&token, r#"{"type":"oauth","token":"cf-wrangler"}"#).unwrap();
+    log_in();
+    let count = || fs::read_to_string(tmp.0.join("wrangler.count")).unwrap().lines().count();
+    let m = Manager::with_wrangler(tmp.0.join("contract.yaml").to_str().unwrap(), tmp.0.join("keelson.db").to_str().unwrap(), program.to_str().unwrap().into());
+    let lists = Arc::new(AtomicUsize::new(0));
+    let fail_list = Arc::new(AtomicBool::new(false));
+    let (requests, fail) = (lists.clone(), fail_list.clone());
+    let (uploading, upload_started) = mpsc::channel();
+    let (release_upload, wait_upload) = mpsc::channel();
+    let wait_upload = Mutex::new(wait_upload);
+    Http::with_stub(Arc::new(move |method, url, headers, _| {
+        assert_eq!(headers[0], ("Authorization", "Bearer cf-wrangler"));
+        let (status, body) = match method {
+            "GET" if url.ends_with("/objects?per_page=1000") => {
+                requests.fetch_add(1, Relaxed);
+                let status = if fail.swap(false, Relaxed) { 503 } else { 200 };
+                (status, r#"{"success":true,"result":[{"key":"keelson-test-20260101-000000.kbak","size":4}]}"#)
+            }
+            "GET" if url.contains("/objects/.keelson-check-") => (200, "Keelson backup check"),
+            "PUT" if url.contains("/objects/keelson-test-") => {
+                uploading.send(()).unwrap();
+                wait_upload.lock().unwrap().recv_timeout(LIST_WAIT).unwrap();
+                (200, r#"{"success":true,"result":{}}"#)
+            }
+            "PUT" | "DELETE" if url.contains("/objects/") => (200, r#"{"success":true,"result":{}}"#),
+            _ => panic!("unexpected request {method} {url}"),
+        };
+        Ok(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).parse().unwrap())
+    }), || {
+        let list_count = || lists.load(Relaxed);
+        let status = || m.call("status", &json!({})).unwrap();
+        let listed = || assert_eq!(status()["backups"][0]["name"], "keelson-test-20260101-000000.kbak");
+        m.call("settings", &json!({"provider":"r2","auth":"wrangler","account":"0123456789abcdef0123456789abcdef","bucket":"app-backups"})).unwrap();
+        let setup = count();
+        listed();
+        listed();
+        assert_eq!((count() - setup, list_count()), (1, 1));
+
+        m.call("check", &json!({})).unwrap();
+        assert_eq!(count() - setup, 2);
+        listed();
+        assert_eq!((count() - setup, list_count()), (2, 2));
+        m.call("settings", &json!({})).unwrap();
+        let updated = count();
+        listed();
+        assert_eq!((count() - updated, list_count()), (1, 3));
+
+        assert_eq!(m.run(true).unwrap()["skipped"], true);
+        listed();
+        assert_eq!((count() - updated, list_count()), (1, 3));
+        let runner = m.clone();
+        let run = std::thread::spawn(Http::inherit_stub(move || runner.run(false)));
+        upload_started.recv_timeout(LIST_WAIT).unwrap();
+        let running = status();
+        assert_eq!(running["running"], true);
+        assert_eq!(running["backups"][0]["name"], "keelson-test-20260101-000000.kbak");
+        assert_eq!(list_count(), 3);
+        release_upload.send(()).unwrap();
+        run.join().unwrap().unwrap();
+        listed();
+        assert_eq!((count() - updated, list_count()), (2, 5));
+
+        m.call("cloudflare-disconnect", &json!({})).unwrap();
+        fail_list.store(true, Relaxed);
+        assert_eq!(status()["list_error"], "Cannot list backups. Check the provider connection.");
+        assert_eq!((count() - updated, list_count()), (2, 6));
+        fs::remove_file(&token).unwrap();
+        assert!(status()["list_error"].is_string());
+        assert_eq!((count() - updated, list_count()), (3, 6));
+        log_in();
+        listed();
+        assert_eq!((count() - updated, list_count()), (4, 7));
+
+        m.age_archive_list();
+        fail_list.store(true, Relaxed);
+        listed();
+        assert_eq!(m.wait_for_archive_listings(8), 8);
+        assert_eq!((count() - updated, list_count()), (4, 8));
+        assert!(status()["list_error"].is_string());
+        assert_eq!(m.wait_for_archive_listings(9), 9);
+        assert_eq!((count() - updated, list_count()), (5, 9));
+        assert!(status().get("list_error").is_none());
+    });
 }

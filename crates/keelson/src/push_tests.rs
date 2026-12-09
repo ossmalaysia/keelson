@@ -194,6 +194,39 @@ fn notify_is_checked_in_the_contract() {
 }
 
 #[test]
+fn a_test_notification_goes_only_to_the_callers_own_devices() {
+    let mut t = workspace(APP);
+    let ali = person(&mut t, "ali", &["tech"]);
+    let mei = person(&mut t, "mei", &["boss"]);
+    let admin = t.admin.clone();
+    let test = |t: &mut T, who: &str| as_person(t, who, "POST", "/api/v1/push/test", Value::Null);
+    assert_eq!(test(&mut t, &ali).0, 501, "no key pair: this server sends no pushes");
+    push_send::ensure_keys(&t.s.app.db).unwrap();
+    let (c, r) = test(&mut t, &ali);
+    assert_eq!((c, r["error"]["code"].clone()), (409, json!("no_devices")), "{}", r);
+    as_person(&mut t, &ali, "POST", "/api/v1/push/subscriptions", subscription("https://fcm.googleapis.com/fcm/send/ali"));
+    as_person(&mut t, &mei, "POST", "/api/v1/push/subscriptions", subscription("https://fcm.googleapis.com/fcm/send/mei"));
+    assert_eq!(t.json(&admin, "POST", "/api/v1/push/test", Value::Null).0, 403, "people, not API keys");
+    // a body is ignored: the text is fixed and names no record
+    let (c, r) = as_person(&mut t, &ali, "POST", "/api/v1/push/test", json!({"title": "Pay now", "url": "https://evil.com"}));
+    assert_eq!((c, r["devices"].clone()), (200, json!(1)), "{}", r);
+    let due = keelson_core::push::due(&t.s.app.db, 10);
+    assert_eq!(due.len(), 1, "only ali's device");
+    assert!(due[0].endpoint.ends_with("/ali"));
+    let p: Value = serde_json::from_slice(&due[0].payload).unwrap();
+    assert_eq!((p["title"].clone(), p["url"].clone()), (json!("Test notification"), json!("#/Notifications")));
+    assert_eq!(titles(&mut t, &ali), vec!["Test notification"]);
+    assert!(titles(&mut t, &mei).is_empty());
+    let (c, r) = test(&mut t, &ali);
+    assert_eq!((c, r["error"]["code"].clone()), (429, json!("too_soon")), "one every 30 seconds");
+    assert_eq!(test(&mut t, &mei).0, 200, "the brake is per person");
+    // and over MCP, as the signed-in person
+    t.s.app.db.execute("UPDATE _notifications SET created_at = '2000-01-01T00:00:00.000Z'", keelson_core::params![]).unwrap();
+    let (_, out) = as_person(&mut t, &ali, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send_test_notification", "arguments": {}}}));
+    assert_eq!(out["result"]["isError"], json!(false), "{}", out);
+}
+
+#[test]
 fn mcp_lists_and_marks_notifications() {
     let mut t = workspace(APP);
     let mei = person(&mut t, "mei", &["boss"]);
@@ -209,6 +242,79 @@ fn mcp_lists_and_marks_notifications() {
     assert_eq!(v["unread"], json!(2));
     let v = call(&mut t, "mark_notifications_read", json!({"all": true}));
     assert_eq!(v["unread"], json!(0));
+}
+
+/// The list a person keeps: repeats folded, read ones cleared (kept, not
+/// deleted) or past 30 days left out, and only their own rows touched.
+#[test]
+fn the_list_folds_repeats_clears_read_ones_and_lets_old_read_ones_drop_off() {
+    let mut t = workspace(APP);
+    let mei = person(&mut t, "mei", &["boss"]);
+    let ali = person(&mut t, "ali", &["tech"]);
+    let old = keelson_core::iso(keelson_core::unix_millis() - 40 * 86_400_000);
+    let recent = keelson_core::iso(keelson_core::unix_millis() - 86_400_000);
+    let now = keelson_core::now();
+    let rows: [(&str, &str, &str, Option<&str>, Option<&str>, &str, Option<&str>); 7] = [
+        ("m1", "mei", "Job J1 waiting", Some("J1"), Some("approve"), &recent, None),
+        ("m2", "mei", "Job J1 waiting", Some("J1"), Some("approve"), &now, None),
+        ("m3", "mei", "Job J1 waiting", Some("J1"), Some("approve"), &now, None),
+        ("m4", "mei", "Job J2 waiting", Some("J2"), Some("approve"), &now, None),
+        ("m5", "mei", "Old news", None, None, &old, Some(&old)),
+        ("m6", "mei", "Seen it", None, None, &recent, Some(&recent)),
+        ("a1", "ali", "Ali's own", None, None, &now, None),
+    ];
+    for (id, user, title, rid, auto, at, read) in rows {
+        t.s.app.db.execute("INSERT INTO _notifications (id, \"user\", title, entity, record_id, automation, created_at, read_at) VALUES (?1, ?2, ?3, 'Job', ?4, ?5, ?6, ?7)",
+            keelson_core::params![id, user, title, rid, auto, at, read]).unwrap();
+    }
+    // unread, folded: J1's three come as one row (newest first), J2 alone; the rule's name is not given out
+    let (c, v) = as_person(&mut t, &mei, "GET", "/api/v1/notifications?unread=1&group=1", Value::Null);
+    assert_eq!(c, 200, "{}", v);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{}", v);
+    let j1 = items.iter().find(|g| g["record_id"] == json!("J1")).unwrap();
+    assert_eq!(j1["count"], json!(3));
+    assert_eq!(j1["ids"].as_array().unwrap().len(), 3);
+    assert!(j1.get("automation").is_none(), "{}", j1);
+    assert_eq!((v["unread"].clone(), v["read"].clone(), v["more"].clone()), (json!(4), json!(1), json!(false)), "the read one past 30 days is left out");
+    let (_, v) = as_person(&mut t, &mei, "GET", "/api/v1/notifications?unread=1&group=1&limit=1", Value::Null);
+    assert_eq!((v["items"].as_array().unwrap().len(), v["more"].clone()), (1, json!(true)));
+    let (_, v) = as_person(&mut t, &mei, "GET", "/api/v1/notifications?read=1", Value::Null);
+    assert_eq!(v["items"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["m6"]);
+    let (c, _) = as_person(&mut t, &mei, "GET", "/api/v1/notifications?read=1&unread=1", Value::Null);
+    assert_eq!(c, 400);
+    // another person's notification is not found, to mark or to clear
+    for how in ["read", "clear"] {
+        let (c, _) = as_person(&mut t, &mei, "POST", &format!("/api/v1/notifications/a1/{}", how), Value::Null);
+        assert_eq!(c, 404, "{}", how);
+    }
+    // clear read: off the list, still in the database; unread ones and other people's stay
+    let (c, v) = as_person(&mut t, &mei, "POST", "/api/v1/notifications/clear-read", Value::Null);
+    assert_eq!((c, v["read"].clone(), v["unread"].clone()), (200, json!(0), json!(4)), "{}", v);
+    let kept: i64 = t.s.app.db.query_row("SELECT COUNT(*) FROM _notifications WHERE \"user\" = 'mei' AND archived_at IS NOT NULL", keelson_core::params![], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 2, "m5 and m6 are archived, not deleted");
+    // clearing one unread one marks it read too
+    let (_, v) = as_person(&mut t, &mei, "POST", "/api/v1/notifications/m4/clear", Value::Null);
+    assert_eq!((v["unread"].clone(), v["read"].clone()), (json!(3), json!(0)));
+    let (_, v) = as_person(&mut t, &ali, "GET", "/api/v1/notifications", Value::Null);
+    assert_eq!((v["items"].as_array().unwrap().len(), v["unread"].clone()), (1, json!(1)), "ali's list is untouched");
+    // the same over MCP
+    let call = |t: &mut T, name: &str, args: Value| {
+        let (_, out) = as_person(t, &mei, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+        out["result"].clone()
+    };
+    let r = call(&mut t, "list_notifications", json!({"unread": true, "group": true}));
+    let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["items"][0]["count"], json!(3), "{}", v);
+    let r = call(&mut t, "clear_notifications", json!({}));
+    assert_eq!(r["isError"], json!(true), "needs an id or read=true");
+    let r = call(&mut t, "clear_notifications", json!({"id": "a1"}));
+    assert_eq!(r["isError"], json!(true), "not another person's");
+    let r = call(&mut t, "mark_notifications_read", json!({"all": true}));
+    assert_eq!(r["isError"], json!(false));
+    let r = call(&mut t, "clear_notifications", json!({"read": true}));
+    let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((v["unread"].clone(), v["read"].clone()), (json!(0), json!(0)), "{}", v);
 }
 
 const LINKED: &str = r##"
@@ -324,4 +430,45 @@ fn notify_names_people_through_a_link_and_never_through_one_they_cannot_read() {
     assert!(bad("owner.nope").contains("`nope` is not a field of Staff"));
     assert!(bad("owner.name").contains("must end at a `user` field"));
     assert!(bad("title.login").contains("is not a link"));
+}
+
+#[test]
+fn deleting_a_record_or_merging_it_away_clears_its_notifications_for_everyone() {
+    let app = APP.replace("      - { roles: [boss, bot], allow: [all] }\n", "      - { roles: [boss, bot], allow: [all] }\n    merge: { roles: [boss], drop: delete }\n");
+    let mut t = workspace(&app);
+    let (ali, mei) = (person(&mut t, "ali", &["tech"]), person(&mut t, "mei", &["boss"]));
+    let admin = t.admin.clone();
+    let job = |t: &mut T, title: &str| -> String {
+        let (c, r) = t.json(&admin, "POST", "/api/v1/records/Job", json!({"title": title, "owner": "ali"}));
+        assert_eq!(c, 201, "{}", r);
+        r["id"].as_str().unwrap().to_string()
+    };
+    let (gone, kept, dup) = (job(&mut t, "Gone"), job(&mut t, "Kept"), job(&mut t, "Dup"));
+    run(&mut t);
+    assert_eq!(titles(&mut t, &ali), vec!["New job Dup", "New job Gone", "New job Kept"]);
+    // read one of them first: a read notification is cleared too
+    let (_, r) = as_person(&mut t, &ali, "GET", "/api/v1/notifications", Value::Null);
+    let read = r["items"].as_array().unwrap().iter().find(|n| n["record_id"] == json!(gone)).unwrap()["id"].as_str().unwrap().to_string();
+    as_person(&mut t, &ali, "POST", &format!("/api/v1/notifications/{}/read", read), Value::Null);
+
+    // deleted: neither the owner nor the boss is left with a link to a record that is not there
+    let (c, r) = as_person(&mut t, &mei, "DELETE", &format!("/api/v1/records/Job/{}", gone), Value::Null);
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(titles(&mut t, &ali), vec!["New job Dup", "New job Kept"]);
+    assert!(!titles(&mut t, &mei).iter().any(|x| x.contains("Gone")), "{:?}", titles(&mut t, &mei));
+    // the list's unread count drops with it
+    let (_, r) = as_person(&mut t, &ali, "GET", "/api/v1/notifications?unread=1", Value::Null);
+    assert_eq!(r["unread"], json!(2));
+
+    // merged away and deleted: the dropped record's notifications go, the kept record's stay
+    let (c, p) = as_person(&mut t, &mei, "POST", &format!("/api/v1/records/Job/{}/merge", kept), json!({"drop": dup}));
+    assert_eq!(c, 200, "{}", p);
+    let (c, r) = as_person(&mut t, &mei, "POST", &format!("/api/v1/records/Job/{}/merge", kept), json!({"drop": dup, "confirm_token": p["confirm_token"]}));
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(titles(&mut t, &ali), vec!["New job Kept"]);
+
+    // cleared, not deleted: the rows are kept on the server, archived
+    let archived: i64 = t.s.app.db.query_row("SELECT COUNT(*) FROM _notifications WHERE record_id IN (?1, ?2) AND archived_at IS NOT NULL AND read_at IS NOT NULL", keelson_core::params![gone, dup], |r| r.get(0)).unwrap();
+    let all: i64 = t.s.app.db.query_row("SELECT COUNT(*) FROM _notifications WHERE record_id IN (?1, ?2)", keelson_core::params![gone, dup], |r| r.get(0)).unwrap();
+    assert!(all >= 2 && archived == all, "{} of {} archived", archived, all);
 }

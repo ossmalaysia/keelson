@@ -209,13 +209,16 @@ pub struct Server {
     pub connectors: Option<std::sync::Arc<dyn crate::connectors::service::Host>>,
     /// Remote access (a tunnel run beside the server), when the host has it.
     pub remote_access: Option<std::sync::Arc<dyn crate::remote_access::Host>>,
+    /// What was noticed about a sign-in gate in front (memory only); share one
+    /// between the threads of a server so every answer tells the same.
+    pub gate: std::sync::Arc<crate::remote_access::Gate>,
     loaded_version: i64,
 }
 
 impl Server {
     pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
         let loaded_version = changes::current_version(&app.db);
-        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, backups: None, connectors: None, loaded_version }
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, gate: Default::default(), backups: None, connectors: None, loaded_version }
     }
 
     /// The server's public base URL: explicit --public-url, else what the proxy/tunnel reports.
@@ -232,6 +235,7 @@ impl Server {
         let (ip, reliable) = client_ip(req, self.trust_proxy);
         crate::set_client_ip(ip, reliable);
         crate::remote_access::set_host(self.remote_access.clone());
+        crate::remote_access::set_gate(Some(self.gate.clone()));
         crate::backups::set_host(self.backups.clone());
         crate::connectors::service::set_host(self.connectors.clone());
         let mut out = self.answer(req);
@@ -242,9 +246,17 @@ impl Server {
                 out.headers.push(("Cache-Control".into(), "private, no-cache".into()));
                 out.headers.push(("Vary".into(), "Cookie, Authorization".into()));
                 revalidate(req, &mut out);
-            } else if !out.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v.split(',').any(|d| d.trim() == "no-store")) {
-                out.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Cache-Control"));
-                out.headers.push(("Cache-Control".into(), "no-store".into()));
+            } else {
+                let resource = req.path["/api/v1/".len()..].split('/').next().unwrap_or_default();
+                let no_transform = crate::path_decode(resource) == "documents";
+                if let Some((_, value)) = out.headers.iter_mut().find(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v.split(',').any(|d| d.trim() == "no-store")) {
+                    if no_transform {
+                        value.push_str(", no-transform");
+                    }
+                } else {
+                    out.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Cache-Control"));
+                    out.headers.push(("Cache-Control".into(), if no_transform { "no-store, no-transform" } else { "no-store" }.into()));
+                }
             }
         } else if req.method == "GET" && out.status == 200
             && (matches!(req.path.as_str(), "/" | "/index.html" | "/connect/callback" | "/manifest.webmanifest" | "/app-icon.png") || asset(&req.path).is_some()) {
@@ -254,6 +266,7 @@ impl Server {
         // threads are reused: nothing after this request is done for its client
         crate::set_client_ip(None, false);
         crate::remote_access::set_host(None);
+        crate::remote_access::set_gate(None);
         crate::backups::set_host(None);
         crate::connectors::service::set_host(None);
         add_security_headers(&mut out.headers, self.base_url(req).starts_with("https://"));
@@ -295,6 +308,7 @@ impl Server {
         // could otherwise claim 127.0.0.1 and skip sign-in or the setup code.
         let local = req.peer_loopback && !req.is_forwarded() && oauth::is_loopback_host(&host_hdr);
         let base = self.base_url(req);
+        crate::uploadlink::set_base(&base);
         // PostgreSQL may be shared by several instances, or changed by another
         // process: follow the contract the database says is live.
         if self.follow_database && !self.dev {
@@ -302,6 +316,8 @@ impl Server {
         }
         let secure = base.starts_with("https://");
         let session_actor = cookie.as_deref().and_then(|c| users::session(&self.app.db, c));
+        // before any refusal, so every request through the tunnel counts (presence of headers only)
+        self.gate.note(&req.path, &req.headers, req.is_forwarded(), session_actor.is_some());
         let app_title = self.app.contract["app"]["title"].as_str().unwrap_or("Keelson").to_string();
 
         let mut headers: Vec<(String, String)> = vec![];
@@ -318,7 +334,8 @@ impl Server {
         let utf8 = std::str::from_utf8(&req.body).ok();
         let text = utf8.unwrap_or("");
         let is_asset_upload = req.method == "PUT" && req.path.starts_with("/api/v1/assets/");
-        let is_upload = (req.method == "POST" && req.path == "/api/v1/files") || is_asset_upload;
+        let is_link_upload = (req.method == "PUT" || req.method == "POST") && req.path.len() > crate::uploadlink::PATH.len() && req.path.starts_with(crate::uploadlink::PATH);
+        let is_upload = (req.method == "POST" && req.path == "/api/v1/files") || is_asset_upload || is_link_upload;
         let mut dyn_ctype: Option<String> = None;
         let mut serve_file: Option<String> = None;
         let (code, ctype, out): (u16, &str, Vec<u8>) = if utf8.is_none() && !is_upload {
@@ -326,7 +343,7 @@ impl Server {
         } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html" || req.path == "/connect/callback") {
             // May be stored, but must be revalidated before reuse by the HTTP cache.
             headers.push(("Cache-Control".into(), "no-cache".into()));
-            (200, "text/html; charset=utf-8", ui_page().into_bytes())
+            (200, "text/html; charset=utf-8", crate::pwa::page(&ui_page()).into_bytes())
         } else if req.method == "GET" && req.path == "/manifest.webmanifest" {
             // the installed app: its name, colour and icons, and nothing else (pwa.rs)
             let logo = logo_png(&self.app).as_deref().and_then(crate::pwa::logo_icon_size);
@@ -431,6 +448,17 @@ impl Server {
                         (302, "text/html; charset=utf-8", Vec::new())
                     }
                     Err((c, html)) => (c, "text/html; charset=utf-8", html.into_bytes()),
+                }
+            }
+        } else if is_link_upload {
+            // a one-time upload link (uploadlink.rs): the token in the path is the permission, not a sign-in
+            headers.push(("Cache-Control".into(), "no-store".into()));
+            if cross_site {
+                json_out(403, json!({"error": {"code": "cross_site", "message": "requests from other web origins are refused", "field": null}}))
+            } else {
+                match crate::uploadlink::take(&self.app, &req.path[crate::uploadlink::PATH.len()..], &req.header("Content-Type").unwrap_or_default(), &req.body) {
+                    Ok(v) => json_out(201, v),
+                    Err((c, code, msg, field)) => json_out(c, json!({"error": {"code": code, "message": msg, "field": field}})),
                 }
             }
         } else if req.path == "/mcp" || req.path.starts_with("/api/") {

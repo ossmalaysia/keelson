@@ -33,6 +33,10 @@ impl Credentials {
 }
 #[cfg(test)]
 type Stub = std::sync::Arc<dyn Fn(&str, &str, &[(&str, &str)], &[u8]) -> Result<ureq::Response> + Send + Sync>;
+#[cfg(test)]
+std::thread_local! {
+    static HTTP_STUB: std::cell::RefCell<Option<Stub>> = const { std::cell::RefCell::new(None) };
+}
 pub struct Http {
     #[cfg(not(test))]
     agent: ureq::Agent,
@@ -45,11 +49,23 @@ impl Http {
             #[cfg(not(test))]
             agent: ureq::AgentBuilder::new().redirects(0).timeout(std::time::Duration::from_secs(120)).build(),
             #[cfg(test)]
-            stub: None,
+            stub: HTTP_STUB.with(|stub| stub.borrow().clone()),
         }
     }
     #[cfg(test)]
-    pub fn stub(stub: Stub) -> Self { Self { stub: Some(stub), ..Self::new() } }
+    pub fn stub(stub: Stub) -> Self { Self { stub: Some(stub) } }
+    #[cfg(test)]
+    pub fn with_stub<T>(stub: Stub, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<Stub>);
+        impl Drop for Reset { fn drop(&mut self) { HTTP_STUB.replace(self.0.take()); } }
+        let _reset = Reset(HTTP_STUB.replace(Some(stub)));
+        f()
+    }
+    #[cfg(test)]
+    pub fn inherit_stub<T>(f: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
+        let stub = HTTP_STUB.with(|stub| stub.borrow().clone());
+        move || match stub { Some(stub) => Self::with_stub(stub, f), None => f() }
+    }
     pub fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<ureq::Response> {
         #[cfg(test)]
         { self.stub.as_ref().ok_or_else(|| error("backup tests require an HTTP stub"))?(method, url, headers, body) }

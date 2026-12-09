@@ -509,6 +509,49 @@ c, r = dj("POST", "/api/v1/batch", {"operations": [
     {"method": "POST", "path": "/api/v1/records/InvoiceLine", "body": {"invoice": "$i.id", "amount": 70}},
     {"method": "PATCH", "path": "/api/v1/records/Invoice/$i.id", "body": {"status": "Issued"}}]})
 check("batch: lines whose rule reads their draft header, then the header issued, in one step", c == 200 and r["results"][2]["body"]["issued_total"] == 70, str(r))
+# --- a move that makes records: a pick confirmed by one save posts its stock movement
+MOVES = """keelson: 1
+app: { name: stock, title: Stock }
+entities:
+  Bin:
+    fields:
+      code: { type: text, required: true }
+    computed:
+      on_hand: { type: number, rollup: { entity: Movement, via: bin, op: sum, field: qty } }
+    invariants:
+      - { id: no_negative, expr: "on_hand >= 0", message: "Not enough stock in this bin" }
+  Movement:
+    fields:
+      bin: { type: ref, entity: Bin, required: true, part_of: true }
+      qty: { type: number, required: true }
+      pick: { type: ref, entity: Pick, part_of: true }
+  Pick:
+    fields:
+      bin: { type: ref, entity: Bin, required: true }
+      picked_qty: { type: number }
+      status: { type: enum, values: [OPEN, PICKED], default: OPEN }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, PICKED]
+      terminal: [PICKED]
+      lock_terminal: true
+      transitions:
+        - name: confirm
+          from: [OPEN]
+          to: PICKED
+          inputs: [picked_qty]
+          creates:
+            - { entity: Movement, data: { bin: "bin", qty: "-picked_qty", pick: "id" } }
+"""
+open(DEVC, "w").write(MOVES)
+c, b = dj("POST", "/api/v1/records/Bin", {"code": "A-01"})
+dj("POST", "/api/v1/records/Movement", {"bin": b["id"], "qty": 5})
+c, pk = dj("POST", "/api/v1/records/Pick", {"bin": b["id"]}); PP = f"/api/v1/records/Pick/{pk['id']}"
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 9}); check("creates: a movement that breaks a rule refuses the move", c == 422 and "Not enough stock" in r["error"]["message"], str(r))
+c, r = dj("GET", PP); check("creates: the refused move is not kept", r["status"] == "OPEN", str(r))
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 3}); check("creates: one save makes the move and its movement", c == 200 and r["status"] == "PICKED", str(r))
+c, r = dj("GET", f"/api/v1/records/Bin/{b['id']}"); check("creates: the movement counts in the bin's total", r["on_hand"] == 2, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }

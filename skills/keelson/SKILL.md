@@ -487,6 +487,23 @@ a `ref` to its parent, then:
   `record_locked`); the lifecycle field and numbered fields cannot be inputs.
   `/api/v1/meta` lists each move's `inputs`: a form shows those fields when the
   person picks the move.
+- **`creates: [{ entity, data }]`** on a transition makes records in the same
+  save as the move: a confirmed pick posts its stock movement, an approved
+  count posts one movement per line. Use it whenever a move must leave a
+  record behind, so the built-in screen, the approval inbox and an agent all
+  make it with one PATCH (no batch needed). E.g.
+  `creates: [{ entity: StockMovement, data: { bin_stock: "bin_stock", qty: "-picked_qty", kind: "'PICK'", pick_task: "id" } }]`.
+  Each `data` value is an expression on the record as the move leaves it
+  (its `inputs` and `set` included; `id` is its own id); quote text
+  literals (`"'PICK'"`). `for_each: { entity, via, where }` makes one per
+  line (`via` points back to the moving record; at most 200), its values
+  worked out on each line. Each record is an ordinary create as the person
+  making the move, after the move is stored: access, defaults, numbering and
+  every rule apply, and one that is refused refuses the move (nothing kept).
+  The moving record's own lock does not stop them, so they can be `part_of`
+  it and stay locked once it is final. A value the person may not read is
+  never copied (`403`). Moves from an existing record only; not on the
+  Cloudflare Worker (`409 creates_unavailable`: use a batch there).
 
 ### Views (summaries)
 

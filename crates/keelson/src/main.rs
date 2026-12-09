@@ -42,6 +42,8 @@ mod oauth_tests;
 #[cfg(test)]
 mod locked_tests;
 #[cfg(test)]
+mod move_creates_tests;
+#[cfg(test)]
 mod lookup_tests;
 #[cfg(test)]
 mod access_links_tests;

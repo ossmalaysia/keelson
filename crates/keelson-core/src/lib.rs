@@ -23,6 +23,7 @@ pub mod labels;
 pub mod listing;
 pub mod views;
 pub mod lookups;
+pub mod move_creates;
 pub mod mcp;
 pub mod numbering;
 pub mod oauth;
@@ -1491,6 +1492,10 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         return Err((409, "send_unavailable", "Sending email needs the native Keelson server".into(), None));
     }
     let creating = target.is_none();
+    // records the move makes (`creates:`): kept with the move or not at all, so only where a save can be undone
+    if move_creates::makes(mv.as_ref()) && (creating || !db.transactional()) {
+        return Err((409, "creates_unavailable", if creating { "a move that makes records can only be made from an existing record".into() } else { "a move that makes records needs the native Keelson server (on the Cloudflare Worker, use a batch)".into() }, None));
+    }
     let numbered = numbering::due(edef, creating, mv.as_ref(), &data);
     // documents kept on this move: in a batch, made at its end from the records
     // as it leaves them; otherwise checked here before anything is written or a
@@ -1554,6 +1559,11 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
                 }
                 audit(db, ent, &id, "update");
             }
+        }
+        // the records this move makes, once the move is stored: their checks see the record
+        // in its new state (a pick no longer reserving stock), and its new lock does not bar them
+        if let Some(m) = mv.as_ref().filter(|m| move_creates::makes(Some(m))) {
+            move_creates::run(db, contract, ent, edef, &id, &data, m, actor)?;
         }
         files::apply(db, ent, &id, &plan);
         // last: the automations this write fires, committed with it or not at all

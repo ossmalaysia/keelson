@@ -318,6 +318,18 @@ record values. `current_owner` follows the account behind a session or OAuth tok
 and the creator of an API key. The move is refused if the account is absent. API keys from
 before this change and CLI-created keys have a null `created_by`.
 
+A transition's `creates: [{ entity, data, for_each? }]` makes records in the move's
+transaction, after the record is stored in its new state. Each `data` value is an
+expression on that record (`id` is its id) or, with `for_each: { entity, via, where }`,
+on each record of `entity` whose ref `via` points to it and for which `where` holds
+(at most 200). Each record goes through the normal create pipeline as the caller, so
+access, defaults, numbering, invariants of it and its `part_of` parents, and automations
+apply; any refusal refuses the whole move with the created record's error, prefixed with
+the move name. Locks of the moving record do not apply to records it makes; all other
+locks do. An expression reading a value hidden from the caller returns `403`. A create
+with a status, or a server whose writes are not transactional (Cloudflare Worker), returns
+`409 creates_unavailable`. See [Moves that make records](plans/move-creates.md).
+
 #### 4.7.1 Connectors
 
 `source:` names a connector that fills an entity. `from:` maps its read facts to read-only

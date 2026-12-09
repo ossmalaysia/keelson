@@ -65,7 +65,7 @@ impl sending::Sender for TestMail {
     }
 }
 
-fn register() {
+pub(crate) fn register() {
     connectors::register(&TestMail);
     connectors::register(&ReadOnly);
     sending::register_sender(&TestMail);
@@ -161,6 +161,15 @@ impl Fixture {
         format!("{}={}", users::COOKIE, users::start_session(&self.server.app.db, "root").unwrap())
     }
 
+    /// The status alone, for an answer that is a file rather than JSON.
+    fn status(&mut self, path: &str, header: (&str, &str)) -> u16 {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        self.server.handle(&Request {
+            method: "GET".into(), path: path.into(), query: query.into(), body: vec![],
+            headers: vec![("Host".into(), "keelson.example".into()), (header.0.into(), header.1.into())], peer_loopback: false, peer_ip: None,
+        }).status
+    }
+
     fn http(&mut self, method: &str, path: &str, body: Value, header: (&str, &str)) -> (u16, Value) {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let resp = self.server.handle(&Request {
@@ -171,6 +180,47 @@ impl Fixture {
     }
 }
 
+#[test]
+fn connector_stall_only_adds_stall_and_approval_times_to_readable_queued_mail() {
+    let mut f = Fixture::production();
+    let queued = f.queue(json!({}));
+    let draft = f.draft(json!({}));
+    let claimed = f.queue(json!({}));
+    f.server.app.db.execute("UPDATE _sends SET state = 'sending', due_at = NULL WHERE record = ?1", params![claimed]).unwrap();
+    // The record's approval time stays the same when a later attempt enters the queue.
+    MAIL.with_borrow_mut(|m| m.sends.push_back(SendOutcome::Failed { error: "Try again later".into(), code: Some("429".into()), retry_after: None }));
+    f.tick(5000);
+    let clerk = who("staff", &["clerk"]);
+    let (_, normal) = route(&mut f.server.app, &clerk, "GET", &path(&queued), "").unwrap();
+    assert!(normal.get("$sending").is_none());
+
+    let since = AT - 180_000;
+    f.manager.simulate_jobs_stall(since);
+    let (_, mut stalled) = route(&mut f.server.app, &clerk, "GET", &path(&queued), "").unwrap();
+    assert_eq!(stalled.as_object_mut().unwrap().remove("$sending"), Some(json!({"stalled_since": since, "queued_at": keelson_core::iso(AT)})));
+    assert_eq!(stalled, normal, "no worker diagnostics or other records' queue data");
+    let read = keelson_core::mcp::handle(&mut f.server.app, &clerk, &json!({"id": 1, "method": "tools/call",
+        "params": {"name": "get_record", "arguments": {"entity": "OutgoingMail", "id": queued}}})).unwrap();
+    let mcp: Value = serde_json::from_str(read["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp["$sending"]["stalled_since"], since);
+    assert!(mcp.get("jobs").is_none() && mcp.get("last_error").is_none() && mcp.get("disk_free_bytes").is_none());
+    for id in [&draft, &claimed] {
+        let (_, record) = route(&mut f.server.app, &clerk, "GET", &path(id), "").unwrap();
+        assert!(record.get("$sending").is_none());
+    }
+    assert_eq!(route(&mut f.server.app, &who("other", &[]), "GET", &path(&queued), "").unwrap_err().0, 404);
+
+    let status = f.call("GET", "/api/v1/connectors", Value::Null);
+    let jobs = &status["jobs"];
+    assert_eq!(jobs["state"], "stalled");
+    assert_eq!(jobs["queue"], json!({"waiting": 1, "oldest_at": keelson_core::iso(AT + 5000)}));
+    let rows = jobs["rows"].as_array().unwrap();
+    let send = rows.iter().find(|r| r["kind"] == "send" && r["entity"] == "OutgoingMail").unwrap();
+    assert_eq!(send["waiting"], 1);
+    assert_eq!(send["status"], "stalled");
+    assert!(rows.iter().any(|r| r["kind"] == "sync" && r["entity"] == "IncomingMail"));
+}
+
 fn path(id: &str) -> String { format!("/api/v1/records/OutgoingMail/{}", id) }
 
 fn email_path(id: &str) -> String { format!("{}/email", path(id)) }
@@ -179,9 +229,12 @@ fn assert_message(preview: &Value, msg: &Message) {
     assert_eq!(preview, &json!({
         "from": msg.from, "from_name": msg.from_name, "to": msg.recipients.to, "cc": msg.recipients.cc,
         "subject": msg.subject, "text": msg.text, "html": msg.html, "reply": msg.reply_to.is_some(),
-        "attachments": msg.attachments.iter().map(|f| json!({"name": f.name, "mime": f.mime, "size": f.bytes.len()})).collect::<Vec<_>>(),
+        "attachments": msg.attachments.iter().zip(preview["attachments"].as_array().unwrap())
+            .map(|(f, shown)| json!({"name": f.name, "mime": f.mime, "size": f.bytes.len(), "from": f.from, "url": shown["url"]})).collect::<Vec<_>>(),
         "problems": [], "stage": "Draft", "sent_at": null, "error": null,
     }));
+    // a sent message carries no address; the preview names where its reader opens each file
+    assert!(msg.attachments.iter().all(|a| a.url.is_none()));
 }
 
 fn sent() -> SendOutcome {
@@ -199,6 +252,10 @@ fn email_preview_matches_a_new_send_and_is_read_only_over_rest_and_mcp() {
     let bearer = format!("Bearer {}", key);
     let (status, preview) = f.http("GET", &email_path(&id), Value::Null, ("Authorization", &bearer));
     assert_eq!(status, 200, "{preview}");
+    // each attachment says where it opens and which field it comes from; the reader can open it there
+    let url = format!("/api/v1/files/{}", file["id"].as_str().unwrap());
+    assert_eq!((preview["attachments"][0]["url"].as_str(), preview["attachments"][0]["from"].as_str()), (Some(url.as_str()), Some("files")), "{preview}");
+    assert_eq!(f.status(&url, ("Authorization", &bearer)), 200);
     let (_, answer) = f.http("POST", "/mcp", tool("preview_email", json!({"entity": "OutgoingMail", "id": id})), ("Authorization", &bearer));
     let answer: Value = serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(preview, answer);
@@ -251,6 +308,11 @@ fn email_preview_hides_unreadable_records_and_attachments() {
     let owner_view = f.call("GET", &email_path(&id), Value::Null);
     assert_eq!(owner_view["attachments"].as_array().unwrap().len(), 1);
     assert_eq!(owner_view["subject"], "RE: Secret subject");
+    // the kept version opens at its own address, for the owner only
+    let kept = owner_view["attachments"][0]["url"].as_str().unwrap().to_string();
+    assert!(kept.starts_with(&format!("/api/v1/documents/Issued/{doc}/")) && kept.contains("version=1"), "{kept}");
+    let cookie = f.session();
+    assert_eq!(f.status(&kept, ("Cookie", &cookie)), 200);
 
     let key = auth::create(&f.server.app.db, "reader", Scope::Use, &["clerk".into()]).unwrap();
     let bearer = format!("Bearer {}", key);
@@ -261,10 +323,11 @@ fn email_preview_hides_unreadable_records_and_attachments() {
     assert_eq!(preview["subject"], "Invoice");
     assert_eq!(preview["reply"], false);
     assert!(!preview.to_string().contains("Secret"));
+    assert!(!preview.to_string().contains(&kept));
+    assert_ne!(f.status(&kept, ("Authorization", &bearer)), 200, "the clerk cannot open the kept version");
     let key = auth::create(&f.server.app.db, "outsider", Scope::Use, &[]).unwrap();
     let bearer = format!("Bearer {}", key);
     assert_eq!(f.http("GET", &email_path(&id), Value::Null, ("Authorization", &bearer)).0, 404);
-    let cookie = f.session();
     assert_eq!(f.http("GET", &format!("/api/v1/records/Issued/{doc}/email"), Value::Null, ("Cookie", &cookie)).0, 404);
 }
 
@@ -437,10 +500,58 @@ fn provider_failure_saves_plain_error_and_notifies_the_person() {
     assert_eq!(f.record(&id)["error"], "No Send As right");
     assert_eq!(f.log()[0]["provider_code"], "403");
     let notifications = f.call("GET", "/api/v1/notifications", Value::Null);
-    assert_eq!(notifications["items"][0]["title"], "Email send failed");
-    assert_eq!(notifications["items"][0]["record_id"], id);
-    let status: String = f.server.app.db.query_row("SELECT status FROM _push_outbox WHERE subscription_id = 'test'", params![], |r| r.get(0)).unwrap();
+    let mine = notifications["items"].as_array().unwrap().iter().find(|n| n["title"] == "Email send failed").unwrap();
+    assert_eq!(mine["record_id"], id);
+    // the notification itself says which email and what went wrong
+    let body = mine["body"].as_str().unwrap();
+    assert!(body.starts_with("“") && body.contains("”: No Send As right. Open the email"), "{}", body);
+    // a 403 means this mailbox cannot send at all: the admin (root) is told too
+    assert!(notifications["items"].as_array().unwrap().iter().any(|n| n["title"] == "Email sending stopped"), "{}", notifications);
+    let status: String = f.server.app.db.query_row("SELECT status FROM _push_outbox WHERE subscription_id = 'test' LIMIT 1", params![], |r| r.get(0)).unwrap();
     assert_eq!(status, "queued");
+}
+
+/// The admin's notifications with this title.
+fn admin_told(f: &Fixture, title: &str) -> Vec<String> {
+    f.server.app.db.prepare("SELECT body FROM _notifications WHERE \"user\" = 'root' AND title = ?1 ORDER BY created_at").unwrap()
+        .query_map(params![title], |r| r.get::<_, String>(0)).unwrap().filter_map(|x| x.ok()).collect()
+}
+
+#[test]
+fn sending_that_cannot_work_tells_the_admins_once_and_once_when_it_works_again() {
+    let mut f = Fixture::production();
+    MAIL.with_borrow_mut(|m| m.blocked = Some("Sign in again to allow sending".into()));
+    let a = f.queue(json!({}));
+    f.tick(0);
+    let b = f.queue(json!({}));
+    f.tick(0);
+    assert_eq!(f.record(&a)["error"], "Sign in again to allow sending");
+    assert_eq!(f.record(&b)["error"], "Sign in again to allow sending");
+    let told = admin_told(&f, "Email sending stopped");
+    assert_eq!(told.len(), 1, "two failed emails, one alert: {:?}", told);
+    assert!(told[0].contains(FROM) && told[0].contains("Sign in again to allow sending") && told[0].contains("Settings > Connectors"), "{}", told[0]);
+    // signed in again: the next email goes out, and the admins hear it once
+    MAIL.with_borrow_mut(|m| { m.blocked = None; m.sends.push_back(sent()); m.sends.push_back(sent()); });
+    f.queue(json!({}));
+    f.tick(0);
+    f.queue(json!({}));
+    f.tick(0);
+    assert_eq!(admin_told(&f, "Email sending working again").len(), 1);
+    // a new stoppage after that is a new alert
+    MAIL.with_borrow_mut(|m| m.blocked = Some("Sign in again to allow sending".into()));
+    f.queue(json!({}));
+    f.tick(0);
+    assert_eq!(admin_told(&f, "Email sending stopped").len(), 2);
+}
+
+#[test]
+fn a_problem_with_one_email_does_not_tell_the_admins() {
+    let mut f = Fixture::production();
+    let id = f.queue(json!({}));
+    MAIL.with_borrow_mut(|m| m.sends.push_back(SendOutcome::Failed { error: "A recipient address is not valid".into(), code: Some("400".into()), retry_after: None }));
+    f.tick(0);
+    assert_eq!(f.record(&id)["error"], "A recipient address is not valid");
+    assert!(admin_told(&f, "Email sending stopped").is_empty());
 }
 
 #[test]
@@ -462,6 +573,37 @@ fn temporary_failure_is_retried_at_1_5_30_minutes_then_failed() {
     assert_eq!(f.record(&id)["stage"], "Failed");
     assert_eq!(f.log().iter().map(|r| r["provider_code"].as_str().unwrap()).collect::<Vec<_>>(), ["500", "503", "busy", "429"]);
     MAIL.with_borrow(|m| assert_eq!(m.messages.iter().map(|msg| &msg.tag).collect::<std::collections::BTreeSet<_>>().len(), 4));
+}
+
+#[test]
+fn a_person_who_can_no_longer_read_the_email_is_told_without_its_name_or_error() {
+    let mut f = Fixture::production();
+    users::create(&f.server.app.db, "nobody", "nobody long password", Scope::Use).unwrap();
+    let id = f.queue(json!({}));
+    f.server.app.db.execute("UPDATE _sends SET owner = 'nobody' WHERE record = ?1", params![id]).unwrap();
+    MAIL.with_borrow_mut(|m| m.sends.push_back(SendOutcome::Failed { error: "No Send As right on secret@example.com".into(), code: Some("400".into()), retry_after: None }));
+    f.tick(0);
+    let (body, url, record): (String, Option<String>, Option<String>) = f.server.app.db.query_row(
+        "SELECT body, url, record_id FROM _notifications WHERE \"user\" = 'nobody' AND title = 'Email send failed'", params![],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(body, "Open the record or email log to see what happened.");
+    assert!(url.is_none() && record.is_none());
+}
+
+#[test]
+fn failure_before_reaching_the_provider_is_retried() {
+    // the connector marks "nothing reached the provider" with an empty retry_after and no code
+    let mut f = Fixture::production();
+    let id = f.queue(json!({}));
+    MAIL.with_borrow_mut(|m| {
+        m.sends.push_back(SendOutcome::Failed { error: "sign-in failed: the Microsoft sign-in service could not be reached".into(), code: None, retry_after: Some(Duration::ZERO) });
+        m.sends.push_back(sent());
+    });
+    f.tick(0);
+    assert_eq!(f.record(&id)["stage"], "Sending");
+    f.tick(MINUTE);
+    assert_eq!(f.record(&id)["stage"], "Sent");
+    assert!(f.call("GET", "/api/v1/notifications", Value::Null)["items"].as_array().unwrap().iter().all(|n| n["title"] != "Email send failed"));
 }
 
 #[test]
@@ -588,6 +730,35 @@ fn kept_document_and_uploaded_file_are_sent_byte_for_byte() {
         assert!(attachments.iter().any(|a| a.mime == "text/html" && a.bytes == kept));
         assert!(attachments.iter().any(|a| a.name == "facts.txt" && a.bytes == b"report bytes"));
     });
+}
+
+#[test]
+fn a_file_linked_from_another_record_is_sent_and_a_lost_one_is_named_not_dropped() {
+    let mut f = Fixture::production();
+    let scan = keelson_core::files::upload(&f.server.app, &root(), "proposal.pdf", "application/pdf", b"proposal bytes").unwrap();
+    let paper = f.create("Paper", json!({"scan": scan["id"]}));
+    let id = f.queue(json!({"files": [scan["id"]]}));
+    // linked, not moved: the paper still owns its file
+    assert_eq!(get_one(&f.server.app.db, "Paper", &paper).unwrap()["scan"]["id"], scan["id"]);
+    MAIL.with_borrow_mut(|m| m.sends.push_back(sent()));
+    f.tick(0);
+    assert_eq!(f.record(&id)["stage"], "Sent");
+    MAIL.with_borrow(|m| assert!(m.messages[0].attachments.iter().any(|a| a.name == "proposal.pdf" && a.bytes == b"proposal bytes")));
+    let row = keelson_core::files::row(&f.server.app.db, scan["id"].as_str().unwrap()).unwrap();
+    assert_eq!((row.entity.as_deref(), row.record_id.as_deref(), row.detached), (Some("Paper"), Some(paper.as_str()), false));
+
+    // the paper lets go of its file: a draft that links it says so and its send refuses
+    let draft = f.draft(json!({"files": [scan["id"]]}));
+    let other = keelson_core::files::upload(&f.server.app, &root(), "v2.pdf", "application/pdf", b"v2").unwrap();
+    f.call("PATCH", &format!("/api/v1/records/Paper/{}", paper), json!({"scan": other["id"]}));
+    let preview = f.call("GET", &email_path(&draft), Value::Null);
+    assert!(preview["problems"].as_array().unwrap().contains(&json!("An attachment is missing or cannot be read")), "{preview}");
+    // an edit to the draft still saves with the lost link in it
+    f.call("PATCH", &path(&draft), json!({"subject": "Proposal"}));
+    assert_eq!(f.record(&draft)["subject"], "Proposal");
+    f.call("PATCH", &path(&draft), json!({"stage": "Sending"}));
+    f.tick(0);
+    assert!(f.record(&draft)["error"].as_str().unwrap_or("").contains("missing or cannot be read"), "{}", f.record(&draft));
 }
 
 fn tool(name: &str, args: Value) -> Value {
@@ -773,7 +944,7 @@ invalid_contract!(unknown_input, "to: signature_html", "to: signature", "is not 
 invalid_contract!(unknown_result, "from: error", "from: status", "is not a send result fact");
 invalid_contract!(wrong_input_type, "type: email, to: from", "type: text, to: from", "fact `from` needs an `email` field");
 invalid_contract!(wrong_result_type, "type: datetime, from: sent_at", "type: text, from: sent_at", "fact `sent_at` needs a `datetime` field");
-invalid_contract!(invalid_attachments, "multiple: true, to: attachments", "to: attachments", "needs `multiple: true`");
+invalid_contract!(invalid_attachments, "multiple: true, reuse: true, to: attachments", "reuse: true, to: attachments", "needs `multiple: true`");
 invalid_contract!(invalid_reply, "entity: IncomingMail, to: reply_to", "entity: Issued, to: reply_to", "must refer to an entity filled by a mail connector");
 invalid_contract!(invalid_document, "entity: Issued, to: attach_document", "entity: IncomingMail, to: attach_document", "must refer to an entity with a document");
 invalid_contract!(missing_on_move, "on: send", "on: missing", "is not a move of OutgoingMail");

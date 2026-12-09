@@ -209,14 +209,14 @@ fn alerts_once_on_failure_once_on_recovery_and_once_for_the_first_failed_item() 
     f.m.run("Mail").unwrap_err();
     keelson_core::set_time(Some(t0 + ALERT_AFTER_MS + 60_000));
     f.m.run("Mail").unwrap_err();
-    assert_eq!(f.notices(), vec!["Mail sync is failing"]);
+    assert_eq!(f.notices(), vec!["Mail sync failing for 15 minutes"]);
     let st = f.status();
     assert!(st["last_error"].as_str().unwrap().contains("sign-in failed") && !st.to_string().contains(SECRET), "{}", st);
     // fixed: one notice that it works again
     s.w().token_error = None;
     keelson_core::set_time(Some(t0 + ALERT_AFTER_MS + 120_000));
     f.m.run("Mail").unwrap();
-    assert_eq!(f.notices(), vec!["Mail sync is failing", "Mail sync is working again"]);
+    assert_eq!(f.notices(), vec!["Mail sync failing for 15 minutes", "Mail sync is working again"]);
     assert!(f.status()["last_error"].is_null());
     // a mail that cannot be read: one notice the first time there are failed items
     let mut m4 = s.message("m-4", "inbox", "Files");
@@ -323,6 +323,77 @@ fn rest_and_mcp_check_scopes_and_never_show_the_secret() {
     let api = keelson_core::openapi::build(&f.contract, "http://localhost", 1);
     for p in ["/api/v1/connectors", "/api/v1/connectors/{entity}/settings", "/api/v1/connectors/{entity}/check", "/api/v1/connectors/{entity}/sync"] {
         assert!(api["paths"].get(p).is_some(), "{}", p);
+    }
+}
+
+#[test]
+fn background_jobs_status_and_restart_require_admin_in_rest_and_mcp() {
+    let f = fixture();
+    let app = crate::open_app(&f.contract_path(), &f.db_path()).unwrap();
+    let mut server = Server::new(app, "", false, false);
+    server.connectors = Some(std::sync::Arc::new(f.m.clone()));
+    let admin = crate::test_support::root();
+    let actor_for = |scope| Actor { scope, key: true, all_data: false, ..admin.clone() };
+
+    for scope in [Scope::Use, Scope::Build, Scope::Owner] {
+        let is_admin = scope == Scope::Owner;
+        let token = auth::create(&server.app.db, &format!("jobs-{}", scope.as_str()), scope, &[]).unwrap();
+        let mut request = |method: &str, path: &str| server.handle(&Request {
+            method: method.into(), path: path.into(), query: String::new(), body: vec![],
+            headers: vec![("Authorization".into(), format!("Bearer {token}"))],
+            peer_loopback: true, peer_ip: Some("127.0.0.1".into()),
+        });
+        let status = request("GET", "/api/v1/connectors");
+        assert_eq!(status.status, if scope == Scope::Use { 403 } else { 200 });
+        let body: Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(body.get("jobs").is_some(), is_admin);
+        let jobs = request("GET", "/api/v1/connectors/jobs");
+        assert_eq!(jobs.status, if is_admin { 200 } else { 403 });
+        if is_admin {
+            let jobs: Value = serde_json::from_slice(&jobs.body).unwrap();
+            assert_eq!(jobs["state"], "not_started");
+            assert_eq!(jobs["rows"][0]["entity"], "Mail");
+            assert_eq!(jobs["queue"]["waiting"], 0);
+        }
+        let restart = request("POST", "/api/v1/connectors/jobs/restart");
+        assert_eq!(restart.status, if is_admin { 409 } else { 403 });
+
+        service::set_host(server.connectors.clone());
+        let mcp = |app: &mut _, tool| keelson_core::mcp::handle(app, &actor_for(scope),
+            &json!({"id": 1, "method": "tools/call", "params": {"name": tool}})).unwrap();
+        let status = mcp(&mut server.app, "connector_status");
+        assert_eq!(status.get("error").is_some(), scope == Scope::Use);
+        if let Some(text) = status["result"]["content"][0]["text"].as_str() {
+            let status: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(status.get("jobs").is_some(), is_admin);
+        }
+        let restart = mcp(&mut server.app, "connector_restart_jobs");
+        assert_eq!(restart.get("error").is_some(), !is_admin);
+        if is_admin { assert!(restart.to_string().contains("jobs_not_started")); }
+        service::set_host(None);
+    }
+
+    // A signed-in admin's Build grant can read worker health. Restart needs owner scope.
+    let admin = Actor { scope: Scope::Build, via: keelson_core::auth::Via::Mcp, ..admin };
+    service::set_host(server.connectors.clone());
+    let status = keelson_core::mcp::handle(&mut server.app, &admin, &json!({
+        "id": 1, "method": "tools/call", "params": {"name": "connector_status"}
+    })).unwrap();
+    assert!(status["result"]["content"][0]["text"].as_str().unwrap().contains("\"jobs\""));
+    let restart = keelson_core::mcp::handle(&mut server.app, &admin, &json!({
+        "id": 2, "method": "tools/call", "params": {"name": "connector_restart_jobs"}
+    })).unwrap();
+    let denied = keelson_core::route(&mut server.app, &admin, "POST", "/api/v1/connectors/jobs/restart", "").unwrap_err();
+    assert_eq!(denied.0, 403);
+    let admin_use = Actor { scope: Scope::Use, ..admin };
+    let denied = keelson_core::route(&mut server.app, &admin_use, "GET", "/api/v1/connectors/jobs", "").unwrap_err();
+    assert_eq!(denied.0, 403);
+    service::set_host(None);
+    assert!(restart.get("error").is_some());
+
+    let api = keelson_core::openapi::build(&f.contract, "http://localhost", 1);
+    for path in ["/api/v1/connectors/jobs", "/api/v1/connectors/jobs/restart"] {
+        assert!(api["paths"].get(path).is_some());
     }
 }
 

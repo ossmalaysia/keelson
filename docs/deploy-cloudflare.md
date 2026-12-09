@@ -60,7 +60,7 @@ Per [Cloudflare: self-hosted app](https://developers.cloudflare.com/cloudflare-o
 2. Add an Allow policy for your staff (for example, your company email domain) and select the identity provider. Applications are deny by default.
 3. Set the session duration and select **Create**.
 
-Staff then sign in through Access before the UI loads, and then sign in to Keelson. Non-browser clients (Claude Code, scripts) cannot complete this browser login, so read section 5 before putting Access on the whole hostname.
+Staff then sign in through Access before the UI loads, and then sign in to Keelson. Non-browser clients (Claude Code, scripts) cannot complete this browser login, so read section 5 before putting Access on the whole hostname. To keep Access on the whole hostname and still let AI clients in, bypass only the AI-client paths listed in [remote-access.md: A sign-in gate in front](remote-access.md#a-sign-in-gate-in-front-cloudflare-access); Settings > Remote access then shows whether the gate is seen and whether AI clients get past it.
 
 ## 5. Connecting Claude
 
@@ -111,7 +111,7 @@ Adding it: Team/Enterprise owner goes to **Organization settings > Connectors > 
 
 **Built-in OAuth (recommended): no key in Claude, no extra Cloudflare product.**
 
-1. Start Keelson with `--public-url https://keelson.example.com` and publish that hostname through the tunnel (section 3). Do **not** put a Cloudflare Access browser login on this hostname: Claude's servers cannot pass it. Keelson's own sign-in protects `/mcp` and `/api`.
+1. Start Keelson with `--public-url https://keelson.example.com` and publish that hostname through the tunnel (section 3). Do **not** put a Cloudflare Access browser login on the AI-client paths: an AI client's servers cannot pass it. Either leave Access off this hostname, or gate it and bypass only those paths ([remote-access.md](remote-access.md#paths-ai-clients-need-past-the-gate)). Keelson's own sign-in protects `/mcp` and `/api`.
 2. In Claude, add a custom connector with URL `https://keelson.example.com/mcp` and leave the OAuth client fields empty. Claude registers itself (dynamic client registration).
 3. Each person presses Connect, lands on Keelson's sign-in page, signs in with **their own Keelson account**, chooses "work with records" or "also propose changes", and presses Allow.
 4. Claude receives a one-hour access token and a 30-day rotating refresh token tied to that person. Their password is never given to Claude. Every action is audited under that person's name.

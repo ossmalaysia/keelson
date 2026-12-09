@@ -8,11 +8,17 @@ use crate::db::Db as Connection;
 use crate::params;
 use serde_json::{json, Value};
 
+const LIST_ORDER: &str = "(CASE WHEN status = 'proposed' THEN 0 ELSE 1 END), created_at DESC, id DESC";
+
 pub fn ensure(db: &Connection) -> Result<(), String> {
-    db.execute_batch(
+    // Walk the page in order without sorting rows that carry the contract and report.
+    db.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS _contract_versions (version INTEGER PRIMARY KEY AUTOINCREMENT, yaml TEXT NOT NULL, applied_at TEXT, applied_by TEXT, change_id TEXT, note TEXT);
-         CREATE TABLE IF NOT EXISTS _changes (id TEXT PRIMARY KEY, status TEXT NOT NULL, summary TEXT, yaml TEXT NOT NULL, base_version INTEGER, report TEXT, created_by TEXT, surface TEXT, created_at TEXT, decided_by TEXT, decided_at TEXT, note TEXT);",
-    )
+         CREATE TABLE IF NOT EXISTS _changes (id TEXT PRIMARY KEY, status TEXT NOT NULL, summary TEXT, yaml TEXT NOT NULL, base_version INTEGER, report TEXT, created_by TEXT, surface TEXT, created_at TEXT, decided_by TEXT, decided_at TEXT, note TEXT);
+         CREATE INDEX IF NOT EXISTS _changes_list_order ON _changes ({});
+         CREATE INDEX IF NOT EXISTS _contract_versions_change ON _contract_versions (change_id, version);",
+        LIST_ORDER,
+    ))
     .map_err(|e| e.to_string())?;
     // the contract tests kept with each version and each proposed change (cases.rs): JSON lists
     for t in ["_contract_versions", "_changes"] {
@@ -146,17 +152,22 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
             errs.extend(crate::related::named_twice(&c, &e.to_string()));
         }
     }
-    errs.extend(crate::access::check(&c));
-    errs.extend(crate::approvals::check(&c));
-    errs.extend(crate::inbox::check(&c));
-    errs.extend(crate::numbering::check(&c));
-    errs.extend(crate::assets::check(&c));
-    errs.extend(crate::documents::check(&c));
-    errs.extend(crate::labels::check(&c));
-    errs.extend(crate::display::check(&c));
-    errs.extend(crate::connectors::check(&c));
-    errs.extend(crate::pwa::check(&c));
-    errs.extend(crate::automations::check(&c));
+    // these only read `c`: the access walks they repeat are worked out once
+    crate::access::with_shared_memo(&c, || {
+        errs.extend(crate::access::check(&c));
+        errs.extend(crate::approvals::check(&c));
+        errs.extend(crate::inbox::check(&c));
+        errs.extend(crate::numbering::check(&c));
+        errs.extend(crate::codes::check(&c));
+        errs.extend(crate::assets::check(&c));
+        errs.extend(crate::documents::check(&c));
+        errs.extend(crate::labels::check(&c));
+        errs.extend(crate::filelist::check(&c));
+        errs.extend(crate::display::check(&c));
+        errs.extend(crate::connectors::check(&c));
+        errs.extend(crate::pwa::check(&c));
+        errs.extend(crate::automations::check(&c));
+    });
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
             let mut exprs: Vec<(String, String)> = vec![];
@@ -424,28 +435,6 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
                 }
             }
         }
-        // Dry run: how many existing records break the proposed invariants?
-        if rows > 0 && def.get("invariants").map(|i| i.is_array()).unwrap_or(false) {
-            let mut failing: std::collections::BTreeMap<String, i64> = Default::default();
-            // linked records are read as the proposed contract describes them
-            let loader = crate::lookups::Loader::new(db, new);
-            if let Ok(mut st) = db.prepare(&format!("SELECT data FROM \"{}\"", name)) {
-                if let Ok(it) = st.query_map([], |r| r.get::<_, String>(0)) {
-                    for data in it.flatten() {
-                        if let Ok(mut rec) = serde_json::from_str::<Value>(&data) {
-                            loader.attach(name, def, &mut rec, 0);
-                            keelson_engine::apply_computed(def, &mut rec);
-                            for v in keelson_engine::check_invariants(def, &rec) {
-                                *failing.entry(v.message).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (msg, n) in failing {
-                impact.push(format!("{} of {} existing {} records do not satisfy \"{}\"{}", n, rows, name, msg, DRY_RUN_TAIL));
-            }
-        }
     }
     for name in oe.keys() {
         if !ne.contains_key(name) {
@@ -507,7 +496,22 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
         push("view_removed", format!("Remove view {name} on {}", ov[name]["on"].as_str().unwrap_or("")), &mut lines);
     }
     lines.extend(crate::related::review(old, new, &nr.keys().cloned().collect::<Vec<_>>()));
-    impact.extend(crate::related::warnings(new));
+    lines.extend(crate::create_from::review(old, new, &nr.keys().cloned().collect::<Vec<_>>()));
+    // what is true of the stored data under the proposed contract, set against
+    // what is already true under the live one: only what this change brings in
+    // (or makes worse) is its impact; the rest is folded away as already true
+    let base = if old.is_null() { vec![] } else { standing(db, old) };
+    let mut already: Vec<String> = vec![];
+    for f in standing(db, new) {
+        match base.iter().find(|b| b.key == f.key) {
+            Some(b) if b.count >= f.count => already.push(f.text),
+            Some(b) => impact.push(match f.text.strip_suffix(DRY_RUN_TAIL) {
+                Some(head) => format!("{} (was {} on the live contract){}", head, b.count, DRY_RUN_TAIL),
+                None => format!("{} (was {} on the live contract)", f.text, b.count),
+            }),
+            None => impact.push(f.text),
+        }
+    }
     let (auto_lines, auto_impact) = crate::automations::review(old, new);
     lines.extend(auto_lines);
     impact.extend(auto_impact);
@@ -526,7 +530,54 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
     } else {
         "additive"
     };
-    json!({ "class": class, "changes": lines, "impact": impact, "data_loss": false })
+    json!({ "class": class, "changes": lines, "impact": impact, "already_true": already, "data_loss": false })
+}
+
+/// One finding about the stored data under a contract: `key` names it without
+/// its count, so the same finding under two contracts can be compared.
+struct Finding {
+    key: String,
+    count: i64,
+    text: String,
+}
+
+/// What a contract says about the data as it is stored now: records that break
+/// its invariants (a dry run, worked out exactly as a save works them out:
+/// rollups, linked records, then computed values) and related sections that
+/// cannot run in the database. Reads data, changes nothing.
+fn standing(db: &Connection, c: &Value) -> Vec<Finding> {
+    let mut out = vec![];
+    let loader = crate::lookups::Loader::new(db, c);
+    for (name, def) in c.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+        if !def.get("invariants").map(|i| i.is_array()).unwrap_or(false) {
+            continue;
+        }
+        let rows = count_rows(db, name);
+        if rows == 0 {
+            continue;
+        }
+        let mut failing: std::collections::BTreeMap<String, i64> = Default::default();
+        if let Ok(mut st) = db.prepare(&format!("SELECT id, data FROM \"{}\"", name)) {
+            if let Ok(it) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (id, data) in it.flatten() {
+                    if let Ok(mut rec) = serde_json::from_str::<Value>(&data) {
+                        // a stored copy of a rollup is never trusted: a save works it out again
+                        crate::work_out(&loader, name, def, Some(&id), &mut rec);
+                        for v in keelson_engine::check_invariants(def, &rec) {
+                            *failing.entry(v.message).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (msg, n) in failing {
+            out.push(Finding { key: format!("invariant\u{1f}{name}\u{1f}{msg}"), count: n, text: format!("{} of {} existing {} records do not satisfy \"{}\"{}", n, rows, name, msg, DRY_RUN_TAIL) });
+        }
+    }
+    for w in crate::related::warnings(c) {
+        out.push(Finding { key: w.clone(), count: 0, text: w });
+    }
+    out
 }
 
 fn invalid(errs: Vec<String>) -> ApiErr {
@@ -544,10 +595,16 @@ pub fn report_for(mut rep: Value, all_data: bool) -> Value {
     if all_data {
         return rep;
     }
-    if let Some(impact) = rep.get_mut("impact").and_then(|i| i.as_array_mut()) {
-        let before = impact.len();
-        impact.retain(|l| !l.as_str().map(|s| s.ends_with(DRY_RUN_TAIL)).unwrap_or(false));
-        if impact.len() != before {
+    let mut hidden = false;
+    for key in ["impact", "already_true"] {
+        if let Some(lines) = rep.get_mut(key).and_then(|i| i.as_array_mut()) {
+            let before = lines.len();
+            lines.retain(|l| !l.as_str().map(|s| s.ends_with(DRY_RUN_TAIL)).unwrap_or(false));
+            hidden |= lines.len() != before;
+        }
+    }
+    if hidden {
+        if let Some(impact) = rep.get_mut("impact").and_then(|i| i.as_array_mut()) {
             impact.push(json!("Existing records were checked against the new rules; the results are shown to admins only"));
         }
     }
@@ -566,49 +623,250 @@ pub fn change_for(mut chg: Value, all_data: bool) -> Value {
     chg
 }
 
+/// The contract a change request names, from its body: `contract` (the whole
+/// YAML), or `edits` applied to the live contract's text, each `{old, new}`
+/// with `old` found exactly once. `base_version` is the version the caller
+/// read: when given (required with `edits`) and no longer live, it is refused,
+/// so a change made on an older contract never undoes a newer one.
+///
+/// Edits keep a change small to send. Repeating a large app's full contract
+/// (about 150 KB or 45,000 tokens in one example) can take an AI agent minutes
+/// per call, even for a one-field change.
+pub fn proposed_text(db: &Connection, b: &serde_json::Map<String, Value>) -> Result<String, ApiErr> {
+    let live = current_version(db);
+    let base = match b.get("base_version") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or((422, "invalid_base_version", "base_version: the contract version you read (a number, from get_contract)".to_string(), Some("base_version".to_string())))?),
+    };
+    if let Some(base) = base.filter(|b| *b != live) {
+        return Err((409, "stale_base", format!("you read contract version {}, but version {} is live now: read it again and make the change on it", base, live), Some("base_version".into())));
+    }
+    let edits = match b.get("edits") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(e)) => Some(e),
+        Some(_) => return Err((422, "invalid_edits", "edits: a list of {old, new}".to_string(), Some("edits".into()))),
+    };
+    let whole = b.get("contract").and_then(|c| c.as_str()).filter(|c| !c.is_empty());
+    let Some(edits) = edits else {
+        return Ok(whole.unwrap_or("").to_string());
+    };
+    if whole.is_some() {
+        return Err((422, "invalid_edits", "send either the whole contract or edits to the live one, not both".to_string(), Some("edits".into())));
+    }
+    if base.is_none() {
+        return Err((422, "base_version_required", "edits need base_version: the contract version you read them from (get_contract gives it)".to_string(), Some("base_version".into())));
+    }
+    if edits.is_empty() {
+        return Err((422, "invalid_edits", "edits is empty: nothing to change".to_string(), Some("edits".into())));
+    }
+    let mut text = current_yaml(db).ok_or((409, "no_contract", "there is no live contract to edit".to_string(), None))?;
+    for (i, e) in edits.iter().enumerate() {
+        let n = i + 1;
+        let old = e.get("old").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(new) = e.get("new").and_then(|v| v.as_str()) else {
+            return Err((422, "invalid_edits", format!("edit {}: `new` is required (empty text removes `old`)", n), Some("edits".into())));
+        };
+        if old.is_empty() {
+            return Err((422, "invalid_edits", format!("edit {}: `old` is required: the exact text to replace", n), Some("edits".into())));
+        }
+        let first_line = old.lines().find(|l| !l.trim().is_empty()).unwrap_or(old).trim();
+        match text.matches(old).count() {
+            0 => return Err((422, "edit_not_found", format!("edit {}: `old` is not in the contract (as changed by the edits before it): copy it exactly, spaces and line breaks included; it starts `{}`", n, first_line), Some("edits".into()))),
+            1 => text = text.replacen(old, new, 1),
+            k => return Err((422, "edit_not_unique", format!("edit {}: `old` is in the contract {} times: add a neighbouring line so it names one place; it starts `{}`", n, k, first_line), Some("edits".into()))),
+        }
+    }
+    Ok(text)
+}
+
+/// The top-level sections of a contract's text and each entity under
+/// `entities:`, with the lines each spans (1-based, inclusive). Comment lines
+/// right above a key belong to it. Lets a reader fetch one part, not the whole.
+pub fn outline(yaml: &str) -> Vec<Value> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let key_of = |l: &str, indent: usize| -> Option<String> {
+        let rest = l.strip_prefix(&" ".repeat(indent))?;
+        if rest.starts_with([' ', '#', '-']) || rest.is_empty() {
+            return None;
+        }
+        let k = rest.split(':').next()?.trim().trim_matches(['"', '\'']);
+        (rest.contains(':') && !k.is_empty()).then(|| k.to_string())
+    };
+    // the start of a key's block: its line, moved up over comments right above it
+    let start_of = |i: usize| -> usize {
+        let mut s = i;
+        while s > 0 && lines[s - 1].trim_start().starts_with('#') {
+            s -= 1;
+        }
+        s
+    };
+    let blocks = |from: usize, to: usize, indent: usize| -> Vec<(String, usize, usize)> {
+        let keys: Vec<(usize, String)> = (from..to).filter_map(|i| key_of(lines[i], indent).map(|k| (i, k))).collect();
+        keys.iter()
+            .enumerate()
+            .map(|(j, (i, k))| {
+                let end = keys.get(j + 1).map(|(n, _)| start_of(*n)).unwrap_or(to);
+                // trailing blank lines are not part of it
+                let mut e = end;
+                while e > *i + 1 && lines[e - 1].trim().is_empty() {
+                    e -= 1;
+                }
+                (k.clone(), start_of(*i).max(from), e)
+            })
+            .collect()
+    };
+    let mut out = vec![];
+    for (k, s, e) in blocks(0, lines.len(), 0) {
+        out.push(json!({"part": k, "kind": "section", "lines": [s + 1, e]}));
+        if k == "entities" {
+            for (ek, es, ee) in blocks(s + 1, e, 2) {
+                out.push(json!({"part": ek, "kind": "entity", "lines": [es + 1, ee]}));
+            }
+        }
+    }
+    out
+}
+
+/// One part of the contract's text, exactly as it stands (so an edit can copy
+/// from it): an entity by name, else a top-level section. With its lines.
+pub fn part(yaml: &str, name: &str) -> Option<(String, [usize; 2])> {
+    let o = outline(yaml);
+    let pick = |kind: &str| o.iter().find(|p| p["kind"] == kind && p["part"] == name);
+    let p = pick("entity").or_else(|| pick("section"))?;
+    let (s, e) = (p["lines"][0].as_u64()? as usize, p["lines"][1].as_u64()? as usize);
+    let text = yaml.lines().skip(s - 1).take(e + 1 - s).collect::<Vec<_>>().join("\n");
+    Some((text + "\n", [s, e]))
+}
+
 /// Validate + report without storing anything (simulate before deciding).
 pub fn validate(db: &Connection, cur: &Value, yaml: &str) -> Result<Value, ApiErr> {
     let new = parse_and_check(yaml).map_err(invalid)?;
     Ok(report(db, cur, &new))
 }
 
-fn row_to_json(r: &crate::db::Row, with_yaml: bool) -> Result<Value, crate::db::DbErr> {
-    let report: Option<String> = r.get(5)?;
-    let mut v = json!({
+fn change_fields(r: &crate::db::Row) -> Result<Value, crate::db::DbErr> {
+    Ok(json!({
         "id": r.get::<_, String>(0)?,
         "status": r.get::<_, String>(1)?,
         "summary": r.get::<_, Option<String>>(2)?,
-        "base_version": r.get::<_, Option<i64>>(4)?,
-        "report": report.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-        "created_by": r.get::<_, Option<String>>(6)?,
-        "surface": r.get::<_, Option<String>>(7)?,
-        "created_at": r.get::<_, Option<String>>(8)?,
-        "decided_by": r.get::<_, Option<String>>(9)?,
-        "decided_at": r.get::<_, Option<String>>(10)?,
-        "note": r.get::<_, Option<String>>(11)?,
-    });
-    if with_yaml {
-        v["contract"] = json!(r.get::<_, String>(3)?);
-        v["cases"] = r.get::<_, Option<String>>(12)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-    }
-    Ok(v)
+        "base_version": r.get::<_, Option<i64>>(3)?,
+        "created_by": r.get::<_, Option<String>>(4)?,
+        "surface": r.get::<_, Option<String>>(5)?,
+        "created_at": r.get::<_, Option<String>>(6)?,
+        "decided_by": r.get::<_, Option<String>>(7)?,
+        "decided_at": r.get::<_, Option<String>>(8)?,
+        "note": r.get::<_, Option<String>>(9)?,
+    }))
 }
 
-const COLS: &str = "id, status, summary, yaml, base_version, report, created_by, surface, created_at, decided_by, decided_at, note, cases";
+const COLS: &str = "id, status, summary, base_version, created_by, surface, created_at, decided_by, decided_at, note, report";
+
+fn stored_report(r: &crate::db::Row) -> Result<Value, crate::db::DbErr> {
+    Ok(r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null))
+}
 
 pub fn get(db: &Connection, id: &str) -> Result<Value, ApiErr> {
-    db.query_row(&format!("SELECT {} FROM _changes WHERE id = ?1", COLS), params![id], |r| row_to_json(r, true))
-        .map_err(|_| (404, "not_found", format!("change `{}` not found", id), None))
+    get_with_contract(db, id, true)
 }
 
-pub fn list(db: &Connection) -> Value {
-    let mut items = vec![];
-    if let Ok(mut st) = db.prepare(&format!("SELECT {} FROM _changes ORDER BY created_at DESC LIMIT 200", COLS)) {
-        if let Ok(rows) = st.query_map([], |r| row_to_json(r, false)) {
-            items.extend(rows.flatten());
+pub fn get_with_contract(db: &Connection, id: &str, with_contract: bool) -> Result<Value, ApiErr> {
+    refresh_waiting_reports(db);
+    let extra = if with_contract { ", yaml, cases" } else { "" };
+    db.query_row(&format!("SELECT {}{} FROM _changes WHERE id = ?1", COLS, extra), params![id], |r| {
+        let mut v = change_fields(r)?;
+        v["report"] = stored_report(r)?;
+        if with_contract {
+            v["contract"] = json!(r.get::<_, String>(11)?);
+            v["cases"] = json!(r.get::<_, Option<String>>(12)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()));
         }
+        Ok(v)
+    }).map_err(|_| (404, "not_found", format!("change `{}` not found", id), None))
+}
+
+/// Refresh and store reports for waiting changes on the live version that
+/// predate `already_true`, keeping their contract-test lines. The SQL text
+/// check selects candidate IDs before any contract YAML is loaded. The parsed
+/// report determines whether a candidate needs refreshing.
+fn refresh_waiting_reports(db: &Connection) {
+    let Ok(mut st) = db.prepare(
+        r#"SELECT id FROM _changes WHERE status = 'proposed'
+           AND base_version = (SELECT MAX(version) FROM _contract_versions)
+           AND report NOT LIKE '%"already!_true":%' ESCAPE '!'"#,
+    ) else { return };
+    let Ok(waiting) = st.query_map([], |r| r.get::<_, String>(0)) else { return };
+    if waiting.as_slice().is_empty() {
+        return;
     }
-    json!({ "items": items })
+    let Ok((live, live_yaml)) = db.query_row(
+        "SELECT version, yaml FROM _contract_versions ORDER BY version DESC LIMIT 1",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ) else { return };
+    let Ok(cur) = parse_and_check(&live_yaml) else { return };
+    for id in waiting.flatten() {
+        let Ok((yaml, old_text)) = db.query_row(
+            "SELECT yaml, report FROM _changes WHERE id = ?1 AND status = 'proposed' AND base_version = ?2",
+            params![id, live], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) else { continue };
+        let Ok(old_rep) = serde_json::from_str::<Value>(&old_text) else { continue };
+        if old_rep.get("already_true").is_some() {
+            continue;
+        }
+        let Ok(new) = parse_and_check(&yaml) else { continue };
+        let mut rep = report(db, &cur, &new);
+        let tests: Vec<Value> = old_rep["impact"].as_array().into_iter().flatten().filter(|l| l.as_str().is_some_and(|s| s.contains(" contract tests "))).cloned().collect();
+        if let Some(impact) = rep.get_mut("impact").and_then(|i| i.as_array_mut()) {
+            impact.splice(0..0, tests);
+        }
+        for key in ["tests", "tests_removed", "cases_changed"] {
+            if let Some(v) = old_rep.get(key) {
+                rep[key] = v.clone();
+            }
+        }
+        let _ = db.execute(
+            "UPDATE _changes SET report = ?1 WHERE id = ?2 AND status = 'proposed' AND base_version = ?3
+             AND report = ?4 AND base_version = (SELECT MAX(version) FROM _contract_versions)",
+            params![rep.to_string(), id, live, old_text],
+        );
+    }
+}
+
+pub fn list_sql(with_report: bool) -> String {
+    let version = if with_report { "" } else {
+        ", (SELECT version FROM _contract_versions WHERE change_id = _changes.id ORDER BY version DESC LIMIT 1)"
+    };
+    format!("SELECT {}{} FROM _changes ORDER BY {} LIMIT ?1 OFFSET ?2", COLS, version, LIST_ORDER)
+}
+
+pub fn list(db: &Connection, limit: i64, offset: i64, with_report: bool) -> Result<Value, ApiErr> {
+    if with_report {
+        refresh_waiting_reports(db);
+    }
+    db.read_snapshot(|| {
+        let total: i64 = db.query_row("SELECT COUNT(*) FROM _changes", [], |r| r.get(0)).map_err(crate::dberr)?;
+        let mut st = db.prepare(&list_sql(with_report)).map_err(crate::dberr)?;
+        let items = st.query_map(params![limit, offset], |r| {
+            let mut v = change_fields(r)?;
+            let report = stored_report(r)?;
+            if with_report {
+                v["report"] = report;
+            } else {
+                v["version"] = json!(r.get::<_, Option<i64>>(11)?);
+                v["class"] = json!(report["class"].as_str());
+                let tests = &report["tests"];
+                v["tests"] = match (tests["passed"].as_u64(), tests["failed"].as_u64()) {
+                    (Some(passed), Some(failed)) => json!({"passed": passed, "failed": failed}),
+                    _ => Value::Null,
+                };
+            }
+            Ok(v)
+        }).map_err(crate::dberr)?.collect::<Result<Vec<_>, _>>().map_err(crate::dberr)?;
+        let next = offset + items.len() as i64;
+        let mut page = json!({"items": items, "total": total, "limit": limit, "offset": offset});
+        if next < total {
+            page["next_offset"] = json!(next);
+        }
+        Ok(page)
+    }).map_err(crate::dberr)?
 }
 
 /// `validate`, with the results of the contract tests (`cases`, or those kept
@@ -669,6 +927,9 @@ pub fn propose_with_cases(db: &Connection, cur: &Value, yaml: &str, summary: &st
     )
     .map_err(crate::dberr)?;
     crate::audit(db, "_change", &id, "propose");
+    // Tell owners when a proposal is waiting for their decision.
+    let what = if summary.trim().is_empty() { "No summary given." } else { summary.trim() };
+    crate::push::notify_admins(db, &id, "Contract change to review", &format!("{} (proposed by {})", what, actor), "#/Changes");
     get(db, &id)
 }
 

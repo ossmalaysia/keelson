@@ -45,6 +45,7 @@ with the record (`index: true`) are worked out after loading.
 | delete | `delete: { entity: Deal, id: d1 }` |
 | a lifecycle move, by name | `move: { entity: Deal, id: d1, name: win }` (optional `data` for the move's inputs) |
 | run a named view | `view: { name: pipeline_by_stage, as: { user: sam, roles: [sales] }, filters: { owner: sam } }` (optional `from`, `to`, `group`) |
+| merge a duplicate | `merge: { entity: Customer, id: c1, drop: c2 }` (`id`: the record kept; runs the preview and its confirmation as the actor) |
 | run an automation on a record | `run: { automation: big_note, id: d2 }` (any automation, whatever its trigger) |
 
 Each action may say who makes it with `as:` (the case's `as:` is the default;

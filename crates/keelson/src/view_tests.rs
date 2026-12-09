@@ -224,7 +224,10 @@ fn view_timezone_clock_and_drill() {
         } else {
             json!(["d3", "d5"])
         };
-        assert_eq!(drill["records"], expected);
+        // records made in the same moment: the order among them is not part of this test
+        let mut got: Vec<String> = drill["records"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        got.sort();
+        assert_eq!(json!(got), expected);
         assert_eq!(drill["truncated"], false);
     }
     let oct = views::run(&db, &c, &root(), "monthly", &json!({"to":"2026-10-31"})).unwrap();

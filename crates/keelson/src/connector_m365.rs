@@ -335,7 +335,7 @@ pub(crate) fn start_time(s: &str) -> Option<String> {
 
 /// What went wrong talking to Microsoft, in words safe to show.
 #[derive(Debug, Clone, PartialEq)]
-enum GErr {
+pub(crate) enum GErr {
     /// Sign-in refused or not reachable: the words say why.
     SignIn(String),
     /// The saved sign-in is no longer accepted: a person must sign in again.
@@ -354,6 +354,9 @@ enum GErr {
 /// server looks for them to show "reconnect needed".
 pub const RECONNECT: &str = "reconnect: sign in again";
 
+/// The words when the sign-in service gave no usable answer (not a refusal).
+pub(crate) const SIGN_IN_UNREACHABLE: &str = "the Microsoft sign-in service could not be reached";
+
 impl GErr {
     fn words(&self) -> String {
         match self {
@@ -365,6 +368,14 @@ impl GErr {
             GErr::Status(c, code) if code.is_empty() => format!("Microsoft Graph answered {}", c),
             GErr::Status(c, code) => format!("Microsoft Graph answered {} ({})", c, code),
             GErr::Network(k) => format!("Microsoft could not be reached ({})", k),
+        }
+    }
+    /// Microsoft gave no answer at all (nothing was refused): worth trying again later.
+    pub(crate) fn unreachable(&self) -> bool {
+        match self {
+            GErr::Network(_) => true,
+            GErr::SignIn(w) => w.starts_with(SIGN_IN_UNREACHABLE),
+            _ => false,
         }
     }
     /// Does it stop the whole pull (rather than only the item it was about)?
@@ -409,6 +420,11 @@ enum Source {
 pub struct MailPuller {
     source: Source,
     agent: ureq::Agent,
+    /// For POSTs (sign-in, sending): keeps no idle connection, so each opens
+    /// its own. ureq repeats a request on a pooled connection that has
+    /// quietly died only for GET and the like, never a POST; such a POST
+    /// can fail with "Network Error".
+    pub(crate) poster: ureq::Agent,
     /// Access tokens by entity and credentials, until shortly before they expire.
     tokens: Mutex<HashMap<String, (String, Instant)>>,
     /// One refresh at a time, so two never race to save a rotated token.
@@ -428,6 +444,7 @@ impl MailPuller {
         MailPuller {
             source,
             agent: ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(120)).build(),
+            poster: ureq::AgentBuilder::new().redirects(0).max_idle_connections(0).max_idle_connections_per_host(0).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(120)).build(),
             tokens: Mutex::default(),
             refreshing: Mutex::default(),
             folder_ids: Mutex::default(),
@@ -534,7 +551,10 @@ impl MailPuller {
             Auth::App { tenant_id, client_id, client_secret } => {
                 let url = format!("{}/{}/oauth2/v2.0/token", s.login(), keelson_core::path_encode(tenant_id));
                 let form = [("client_id", client_id.as_str()), ("client_secret", client_secret.as_str()), ("scope", "https://graph.microsoft.com/.default"), ("grant_type", "client_credentials")];
-                let v = self.token_request(&url, &form).map_err(|b| GErr::SignIn(sign_in_words(&b)))?;
+                let v = self.token_request(&url, &form).map_err(|b| match b {
+                    Value::String(why) => GErr::SignIn(unreachable_words(&why)),
+                    b => GErr::SignIn(sign_in_words(&b)),
+                })?;
                 let life = expires_in(&v);
                 (v, life)
             }
@@ -545,7 +565,7 @@ impl MailPuller {
                 let url = format!("{}/{}/oauth2/v2.0/token", s.login(), keelson_core::path_encode(tenant));
                 let form = [("client_id", client_id.as_str()), ("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("scope", scopes.as_str())];
                 let v = self.token_request(&url, &form).map_err(|b| match b {
-                    Value::Null => GErr::SignIn("the Microsoft sign-in service could not be reached".into()),
+                    Value::String(why) => GErr::SignIn(unreachable_words(&why)),
                     b => GErr::Reconnect(refresh_words(&b)),
                 })?;
                 // the new refresh token is saved before its access token is used:
@@ -571,12 +591,24 @@ impl MailPuller {
         Ok(token.to_string())
     }
 
-    /// A form POST to the sign-in service. `Err(body)`: refused (Null: not reachable or not JSON).
-    fn token_request(&self, url: &str, form: &[(&str, &str)]) -> Result<Value, Value> {
-        match self.agent.post(url).send_form(form) {
-            Ok(r) => read_body(r).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(Value::Null),
+    /// A form POST to the sign-in service. `Err(body)`: refused; `Err(String)`:
+    /// no usable answer, saying why (a network fault, or an answer that was
+    /// not a sign-in result), safe to show and to log.
+    /// A network fault is tried once more on a new connection: asking for a
+    /// token twice is harmless.
+    pub(crate) fn token_request(&self, url: &str, form: &[(&str, &str)]) -> Result<Value, Value> {
+        let answer = match self.poster.post(url).send_form(form) {
+            Err(ureq::Error::Transport(_)) => self.poster.post(url).send_form(form),
+            other => other,
+        };
+        match answer {
+            Ok(r) => {
+                let status = r.status();
+                read_body(r).ok().and_then(|b| serde_json::from_slice(&b).ok())
+                    .ok_or_else(|| json!(format!("it answered {} without a sign-in result", status)))
+            }
             Err(ureq::Error::Status(_, r)) => Err(read_body(r).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}))),
-            Err(ureq::Error::Transport(_)) => Err(Value::Null),
+            Err(ureq::Error::Transport(t)) => Err(json!(t.kind().to_string())),
         }
     }
 
@@ -625,7 +657,7 @@ impl MailPuller {
     pub fn device_start(&self, t: &Target, scopes: &str) -> Result<DeviceCode, String> {
         let url = format!("{}/{}/oauth2/v2.0/devicecode", t.login, keelson_core::path_encode(&t.tenant));
         let v = self.token_request(&url, &[("client_id", t.client_id.as_str()), ("scope", scopes)]).map_err(|b| match b {
-            Value::Null => "the Microsoft sign-in service could not be reached".to_string(),
+            Value::String(why) => unreachable_words(&why),
             b => format!("Microsoft refused to start the sign-in: {}", sign_in_words(&b)),
         })?;
         let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from).filter(|x| !x.is_empty());
@@ -651,7 +683,7 @@ impl MailPuller {
                 }
                 Poll::Done { refresh_token: text("refresh_token"), access_token: text("access_token"), scopes: scope_with_offline(&text("scope")) }
             }
-            Err(Value::Null) => Poll::Pending,
+            Err(Value::String(_)) => Poll::Pending,
             Err(b) => match b.get("error").and_then(|e| e.as_str()).unwrap_or("") {
                 "authorization_pending" => Poll::Pending,
                 "slow_down" => Poll::SlowDown,
@@ -1102,6 +1134,12 @@ fn codes_of(body: &Value) -> (Vec<u64>, String) {
 }
 
 /// Sign-in errors in words, by their AADSTS code; never the description itself.
+/// The words for no usable answer from the sign-in service, with why, so a
+/// failed send says whether the name, the connection or the answer failed.
+fn unreachable_words(why: &str) -> String {
+    format!("{} ({})", SIGN_IN_UNREACHABLE, why)
+}
+
 fn sign_in_words(body: &Value) -> String {
     let (codes, desc) = codes_of(body);
     let has = |n: u64| codes.contains(&n) || desc.contains(&format!("AADSTS{}:", n));

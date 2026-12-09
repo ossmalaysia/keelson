@@ -199,12 +199,90 @@ Every response carries `X-Content-Type-Options: nosniff`,
 (`--public-url https://...`, or `X-Forwarded-Proto: https` from the tunnel) it also sends
 `Strict-Transport-Security: max-age=31536000`.
 
-## Cloudflare Access and `/mcp`
+## A sign-in gate in front (Cloudflare Access)
 
-Putting a Cloudflare Access browser login in front of the hostname protects the UI, but AI clients
-cannot pass it: Claude's servers and command-line clients cannot complete a browser login. If AI
-clients should connect, leave `/mcp`, `/oauth/*` and `/.well-known/*` outside the Access policy
-(or skip Access): Keelson's own sign-in protects them. Quick tunnels cannot have Access at all.
+A sign-in gate is a service in front of the site that asks people to prove who they are before
+any page of Keelson loads. Cloudflare Access is one: with a one-time code sent to an allowed email
+address, for example, a stranger who finds `crm.example.com` sees Cloudflare's sign-in page, not
+Keelson's. Keelson still asks everyone to sign in to it after that: the gate is an extra wall, and
+Keelson never uses the gate's sign-in to decide who someone is.
+
+### What it adds
+
+- Strangers never reach Keelson's own pages, so they cannot guess passwords or probe it.
+- Who may get through is set in Cloudflare (email addresses, a company identity provider), and
+  Cloudflare logs every sign-in.
+
+### Paths AI clients need past the gate
+
+AI clients (an AI agent's servers, a command-line client, a script with a key) cannot fill in a
+browser sign-in page, so these paths must be let through the gate (in Cloudflare Access, a separate
+application for each path with a **Bypass** policy, Include: Everyone):
+
+| Path | Why |
+|---|---|
+| `/mcp` | The MCP endpoint itself. |
+| `/oauth/token` | The AI client exchanges the sign-in code for its token here. |
+| `/oauth/register` | The AI client registers itself (dynamic client registration). |
+| `/api/v1/uploads/` (everything under it) | A one-time upload link: the AI agent's code tool sends a file there (the link itself is the permission, for one file and ten minutes). |
+| `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` | Where the AI client learns how to sign in. |
+| `/.well-known/oauth-authorization-server` and `/.well-known/oauth-authorization-server/mcp` | The same, for the sign-in server. |
+
+Keelson's own sign-in still protects these paths: `/mcp` refuses a request without a valid key or
+token, and an upload link refuses anything but an unused, unexpired link's token.
+
+**Keep `/oauth/authorize` behind the gate.** It is the consent page: it opens in the person's own
+browser, which can pass the gate, and that is where they type their Keelson password. Letting it
+through would put a Keelson password page in front of strangers again. Do not bypass `/oauth/*` as
+a whole for the same reason.
+
+Cloudflare warns that a Bypass policy enforces nothing and logs nothing for that path. Whether a
+request let through by Bypass ever carries an Access sign-in header is **not confirmed** in
+Cloudflare's docs; Keelson's status below relies on it not doing so.
+
+### How long a sign-in lasts
+
+Access keeps a person signed in for the application's session duration: 24 hours unless set
+otherwise, anything from immediately to one month ([Cloudflare: session
+management](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/)).
+For staff who use the app every day, a week is a fair choice: short enough that a lost phone
+stops working soon, long enough that nobody types a code every morning. Keelson's own sign-in has
+its own, separate session.
+
+### The installed app behind a gate
+
+When the gate's session runs out, the installed app (or an open tab) gets the gate's redirect
+instead of an answer. The app then loads its page again past its kept copy, so the gate's sign-in
+page shows; after signing in there, the app opens where it was. It tries this at most once a minute;
+if the gate keeps refusing, the app says so instead of reloading in a loop.
+
+### Check it in Settings > Remote access
+
+The **Sign-in gate** card says what the server has noticed since it started (kept in memory, so a
+restart clears it):
+
+- **A sign-in gate is in front of this site (Cloudflare Access). Last seen 2 minutes ago.** A
+  signed-in person's request came through the tunnel with the gate's sign-in header.
+- **AI clients reach the app past the gate (last 5 minutes ago).** A request to `/mcp`,
+  `/oauth/token`, `/oauth/register` or an upload link came through the tunnel without that header: the bypass works.
+  **No AI client has connected through the gate yet** means none has tried since the server started.
+- **No sign-in gate seen.** No signed-in request through the tunnel carried the header. An admin who
+  uses the app on the computer running Keelson never passes the gate, so open the public address
+  once to update it.
+
+This is for information only. Keelson does not check the gate's header (it is not verified, and
+someone who can reach Keelson directly could add it), and never lets anyone in because of it. Its
+value is never kept, logged or shown. The same answer is in `GET /api/v1/remote-access` (`gate`) and
+the MCP tool `remote_access_status`, for admins only. To be sure, open the public address in a
+private window: the gate's page must appear first.
+
+### Undo
+
+In Cloudflare: **Zero Trust > Access controls > Applications**, delete the application for the
+hostname (and the bypass applications for the paths above). The site is reachable again with only
+Keelson's sign-in at once; nothing changes in Keelson. The **Sign-in gate** card keeps saying
+the gate was seen (with its last time) until Keelson restarts: it only remembers what it noticed. Quick tunnels (`trycloudflare.com`) cannot
+have a gate at all.
 
 ## Connecting an AI agent over MCP through the tunnel
 

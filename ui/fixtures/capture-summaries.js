@@ -17,7 +17,7 @@ globalThis.captureSummaries = async (page) => {
     unpaid: [{customer:'c1',customer_label:'Alder Works',currency:'MYR',balance:12000,balance_empty:3,invoices:6}, {customer:'123',customer_label:'Straits Studio',currency:'SGD',balance:2000,balance_empty:1,invoices:2}, {customer:null,currency:'MYR',balance:0,balance_empty:2,invoices:2}],
   };
   const meta = {app:{name:'Summaries fixture'},menu:[],entities:{
-    Deal:{fields:{status:{type:'enum',values:['OPEN','WON']},currency:{type:'enum',values:['MYR','SGD']},amount:{type:'money',currency:'currency'},closed_at:{type:'datetime'}}},
+    Deal:{label:'{number} {title}',list:['number','title','customer','status','amount'],fields:{number:{type:'text',title:'Deal number'},title:{type:'text',title:'Title'},customer:{type:'ref',entity:'Customer',title:'Customer'},status:{type:'enum',values:['OPEN','WON']},currency:{type:'enum',values:['MYR','SGD']},amount:{type:'money',currency:'currency',title:'Estimated value'},closed_at:{type:'datetime'}}},
     Invoice:{fields:{customer:{type:'ref',entity:'Customer'},currency:{type:'enum',values:['MYR','SGD']},amount:{type:'money',currency:'currency'},issued:{type:'date'}}},
     Customer:{fields:{name:{type:'text'}}},
   }};
@@ -48,7 +48,9 @@ globalThis.captureSummaries = async (page) => {
     if (p.startsWith('/records/')) {
       const ids = (u.searchParams.get('id.in')||'').split(',');
       if (ids.length > 50 || u.searchParams.get('labels') !== '1') log.push('invalid label request');
-      return json(route,{items:ids.map(id=>({id})),_labels:{[p.split('/').pop()]:Object.fromEntries(ids.map(id=>[id,'Deal '+id.slice(1)]))}});
+      // reversed: the drill must put each page back in the summary's order
+      const n=id=>Number(id.slice(1)),items=ids.map(id=>({id,number:'DEAL-2026-'+String(n(id)).padStart(4,'0'),title:'Fit-out phase '+n(id),customer:'c'+(n(id)%3),status:'OPEN',currency:n(id)%2?'MYR':'SGD',amount:1000*n(id)})).reverse();
+      return json(route,{items,_labels:{[p.split('/').pop()]:Object.fromEntries(ids.map(id=>[id,'Deal '+id.slice(1)])),Customer:{c0:'Alder Works',c1:'Straits Studio',c2:'Kampung Kitchen Sdn Bhd'}}});
     }
     if (p === '/inbox') return json(route,{items:[],total:0,can:false});
     if (p === '/notifications') return json(route,{items:[],unread:0});
@@ -66,17 +68,37 @@ globalThis.captureSummaries = async (page) => {
       await page.getByText('Unpaid by customer',{exact:true}).first().waitFor();
       await page.waitForFunction(()=>!document.querySelector('#main .skeleton'));
       if (name==='drill') {
-        await page.locator('#main tbody a').first().click();
-        await page.getByRole('link',{name:'Deal 55',exact:true}).waitFor();
-        await page.getByText('and more',{exact:true}).waitFor();
+        await page.locator('#main tbody a, #main .sum-list a').first().click();
+        await page.getByText('MYR 1,000.00',{exact:true}).first().waitFor();
+        await page.getByText('Showing the first 500 records.',{exact:true}).waitFor();
+        const first=await page.locator('.dialog-body tbody tr, .sheet-body .list-item').first().textContent();
+        if (!/MYR 1,000\.00/.test(first)) log.push('drill order: '+first);
+        if (width===1280) {
+          const heads=await page.locator('.dialog-body thead th').allTextContents();
+          if (heads.join('|')!=='Deal number|Title|Customer|Estimated value') log.push('drill columns: '+heads.join('|'));
+          if (!/MYR 1,000\.00/.test(first)||!/Straits Studio/.test(first)) log.push('drill cells: '+first);
+          await page.waitForTimeout(500); // let the dialog finish opening
+          if (await page.locator('.dialog-body .table-wrap').evaluate(e=>e.scrollWidth>e.clientWidth)) log.push('drill table scrolls sideways at '+width);
+          await page.screenshot({path:`${OUT}summaries-drill1-${width}-${theme}.png`});
+          await page.getByRole('button',{name:'Next'}).click();
+          await page.getByText('Fit-out phase 21',{exact:true}).waitFor();
+        }
         const batches=calls.filter(u=>u.pathname.includes('/records/')).map(u=>u.searchParams.get('id.in').split(',').length);
-        if (batches.join(',') !== '50,5') log.push('label chunks: '+batches);
+        if (batches.join(',') !== (width===1280?'20,20':'20')) log.push('page fetches: '+batches);
       }
       if (name==='several') {
         const shares=await page.locator('#main .card').first().locator('.table-bar').evaluateAll(es=>es.map(e=>e.style.getPropertyValue('--share')));
         if (shares.join(',')!=='100%,50%,100%,25%') log.push('currency bar shares: '+shares);
         const bad=await page.locator('#main tbody tr').evaluateAll(rs=>rs.some(r=>r.querySelectorAll('a:not([tabindex="-1"])').length!==1));
         if(bad)log.push('row Tab stops');
+        // a phone shows one row per group under a heading per currency, totals added within it only
+        if (width===390) {
+          const heads=await page.locator('#main .card').first().locator('.sum-head').allTextContents();
+          if (heads.join('|').replace(/\s/g,' ')!=='MYRMYR 15,000.00 · 6 deals|SGDSGD 2,500.00 · 4 deals') log.push('phone headings: '+heads.join('|'));
+          if (await page.locator('#main tbody').count()) log.push('phone still shows a table');
+          if (await page.locator('#main .sum-list li').evaluateAll(ls=>ls.some(l=>l.querySelectorAll('a').length!==1))) log.push('phone row Tab stops');
+          if (await page.locator('#main .card').nth(2).getByText('No customer',{exact:true}).count()!==1) log.push('null group not named');
+        }
       }
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth);
       if(overflow)log.push(`${name} ${width} ${theme}: horizontal overflow`);

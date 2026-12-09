@@ -201,7 +201,7 @@ fn a_failing_case_says_what_was_expected_and_what_was_found() {
     let words = cases::words(r);
     assert!(words.starts_with("FAIL  everything wrong\n      - "), "{words}");
     let bad = failures(&out["results"][1]).join("\n");
-    assert!(bad.contains("the case is not valid: given: `Nope` is not an entity") && bad.contains("when[0]: one of create, update, delete, move, run or view"), "{bad}");
+    assert!(bad.contains("the case is not valid: given: `Nope` is not an entity") && bad.contains("when[0]: one of create, update, delete, move, run, view or merge"), "{bad}");
     assert_eq!(out["failed"], 2);
 }
 
@@ -335,6 +335,56 @@ fn the_dry_run_shows_each_step_and_keeps_nothing() {
 }
 
 #[test]
+fn a_draft_keeps_the_source_of_a_computed_lookup_key() {
+    setup();
+    let (db, contract) = open(r#"
+app: { title: Computed lookup }
+roles:
+  bot: { title: Bot }
+entities:
+  Contact:
+    label: name
+    fields:
+      name: { type: text, required: true }
+      email: { type: text }
+    computed:
+      email_key: { type: text, expr: "lower(trim(email))", index: true }
+    access:
+      - { roles: [bot], allow: [read] }
+  Mail:
+    fields:
+      sender: { type: text }
+      contact: { type: ref, entity: Contact }
+    access:
+      - { roles: [bot], allow: [read, update] }
+automations:
+  file_mail:
+    run_as: bot
+    when: { entity: Mail, created: true }
+    do:
+      - update: { set: { contact: "find(Contact, email_key, sender)" } }
+"#);
+    let mut app = App { db, contract, contract_path: String::new(), throttle: Default::default(), files: None };
+    let post = |ent: &str, data: &str| {
+        let (_, record) = handle(&app.db, &app.contract, &root(), "POST", &format!("/api/v1/records/{ent}"), data).unwrap();
+        record["id"].as_str().unwrap().to_string()
+    };
+    let contact = post("Contact", r#"{"name": "Ana", "email": "Ana@Sales.example"}"#);
+    let mail = post("Mail", r#"{"sender": "ana@sales.example"}"#);
+    let draft = route(&mut app, &root(), "POST", "/api/v1/automations/file_mail/try/case", &json!({"record": mail}).to_string()).unwrap().1;
+
+    crate::test_support::run_all(&app);
+    let filed = handle(&app.db, &app.contract, &root(), "GET", &format!("/api/v1/records/Mail/{mail}"), "").unwrap().1;
+    assert_eq!(filed["contact"], contact);
+
+    let case = &draft["case"];
+    let given_contact = &case["given"]["Contact"][0];
+    assert!(given_contact["email"].is_string(), "{}", case);
+    let local = case["when"]["run"]["id"].as_str().unwrap();
+    assert_eq!(case["expect"][local]["contact"], given_contact["id"], "{}", case);
+}
+
+#[test]
 fn the_mcp_tools_follow_the_same_scopes() {
     let mut app = app();
     let names = |scope: Scope| -> Vec<String> {
@@ -463,4 +513,61 @@ fn a_dry_run_that_would_notify_sends_nothing_and_a_proposed_schema_leaves_none_b
     assert_eq!(schema(&app), s0, "no table or index left behind");
     assert_eq!(table(&app, "_stored_computed"), k0);
     assert_eq!(table(&app, "_automation_settings"), a0);
+}
+
+#[test]
+fn a_change_can_be_sent_as_edits_to_the_version_read_and_an_older_one_is_refused() {
+    let mut app = app();
+    let v = changes::current_version(&app.db);
+    // the outline names each section and entity with its lines; a part is its text as written
+    let o = route(&mut app, &build(), "GET", "/api/v1/contract?outline=1", "").unwrap().1;
+    assert_eq!(o["version"], v);
+    let parts: Vec<&str> = o["outline"].as_array().unwrap().iter().map(|p| p["part"].as_str().unwrap()).collect();
+    for p in ["app", "roles", "entities", "Deal", "Task", "automations"] {
+        assert!(parts.contains(&p), "{p} in {parts:?}");
+    }
+    let deal = route(&mut app, &build(), "GET", "/api/v1/contract?part=Deal", "").unwrap().1;
+    let text = deal["text"].as_str().unwrap();
+    assert!(text.starts_with("  Deal:\n") && text.contains("transitions:") && !text.contains("Task:"), "{text}");
+    assert!(CONTRACT.contains(text), "a part is copied exactly");
+    assert_eq!(route(&mut app, &build(), "GET", "/api/v1/contract?part=Nope", "").unwrap_err().0, 404);
+    let whole = route(&mut app, &build(), "GET", "/api/v1/contract?cases=0", "").unwrap().1;
+    assert!(whole.get("cases").is_none() && whole["contract"] == CONTRACT);
+    // reading and proposing stay build-scope
+    assert_eq!(route(&mut app, &who("sam", &["sales"]), "GET", "/api/v1/contract?outline=1", "").unwrap_err().0, 403);
+    let edit = json!([{"old": "      note: { type: text }\n", "new": "      note: { type: text }\n      source: { type: text }\n"}]);
+    assert_eq!(route(&mut app, &who("sam", &["sales"]), "POST", "/api/v1/changes", &json!({"edits": edit, "base_version": v, "summary": "x"}).to_string()).unwrap_err().0, 403);
+    // refusals: no base, a base that is not live, text not found or found twice, both forms at once
+    let refused = |app: &mut App, body: Value| route(app, &build(), "POST", "/api/v1/changes", &body.to_string()).unwrap_err();
+    assert_eq!(refused(&mut app, json!({"edits": edit, "summary": "x"})).1, "base_version_required");
+    let stale = refused(&mut app, json!({"edits": edit, "base_version": v - 1, "summary": "x"}));
+    assert_eq!((stale.0, stale.1), (409, "stale_base"));
+    assert_eq!(refused(&mut app, json!({"contract": CONTRACT.replace("Case tests", "Other"), "base_version": v + 1, "summary": "x"})).1, "stale_base", "the whole contract too");
+    assert_eq!(refused(&mut app, json!({"edits": [{"old": "no such text", "new": ""}], "base_version": v, "summary": "x"})).1, "edit_not_found");
+    assert_eq!(refused(&mut app, json!({"edits": [{"old": "type: text", "new": "type: text"}], "base_version": v, "summary": "x"})).1, "edit_not_unique");
+    assert_eq!(refused(&mut app, json!({"edits": edit, "contract": CONTRACT, "base_version": v, "summary": "x"})).1, "invalid_edits");
+    assert_eq!(refused(&mut app, json!({"edits": [], "base_version": v, "summary": "x"})).1, "invalid_edits");
+    // a dry run stores nothing; the proposal holds the live contract with the edit applied
+    let rep = route(&mut app, &build(), "POST", "/api/v1/changes/validate", &json!({"edits": edit, "base_version": v}).to_string()).unwrap().1;
+    assert_ne!(rep["class"], "none", "{rep}");
+    assert_eq!(route(&mut app, &build(), "GET", "/api/v1/changes", "").unwrap().1["items"].as_array().unwrap().len(), 0);
+    let chg = route(&mut app, &build(), "POST", "/api/v1/changes", &json!({"edits": edit, "base_version": v, "summary": "a source"}).to_string()).unwrap().1;
+    let full = route(&mut app, &build(), "GET", &format!("/api/v1/changes/{}", chg["id"].as_str().unwrap()), "").unwrap().1;
+    assert_eq!(full["contract"].as_str().unwrap(), CONTRACT.replacen("      note: { type: text }\n", "      note: { type: text }\n      source: { type: text }\n", 1));
+    assert_eq!(full["base_version"], v);
+    // over MCP: get_contract with no arguments is the outline; propose_change takes edits
+    let call = |app: &mut App, name: &str, args: Value| {
+        let r = keelson_core::mcp::handle(app, &build(), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
+        (r["result"]["isError"] == json!(true), serde_json::from_str::<Value>(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+    };
+    let (err, out) = call(&mut app, "get_contract", json!({}));
+    assert!(!err && out["outline"].is_array() && out.get("contract").is_none(), "{out}");
+    let (_, out) = call(&mut app, "get_contract", json!({"part": "Task"}));
+    assert!(out["text"].as_str().unwrap().starts_with("  Task:"), "{out}");
+    let (_, out) = call(&mut app, "get_contract", json!({"full": true}));
+    assert!(out["contract"].is_string() && out.get("cases").is_none(), "{out}");
+    let (err, out) = call(&mut app, "propose_change", json!({"summary": "a channel", "base_version": v, "edits": [{"old": "      amount: { type: number }\n", "new": "      amount: { type: number }\n      channel: { type: text }\n"}]}));
+    assert!(!err && out["status"] == "proposed", "{out}");
+    let (err, out) = call(&mut app, "validate_change", json!({"base_version": v - 1, "edits": edit}));
+    assert!(err && out["code"] == "stale_base", "{out}");
 }

@@ -16,6 +16,12 @@
 //! end up twice. Everything is written in one transaction: either the whole
 //! file is loaded or nothing is. Afterwards each numbering series is raised to
 //! the highest imported number in it, so the next record carries on from there.
+//!
+//! A line with `"merge": true` changes a record that is already there: only
+//! the fields it gives are set (the rest stay as they are), its version goes
+//! up by one, `created_at` is kept and `updated_at` is the one given or now.
+//! It is how changes made elsewhere are brought into records that were
+//! imported before and may have been worked on since (a top-up).
 use crate::db::Db as Connection;
 use crate::files::{self, FileStore};
 use crate::{check_unique, ctx, is_email, is_iso_date, is_phone, is_url, label, lookups, new_id, now, numbering, params, META};
@@ -55,11 +61,13 @@ pub struct Report {
     pub dangling: Vec<String>,
     /// Kept document versions added (`documents`), per entity.
     pub documents: BTreeMap<String, usize>,
+    /// Records changed by a merge line (`"merge": true`), per entity.
+    pub merged: BTreeMap<String, usize>,
 }
 
 impl Report {
     pub fn records(&self) -> usize {
-        self.created.values().sum::<usize>() + self.replaced.values().sum::<usize>()
+        self.created.values().sum::<usize>() + self.replaced.values().sum::<usize>() + self.merged.values().sum::<usize>()
     }
 }
 
@@ -87,6 +95,8 @@ pub struct Item {
     pub files: Vec<(String, Vec<FileSpec>, bool)>,
     /// Documents already issued in the old system, kept as final (`documents`).
     pub docs: Vec<DocSpec>,
+    /// A merge line: only the fields in `data` are set on a record that exists.
+    pub merge: bool,
 }
 
 /// One kept version of a document to bring in with a record:
@@ -132,7 +142,7 @@ pub struct Input {
 /// At most this many errors are listed; the rest are counted.
 const MAX_ERRORS: usize = 100;
 
-const TOP_KEYS: [&str; 7] = ["entity", "id", "created_at", "updated_at", "version", "data", "documents"];
+const TOP_KEYS: [&str; 8] = ["entity", "id", "created_at", "updated_at", "version", "data", "documents", "merge"];
 
 /// Import `text` (JSON Lines) into the database. `read_file` gives the bytes
 /// of a file named in a `file` field (a path relative to the files folder;
@@ -211,18 +221,39 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
         let (actor, _) = ctx();
         for it in &items {
             let at = |msg: String| format!("{}: {}", it.at, msg);
-            let existing: Option<i64> = db
-                .query_row(&format!("SELECT version FROM \"{}\" WHERE id = ?1", it.ent), params![it.id], |r| r.get(0))
+            let existing: Option<(i64, String)> = db
+                .query_row(&format!("SELECT version, data FROM \"{}\" WHERE id = ?1", it.ent), params![it.id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map(Some)
                 .or_else(|e| if e.no_rows { Ok(None) } else { Err(e) })
                 .map_err(sql)?;
-            if existing.is_some() && !opts.replace {
-                errors.push(at(format!("{} `{}` already exists (use --replace to overwrite it)", it.ent, it.id)));
+            if it.merge && existing.is_none() {
+                errors.push(at(format!("merge: there is no {} `{}` to change (a merge line changes a record that is there; without \"merge\" the line adds it)", it.ent, it.id)));
                 finals.push(Map::new());
                 continue;
             }
-            let mut data = it.data.clone();
-            if existing.is_some() {
+            if existing.is_some() && !opts.replace && !it.merge {
+                errors.push(at(format!("{} `{}` already exists (use --replace to overwrite it, or \"merge\": true to change only the fields given)", it.ent, it.id)));
+                finals.push(Map::new());
+                continue;
+            }
+            let mut data = if it.merge {
+                // the record as it is, with the given fields set over it
+                let mut d: Map<String, Value> = existing.as_ref().and_then(|(_, d)| serde_json::from_str(d).ok()).unwrap_or_default();
+                for (k, v) in &it.data {
+                    d.insert(k.clone(), v.clone());
+                }
+                d
+            } else {
+                it.data.clone()
+            };
+            if it.merge {
+                // only the file fields the line gives (new files, or null to empty them) let go of what they held
+                let is_file = |f: &str| contract.pointer(&format!("/entities/{}/fields/{}/type", it.ent, f)).and_then(|t| t.as_str()) == Some("file");
+                let emptied = it.data.iter().filter(|(k, v)| v.is_null() && is_file(k)).map(|(k, _)| k);
+                for field in it.files.iter().map(|(f, _, _)| f).chain(emptied) {
+                    files::detach_field(db, &it.ent, &it.id, field);
+                }
+            } else if existing.is_some() {
                 // the files of the record being replaced are let go; the import brings its own
                 files::detach_record(db, &it.ent, &it.id);
             }
@@ -274,7 +305,10 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
                 data.insert(field.clone(), v);
             }
             let body = Value::Object(data.clone()).to_string();
-            if existing.is_some() {
+            if let (true, Some((version, _))) = (it.merge, &existing) {
+                db.execute(&format!("UPDATE \"{}\" SET data = ?1, version = ?2, updated_at = ?3 WHERE id = ?4", it.ent), params![body, version + 1, it.updated, it.id]).map_err(sql)?;
+                *report.merged.entry(it.ent.clone()).or_default() += 1;
+            } else if existing.is_some() {
                 db.execute(
                     &format!("UPDATE \"{}\" SET data = ?1, version = ?2, created_at = ?3, updated_at = ?4 WHERE id = ?5", it.ent),
                     params![body, it.version, it.created, it.updated, it.id],
@@ -290,9 +324,21 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
                 *report.created.entry(it.ent.clone()).or_default() += 1;
             }
             let (actor, surface) = ctx();
+            let action = if it.merge {
+                let mut set: Vec<&str> = it.data.keys().map(|k| k.as_str()).chain(it.files.iter().map(|(f, _, _)| f.as_str())).collect();
+                set.sort_unstable();
+                set.dedup();
+                if set.is_empty() {
+                    "import merge".to_string()
+                } else {
+                    format!("import merge: {}", set.join(", "))
+                }
+            } else {
+                "import".to_string()
+            };
             db.execute(
                 "INSERT INTO _audit (entity, record_id, action, at, actor, surface) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![it.ent, it.id, "import", now(), actor, surface],
+                params![it.ent, it.id, action, now(), actor, surface],
             )
             .map_err(sql)?;
             finals.push(data);
@@ -400,6 +446,24 @@ pub fn check_record(contract: &Value, at_: &str, raw: &Value, opts: &Options, wa
             String::new()
         }
     };
+    let merge = match obj.get("merge") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(v) => {
+            errs.push(at(format!("`merge` must be true or false, not {}", v)));
+            false
+        }
+    };
+    if merge {
+        if obj.get("id").map(|v| v.is_null()).unwrap_or(true) {
+            errs.push(at("a merge line names the record it changes: give its `id`".to_string()));
+        }
+        for k in ["created_at", "version"] {
+            if obj.get(k).map(|v| !v.is_null()).unwrap_or(false) {
+                errs.push(at(format!("a merge line keeps the record's `{}`; leave it out", k)));
+            }
+        }
+    }
     let now = now();
     let mut stamp = |k: &str| match obj.get(k) {
         None | Some(Value::Null) => now.clone(),
@@ -476,10 +540,10 @@ pub fn check_record(contract: &Value, at_: &str, raw: &Value, opts: &Options, wa
             Err(e) => errs.push(at(format!("{}.{}: {}", ent, k, e))),
         }
     }
-    // the lifecycle field: as given; when not given, where every record starts
+    // the lifecycle field: as given; when not given, where every record starts (a merge line keeps it)
     if let Some(lc) = edef.get("lifecycle").filter(|l| l.is_object()) {
         let lf = lc.get("field").and_then(|f| f.as_str()).unwrap_or("");
-        if !lf.is_empty() && !data.contains_key(lf) {
+        if !lf.is_empty() && !data.contains_key(lf) && !merge {
             if let Some(init) = lc.get("initial").filter(|v| !v.is_null()) {
                 data.insert(lf.to_string(), init.clone());
             }
@@ -497,7 +561,7 @@ pub fn check_record(contract: &Value, at_: &str, raw: &Value, opts: &Options, wa
     if !errs.is_empty() {
         return Err(errs);
     }
-    Ok(Some(Item { at: at_.to_string(), ent, id, created, updated, version, data, files: file_specs, docs }))
+    Ok(Some(Item { at: at_.to_string(), ent, id, created, updated, version, data, files: file_specs, docs, merge }))
 }
 
 /// The `documents` of a line: `{"<document>": {...}}` or, for several kept

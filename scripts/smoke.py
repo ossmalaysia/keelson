@@ -116,7 +116,7 @@ c, r = mcp("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "
 check("mcp initialize", c == 200 and r["result"]["protocolVersion"] == "2025-06-18" and "tools" in r["result"]["capabilities"])
 c, r = http("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}); check("mcp notification -> 202", c == 202)
 c, r = mcp("tools/list"); names = {t["name"] for t in r["result"]["tools"]}
-check("mcp tools", {"describe_app", "create_record", "propose_change", "explain_record"} <= names)
+check("mcp tools", {"describe_app", "create_record", "propose_change", "list_changes", "get_change", "explain_record"} <= names)
 
 # --- build the app through MCP: propose -> human approves -> live, no restart
 crm = cli("init", "--template", "crm", os.path.join(d, "tpl")); check("cli init", crm.returncode == 0)
@@ -720,7 +720,7 @@ c, r = http("PATCH", f"{DEALS}/{d['id']}", {"title": "Sam deal 2"}, session=sam)
 c, r = http("GET", f"{DEALS}?cost=400", session=sam); check("cannot probe a hidden field through a filter", c == 400)
 c, r = http("GET", f"/api/v1/explain/Deal/{d['id']}", session=sam); check("explain does not reveal the hidden value", c == 200 and "margin" not in r["computed"] and "400" not in json.dumps(r))
 c, r = http("GET", "/api/v1/meta", session=sam); df = r["entities"]["Deal"]
-check("hidden fields are not even described to sales", "cost" not in df["fields"] and "margin" not in df["computed"] and df["can"] == {"create": True, "update": True, "delete": False})
+check("hidden fields are not even described to sales", "cost" not in df["fields"] and "margin" not in df["computed"] and df["can"] == {"create": True, "update": True, "delete": False, "merge": False})
 c, r = http("GET", "/api/v1/openapi.json", session=sam); check("nor in the API description", "cost" not in json.dumps(r["components"]["schemas"]["Deal"]))
 c, r = http("GET", "/api/v1/meta", session=fin); check("an entity you can never read is not described", "Deal" not in r["entities"] and "Company" in r["entities"])
 c, r = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "list_records", "arguments": {"entity": "Deal"}}}, session=siti)
@@ -742,8 +742,9 @@ check("builder: dry run does not read out hidden values or other people's record
 c, r = http("POST", "/api/v1/changes/validate", {"contract": LEAK})
 check("admin: dry run counts the records that break a rule", c == 200 and any("probe" in i for i in r["impact"]) and not any("Sam deal" in i for i in r["impact"]), str(r))
 c, lc = http("POST", "/api/v1/changes", {"contract": LEAK, "summary": "leak"}, session=bea); check("builder proposes", c == 201 and "probe" not in json.dumps(lc["report"]), str(lc))
-c, r = http("GET", f"/api/v1/changes/{lc['id']}", session=bea); c2, r2 = http("GET", "/api/v1/changes", session=bea)
-check("the stored report is redacted for builders", "probe" not in json.dumps(r["report"]) and "probe" not in json.dumps([x["report"] for x in r2["items"]]))
+c, r = http("GET", f"/api/v1/changes/{lc['id']}?contract=0", session=bea); c2, r2 = http("GET", "/api/v1/changes?report=1&limit=200", session=bea)
+listed = next((x["report"] for x in r2["items"] if x["id"] == lc["id"]), None)
+check("the stored report is redacted for builders", c == c2 == 200 and listed == r["report"] and "probe" not in json.dumps(listed) and any("admins only" in i for i in listed["impact"]))
 c, r = http("GET", f"/api/v1/changes/{lc['id']}"); check("and complete for the admin who decides", any("probe" in i for i in r["report"]["impact"]))
 http("POST", f"/api/v1/changes/{lc['id']}/reject", {})
 # rollups over hidden values, or over records someone may not read, are hidden too

@@ -6,11 +6,19 @@ mod list_bench_bridge;
 #[cfg(test)]
 mod ui_tests;
 #[cfg(test)]
+mod people_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod view_tests;
 #[cfg(test)]
 mod related_tests;
+#[cfg(test)]
+mod impact_tests;
+#[cfg(test)]
+mod changes_list_tests;
+#[cfg(test)]
+mod create_from_tests;
 #[cfg(test)]
 mod list_diff_tests;
 #[cfg(test)]
@@ -19,6 +27,10 @@ mod approvals_tests;
 mod assets_tests;
 #[cfg(test)]
 mod mcp_files_tests;
+#[cfg(test)]
+mod file_reuse_tests;
+#[cfg(test)]
+mod upload_link_tests;
 #[cfg(test)]
 mod automation_tests;
 #[cfg(test)]
@@ -43,6 +55,8 @@ mod unique_tests;
 mod oauth_tests;
 #[cfg(test)]
 mod locked_tests;
+#[cfg(test)]
+mod merge_tests;
 #[cfg(test)]
 mod lookup_tests;
 #[cfg(test)]
@@ -311,7 +325,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
         // one setup code and one brute-force brake for the whole server
-        let (setup_code, setup_code_file, throttle, mgr) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone());
+        let (setup_code, setup_code_file, throttle, mgr, gate) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone(), core.gate.clone());
         // threads open their connections one at a time (PostgreSQL can trip
         // over simultaneous CREATE TABLE IF NOT EXISTS)
         let backup_mgr = backup_mgr.clone();
@@ -332,6 +346,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             worker.setup_code_file = setup_code_file;
             worker.app.throttle = throttle;
             worker.remote_access = Some(mgr.clone());
+            worker.gate = gate.clone();
             worker.backups = Some(backup_mgr);
             worker.connectors = Some(std::sync::Arc::new(connector_mgr));
             while let Ok(req) = server.recv() {
@@ -951,6 +966,13 @@ fn remote_cmd(cmd: &str, rest: &[String]) -> i32 {
     }
     for i in report["impact"].as_array().into_iter().flatten() {
         println!("  ! {}", i.as_str().unwrap_or(""));
+    }
+    let already = report["already_true"].as_array().map(|a| a.len()).unwrap_or(0);
+    if already > 0 {
+        println!("already true on the live contract ({already}), not caused by this change:");
+        for i in report["already_true"].as_array().into_iter().flatten() {
+            println!("    {}", i.as_str().unwrap_or(""));
+        }
     }
     println!("class: {}", report["class"].as_str().unwrap_or("?"));
     if cmd == "propose" {

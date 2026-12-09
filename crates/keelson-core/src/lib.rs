@@ -10,11 +10,13 @@ pub mod automations;
 pub mod cases;
 pub mod blocks;
 pub mod changes;
+pub mod codes;
 pub mod connectors;
 pub mod db;
 pub mod display;
 pub mod documents;
 pub mod files;
+pub mod filelist;
 pub mod guides;
 pub mod http;
 pub mod import;
@@ -24,6 +26,7 @@ pub mod listing;
 pub mod views;
 pub mod lookups;
 pub mod mcp;
+pub mod merge;
 pub mod numbering;
 pub mod oauth;
 pub mod openapi;
@@ -32,10 +35,12 @@ pub mod pdf;
 pub mod push;
 pub mod pwa;
 pub mod related;
+pub mod create_from;
 pub mod remote_access;
 pub mod backups;
 pub mod search;
 pub mod stored_rollups;
+pub mod uploadlink;
 pub mod users;
 
 use auth::{Actor, Scope};
@@ -162,6 +167,21 @@ pub fn timezone_offset(contract: &Value) -> Result<i32, String> {
     }
 }
 
+/// A moment for people to read, in the workspace's time zone:
+/// `2026-12-06 11:14 (UTC+08:00)`, or `2026-12-06 03:14 UTC` without one.
+pub fn local_time(contract: &Value, millis: u64) -> String {
+    let off = timezone_offset(contract).unwrap_or(0);
+    let shifted = (millis as i64).saturating_add(off as i64 * 60_000).max(0) as u64;
+    let t = iso(shifted);
+    let day_time = format!("{} {}", &t[..10], &t[11..16]);
+    if off == 0 {
+        format!("{} UTC", day_time)
+    } else {
+        let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
+        format!("{} (UTC{}{:02}:{:02})", day_time, sign, a / 60, a % 60)
+    }
+}
+
 /// Gives the rules on this thread the current time and the workspace's time
 /// zone. Called at the start of every request, so all rules in one request
 /// see the same instant.
@@ -235,6 +255,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
         let _ = db.execute("ALTER TABLE _audit ADD COLUMN surface TEXT", params![]);
     }
     ddl.push_str(files::DDL);
+    ddl.push_str(uploadlink::DDL);
     ddl.push_str(connectors::DDL);
     ddl.push_str(connectors::sending::DDL);
     ddl.push_str(numbering::DDL);
@@ -243,6 +264,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(automations::DDL);
     ddl.push_str(push::DDL);
     ddl.push_str(stored_rollups::DDL);
+    ddl.push_str(merge::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
             ddl.push_str(&format!(
@@ -256,6 +278,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     let _ = db.execute(if db.is_postgres() { "ALTER TABLE _audit ADD COLUMN IF NOT EXISTS ip TEXT" } else { "ALTER TABLE _audit ADD COLUMN ip TEXT" }, params![]);
     documents::migrate(db);
     connectors::migrate(db);
+    push::migrate(db);
     // databases created by an earlier build of automations
     for m in automations::MIGRATIONS {
         let _ = db.execute(m, params![]);
@@ -510,6 +533,7 @@ pub fn create_workspace(db: &Connection, contract_path: &str, body: &str) -> Res
 pub fn check_contract(c: &Value) -> Vec<String> {
     let mut errs = views::check(c);
     errs.extend(related::check(c));
+    errs.extend(create_from::check(c));
     if let Err(e) = timezone_offset(c) {
         errs.push(e);
     }
@@ -573,6 +597,15 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                                 errs.push(format!("{prefix}: currency must name an enum or text field"));
                             }
                         }
+                        // `format: html`: a text value the screen shows rendered (sandboxed, no scripts)
+                        // with its source a click away; the value itself is stored and served as written
+                        if let Some(format) = fdef.get("format") {
+                            if format != "html" {
+                                errs.push(format!("{name}.{fname}: format must be `html`"));
+                            } else if fdef["type"] != "text" {
+                                errs.push(format!("{name}.{fname}: format `html` is only allowed on text fields"));
+                            }
+                        }
                     }
                 }
                 errs.extend(check_unique_keys(name, def));
@@ -581,6 +614,7 @@ pub fn check_contract(c: &Value) -> Vec<String> {
     }
     errs.extend(parts::check(c));
     errs.extend(check_locks(c));
+    errs.extend(merge::check(c));
     errs
 }
 
@@ -665,7 +699,8 @@ pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String,
         }
         .unwrap_or(0);
         if clash > 0 {
-            return Err((422, "not_unique", format!("{} must be unique: another {} already has {}", label(name, def), ent, v), Some(name.clone())));
+            let next = codes::next_free_note(db, ent, name, def, data);
+            return Err((422, "not_unique", format!("{} must be unique: another {} already has {}{}", label(name, def), ent, v, next), Some(name.clone())));
         }
     }
     // fields unique together (`unique: [a, b]`): checked only when every one has a value
@@ -725,7 +760,8 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
         let val = out.get(k).cloned().unwrap_or(Value::Null);
         let missing = val.is_null() || val.as_str().map(|s| s.is_empty()).unwrap_or(false);
         if missing {
-            if fdef.get("required").and_then(|r| r.as_bool()).unwrap_or(false) {
+            // a `code:` field is filled on create before this check, so it is never left empty
+            if fdef.get("required").and_then(|r| r.as_bool()).unwrap_or(false) || fdef.get("code").is_some() {
                 return Err((422, "required", format!("{} is required", label(k, fdef)), Some(k.clone())));
             }
             continue;
@@ -1446,8 +1482,11 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     let mut old_rec: Option<Value> = None;
     let id = match target {
         None => {
+            // an empty `code:` field gets the first free code made from its name
+            let mut input = input.clone();
+            codes::fill(db, ent, edef, &mut input)?;
             validated = validate(edef, &input, None)?;
-            plan = files::check(db, ent, None, edef, actor, &mut validated, None)?;
+            plan = files::check(db, contract, ent, None, edef, actor, &mut validated, None)?;
             data = rules(db, contract, ent, None, edef, None, validated, actor)?;
             if !access::can(db, contract, edef, actor, "create", &Value::Object(data.clone())) {
                 return Err(denied(&format!("create this {}", ent)));
@@ -1467,7 +1506,7 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             }
             let old = Value::Object(base.clone());
             validated = validate(edef, &input, Some(base))?;
-            plan = files::check(db, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
+            plan = files::check(db, contract, ent, Some(rid), edef, actor, &mut validated, Some(&old))?;
             // in one of `lock_states`, a move and nothing else (before a number is taken)
             check_lock_moves_as(ent, edef, &old, &validated, Some(actor))?;
             data = rules(db, contract, ent, Some(rid), edef, Some(&old), validated, actor)?;
@@ -1758,7 +1797,13 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
         }
         match method {
             "GET" => {
-                listing::get_one_shown(db, contract, actor, ent, edef, cur, query).map(|r| (200, r))
+                let stall = edef["lifecycle"]["field"].as_str().filter(|field| !hide.contains(*field))
+                    .and_then(|_| connectors::sending::stalled_record(db, ent, edef, id, &cur));
+                let mut record = listing::get_one_shown(db, contract, actor, ent, edef, cur, query)?;
+                if let Some((since, queued_at)) = stall {
+                    record["$sending"] = json!({"stalled_since": since, "queued_at": queued_at});
+                }
+                Ok((200, record))
             }
             "PATCH" | "PUT" => {
                 if !access::can(db, contract, edef, actor, "update", &cur) {
@@ -1812,6 +1857,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                     audit(db, ent, id, "delete");
                     automations::clock::on_delete(db, ent, id);
                     files::detach_record(db, ent, id);
+                    push::on_delete(db, ent, id)?;
                     Ok(())
                 })
                 .map_err(dberr)??;
@@ -1856,6 +1902,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "actor": actor.name, "scope": actor.scope.as_str(), "is_user": !actor.key && users::exists(&app.db, &actor.name),
             "roles": access::effective(&app.contract, &actor.roles), "sees_all_data": actor.all_data,
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
+            // the screen's build now served (pwa.rs): an open screen with another one offers a refresh
+            "build": pwa::build_tag(&http::ui_page()),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
         // ---- remote access: the status, read only on this surface (MCP, batch). Changes are
@@ -1864,7 +1912,9 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         (_, ["remote-access", ..]) => Err((403, "local_only", remote_access::LOCAL_ONLY.to_string(), None)),
         // ---- connectors: the native host's settings, status and sync (connectors/service.rs)
         ("GET", ["connectors", ent, "sends"]) => Ok((200, connectors::sending::list(app, actor, ent, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
-        ("GET", ["connectors"]) => Ok((200, connectors::service::call(actor, &app.contract, "status", None, &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("GET", ["connectors"]) => Ok((200, connectors::service::status(actor, app).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("GET", ["connectors", "jobs"]) => Ok((200, connectors::service::jobs(actor, app).map_err(|(c, code, m)| (c, code, m, None))?)),
+        ("POST", ["connectors", "jobs", "restart"]) => Ok((200, connectors::service::call(actor, &app.contract, "restart_jobs", None, &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
         ("PUT", ["connectors", ent, "settings"]) => Ok((200, connectors::service::call(actor, &app.contract, "settings", Some(ent), &Value::Object(parse_body(body)?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         ("POST", ["connectors", ent, action @ ("connect" | "disconnect")]) => Ok((200, connectors::service::call(actor, &app.contract, action, Some(ent), &Value::Object(parse_body(if body.trim().is_empty() { "{}" } else { body })?)).map_err(|(c, code, m)| (c, code, m, None))?)),
         ("GET", ["connectors", ent, "connect"]) => Ok((200, connectors::service::call(actor, &app.contract, "connect_state", Some(ent), &Value::Null).map_err(|(c, code, m)| (c, code, m, None))?)),
@@ -1885,10 +1935,16 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["notifications"]) => Ok((200, push::list(&app.db, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("POST", ["notifications", "read-all"]) => Ok((200, push::mark_read(&app.db, actor, None)?)),
         ("POST", ["notifications", id, "read"]) => Ok((200, push::mark_read(&app.db, actor, Some(id))?)),
+        ("POST", ["notifications", "clear-read"]) => Ok((200, push::clear(&app.db, actor, None)?)),
+        ("POST", ["notifications", id, "clear"]) => Ok((200, push::clear(&app.db, actor, Some(id))?)),
         ("GET", ["push", "key"]) => Ok((200, push::key_info(&app.db, actor))),
-        ("POST", ["push", "subscriptions"]) => Ok((201, push::subscribe(&app.db, actor, &parse_body(body)?)?)),
+        ("POST", ["push", "test"]) => Ok((200, push::send_test(&app.db, actor)?)),
+        ("POST", ["push", "subscriptions"]) =>Ok((201, push::subscribe(&app.db, actor, &parse_body(body)?)?)),
         ("DELETE", ["push", "subscriptions"]) => Ok((200, push::unsubscribe(&app.db, actor, &parse_body(body)?)?)),
         // ---- search across the app by record names and searchable fields (search.rs)
+        // ---- every file and kept document the person may open, in one list (filelist.rs)
+        ("POST", ["uploads"]) if !setup => Ok((201, uploadlink::create(app, actor, &Value::Object(parse_body(body)?))?)),
+        ("GET", ["files"]) if !setup => Ok((200, filelist::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("GET", ["search"]) if !setup => Ok((200, search::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         // ---- the approval inbox: records waiting for a decision the caller may make (inbox.rs)
         ("GET", ["inbox"]) if !setup => Ok((200, inbox::run(&app.db, &app.contract, actor, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
@@ -2087,8 +2143,12 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("GET", ["meta"]) if setup => Ok((200, json!({"setup": true, "entities": {}}))),
         ("GET", ["records", ent, id, "email"]) => Ok((200, connectors::sending::preview::get(app, actor, ent, id)?)),
+        // ---- merging two records into one: preview, then confirm (merge.rs)
+        ("POST", ["records", ent, id, "merge"]) if !setup => { need(actor, Scope::Use)?; merge::run(&app.db, &app.contract, actor, ent, id, body) }
         // ---- related records on a record's page (related.rs)
         ("GET", ["records", ent, id, "related"]) if !setup => { need(actor, Scope::Use)?; Ok((200, related::run_all(&app.db, &app.contract, actor, ent, id, full.split_once('?').map(|x| x.1).unwrap_or(""))?)) }
+        ("GET", ["records", ent, id, "create_from"]) if !setup => { need(actor, Scope::Use)?; Ok((200, create_from::run_all(&app.db, &app.contract, actor, ent, id)?)) }
+        ("GET", ["records", ent, id, "create_from", name]) if !setup => { need(actor, Scope::Use)?; Ok((200, create_from::run_one(&app.db, &app.contract, actor, ent, id, name)?)) }
         ("GET", ["records", ent, id, "related", section]) if !setup => { need(actor, Scope::Use)?; Ok((200, related::run_one(&app.db, &app.contract, actor, ent, id, section, full.split_once('?').map(|x| x.1).unwrap_or(""))?)) }
         // ---- the asset library and documents
         ("GET", ["assets"]) => Ok((200, assets::list(&app.db, &app.contract))),
@@ -2120,6 +2180,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             display::annotate(&app.contract, &mut m);
             // each related section's title, kind and rows shown (related.rs)
             related::annotate(&mut m);
+            // each create_from button's title (create_from.rs)
+            create_from::annotate(&mut m);
             approvals::annotate(&app.contract, actor, &mut m);
             m["contract_version"] = json!(changes::current_version(&app.db));
             Ok((200, m))
@@ -2135,17 +2197,51 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["contract"]) => {
             need(actor, Scope::Build)?;
             let yaml = changes::current_yaml(&app.db).or_else(|| std::fs::read_to_string(&app.contract_path).ok()).unwrap_or_default();
-            Ok((200, json!({"version": changes::current_version(&app.db), "contract": yaml, "cases": changes::current_cases(&app.db)})))
+            let version = changes::current_version(&app.db);
+            // `?outline=1`: the parts and their lines; `?part=<entity or section>`: one part's text;
+            // `?cases=0`: the whole contract without its tests (they can be larger than it)
+            let q = full.split_once('?').map(|x| x.1).unwrap_or("");
+            let arg = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(&format!("{}=", k))).map(pct);
+            if arg("outline").is_some_and(|v| v == "1" || v == "true") {
+                return Ok((200, json!({"version": version, "lines": yaml.lines().count(), "outline": changes::outline(&yaml)})));
+            }
+            if let Some(name) = arg("part").filter(|p| !p.is_empty()) {
+                let (text, lines) = changes::part(&yaml, &name).ok_or((404, "not_found", format!("the contract has no entity or section `{}`: ?outline=1 lists them", name), Some("part".to_string())))?;
+                return Ok((200, json!({"version": version, "part": name, "lines": lines, "text": text})));
+            }
+            if arg("cases").is_some_and(|v| v == "0" || v == "false") {
+                return Ok((200, json!({"version": version, "contract": yaml})));
+            }
+            Ok((200, json!({"version": version, "contract": yaml, "cases": changes::current_cases(&app.db)})))
         }
         ("GET", ["changes"]) => {
             need(actor, Scope::Build)?;
-            Ok((200, changes::change_for(changes::list(&app.db), actor.all_data)))
+            let mut limit = 25;
+            let mut offset = 0;
+            let mut with_report = false;
+            let query = full.split_once('?').map(|x| x.1).unwrap_or("");
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let num = |name: &str| pct(v).parse::<i64>().ok().filter(|n| *n >= 0).ok_or((400, "bad_request", format!("{} must be a number", name), Some(name.to_string())));
+                match pct(k).as_str() {
+                    "limit" => limit = num("limit")?.clamp(1, 200),
+                    "offset" => offset = num("offset")?,
+                    "report" => with_report = match pct(v).as_str() {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err((400, "bad_request", "report must be 0 or 1".into(), Some("report".into()))),
+                    },
+                    other => return Err((400, "unknown_filter", format!("the changes list takes limit, offset and report, not `{}`", other), Some(other.to_string()))),
+                }
+            }
+            Ok((200, changes::change_for(changes::list(&app.db, limit, offset, with_report)?, actor.all_data)))
         }
         ("POST", ["changes", "validate"]) => {
             need(actor, Scope::Build)?;
             let b = parse_body(body)?;
             let cases = cases_in(&b)?;
-            Ok((200, changes::report_for(changes::validate_with_tests(&app.db, &app.contract, b.get("contract").and_then(|c| c.as_str()).unwrap_or(""), cases.as_deref())?, actor.all_data)))
+            let text = changes::proposed_text(&app.db, &b)?;
+            Ok((200, changes::report_for(changes::validate_with_tests(&app.db, &app.contract, &text, cases.as_deref())?, actor.all_data)))
         }
         ("POST", ["changes"]) => {
             need(actor, Scope::Build)?;
@@ -2154,10 +2250,11 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             }
             let b = parse_body(body)?;
             let surface = CTX.with(|c| c.borrow().1.clone());
+            let text = changes::proposed_text(&app.db, &b)?;
             let chg = changes::propose_with_cases(
                 &app.db,
                 &app.contract,
-                b.get("contract").and_then(|c| c.as_str()).unwrap_or(""),
+                &text,
                 b.get("summary").and_then(|c| c.as_str()).unwrap_or(""),
                 &actor.name,
                 &surface,
@@ -2167,18 +2264,20 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("GET", ["changes", id]) => {
             need(actor, Scope::Build)?;
-            Ok((200, changes::change_for(changes::get(&app.db, id)?, actor.all_data)))
+            let q = full.split_once('?').map(|x| x.1).unwrap_or("");
+            let with_contract = !q.split('&').find_map(|kv| kv.strip_prefix("contract=")).map(pct).is_some_and(|v| v == "0" || v == "false");
+            Ok((200, changes::change_for(changes::get_with_contract(&app.db, id, with_contract)?, actor.all_data)))
         }
         ("POST", ["changes", id, "approve"]) => {
             need(actor, Scope::Owner)?;
             let (chg, new) = changes::approve(&app.db, &app.contract_path, id, &actor.name)?;
             app.contract = new; // hot swap: live for the next request, no restart
-            Ok((200, chg))
+            Ok((200, changes::change_for(chg, actor.all_data)))
         }
         ("POST", ["changes", id, "reject"]) => {
             need(actor, Scope::Owner)?;
             let note = serde_json::from_str::<Value>(body).ok().and_then(|b| b.get("note").and_then(|n| n.as_str()).map(|s| s.to_string())).unwrap_or_default();
-            Ok((200, changes::reject(&app.db, id, &actor.name, &note)?))
+            Ok((200, changes::change_for(changes::reject(&app.db, id, &actor.name, &note)?, actor.all_data)))
         }
         ("GET", ["versions"]) => {
             need(actor, Scope::Build)?;
@@ -2203,8 +2302,15 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/icon-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-512.png"))),
         "/assets/icon-maskable-512.png" => Some(("image/png", include_bytes!("../../../ui/assets/icon-maskable-512.png"))),
         "/assets/apple-touch-icon.png" | "/apple-touch-icon.png" => Some(("image/png", include_bytes!("../../../ui/assets/apple-touch-icon.png"))),
+        // a notification's badge (sw.js): one colour on a see-through ground, as Android draws
+        // a badge from its transparency only (a solid tile shows as a white square)
+        "/assets/badge.png" => Some(("image/png", include_bytes!("../../../ui/assets/badge.png"))),
         "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
+        // pdf.js (vendor/pdfjs), loaded by the screen's PDF viewer only when a PDF is opened;
+        // the version is in the path, so a new one is fetched at once
+        "/assets/pdfjs-5.7.284/pdf.min.mjs" => Some(("text/javascript", include_bytes!("../../../vendor/pdfjs/pdf.min.mjs"))),
+        "/assets/pdfjs-5.7.284/pdf.worker.min.mjs" => Some(("text/javascript", include_bytes!("../../../vendor/pdfjs/pdf.worker.min.mjs"))),
         _ => None,
     }
 }
@@ -2264,6 +2370,18 @@ mod field_type_tests {
         assert_eq!(query_page(&edef, "q=5000", items.clone()).unwrap().2, 1);
         assert_eq!(query_page(&edef, "q=", items.clone()).unwrap().2, 3);
         assert_eq!(query_page(&edef, "q=nothing", items).unwrap().2, 0);
+    }
+
+    #[test]
+    fn format_html_is_allowed_only_on_text_fields() {
+        let with = |f: Value| json!({"entities": {"Profile": {"fields": {"name": {"type": "text"}, "signature": f}}}});
+        assert!(check_contract(&with(json!({"type": "text", "format": "html"}))).is_empty());
+        let e = check_contract(&with(json!({"type": "text", "format": "markdown"})));
+        assert_eq!(e, vec!["Profile.signature: format must be `html`"]);
+        let e = check_contract(&with(json!({"type": "number", "format": "html"})));
+        assert_eq!(e, vec!["Profile.signature: format `html` is only allowed on text fields"]);
+        let computed = json!({"entities": {"Mail": {"fields": {"name": {"type": "text"}}, "computed": {"body": {"type": "money", "format": "html", "compute": "1"}}}}});
+        assert!(check_contract(&computed).iter().any(|m| m == "Mail.body: format `html` is only allowed on text fields"));
     }
 
     #[test]

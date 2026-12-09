@@ -7,8 +7,8 @@ mod queue;
 
 pub(crate) use contract::check;
 pub use message::{Attachment, Delivery, Message, Recipients, Reply};
-pub(crate) use queue::{enqueue, is_on, list, DDL};
-pub use queue::{tick, Settings};
+pub(crate) use queue::{enqueue, is_on, list, stalled_record, DDL};
+pub use queue::{tick, waiting, Settings, Waiting};
 
 use super::{Fact, FactType};
 use crate::auth::Actor;
@@ -45,6 +45,9 @@ pub(super) static RESULTS: &[Fact] = &[
 #[derive(Debug)]
 pub enum SendOutcome {
     Sent { sent_at: String, message_id: String },
+    /// Not sent. Retried (1, 5, 30 minutes) when `code` is 429 or 5xx, or when
+    /// `retry_after` is set: a connector marks "nothing reached the provider"
+    /// with `retry_after: Some(Duration::ZERO)` and no code.
     Failed { error: String, code: Option<String>, retry_after: Option<Duration> },
     Unknown { error: String },
 }

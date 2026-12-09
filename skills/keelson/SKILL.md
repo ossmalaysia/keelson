@@ -1452,7 +1452,30 @@ tool:
   `for_each` (more: the run fails before changing any); each record's
   actions count toward the 100 writes, and the writes fire other
   automations in the same chain (5 deep). One `for_each` cannot hold
-  another, nor `create` or `record:`. Contract checks: `entity` exists,
+  another, nor `record:`.
+- **Lines from a `for_each`**: its `do` may `create` one record per record
+  reached, values worked out on that record, with `link: <ref field>` set to
+  the record that fired (a line of it; leave that field out of `data`).
+  `from: <ref field>` starts at the record that link points at, and `via`
+  may go through one other record (`via: bin.zone`: stock records whose
+  bin is in the zone). Together: a new cycle count lists every stocked bin
+  in its zone,
+  ```yaml
+  when: { entity: CycleCount, created: true }
+  do:
+    - for_each:
+        entity: BinStock
+        from: zone
+        via: bin.zone
+        where: "on_hand > 0"
+        do:
+          - create: { entity: CountLine, link: count, data: { bin_stock: "id", expected_qty: "on_hand" } }
+  ```
+  A checklist from a template, a timesheet line per assignment, an
+  inspection item per asset at a site work the same way. A record reached
+  is made into a line once, however often the run is retried. A `create`
+  there cannot be named (`as`), and a `for_each` with `from` or a `via`
+  through another record cannot `notify`. Contract checks: `entity` exists,
   `via` is a ref of it to the entity that fired, `where` parses on it, its
   actions are valid for it, and neither `where` nor the automation's `if`
   reads a value the people who can read what it writes could not.

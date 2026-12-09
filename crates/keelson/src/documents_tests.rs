@@ -850,14 +850,18 @@ entities:
     fields:
       number: { type: text, numbering: { pattern: "INV-{seq:4}", on: issue } }
       note: { type: text }
-      status: { type: enum, values: [Draft, Issued], default: Draft }
+      status: { type: enum, values: [Draft, Pending, Approved, Issued, Withdrawn], default: Draft }
     lifecycle:
       field: status
       initial: Draft
-      states: [Draft, Issued]
+      states: [Draft, Pending, Approved, Issued, Withdrawn]
+      terminal: [Withdrawn]
       transitions:
-        - { name: issue, from: [Draft], to: Issued }
+        - { name: issue, from: [Draft, Approved], to: Issued }
+        - { name: approve, from: [Pending], to: Approved }
+        - { name: submit, from: [Draft], to: Pending }
         - { name: revise, from: [Issued], to: Draft }
+        - { name: withdraw, from: [Draft, Issued], to: Withdrawn }
     documents:
       invoice:
         title: Invoice
@@ -875,18 +879,34 @@ fn a_reissue_back_from_draft_keeps_its_number_and_adds_version_2() {
     let (_, other) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "other"}));
     let id = inv["id"].as_str().unwrap().to_string();
     let rec = format!("/api/v1/records/Invoice/{}", id);
-    let path = format!("/api/v1/documents/Invoice/{}/invoice", id);
+    let list_path = format!("/api/v1/documents/Invoice/{}", id);
+    let path = format!("{}/invoice", list_path);
     let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Issued"}));
     assert_eq!(c, 200, "{}", r);
     assert_eq!(r["number"], json!("INV-0001"));
     // the series moves on before the re-issue
     assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Invoice/{}", other["id"].as_str().unwrap()), json!({"status": "Issued"})).1["number"], json!("INV-0002"));
-    let (_, v1) = t.doc(&admin, &path);
+    let (c, v1) = t.doc(&admin, &path);
+    assert_eq!(c, 200);
     assert!(v1.contains("INVOICE INV-0001 first") && !v1.contains("keelson-draft"), "{}", v1);
     // revise back to Draft and change it: the number stays
     let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Draft", "note": "second"}));
     assert_eq!(c, 200, "{}", r);
     assert_eq!(r["number"], json!("INV-0001"), "a revised record keeps its number");
+    let (c, draft) = t.doc(&admin, &path);
+    assert_eq!(c, 200);
+    assert!(draft.contains("INVOICE INV-0001 second") && draft.contains("keelson-draft"), "{}", draft);
+    let (_, list) = t.json(&admin, "GET", &list_path, Value::Null);
+    assert_eq!(list["items"][0]["draft_current"], true);
+    assert_eq!(t.doc(&admin, &format!("{}?version=1", path)), (200, v1));
+    // review still shows the draft until it is issued
+    for status in ["Pending", "Approved"] {
+        assert_eq!(t.json(&admin, "PATCH", &rec, json!({"status": status})).0, 200);
+        let (c, data) = t.json(&admin, "GET", &format!("{}?format=json", path), Value::Null);
+        assert_eq!(c, 200);
+        assert_eq!(data["doc"]["final"], false);
+        assert_eq!(data["record"]["status"], status);
+    }
     // issuing again takes no new number and keeps version 2
     let (c, r) = t.json(&admin, "PATCH", &rec, json!({"status": "Issued"}));
     assert_eq!(c, 200, "{}", r);
@@ -895,13 +915,13 @@ fn a_reissue_back_from_draft_keeps_its_number_and_adds_version_2() {
     assert!(v2.contains("INVOICE INV-0001 second") && !v2.contains("keelson-draft"), "{}", v2);
     let (_, data) = t.json(&admin, "GET", &format!("{}?format=json", path), Value::Null);
     assert_eq!(data["doc"]["version"], json!(2));
-    // version 1 is still readable, exactly as issued
-    let (c, old) = t.doc(&admin, &format!("{}?version=1", path));
-    assert_eq!(c, 200);
-    assert_eq!(old, v1);
-    let (_, list) = t.json(&admin, "GET", &format!("/api/v1/documents/Invoice/{}", id), Value::Null);
+    let (_, list) = t.json(&admin, "GET", &list_path, Value::Null);
+    assert!(list["items"][0].get("draft_current").is_none());
     let versions: Vec<i64> = list["items"][0]["versions"].as_array().unwrap().iter().map(|v| v["version"].as_i64().unwrap()).collect();
     assert_eq!(versions, vec![1, 2]);
+    // withdrawal is terminal even though it can be reached from Draft
+    assert_eq!(t.json(&admin, "PATCH", &rec, json!({"status": "Withdrawn"})).0, 200);
+    assert_eq!(t.doc(&admin, &path), (200, v2));
     // and the series was not touched by the re-issue
     let (_, third) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "third"}));
     assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Invoice/{}", third["id"].as_str().unwrap()), json!({"status": "Issued"})).1["number"], json!("INV-0003"));

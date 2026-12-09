@@ -115,12 +115,32 @@ fn the_sample_is_a_layout_and_its_check_names_what_is_wrong() {
         (SAMPLE.replace("when: \"tax_rate > 0\" }\n                - { title: NET", "when: \"company.name == 'x'\" }\n                - { title: NET"), "reads through a link"),
         (SAMPLE.replace("asset: stamp, height", "asset: signature, height"), "asset `signature` is not declared"),
         (SAMPLE.replace("{date|DD/MM/YYYY}", "{date|fancy}"), "unknown format"),
+        (SAMPLE.replace("{date|DD/MM/YYYY}", "{date|lines:3-2}"), "unknown format"),
+        (SAMPLE.replace("title: QUOTATION\n", "title: { text: QUOTATION, bold: yes }\n"), "title.bold: must be true or false"),
+        (SAMPLE.replace("title: QUOTATION\n", "title: { bold: false }\n"), "title: needs `text`"),
+        (SAMPLE.replace("                then: { title: DATE", "                note: 42\n                then: { title: DATE"), "note: must be text"),
+        (SAMPLE.replace("              total: ", "              notes: wrong\n              total: "), "notes: must be a list"),
+        (SAMPLE.replace("              total: ", "              notes: [{ when: delivery }]\n              total: "), "notes[0]: needs `text` or `bullets`"),
+        (SAMPLE.replace("              total: ", "              notes: [{ bullets: cost }]\n              total: "), "`cost` is not a field of Quotation"),
+        (SAMPLE.replace("              total: ", "              notes: [{ text: \"{internal_note}\" }]\n              total: "), "`internal_note` is not shown to a customer"),
+        (SAMPLE.replace("total: { label:", "total: { bold: sometimes, label:"), "total.bold: must be true or false"),
+        (SAMPLE.replace("value: \"{delivery}\"", "value: \"{delivery}\", when: doc.first_line"), "doc.first_line"),
         (SAMPLE.replace("size: A4,", "size: A3,"), "page.size: must be one of"),
         (SAMPLE.replace("sums: { amount: subtotal", "sums: { amout: subtotal"), "`amout` is not the `value` of a column"),
         (SAMPLE.replace("        layout:\n", "        template: \"<p>x</p>\"\n        layout:\n"), "has both `layout` and `template`"),
         (SAMPLE.replace("        lines: { entity: QuotationLine, via: quotation, sort: position }\n        filename: \"{number}.pdf\"", "        filename: \"{number}.pdf\""), "the document has no `lines`"),
         (SAMPLE.replace("logo:  { kind: image, title: Company logo, required: true }", "logo:  { kind: font, title: Company logo, required: true }"), "asset `logo` is not a image"),
         (SAMPLE.replace("style: { color: \"#1d3557\" }", "style: { color: navy }"), "style.color"),
+        (SAMPLE.replace("style: { color: \"#1d3557\" }", "style: { fill: lavender }"), "style.fill"),
+        (SAMPLE.replace("style: { color: \"#1d3557\" }", "style: { grid: yes }"), "style.grid: must be true or false"),
+        (SAMPLE.replace("style: { color: \"#1d3557\" }", "style: { leading: 3 }"), "style.leading: must be a line height from 1 to 2"),
+        (SAMPLE.replace("style: { color: \"#1d3557\" }", "style: { gap: -2 }"), "style.gap: must be a non-negative length"),
+        (SAMPLE.replace("              title: QUOTATION\n", "              title: QUOTATION\n              rule: 1\n"), "rule: must be true or false"),
+        (SAMPLE.replace("                text: [\"{number|or:DRAFT}\"]\n", "                text: [\"{number|or:DRAFT}\"]\n                align: middle\n"), "align: must be left, center or right"),
+        (SAMPLE.replace("                text: [\"{number|or:DRAFT}\"]\n", "                text: [\"{number|or:DRAFT}\"]\n                joined: please\n"), "joined: must be true or false"),
+        (SAMPLE.replace("text: [\"{company_about}\"], at: bottom }", "text: [\"{company_about}\"], panel: tinted, at: bottom }"), "panel: must be true or false"),
+        // a lone box has no box before it to join
+        (SAMPLE.replace("text: [\"{company_about}\"], at: bottom }", "text: [\"{company_about}\"], joined: true, at: bottom }"), "unknown option `joined`"),
     ];
     for (yaml, want) in cases {
         let e = check(&yaml);
@@ -146,10 +166,144 @@ fn a_layout_draft_is_html_with_the_record_escaped() {
     assert!(html.contains("Attn: Puan Aisyah") && html.contains("Tax at 8% shown per line"));
     assert!(!html.contains("alt=\"stamp\""), "the stamp only once issued");
     assert!(T::header(&r, "Content-Disposition").contains(".html"));
+    assert_eq!(T::header(&r, "Cache-Control"), "private, no-store, no-transform");
     // no tax: the tax columns and the tax line go
     t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"tax_rate": 0, "attention": null}));
     let (_, html) = (0, String::from_utf8_lossy(&get(&mut t, &admin, &format!("/api/v1/documents/Quotation/{}/quotation", id)).body).to_string());
     assert!(!html.contains("NET PRICE") && !html.contains("Tax at") && !html.contains("Attn:"), "{}", html);
+}
+
+#[test]
+fn table_column_titles_break_at_newlines_in_html_and_pdf() {
+    let yaml = SAMPLE
+        .replace("style: { color: \"#1d3557\" }", "style: { color: \"#1d3557\", size: 9 }")
+        .replace("title: UNIT PRICE, value: unit_price, money: true", r#"title: "UNIT PRICE\n(RM)", value: unit_price, money: true, width: 58pt"#)
+        .replace("title: TAX, value: tax", r#"title: "TAX\n(RM & <)", value: tax, width: 50pt"#);
+    let mut t = ready(&yaml);
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 0);
+    let (status, line) = t.json(&admin, "POST", "/api/v1/records/QuotationLine",
+        json!({"quotation": id, "position": 3, "title": "Six-digit price", "quantity": 2, "unit_price": 210000, "cost": 0}));
+    assert_eq!(status, 201, "{}", line);
+
+    let path = format!("/api/v1/documents/Quotation/{}/quotation", id);
+    let r = get(&mut t, &admin, &path);
+    assert_eq!(r.status, 200);
+    let html = String::from_utf8(r.body).unwrap();
+    assert!(html.contains("UNIT PRICE<br>(RM)</th>") && html.contains("TAX<br>(RM &amp; &lt;)</th>"), "{}", html);
+
+    let r = get(&mut t, &admin, &format!("{}?format=pdf", path));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let text = page_text(&pdf_doc(&r.body), 1);
+    for want in ["UNIT PRICE\n(RM)\n", "TAX\n(RM & <)\n", "\n210,000.00\n", "\n33,600.00\n", "\n36,487.60\n"] {
+        assert!(text.contains(want), "expected {:?} in:\n{}", want, text);
+    }
+}
+
+/// The ruled paper: a light `fill` with dark text, a `grid`, a tighter
+/// `leading`, a rule under the header, the number and date as one joined
+/// pair of centred boxes, and the About box as a tinted panel.
+#[test]
+fn a_ruled_layout_draws_grid_fill_joined_boxes_and_a_panel() {
+    let yaml = SAMPLE
+        .replace("style: { color: \"#1d3557\" }", "style: { color: \"#1d3557\", fill: \"#d6dbec\", grid: true, leading: 1.28 }")
+        .replace("              title: QUOTATION\n", "              title: QUOTATION\n              rule: true\n")
+        .replace(
+            "              - title: \"QUOTATION #\"\n                text: [\"{number|or:DRAFT}\"]\n                then: { title: DATE, text: [\"{date|DD/MM/YYYY}\"] }\n",
+            "              - title: \"QUOTATION #\"\n                align: center\n                text: [\"{number|or:DRAFT}\"]\n              - title: DATE\n                joined: true\n                align: center\n                text: [\"{date|DD/MM/YYYY}\"]\n",
+        )
+        .replace("text: [\"{company_about}\"], at: bottom }", "text: [\"{company_about}\"], panel: true, at: bottom }");
+    assert!(changes::parse_and_check(&yaml).is_ok(), "{}", check(&yaml));
+    let mut t = ready(&yaml);
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 0);
+    let path = format!("/api/v1/documents/Quotation/{}/quotation", id);
+    let html = String::from_utf8_lossy(&get(&mut t, &admin, &path).body).to_string();
+    assert!(html.contains("9.5pt/1.28") && html.contains("background: #d6dbec") && html.contains(".lines th, .lines td { border: 1px solid #222; }"), "{}", html);
+    assert!(html.contains("blk top rule") && html.contains("class=\"box panel\""), "{}", html);
+    // the number and the date in one group, centred; the label of the total beside its sums
+    assert!(html.contains("<div class=\"group\" style=\"flex:2\"><div class=\"box\" style=\"flex:1;text-align:center;\"><h2>QUOTATION #</h2>"), "{}", html);
+    assert!(html.contains("<td></td><td class=\"lab\" colspan=\"2\">TOTAL (MYR)</td>"), "{}", html);
+    let r = get(&mut t, &admin, &format!("{}?format=pdf", path));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let d = pdf_doc(&r.body);
+    assert_eq!(d.get_pages().len(), 1);
+    let text = page_text(&d, 1);
+    for want in ["QUOTATION #", "DATE", "30/11/2026", "TOTAL (MYR)", "38,982.60", "ABOUT ANCHOR SPRINT"] {
+        assert!(text.contains(want), "`{}` not in:\n{}", want, text);
+    }
+}
+
+#[test]
+fn a_layout_draws_record_notes_in_the_table_and_below_joined_boxes() {
+    let yaml = SAMPLE
+        .replace("style: { color: \"#1d3557\" }", "style: { color: \"#1d3557\", grid: true, gap: 2.5mm }")
+        .replace("title: QUOTATION\n", "title: { text: QUOTATION, bold: false }\n")
+        .replace(
+            "                then: { title: DATE, text: [\"{date|DD/MM/YYYY}\"] }",
+            "                note: [\"PO Number: 42\"]\n              - { title: DATE, joined: true, text: \"{date|DD/MM/YYYY}\" }",
+        )
+        .replace("\"{detail}\"], bullets:", "\"{detail}\", { text: \"First line only\", when: doc.first_line }], bullets:")
+        .replace("              total: { label:", concat!(
+            "              notes:\n",
+            "                - { text: \"**Disclaimer:**\", bullets: delivery }\n",
+            "                - { text: \"{date|lines:4-}\" }\n",
+            "                - { text: Hidden, when: doc.final }\n",
+            "              total: { bold: false, label:",
+        ))
+        .replace("          - terms:", "          - text: [\"{company_address|lines:1-2}\", \"Special term\", \"{company_address|lines:3-}\"]\n          - terms:");
+    let errors = check(&yaml);
+    assert!(errors.is_empty(), "{errors}");
+    let mut t = ready(&yaml);
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 0);
+    let path = format!("/api/v1/documents/Quotation/{id}/quotation");
+    let html = String::from_utf8(get(&mut t, &admin, &path).body).unwrap();
+    assert!(html.contains("font-size:24pt;font-weight:normal;letter-spacing:normal;"));
+    assert!(html.contains(".blk { margin: 0 0 7.1pt; }"));
+    assert!(html.contains("</div></div><div class=\"box-note\""));
+    assert!(html.contains("<td class=\"\"><b>Disclaimer:</b><ul><li>Within 2 weeks of the purchase order</li></ul></td><td class=\"r fit\"></td>"), "{html}");
+    assert!(html.contains("font-weight:normal;\">TOTAL (MYR)</td>"));
+    assert!(html.contains("Level 5, Menara A<br>\nJalan Ampang<br>\nSpecial term<br>\n50450 Kuala Lumpur"));
+    assert_eq!(html.matches("First line only").count(), 1);
+    assert!(!html.contains("Hidden"));
+
+    let pdf = pdf_doc(&get(&mut t, &admin, &format!("{path}?format=pdf")).body);
+    let text = page_text(&pdf, 1);
+    let positions = ["QUOTATION", "PO Number: 42", "First line only", "Disclaimer:", "TOTAL (MYR)", "Special term"]
+        .map(|s| text.find(s).unwrap_or_else(|| panic!("{s} missing from {text}")));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(text.matches("First line only").count(), 1);
+
+    let bullets = (1..=40).map(|i| format!("Disclaimer item {i}")).collect::<Vec<_>>().join("\n");
+    let (status, record) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{id}"), json!({"delivery": bullets}));
+    assert_eq!(status, 200, "{record}");
+    let pdf = pdf_doc(&get(&mut t, &admin, &format!("{path}?format=pdf")).body);
+    assert!(!page_text(&pdf, 1).contains("Disclaimer:"));
+    let continued = page_text(&pdf, 2);
+    assert!(continued.contains("DESCRIPTION") && continued.contains("Disclaimer item 40") && continued.contains("TOTAL (MYR)"), "{continued}");
+}
+
+#[test]
+fn a_draft_banner_uses_the_margin_when_it_fits() {
+    let yaml = SAMPLE.replace("          - terms:", "          - page_break\n          - terms:");
+    for (yaml, in_margin) in [(yaml.clone(), true), (yaml.replace("margin: 14mm 14mm 18mm", "margin: 5mm 14mm 18mm"), false)] {
+        let mut t = ready(&yaml);
+        let admin = t.admin.clone();
+        let id = anchor(&mut t, 0);
+        let path = format!("/api/v1/documents/Quotation/{id}/quotation");
+        let r = get(&mut t, &admin, &format!("{path}?format=pdf"));
+        let pdf = pdf_doc(&r.body);
+        assert_eq!(pdf.get_pages().len(), 2);
+        let first = page_text(&pdf, 1);
+        let second = page_text(&pdf, 2);
+        let banner = "DRAFT: this document";
+        assert!(first.starts_with("DRAFT\n") && second.starts_with("DRAFT\n"));
+        assert_eq!(first.find(banner).unwrap() > first.find("QUOTATION").unwrap(), in_margin);
+        assert_eq!(second.contains(banner), in_margin);
+        let html = String::from_utf8(get(&mut t, &admin, &path).body).unwrap();
+        assert!(html.contains("<body><div class=\"keelson-draft\""));
+    }
 }
 
 #[test]
@@ -164,7 +318,7 @@ fn a_layout_is_drawn_as_a_pdf_by_keelson_itself() {
     assert_eq!(r.content_type, "application/pdf");
     assert!(T::header(&r, "Content-Disposition").starts_with("inline") && T::header(&r, "Content-Disposition").contains(".pdf"));
     assert_eq!(T::header(&r, "X-Content-Type-Options"), "nosniff");
-    assert!(T::header(&r, "Cache-Control").contains("no-store"));
+    assert_eq!(T::header(&r, "Cache-Control"), "private, no-store, no-transform");
     assert!(T::header(&r, "Content-Security-Policy").contains("frame-ancestors 'self'"));
     assert_eq!(T::header(&r, "Keelson-Warnings"), "", "Latin text and PNG images draw cleanly");
     let d = pdf_doc(&r.body);
@@ -175,12 +329,16 @@ fn a_layout_is_drawn_as_a_pdf_by_keelson_itself() {
     }
     assert!(!text.contains("(("), "brackets once: {}", text);
     assert!(r.body.len() < 120_000, "a one-page quotation with two small images is {} bytes", r.body.len());
+    let draft_data = get(&mut t, &admin, &format!("{}?format=json", path));
+    assert_eq!(draft_data.status, 200);
+    assert_eq!(T::header(&draft_data, "Cache-Control"), "no-store, no-transform");
     // issue: the PDF is kept beside the HTML, with the number, and never drawn again
     let (c, rec) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
     assert_eq!(c, 200, "{}", rec);
     assert_eq!(rec["number"], json!("Q-2026-0001"));
     let kept = get(&mut t, &admin, &format!("{}?format=pdf", path));
     assert_eq!(kept.status, 200);
+    assert_eq!(T::header(&kept, "Cache-Control"), "private, no-store, no-transform");
     assert!(T::header(&kept, "Content-Disposition").contains("Q-2026-0001.pdf"));
     let d = pdf_doc(&kept.body);
     let text = page_text(&d, 1);
@@ -193,8 +351,13 @@ fn a_layout_is_drawn_as_a_pdf_by_keelson_itself() {
     t.json(&admin, "PATCH", &format!("/api/v1/records/Customer/{}", cust), json!({"name": "Renamed Bhd"}));
     let again = get(&mut t, &admin, &format!("{}?format=pdf&version=1", path));
     assert_eq!(again.body, kept.body, "a kept PDF is never drawn again");
+    assert_eq!(T::header(&again, "Cache-Control"), "private, no-store, no-transform");
     let html = get(&mut t, &admin, &path);
+    assert_eq!(T::header(&html, "Cache-Control"), "private, no-store, no-transform");
     assert!(String::from_utf8_lossy(&html.body).contains("Sinar Maju") && T::header(&html, "Content-Disposition").contains("Q-2026-0001.html"));
+    let kept_data = get(&mut t, &admin, &format!("{}?format=json&version=1", path));
+    assert_eq!(kept_data.status, 200);
+    assert_eq!(T::header(&kept_data, "Cache-Control"), "no-store, no-transform");
     // a template document has no PDF from Keelson; the data object is the same as ever
     let (c, e) = t.json(&admin, "GET", &format!("/api/v1/documents/Quotation/{}/costing?format=pdf", id), Value::Null);
     assert_eq!(c, 415, "{}", e);
@@ -251,6 +414,91 @@ fn a_long_quotation_repeats_its_table_header_on_every_page() {
     }
     // fonts are subset: the file stays small
     assert!(r.body.len() < 250_000, "{} bytes for {} pages", r.body.len(), pages);
+}
+
+#[test]
+fn tighter_spacing_keeps_a_quotation_on_one_page() {
+    // With the default 5mm gap, 136mm leaves enough room for the compact pass.
+    let pdf = pagination_pdf(&pagination_layout(136), None);
+    assert_eq!(pdf.get_pages().len(), 1);
+    let y = page_text_baselines(&pdf, 1);
+    let mm = keelson_core::blocks::MM;
+    let body_to_terms = 9.5 * 1.4 + (136.0 + 2.0 * 3.0) * mm;
+    assert!((y[1] - y[2] - body_to_terms).abs() < 0.01, "expected compact gaps, got baselines {y:?}");
+
+    // With zero gaps and more content height, only the tight panel padding saves a page.
+    let pdf_tight = pagination_pdf(&pagination_layout(146), Some("0"));
+    assert_eq!(pdf_tight.get_pages().len(), 1);
+    for pdf in [&pdf, &pdf_tight] {
+        let text = page_text(pdf, 1);
+        for want in ["TERMS AND CONDITIONS", "Exclusions: Travel", "Disclaimer: Estimates", "ABOUT US", "Page 1 of 1"] {
+            assert!(text.contains(want), "{want} missing from {text}");
+        }
+    }
+}
+
+#[test]
+fn a_long_layout_keeps_normal_spacing_when_tighter_spacing_saves_no_pages() {
+    let pdf = pagination_pdf(
+        concat!(
+            "          - text: First block\n",
+            "          - text: Second block\n",
+            "          - spacer: 165mm\n",
+            "          - text: Continued\n",
+        ),
+        Some("4mm"),
+    );
+    assert_eq!(pdf.get_pages().len(), 2);
+    assert!(page_text(&pdf, 2).contains("Continued"));
+    let y = page_text_baselines(&pdf, 1);
+    let normal = 9.5 * 1.4 + 4.0 * keelson_core::blocks::MM;
+    assert!((y[1] - y[2] - normal).abs() < 0.01, "expected the original 4mm gap, got baselines {y:?}");
+}
+
+#[test]
+fn a_bottom_panel_carries_the_entire_preceding_block_to_page_two() {
+    let pdf = pagination_pdf(&pagination_layout(145), None);
+    assert_eq!(pdf.get_pages().len(), 2);
+    let first = page_text(&pdf, 1);
+    let second = page_text(&pdf, 2);
+    assert!(first.contains("Quotation details"));
+    for want in ["TERMS AND CONDITIONS", "Exclusions: Travel", "Disclaimer: Estimates", "ABOUT US"] {
+        assert!(!first.contains(want) && second.contains(want), "{want} should appear on page 2 only");
+    }
+}
+
+fn pagination_layout(spacer_mm: u32) -> String {
+    format!(concat!(
+        "          - text: Quotation details\n",
+        "          - spacer: {}mm\n",
+        "          - text: ['TERMS AND CONDITIONS', 'Exclusions: Travel', 'Disclaimer: Estimates']\n",
+        "          - box: {{ title: ABOUT US, text: About the company, at: bottom, panel: true }}\n",
+    ), spacer_mm)
+}
+
+fn pagination_pdf(layout: &str, gap: Option<&str>) -> lopdf::Document {
+    let (start, blocks) = SAMPLE.split_once("        layout:\n").unwrap();
+    let (_, costing) = blocks.split_once("      costing:\n").unwrap();
+    let gap = gap.map(|gap| format!(", gap: {gap}")).unwrap_or_default();
+    let yaml = format!("{start}        layout:\n{layout}      costing:\n{costing}")
+        .replace("size: A4,", "size: A5,")
+        // The two-line draft banner fits above this top margin.
+        .replace("margin: 14mm 14mm 18mm,", "margin: 15mm 14mm 17mm,")
+        .replace(r##"style: { color: "#1d3557" }"##, &format!(r##"style: {{ color: "#1d3557"{gap} }}"##));
+    let mut t = ready(&yaml);
+    let admin = t.admin.clone();
+    let id = anchor(&mut t, 0);
+    let r = get(&mut t, &admin, &format!("/api/v1/documents/Quotation/{id}/quotation?format=pdf"));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    pdf_doc(&r.body)
+}
+
+fn page_text_baselines(pdf: &lopdf::Document, page: u32) -> Vec<f32> {
+    let content = pdf.get_page_content(pdf.get_pages()[&page]).unwrap();
+    lopdf::content::Content::decode(&content).unwrap().operations.iter()
+        .filter(|op| op.operator == "Tm")
+        .map(|op| op.operands[5].as_float().unwrap())
+        .collect()
 }
 
 #[test]
@@ -577,4 +825,114 @@ entities:
     let r = get(&mut t, &sales, &format!("{}&preview=1", path));
     assert_eq!(r.status, 200);
     assert_eq!(image_sizes(&pdf_doc(&r.body)), vec![(340, 80)]);
+}
+
+/// One MCP tool call over `POST /mcp`: (isError, content).
+fn mcp(t: &mut T, key: &str, name: &str, args: Value) -> (bool, Vec<Value>) {
+    let (c, r) = t.json(key, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+    assert_eq!(c, 200, "{r}");
+    (r["result"]["isError"] == json!(true), r["result"]["content"].as_array().cloned().unwrap_or_default())
+}
+
+/// `get_document`: the PDF over MCP, the same file and the same checks as `?format=pdf`.
+#[test]
+fn get_document_returns_the_pdf_over_mcp_with_the_same_checks() {
+    let mut t = ready(SAMPLE);
+    let (admin, sales, nobody) = (t.admin.clone(), t.sales.clone(), t.nobody.clone());
+    let id = anchor(&mut t, 0);
+    let args = |extra: Value| {
+        let mut a = json!({"entity": "Quotation", "id": id, "document": "quotation"});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        a
+    };
+    let pdf_of = |content: &[Value]| -> Vec<u8> {
+        assert_eq!(content[1]["type"], json!("resource"), "{content:?}");
+        assert_eq!(content[1]["resource"]["mimeType"], json!("application/pdf"));
+        keelson_core::assets::unbase64(content[1]["resource"]["blob"].as_str().unwrap()).unwrap()
+    };
+    // a draft, drawn now and marked DRAFT
+    let (err, content) = mcp(&mut t, &sales, "get_document", args(json!({})));
+    assert!(!err, "{content:?}");
+    let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((meta["draft"].clone(), meta["version"].clone()), (json!(true), Value::Null), "{meta}");
+    let bytes = pdf_of(&content);
+    assert_eq!(meta["size"], json!(bytes.len()));
+    assert!(page_text(&pdf_doc(&bytes), 1).contains("DRAFT"));
+    // issued: the kept PDF, byte for byte what REST serves
+    let (c, _) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
+    assert_eq!(c, 200);
+    let rest = get(&mut t, &admin, &format!("/api/v1/documents/Quotation/{}/quotation?format=pdf", id)).body;
+    for a in [json!({}), json!({"version": 1})] {
+        let (err, content) = mcp(&mut t, &sales, "get_document", args(a));
+        assert!(!err, "{content:?}");
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((meta["draft"].clone(), meta["version"].clone()), (json!(false), json!(1)), "{meta}");
+        assert_eq!(pdf_of(&content), rest);
+    }
+    // preview: a draft again, from the record as it is now
+    let (_, content) = mcp(&mut t, &sales, "get_document", args(json!({"preview": true})));
+    assert!(page_text(&pdf_doc(&pdf_of(&content)), 1).contains("DRAFT"));
+    // refusals, each as REST answers them
+    let refused = |t: &mut T, key: &str, a: Value| -> Value {
+        let (err, content) = mcp(t, key, "get_document", a);
+        assert!(err, "should be refused: {content:?}");
+        assert_eq!(content.len(), 1, "no file with a refusal");
+        serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap_or_else(|_| json!({"code": content[0]["text"]}))
+    };
+    // someone who may not read the quotation gets what a missing one gets
+    let hidden = refused(&mut t, &nobody, args(json!({})));
+    let mut ghost = args(json!({}));
+    ghost["id"] = json!("no-such-quotation");
+    let missing = refused(&mut t, &nobody, ghost);
+    assert_eq!(hidden["code"], missing["code"]);
+    assert_eq!(hidden["code"], json!("not_found"));
+    assert_eq!(refused(&mut t, &admin, args(json!({"version": 9})))["code"], json!("not_found"));
+    assert_eq!(refused(&mut t, &admin, args(json!({"document": "costing"})))["code"], json!("pdf_not_available"));
+    assert_eq!(refused(&mut t, &admin, args(json!({"document": "nothing"})))["code"], json!("not_found"));
+    assert_eq!(refused(&mut t, &admin, args(json!({"version": 0})))["code"], json!("bad_request"));
+    assert_eq!(refused(&mut t, &admin, json!({"entity": "Quotation", "id": id}))["code"], json!("required"));
+    assert!(refused(&mut t, &admin, args(json!({"format": "html"})))["code"].as_str().unwrap().contains("unknown argument"));
+}
+
+/// The Files page lists a kept version only to those who may open it, the
+/// same as the record's own document list, under its document's title.
+#[test]
+fn the_files_page_lists_kept_versions_only_to_who_may_open_them() {
+    let mut t = ready(SAMPLE);
+    let (admin, sales, nobody) = (t.admin.clone(), t.sales.clone(), t.nobody.clone());
+    let id = anchor(&mut t, 0);
+    let (c, _) = t.json(&admin, "PATCH", &format!("/api/v1/records/Quotation/{}", id), json!({"status": "Issued"}));
+    assert_eq!(c, 200);
+    let kept = |t: &mut T, key: &str| -> Vec<Value> {
+        let (c, r) = t.json(key, "GET", "/api/v1/files?entity=Quotation", Value::Null);
+        assert_eq!(c, 200, "{r}");
+        r["items"].as_array().unwrap().iter().filter(|i| i["source"] == json!("document")).cloned().collect()
+    };
+    let docs = |t: &mut T, key: &str| -> Vec<(String, bool)> {
+        let (_, r) = t.json(key, "GET", &format!("/api/v1/documents/Quotation/{}", id), Value::Null);
+        r["items"].as_array().map(|a| a.iter().flat_map(|d| d["versions"].as_array().cloned().unwrap_or_default().into_iter().map(|v| (d["name"].as_str().unwrap().to_string(), v["may_open"] == json!(true)))).collect()).unwrap_or_default()
+    };
+    for key in [&admin, &sales] {
+        let listed: Vec<String> = kept(&mut t, key).iter().map(|i| i["doc"].as_str().unwrap().to_string()).collect();
+        let opens: Vec<String> = docs(&mut t, key).into_iter().filter(|(_, o)| *o).map(|(d, _)| d).collect();
+        let mut a = listed.clone();
+        a.sort();
+        let mut b = opens.clone();
+        b.sort();
+        assert_eq!(a, b, "the page lists exactly the versions this person may open");
+    }
+    let mine = kept(&mut t, &admin);
+    let q = mine.iter().find(|i| i["doc"] == json!("quotation")).expect("the issued quotation is listed");
+    assert_eq!((q["version"].clone(), q["type"].clone(), q["mime"].clone()), (json!(1), json!("pdf"), json!("application/pdf")));
+    assert!(q["kind"].as_str().is_some_and(|k| !k.is_empty()));
+    let body = get(&mut t, &admin, q["url"].as_str().unwrap()).body;
+    assert_eq!(&body[..4], b"%PDF");
+    assert!(kept(&mut t, &nobody).is_empty(), "someone who cannot read the quotation sees none of it");
+    // the same over MCP
+    let (err, content) = mcp(&mut t, &admin, "list_files", json!({"entity": "Quotation", "type": "pdf"}));
+    assert!(!err, "{content:?}");
+    let r: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert!(r["items"].as_array().unwrap().iter().any(|i| i["doc"] == json!("quotation")));
+    let (err, _) = mcp(&mut t, &admin, "list_files", json!({"folder": "x"}));
+    assert!(err, "an unknown argument is refused");
 }

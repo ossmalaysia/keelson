@@ -3,7 +3,7 @@
 // offline. Business data, sign-in, documents and files are never kept or
 // answered from here: those requests go straight to the server.
 const SHELL = 'keelson-shell-__VERSION__-swr1';
-const FILES = ['/', '/manifest.webmanifest', '/assets/icon.png?v=2', '/assets/icon-512.png', '/assets/icon-maskable-512.png'];
+const FILES = ['/', '/manifest.webmanifest', '/assets/icon.png?v=2', '/assets/icon-512.png', '/assets/icon-maskable-512.png', '/assets/badge.png'];
 const NETWORK_ONLY = ['/api/', '/mcp', '/oauth/', '/sw.js', '/app-icon.png', '/documents', '/files'];
 
 self.addEventListener('install', e => {
@@ -55,13 +55,21 @@ self.addEventListener('fetch', e => {
   if (FILES.includes(u.pathname + u.search)) e.respondWith(caches.match(r).then(m => m || fetch(r)));
 });
 
+// The notification's picture: the installed app's own icon, the first `any` icon of the
+// manifest (the app's square logo when it has one), else Keelson's. Never fails.
+const appIcon = () => caches.match('/manifest.webmanifest').then(r => r ? r.json() : null).then(m => {
+  const i = ((m && m.icons) || []).find(i => i && typeof i.src === 'string' && (i.purpose || 'any').split(' ').includes('any'));
+  return i && i.src.startsWith('/') && !i.src.startsWith('//') ? i.src : '/assets/icon.png?v=2';
+}).catch(() => '/assets/icon.png?v=2');
+
 // Web Push (keelson-core push.rs): the payload is only { id, title, body, url }.
+// The badge is the small status-bar icon: Android draws it from transparency only.
 self.addEventListener('push', e => {
   let d = {};
   try { d = e.data ? e.data.json() : {} } catch (x) { d = { title: e.data ? e.data.text() : '' } }
-  e.waitUntil(self.registration.showNotification(d.title || 'New notification', {
-    body: d.body || '', icon: '/assets/icon.png?v=2', badge: '/assets/icon.png?v=2', tag: d.id || undefined, data: { url: d.url || '', id: d.id || '' }
-  }).then(() => self.clients.matchAll({ type: 'window' })).then(cs => cs.forEach(c => c.postMessage({ type: 'notification' }))));
+  e.waitUntil(appIcon().then(icon => self.registration.showNotification(d.title || 'New notification', {
+    body: d.body || '', icon, badge: '/assets/badge.png', tag: d.id || undefined, data: { url: d.url || '', id: d.id || '' }
+  })).then(() => self.clients.matchAll({ type: 'window' })).then(cs => cs.forEach(c => c.postMessage({ type: 'notification' }))));
 });
 
 // A click opens the record the notification is about (in an open window if there is one) and marks it read.

@@ -111,7 +111,16 @@ struct P<'a> {
     t: Vec<(Tok, usize, usize)>,
     i: usize,
     _s: &'a str,
+    /// How deep the parser is in brackets, lists, calls and `!`/`-`: each
+    /// level is a few stack frames, so a formula like `((((...))))` 1,000
+    /// deep would overflow the stack and abort the whole server.
+    depth: usize,
 }
+
+/// The deepest nesting a formula may have. Real rules stay under 10; each level costs
+/// up to about 18 KB of stack in a debug build, so 32 levels fit well inside a
+/// 2 MB worker thread.
+pub const MAX_DEPTH: usize = 32;
 
 impl<'a> P<'a> {
     fn peek_op(&self, o: &str) -> bool {
@@ -178,8 +187,18 @@ impl<'a> P<'a> {
         }
         Ok(l)
     }
+    /// Run `f` one level deeper, refusing past `MAX_DEPTH`.
+    fn nested(&mut self, f: fn(&mut Self) -> Result<Expr, ExprError>) -> Result<Expr, ExprError> {
+        if self.depth >= MAX_DEPTH {
+            return err(format!("expression is nested more than {MAX_DEPTH} levels deep"));
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
     fn or(&mut self) -> Result<Expr, ExprError> {
-        self.bin_level(&["||"], Self::and)
+        self.nested(|p| p.bin_level(&["||"], Self::and))
     }
     fn and(&mut self) -> Result<Expr, ExprError> {
         self.bin_level(&["&&"], Self::eq)
@@ -207,12 +226,12 @@ impl<'a> P<'a> {
         let s = self.start();
         if self.peek_op("!") {
             self.i += 1;
-            let e = self.unary()?;
+            let e = self.nested(Self::unary)?;
             return Ok(self.mk(Kind::Not(Box::new(e)), s));
         }
         if self.peek_op("-") {
             self.i += 1;
-            let e = self.unary()?;
+            let e = self.nested(Self::unary)?;
             return Ok(self.mk(Kind::Neg(Box::new(e)), s));
         }
         self.primary()
@@ -350,6 +369,42 @@ pub fn code_candidates(name: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// The codes a field's `code:` option tries for `name`, in order, each
+/// exactly `len` characters: capital letters and digits from the name's
+/// words (A-Z, 0-9) after the trailing words in `drop` are left off (a legal
+/// form such as Sdn Bhd); initials first, then more of the first word, then
+/// of the others (`Calvindle` is `CAL` at 3, `Silvindle Junewick Sdn Bhd` is `SJI`),
+/// `X` for what is still missing; then the same cut short to make room for 2,
+/// 3, ... (`SJ2`, `S10`).
+pub fn exact_code_candidates(name: &str, len: usize, drop: &[String]) -> Vec<String> {
+    let all: Vec<Vec<char>> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_ascii_uppercase().chars().collect()).collect();
+    let mut words = all.clone();
+    while words.len() > 1 && words.last().is_some_and(|w| drop.iter().any(|d| d.eq_ignore_ascii_case(&w.iter().collect::<String>()))) {
+        words.pop();
+    }
+    let mut base: Vec<char> = words.iter().map(|w| w[0]).take(len).collect();
+    for w in &words {
+        for c in w.iter().skip(1) {
+            if base.len() >= len {
+                break;
+            }
+            base.push(*c);
+        }
+    }
+    base.resize(len, 'X');
+    let base: String = base.into_iter().collect();
+    let mut out = vec![base.clone()];
+    for n in 2..=CODE_TRIES {
+        let tail = n.to_string();
+        // keep at least one letter of the name
+        if tail.len() >= len {
+            break;
+        }
+        out.push(format!("{}{}", &base[..len - tail.len()], tail));
+    }
+    out
+}
+
 /// One `find` or `count`, as the host gets it.
 #[derive(Debug)]
 pub struct Find<'a> {
@@ -357,7 +412,8 @@ pub struct Find<'a> {
     pub count: bool,
     pub entity: &'a str,
     pub field: &'a str,
-    /// What `field` must equal: text, or a list of text (any of them).
+    /// What `field` must equal. Pass numbers for `number` and `money` fields,
+    /// or text for other fields. A list matches any of its values.
     pub value: &'a Value,
     /// `find(...).pick`: the one value of `pick` among the records found
     /// (those that have one), instead of the one record's id.
@@ -530,7 +586,7 @@ pub fn parse(src: &str) -> Result<Expr, ExprError> {
         return err("expression exceeds 4 KB");
     }
     let t = lex(src)?;
-    let mut p = P { src: src.chars().collect(), t, i: 0, _s: src };
+    let mut p = P { src: src.chars().collect(), t, i: 0, _s: src, depth: 0 };
     let e = p.or()?;
     if p.i != p.t.len() {
         return err("unexpected trailing input");
@@ -920,6 +976,30 @@ mod tests {
         assert!(eval(&parse("1/0").unwrap(), &json!({})).is_err());
     }
     #[test]
+    fn deep_nesting_is_refused_not_a_crash() {
+        // run on a small stack, like a server worker thread, so a missing
+        // limit shows as an abort here rather than only in production
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                for src in [
+                    format!("{}1{}", "(".repeat(1500), ")".repeat(1500)),
+                    format!("{}1{}", "[".repeat(1500), "]".repeat(1500)),
+                    format!("{}1{}", "abs(".repeat(800), ")".repeat(800)),
+                    format!("{}true", "!".repeat(3000)),
+                    format!("{}1", "-".repeat(3000)),
+                ] {
+                    let e = parse(&src).unwrap_err();
+                    assert!(e.0.contains("nested"), "{src:.20}: {e}");
+                }
+                let ok = format!("{}1{}", "(".repeat(MAX_DEPTH - 1), ")".repeat(MAX_DEPTH - 1));
+                assert_eq!(eval(&parse(&ok).unwrap(), &json!({})).unwrap(), json!(1));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
     fn trace() {
         let e = parse("deal.amount * 2 > 1000").unwrap();
         let (r, t) = eval_traced(&e, &json!({"deal": {"amount": 600}}));
@@ -1064,6 +1144,27 @@ mod tests {
         for bad in ["'dana'", "'dana@example'", "'Dana <dana@example.test>'", "'a@b.test, c@d.test'", "''", "null", "5"] {
             assert_eq!(r(bad), json!(false), "{bad}");
         }
+    }
+
+    #[test]
+    fn exact_codes_are_always_the_length_and_leave_off_legal_words() {
+        let drop: Vec<String> = ["SDN", "BHD", "BERHAD"].iter().map(|s| s.to_string()).collect();
+        let c = |n: &str, len: usize| exact_code_candidates(n, len, &drop);
+        assert_eq!(c("Silvindle Kestrel Nook Sdn Bhd", 3)[0], "SKN");
+        assert_eq!(c("Silvindle Junewick Sdn. Bhd.", 3)[0], "SJI", "two initials: more of the first word");
+        assert_eq!(c("Calvindle", 3)[0], "CAL");
+        assert_eq!(c("PRAVINDLE HOLLOWBRIDGE BERHAD", 3)[0], "PHR");
+        assert_eq!(c("Berhad", 3)[0], "BER", "a name that is only a legal word keeps it");
+        assert_eq!(c("Tavindell Arc Research Institute of Applied Studies (TARI)", 3)[0], "TAR", "initials, cut to the length");
+        assert_eq!(c("3Q", 3)[0], "3QX", "too few letters: X fills the rest");
+        assert_eq!(c("A", 3)[0], "AXX");
+        assert_eq!(c("星绒岬商行", 3)[0], "XXX");
+        assert_eq!(c("Aqz", 4)[0], "AQZX");
+        assert_eq!(&c("Calvindle", 3)[1..3], ["CA2", "CA3"]);
+        assert_eq!(c("Calvindle", 3)[9], "C10");
+        assert!(c("Calvindle", 3).iter().all(|x| x.len() == 3));
+        assert_eq!(c("Calvindle", 2).len(), 9, "at 2 long: CA, then C2 to C9");
+        assert_eq!(c("Acmewisp Ternwharf", 5)[0], "ATCME");
     }
 
     #[test]

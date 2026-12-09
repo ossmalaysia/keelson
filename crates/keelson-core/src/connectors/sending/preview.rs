@@ -23,7 +23,7 @@ pub(crate) fn get(app: &App, actor: &Actor, entity: &str, id: &str) -> Result<Va
             problems.push(super::MAILBOX_NOT_ALLOWED.into());
         }
         let msg = draft.preview(app, actor, &mut problems).map_err(failed)?;
-        let attachments: Vec<_> = msg.attachments.iter().map(|a| json!({"name": a.name, "mime": a.mime, "size": a.bytes.len()})).collect();
+        let attachments: Vec<_> = msg.attachments.iter().map(|a| json!({"name": a.name, "mime": a.mime, "size": a.bytes.len(), "url": a.url, "from": a.from})).collect();
         Ok(json!({"from": msg.from, "from_name": msg.from_name, "to": msg.recipients.to, "cc": msg.recipients.cc,
             "subject": msg.subject, "text": msg.text, "html": msg.html, "attachments": attachments, "reply": msg.reply_to.is_some(),
             "problems": problems, "stage": stage, "error": error, "sent_at": sent_at}))

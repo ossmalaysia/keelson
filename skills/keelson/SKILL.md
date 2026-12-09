@@ -73,6 +73,11 @@ database, or a CSV export), follow the Keelson port guide
 `keelson source inspect`, write the contract, map the old tables to it in a
 `map.yaml`, then `keelson import --from ... --map map.yaml` and prove it with
 `keelson import --verify`. Never load old records through the API or MCP.
+If the source app changed after the initial import, bring those changes in
+with `keelson import` merge lines (`{"entity": ..., "id": ..., "merge": true,
+"data": {only the changed fields}}`): they change records that exist and keep
+every field Keelson set since; `--actor <name>` names the writes in the audit
+log and `--dry-run` shows the counts first (docs/import.md).
 
 ### Accounts
 
@@ -155,10 +160,41 @@ keelson user list
    ```
 
    `diff` prints the plain-language changes and the impact on production data
-   without storing anything. Show that output to the user before proposing.
+   without storing anything. The impact is only what the change brings in or
+   makes worse (a rule broken by more records says how many it was on the live
+   contract); what is already true on the live contract (records an existing
+   rule refuses, such as issued lines that are locked, or a related section that
+   cannot run in the database) is listed apart as `already_true`, not caused by
+   the change. The invariant dry run works each record out as a save does,
+   rollups included. Show that output to the user before proposing.
    After `propose`, tell the user it is waiting for an admin on the Changes
-   page. Do not deploy a front-end that depends on the new fields until it is
+   page; each admin (owner) is also notified ("Contract change to review"). Do not deploy a front-end that depends on the new fields until it is
    approved.
+
+   **Proposing over MCP, without a shell** (no `keelson propose`): do not
+   re-type the whole contract, which for a large app takes minutes per call.
+   1. `get_contract` with no arguments: its `version` and the outline (each
+      top-level section and each entity, with its lines).
+   2. `get_contract` with `part` (an entity such as `Quotation`, or a section
+      such as `roles`): that part's YAML exactly as written.
+   3. `propose_change` with `summary`, `base_version` (the version you read)
+      and `edits`: a list of `{old, new}`, each `old` copied exactly from the
+      part and found once in the contract (add a neighbouring line if it
+      repeats; empty `new` removes it). It is validated and the contract
+      tests run first; the report (diff, impact, test results) comes back
+      with the change. `validate_change` takes the same arguments and stores
+      nothing: use it only to try something you may not propose.
+   A `stale_base` refusal means another version went live since you read:
+   read the part again and redo the edits. A test that fails in the report may
+   already fail on the live contract: `run_tests` without `contract` tells.
+   Check status with `list_changes` and a `limit` for a light page. Pass
+   `next_offset` as `offset` to keep reading. Use `get_change` with the change
+   `id` for its report and set `contract: true` if you need the proposed YAML
+   and test cases. `list_changes` with no arguments includes up to 200 reports.
+   Over REST: `GET /api/v1/contract?outline=1`, `?part=<name>`, `?cases=0`
+   (the whole contract without its tests); `POST /api/v1/changes` (and
+   `/changes/validate`) with `{summary, base_version, edits}`. Read changes with
+   `GET /api/v1/changes?limit=25` and one report with `GET /api/v1/changes/{id}?contract=0`.
 
 ## Contract format
 
@@ -197,7 +233,7 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - `money` option `currency`: the field holding the money's currency (`amount: { type: money, currency: currency }`, an enum or text field of the same entity), or a fixed code when every value is in one currency (`currency: MYR`). Views never add up money of different currencies.
-- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on).
+- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on), `code: { from: name, length: 3, drop: [SDN, BHD] }` (a `unique: true` text field left empty on create gets the first free code of exactly `length` characters made from the `from` field: initials, then more letters, the trailing `drop` words left off; a taken one gets 2, 3 ... as `SK2`; a taken code typed in is refused with the next free one named; when every code tried is taken the create is refused with `no_free_code`; such a field is never empty and need not be `required`), `format: html` (text fields, stored or computed: the screen shows the value rendered in a sandboxed frame with a Source button, and edits it as markup with a live preview; REST and MCP read and write the markup as written). A `file` field also takes `accept`, `max_mb`, `multiple` and `reuse` (see Files).
 - **Names people see** (optional): `title: Quotation line` on an entity
   is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
   gives every entity a `title` (its own, or its name in words:
@@ -253,6 +289,10 @@ entities:
   record's page shows below its fields: the records of another entity that
   link to it (a customer's contacts, deals and unpaid invoices). Nothing is
   stored; see Related records.
+- **Buttons that start another record** (optional): `create_from:` on an
+  entity, e.g. an invoice's "Record payment" that opens a payment filled in
+  from it, with its allocation line, saved in one step as the person; see
+  Starting a record from another.
 - **Record names** (`label` on the entity): what a record is called where
   another points at it (lists, pickers, AI clients). One field
   (`label: company_name`) or a text with `{field}` placeholders and the
@@ -264,6 +304,11 @@ entities:
   entity's `label` (`null` when there is none, or the person may not read a
   field it is made from). A person gets a record's name only if they may
   read that record and every field of its label.
+- **File kind** (`file_kind` on the entity, optional): an `enum` or `text`
+  field of the entity whose value names the kind of each file the record
+  holds on the Files page (`file_kind: kind` on a Document with kinds RFP,
+  PO, OTHER). Without it, a record's files show under the entity's title
+  (Mail, Quotation). See Files.
 - **Fields unique together**: `unique: [item, currency]` on the entity (next
   to `fields`) means no two records may share that pair (one price per item
   and currency). Give a list of lists for several sets:
@@ -315,13 +360,23 @@ use them, so any other front-end can show records the same way.
 
 - `list: [number, customer, status, total]`: the columns of a list (see
   Contract format).
-- `card: { title: name, subtitle: [code, owner], amount: total, badge: status }`:
+- `card: { title: name, subtitle: [code, owner], amount: total, badge: status, meta: [days_open, next_follow_up_at] }`:
   how a record looks as a card in a list on a phone (`subtitle` one or two
-  fields, `amount` a money or number value, no files).
+  fields, `amount` a money or number value, no files). `meta` (optional, one
+  or two fields) adds a small line under the subtitle, each value with its
+  label ("Days open 12 · Next follow-up 9 Dec"); an empty value is left out.
+  Every part is optional; without `card` the phone takes the name, the next
+  `list` columns, the first money and the first choice column, and no meta
+  line. A field the person may not read is left out of the card. Over MCP,
+  `list_records` on an entity with a `card` returns a compact summary: only
+  the card's fields, the name fields and `currency` beside a money amount
+  (plus `id`, `version`, `created_at`, `updated_at`), listed under `summary`
+  in the result; pass `all_fields: true` (or `fields`) for more. REST lists
+  are unchanged.
 - `form: [customer, contact, notes]`: the fields a form shows, in that
   order. Every required field without a default must be on it.
 - `page_size: 25`: records per page (1 to 200).
-- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. Without it, the newest record made comes first.
+- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. Without it, the newest record made comes first (`-created_at`), on the screen, REST and MCP alike. A sort on a field the caller may not read is dropped and the starting order used.
 - `sections`: groups of fields on the record view and the form, after the
   fields in no section:
 
@@ -491,6 +546,8 @@ a `ref` to its parent, then:
 ### Views (summaries)
 
 The built-in screen shows available views on Summaries, with date bounds and record drill-down.
+A drill-down lists the group's records as a table of the entity's `list` columns (less the
+grouped fields, which every row shares; a money column shows its currency), 20 to a page.
 
 A top-level `views:` map defines named summaries, computed fresh over the records
 this person may read. AI clients draw charts from the returned numbers.
@@ -708,6 +765,54 @@ Change review reports sections added, changed or removed and, for each
 added or changed one, which roles see it, which get a timeline without some
 sources, and which get nothing (withheld).
 
+### Starting a record from another (`create_from`)
+
+A button on a record's page that starts a new record of another entity,
+filled in from the record: an invoice's "Record payment" opens a payment with
+the customer, currency and amount still owed, and saves it together with its
+allocation to that invoice.
+
+```yaml
+Invoice:
+  create_from:
+    record_payment:
+      title: Record payment
+      when: "status == 'ISSUED' && outstanding > 0"
+      create: Payment
+      fill: { customer: customer, currency: currency, amount: outstanding, date: today() }
+      line:
+        entity: PaymentAllocation        # its part_of link to Payment is set by itself
+        fill: { document: id }
+        copy: { amount: amount }         # the payment's amount as saved
+```
+
+- `when` (optional) is checked on the record now; the button shows only
+  when it is exactly true. `fill` values are expressions on the record (its
+  computed values and links included; `user` too). Only stored fields of the
+  new record, not its lifecycle field or a numbered field.
+- `line` (optional) is one line of the new record: an entity with exactly
+  one `part_of: true` link to it. `copy` takes a value of the new record as
+  saved, so a person who changes the amount on the form changes the line too.
+- **Nothing is saved by the button.** The answer is the filled-in values and
+  a batch; the person (or the AI agent, or a custom front-end) may change
+  the values and saves the batch as themselves: every access rule, invariant
+  and lock applies, all or nothing. A button grants nothing.
+- **Who sees it.** Only someone who can read the record, may create the new
+  record and its line, may write each field it fills, and may read every
+  value its expressions read; for anyone else it is absent everywhere (404
+  by name). Change review names who gets each button.
+- **Screen**: the buttons show beside the moves on the record's page; the
+  form opens filled in, says what it starts from, and saves both in one step.
+- **REST and MCP** (`use` scope): `GET
+  /api/v1/records/{Entity}/{id}/create_from` → `{entity, id, buttons: [{name,
+  title, from, entity, values, line?: {entity, link, values, copy}, batch:
+  {operations}}]}` (only buttons that apply now); `.../create_from/{name}`
+  for one (409 `not_available` when `when` does not hold). MCP `start_from
+  {entity, id, name?}` answers the same. To save, send `batch` to `POST
+  /api/v1/batch` (MCP `batch_records`) after changing `operations[0].body`;
+  keep `$new.id` and `$new.<field>` as they are. Not on the Cloudflare Worker
+  (no batch there).
+
 ### Header and lines
 
 Mark a line's link to its header `part_of: true` when the line belongs to it:
@@ -785,6 +890,81 @@ Mark a line's link to its header `part_of: true` when the line belongs to it:
   answers with that operation's status and error plus `"operation": <index>`.
 - Not available on the Cloudflare Worker (`501 batch_not_supported`): there,
   send the writes one by one.
+
+### Merging duplicates
+
+Two records that are really one (a customer imported twice, one person with
+two contact records) are merged: every record that links to the duplicate is
+moved to the record kept, the kept record's empty fields are filled from the
+duplicate, and the duplicate is deleted or marked, as the contract says. An
+entity can be merged only when it has a `merge:` section:
+
+```yaml
+Customer:
+  merge:
+    roles: [admin]                 # required: who may merge (also needs update on both records)
+    refuse:                        # optional: rules that stop the merge, with the reason shown
+      - { when: "drop.accepted_quotations > 0", message: "Keep the customer with the accepted quotation" }
+    collapse:                      # optional: children with the same key become one
+      - { entity: Contact, via: customer, key: email_key }
+    keep:
+      set: { merged_codes: "drop.customer_code" }   # optional: values written on the kept record
+    drop: { set: { status: "'MERGED'", merged_into: "keep.id" } }   # required: `delete` or { set }
+```
+
+- Expressions see `keep`, `drop` (each record with its computed values) and
+  `user`; no `find`, `count` or `unique_code`. Names in `keep.set` and
+  `drop.set` must be fields; a `file` field cannot be set.
+- `collapse` names a child entity that has its own `merge:`, the `ref` linking
+  it here (`via`) and a field or stored computed value (`key`). Children of
+  the duplicate whose key matches one of the kept record's children are merged
+  into it first (with that entity's own rules, `refuse` aside); the others
+  move across.
+- Filling: only the kept record's empty fields, never its lifecycle field,
+  `unique` or numbered fields, `from` fields or `user` fields. A link to a
+  collapsed child points at the child kept.
+- Links move even into records locked by `lock_states` or a final stage (the
+  merge changes the link only); a record being sent (`lock_states` on an
+  entity with `send`) refuses the merge with `409 merge_busy`. The duplicate
+  itself must not be locked (`409 record_locked`: merge the other way round),
+  and a locked kept record cannot be filled or set.
+- After the merge every invariant and `unique` field of the records it
+  changed is checked; one that fails undoes the whole merge (`422
+  merge_refused`, naming the record and the rule). `delete` refuses with `409
+  in_use` while something the merge did not move still links to it.
+- Audit: each moved record notes `merge: <field> <old> → <new>`, the kept
+  record `merged <id> into this`, the duplicate `merged into <id>` (a
+  deleted one keeps its history under its old id). Each merge is logged in
+  `_merges` with its plan.
+
+Two steps, both as the person merging: `POST
+/api/v1/records/{Entity}/{keep}/merge` with `{"drop": "<id>"}` answers the
+preview (`keep` and `drop` with labels, `moves: [{entity, field?, count,
+ids, hidden?}]`: every linked record moves, but only those the caller may
+read are listed by id; `hidden` says how many others move too), `fill`,
+`keep_set`, `drop_action`, `collapse`, `warnings`) and a `confirm_token`
+with `expires_at`. Sending the same body with `confirm_token` within 10
+minutes merges and answers the plan with `merged: true`. The token works
+once, only for the same person and the same two records, and only while
+the plan is unchanged: a change in between refuses with `409 stale_preview`
+(preview again); a wrong or old token `bad_token`. A key (the AI agent's
+key included) may preview but never confirm (`403 person_required`), so a
+person signed in confirms. MCP: `preview_merge {entity, keep, drop}` and
+`merge_records {entity, keep, drop, confirm_token}`; show the person the
+preview and confirm only after they agree. `/api/v1/meta` sets `can.merge`
+on an entity the caller may merge (and shows the `merge` section only then).
+Refusals: `not_mergeable` (no `merge:`), `same_record`, `not_allowed`,
+`not_found` (either record unreadable), `merge_refused` (a `refuse` rule, with
+its message). Not on the Cloudflare Worker (`501 merge_not_supported`).
+
+The preview and result list a collapse only if both child records are readable
+before the merge, with `hidden_collapses` counting omitted entries by child entity.
+They omit the matching `value` if the key or any field it uses is hidden and use
+`null` for hidden labels.
+Hidden link fields leave `field` out of moves, count every id as `hidden`, and put omitted collapses in `hidden_collapses`.
+
+Test it with a case: `when: { merge: { entity: Customer, id: c1, drop: c2, as:
+{ user: kim, roles: [admin] } } }` runs the preview and its confirmation.
 
 ### Roles: who sees which records and fields
 
@@ -1179,7 +1359,8 @@ tool:
     or they differ. One field only (`.customer.name` is refused).
   - `count(Contact, email, sender)`: how many match. For "none", write
     `count(...) == 0`: `find(...) == null` also holds when several match.
-  - The value may be a list (`addresses(to)`): any of them matches.
+  - Use numbers for `number` and `money` fields, and text for other fields.
+    A list matches any of its values. Text is ignored on number and money fields.
   - An `email` field matches ignoring case and spaces; other text exactly
     (keep a lookup table's text lower-case, or find by an indexed computed
     `lower(trim(...))`).
@@ -1229,7 +1410,7 @@ tool:
 - **Test the rules** (`docs/contract-tests.md`): cases in `tests/*.yaml`
   beside the contract, each `name`, `given` (records by entity, `id` is the
   case's name for it), `when` (`create`, `update`, `delete`, `move: { entity,
-  id, name }` or `run: { automation, id }`, each with optional `as: <role> |
+  id, name }`, `merge: { entity, id, drop }` (see Merging duplicates) or `run: { automation, id }`, each with optional `as: <role> |
   { user, roles } | connector`; none: an administrator) and `expect` (`<Entity>:` the record
   acted on, `<id>:` a named record, a link as a nested map, `count`,
   `refused: <code>`, `notified: [role]`, `failed_runs`). `keelson test` runs
@@ -1287,7 +1468,11 @@ tool:
   Each person gets it in their notification list (`GET
   /api/v1/notifications`, MCP `list_notifications`; mark read with `POST
   /api/v1/notifications/{id}/read` or `/read-all`, MCP
-  `mark_notifications_read`) and, on each device where they turned
+  `mark_notifications_read`; take off the list with `POST
+  /api/v1/notifications/{id}/clear` or `/clear-read`, MCP
+  `clear_notifications`: kept, never deleted; when the record is deleted, or
+  merged away and deleted, its notifications are cleared for everyone in the
+  same step, so none leads to "not found") and, on each device where they turned
   notifications on, as a push. It is never sent about a record they cannot
   read, nor when the title, body, link, the automation's `if`, a date
   trigger's date or a schedule's `where` reads a value hidden from them (on
@@ -1473,10 +1658,11 @@ navigations in the background, and offers Reload when new HTML is available.
 
 | Call | Purpose |
 |---|---|
-| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), `?field.from=…&field.to=…` (inclusive; date, datetime, number, money, and `created_at`/`updated_at`; a plain `YYYY-MM-DD` on a datetime covers that whole day in `app.timezone`, e.g. `closed_at.from=2026-11-01&closed_at.to=2026-11-30`) or `?field.in=a,b` (any of 1 to 50 values; text, enum, ref, user, email, e.g. `status.in=WON,LOST`); MCP `list_records` takes the same keys in `filter`, search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field`, page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists. Add `?labels=1` for `_labels: { Entity: { id: name } }`: the names of the records listed and of every record their `ref` fields point at (only the ids on the page are read; show these instead of ids). Like `q`, `sort`, `limit` and `offset`, `labels` is never a filter on a field. MCP `list_records` takes `labels: true` |
+| `GET /api/v1/records/{Entity}` | list → `{ items: [...], total }`. Filter with `?field=value` (exact match, repeatable), `?field.from=…&field.to=…` (inclusive; date, datetime, number, money, and `created_at`/`updated_at`; a plain `YYYY-MM-DD` on a datetime covers that whole day in `app.timezone`, e.g. `closed_at.from=2026-11-01&closed_at.to=2026-11-30`) or `?field.in=a,b` (any of 1 to 50 values; text, enum, ref, user, email, e.g. `status.in=WON,LOST`); MCP `list_records` takes the same keys in `filter`, search with `?q=text` (any value containing it, ignoring case), sort with `?sort=field` or `?sort=-field` (none: the entity's `sort`, else newest made first; a `ref` field sorts by the name of the record it points at, ignoring case, a name the caller may not read last like an empty link), page with `?limit=N&offset=M`: when more records follow, the reply has `next_offset`. With no `limit` a list returns every record, so page long lists. Add `?labels=1` for `_labels: { Entity: { id: name } }`: the names of the records listed and of every record their `ref` fields point at (only the ids on the page are read; show these instead of ids). Like `q`, `sort`, `limit` and `offset`, `labels` is never a filter on a field. MCP `list_records` takes `labels: true` |
 | `POST /api/v1/records/{Entity}` | create |
 | `GET / PATCH / DELETE /api/v1/records/{Entity}/{id}` | read, partial update, delete. `GET ...?labels=1` adds `_labels` as on a list, for this record and the records it points at (MCP `get_record` with `labels: true`) |
 | `GET /api/v1/records/{Entity}/{id}/related[/{section}]` | the record's related sections (see Related records). MCP: `related` |
+| `POST /api/v1/records/{Entity}/{id}/merge` | merge a duplicate into this record: `{"drop": id}` previews, the same with `confirm_token` merges (see Merging duplicates). MCP: `preview_merge`, `merge_records` |
 | `GET /api/v1/search?q=text` | find records across the app by name and `searchable` fields, ignoring case → `{ items: [{ entity, id, label, match: { field, value } }], truncated }`. Only entities in the search (see Contract format), only fields and records the caller may read; entities in menu order, names starting with the text first. Bounded: `per_entity` (default 5, max 20), `limit` (default 20, max 50), a fixed number of rows read per entity and a time budget; `truncated: true` when more may exist. `&entity=Customer` (repeatable) searches only those. For a go-to box: show `label` (or `match.value` when it is `null`) and open `/records/{entity}/{id}`. MCP: `search_records` |
 | `GET /api/v1/explain/{Entity}/{id}` | computed values and rules with their evaluation trace |
 | `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
@@ -1511,6 +1697,60 @@ downloads it, and answers 404 when the caller cannot read the record or field.
 Errors: 422 `invalid_file`, `file_type_not_allowed`, `file_too_large`,
 `required`; 413 `too_large` (server cap `KEELSON_MAX_UPLOAD_MB`, default 10);
 501 `files_not_configured` when the server has no file storage (a Cloudflare Worker without an R2 bucket bound as `FILES`). Storage is a server setting; the contract never changes for it. Do not sort or filter on a file field.
+
+**Reusing a file already in the app** (`reuse: true` on the field, e.g. an
+email's attachments): the field also takes the id of a file already attached
+to another record (a proposal version, a mail attachment), when the writer may
+read that file now (the record and the field). It is linked, not copied: the
+owning record keeps it, taking it out of the field removes only the link, and
+whoever may read the field may read the file through it. `accept` and
+`max_mb` are checked as for an upload. A link already in the field is kept on
+later writes without a new check; if its owner lets go of the file, the link
+stays and reads as missing (an email preview names it, the send refuses). Any
+other id (one the writer cannot read, a field without `reuse`, someone else's
+pending upload, a file its owner let go of) is refused as `invalid_file`,
+exactly like an id that does not exist. A connector field (`from:`) cannot
+`reuse`. Kept document versions are not files: attach an issued document with
+an `attach_document` ref instead.
+
+**The Files page** (built in, every signed-in person): one list of every file
+the person may read, each pointing back to the record that holds it. It holds
+the files attached to records (only a live attachment, in a field the person
+may read, on a record they may read; a file linked with `reuse` shows once,
+at its owner) and the kept versions of documents (an issued quotation's PDF)
+the person may open. Nothing is copied: each row is a reference. Search,
+filter by file type and by document type (the entity's `file_kind` field,
+else its title), sort, page. `GET /api/v1/files?q=&type=&kind=&entity=&sort=&limit=&offset=`
+answers `{ items, total, next_offset, types, kinds }`; each item has `key`,
+`source` (`file` or `document`), `file_id` and `field` or `doc` and
+`version`, `name`, `mime`, `type` (pdf, image, spreadsheet, presentation,
+document, email, archive, text, other), `size`, `at`, `kind`, `entity`,
+`entity_title`, `record_id`, `record_label` and `url` (download it there:
+`GET /api/v1/files/{id}`, or the document's PDF). `sort` is `name`, `at`,
+`size`, `kind` or `type`, `-` first for descending (default `-at`); `limit`
+defaults to 50, at most 200; `q` matches the name, the record's name or the
+kind, ignoring case. `types` and `kinds` count each value among the files
+that pass the filters. Any other parameter is a 400 `bad_request`. Over MCP:
+`list_files` with the same arguments; to put a listed file on an email, set
+its `file_id` in a `reuse` field (a kept document version goes through its
+`attach_document` ref).
+
+**Upload link** (any file over a few KB, when the caller has a code or shell
+tool): `create_upload_link { name, mime? }` over MCP, or `POST
+/api/v1/uploads { name, mime? }`, answers `{ url, expires_at, name, max_mb,
+how }`. Send the raw bytes to `url` with `PUT` or `POST`, no sign-in:
+`curl -sS -T proposal.pdf '<url>'`. That answers `201 { id, name, mime, size,
+sha256 }`, a pending file of whoever asked for the link, exactly as
+`POST /api/v1/files`; attach it the same way. The link is the permission: one
+file, 10 minutes, only its SHA-256 is kept. Refusals at the link: 404
+`not_found` (unknown), 409 `link_used`, 410 `link_expired`, 400 `empty_file`,
+413 `too_large` (the last two leave the link usable). Asking: 422 `required`
+(no name), 400 `bad_request` (another argument), 429 `too_many_links` (20
+unused at once). Without `mime` the upload's `Content-Type` is used. Why: over
+MCP `upload_file` makes the model write the file out as base64 inside the
+call, about 100,000 tokens for a 110 KB PDF. A sign-in gate in front of the
+server (Cloudflare Access) must let `/api/v1/uploads/` through, as it does
+`/mcp`.
 
 **Over MCP** (the AI agent filing a photo of a name card, a PDF): the same two
 steps. `upload_file { name, mime, content_base64 }` stores the file exactly as
@@ -1586,7 +1826,7 @@ print only.
         filename: "{number}.pdf"  # optional; {field} of the record (what the document may show)
         freeze_on: issue          # optional; a named move of the lifecycle
         page: { size: A4, margin: 14mm, footer: "Page {page} of {pages}" }  # A4 | A5 | Letter | 80mm (receipt roll)
-        style: { color: "#1d3557" }   # optional: font (a font asset), size (pt, default 9.5)
+        style: { color: "#1d3557" }   # optional: font (a font asset), size (pt, default 9.5), fill (light colour for table and box headings), grid: true (cell borders, centred headings, and separate box group heights), leading (line height 1 to 2, default 1.4), gap (space between blocks, default 5mm)
         layout:
           - header: { logo: logo, title: QUOTATION, text: ["**{company_name}**", "{company_address}"] }
           - table:
@@ -1601,30 +1841,57 @@ print only.
 
 | Block | Options |
 |---|---|
-| `header` | `logo` (an image asset, or `{ field, asset }`: see Images below), `title`, `text` (lines) |
-| `boxes` | a list of `{ title, width (share, 2 = twice as wide), text, then: { title, text } }` side by side |
-| `box` | `{ title, text, at: bottom }` (`at: bottom`: at the foot of the last page) |
+| `header` | `logo` (an image asset, or `{ field, asset }`, see Images below), `title` (text, or `{ text, bold: false }` for a regular 24pt title with normal letter spacing), `text` (lines), `rule: true` (a thin line under it) |
+| `boxes` | A list of `{ title, width, text, then: { title, text }, align, joined: true, note }` side by side. A width of 2 is twice as wide as 1. `joined: true` puts the box against the preceding box. `note` gives left-aligned, unboxed lines below the whole group. |
+| `box` | `{ title, text, at: bottom, align, panel: true, note }`. `at: bottom` keeps the box at the foot of the last page. `panel` adds shading and a coloured rule and title. `note` gives left-aligned, unboxed lines below the box. |
 | `text` | text, a list of lines, or `{ text, size, align, color }` |
-| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a field of newline-separated items), align, money: true, width (2, "30%" or 25mm; numbers fit their content by default), when }]`, `total: { label, sums: { <column value>: <record field> or sum }, when }`, or a list of such rows (see Total rows) |
+| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a line field of newline-separated items), align, money: true, width (2, "30%" or 25mm), when }]`, `notes: [{ text, bullets, when }]`, `total: { label, sums: { <column value>: <record field> or sum }, bold, when }` or a list of total rows (see below) |
 | `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
 | `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
 
+Use `style.gap: 3mm` to set the spacing between blocks and above blocks
+anchored at the foot of a PDF page.
+For a multi-page PDF, Keelson tries smaller gaps and, on the tightest pass,
+less vertical padding in bottom boxes, using the first pass that saves a
+page. If overflow would leave an `at: bottom` box alone on a new page,
+the preceding block moves with it when both fit on that page.
+
 - **Text**: `{field}` of the record (fields, computed values, totals,
   lookups, `id`); inside a table column, `{field}` of the line;
   `{doc.version}`, `{doc.title}` anywhere. Formats: `{date|DD/MM/YYYY}` (the
   tokens of `date()` in expressions), `{amount|money}` → `1,234.50`,
-  `{name|upper}`, `{number|or:DRAFT}` (text when empty). `**bold**` is the
+  `{name|upper}`, `{number|or:DRAFT}` (text when empty).
+  `{terms|lines:1-3}` selects lines 1 through 3, and `{terms|lines:4-}`
+  selects from line 4 to the end. Line numbers start at 1 and both ends
+  are inclusive. `{terms|before:Order Confirmation}` keeps the lines before
+  the first line that starts with that text, and `{terms|from:Order
+  Confirmation}` keeps that line and the rest (case and leading spaces are
+  ignored; with no such line, `before:` keeps every line and `from:` none),
+  so a fixed line can sit in the middle of text a person typed. Add
+  `|labels` to any of these (`{terms|labels}`,
+  `{terms|from:Order Confirmation|labels}`) to print each line's leading
+  label in bold: the text up to a colon within the first 40 characters
+  that is followed by a space ("**Payment Terms:** 30 days"; "10:30" and
+  links are left alone). `**bold**` is the
   only markup; values are shown as they are (never markup, always escaped).
   A line whose placeholders are all empty disappears (`Attn: {attention}`),
   and a value with line breaks makes several lines. A text line may be
-  `{ text, when }`.
+  `{ text, when }`. In a table column's text, `doc.first_line` is true on
+  the first rendered line row.
 - **`when:`** is an expression over the record (`tax_rate > 0`,
   `doc.final`, `company_about`); a value that is not true or false shows the
   part when it is not empty. Read linked values through a computed lookup
   field, not `customer.name`.
-- **Total rows**: `total` is one row or a list of rows under the lines.
+- **Table notes** go between the line rows and totals. Each note draws its
+  text and optional bullets in the first visible column and leaves the
+  other cells empty. Its `text`, newline-separated `bullets` field, and
+  `when` read the document record. A note with no text or bullets disappears.
+  Numeric columns fit their content by default.
+- A newline (`\n` in a double-quoted YAML column `title`) starts a new line in the header cell in HTML and PDF.
+- **Total rows** use `total` for one row or a list of rows under the lines
+  and notes. Use `bold: false` for regular weight.
   A row with `group: <a line field>` becomes one row per value of that
   field among the lines shown, each adding up only its own lines (its
   `sums` must all be `sum`); in its `label` and `when`, `{rate}` is that
@@ -1691,6 +1958,9 @@ MCP `get_document_data` carry exactly the same data.
 
 - **Draft, then kept.** Until the record makes the `freeze_on` move, the
   document is drawn from the record as it is now, with a DRAFT banner.
+  A layout PDF places it in the top margin on each page if it fits, or
+  before the first block if it needs more room. The watermark sits behind
+  the content.
   On that move it is drawn once, from the record exactly as that write
   saves it (`PATCH {status: Issued, tax_rate: 10}` issues it at 10%, line
   taxes included), and kept exactly (a layout's HTML and PDF both): later
@@ -1736,7 +2006,10 @@ MCP `get_document_data` carry exactly the same data.
   `?preview=1` a draft from the record as it is now; add `format=pdf` for
   the PDF (a layout only: a template answers `415 pdf_not_available`), or
   `format=json` for the data the document sees, for a front-end or an AI.
-  MCP: `list_documents`, `get_document_data`. The built-in screen has a
+  Documents are served with `Cache-Control: no-transform`, which tells proxies such as Cloudflare to skip rewrites such as email obfuscation and minification.
+  MCP: `list_documents`, `get_document_data`, and `get_document` for the
+  PDF itself (same arguments; the same checks as `format=pdf`; a draft is
+  marked DRAFT on every page and answers `draft: true`). The built-in screen has a
   **Documents** button on each record; a layout opens as its PDF (with
   Print), a template as HTML.
 
@@ -1941,9 +2214,17 @@ front-end's own server makes every Keelson call. Two ways to sign people in:
   name, e.g. `Job.technician: { type: user }` and the rule
   `where: "technician == user.name"`. For a staff list, give the staff entity
   a `login: { type: user, unique: true }` field.
-- `GET /api/v1/whoami` → `{ actor, scope, roles, sees_all_data }`: who is signed
-  in and with which roles; use it to choose what to show.
+- `GET /api/v1/whoami` → `{ actor, scope, roles, sees_all_data, version,
+  build, contract_version }`: who is signed in and with which roles; use it
+  to choose what to show. `build` and `contract_version` say what is live.
 - `GET /api/v1/people` → every account name, for a "choose a person" list.
+- Admin only (`owner`): `GET /api/v1/users` (MCP `list_people`) → every
+  account with `name`, `role` (access: use, build or owner), `created_at` and
+  `roles` (its app roles). The built-in record view shows an admin the roles
+  of the account in a `type: user` field, read only, with a link to Settings
+  → People, where roles are changed. Use this to check what someone can
+  really do rather than a text field on a staff record: app roles live only
+  on the account, and an expression cannot read another account's roles.
 - Admin only (`owner`), to let a manager add staff from your front-end:
   `POST /api/v1/users` `{"name", "password", "role": "use"}`, then
   `POST /api/v1/users/{name}/roles` `{"roles": ["technician"]}`;
@@ -1972,7 +2253,7 @@ REST endpoints (prefix `/api/v1`):
 
 | Method and path | Body | Result |
 |---|---|---|
-| `GET /remote-access` | — | Admin status, including `can_change`, connection state, public URL and startup override. |
+| `GET /remote-access` | — | Admin status, including `can_change`, connection state, public URL, startup override and `gate` (a sign-in gate in front: `seen`, `kind`, `last_seen_at`, `ai_paths_open_last_at`, `watching_since`; informational). |
 | `POST /remote-access/login` | `{}` | Sign-in state and approval link, when ready. |
 | `GET /remote-access/login` | — | Sign-in state (`idle`, `waiting`, `approved`, `failed`) and domains. |
 | `POST /remote-access/named` | `{"hostname":"crm.example.com","tunnel_name":"keelson"}` | Status and `saved: true`; tunnel name is optional. |
@@ -2003,6 +2284,32 @@ win over saved settings; remove the override and restart before changing setting
 The settings, state and temporary sign-in files are mode `0600` on Unix; sign-in runs
 in an isolated folder, never the real `~/.cloudflared`. See `docs/remote-access.md`.
 
+#### A sign-in gate in front (Cloudflare Access): troubleshooting
+
+`gate` in `remote_access_status` (or `GET /remote-access`) says what the server noticed since it
+started, in memory only. It is informational: Keelson never verifies the gate's header and never
+uses it for sign-in. When the person reports a problem with a gate in front:
+
+1. Call `remote_access_status` and read `gate`.
+2. `seen: false` with `mode` `named`: either no gate is set up, or nobody signed in has opened the
+   public address since the server started (`watching_since`). Ask the person to open the public
+   address once, signed in, then read it again. Still `false`: no gate is in front; anyone who finds
+   the address reaches Keelson's own sign-in. Setting one up is done in Cloudflare by the person,
+   not by you (see `docs/remote-access.md`, "A sign-in gate in front").
+3. `seen: true` and an AI client cannot connect: `ai_paths_open_last_at` null means no request to
+   `/mcp`, `/oauth/token`, `/oauth/register` or an upload link got past the gate. The gate must let exactly these
+   through (plus the four `/.well-known/oauth-*` paths, and `/api/v1/uploads/` for upload links); ask the person to add a Bypass for them.
+   `/oauth/authorize` stays behind the gate: it is opened in the person's own browser.
+4. `seen: true` and `ai_paths_open_last_at` recent but the client still fails: the gate is not the
+   cause; check the client's key or sign-in as usual (a 401 from `/mcp` is Keelson's own answer).
+5. The installed app shows the gate's sign-in when its gate session ends; that is expected. If it
+   says the sign-in page did not open, ask the person to reload the page.
+
+After a gate is removed, `seen` stays `true` (with the old `last_seen_at`) until Keelson restarts.
+Any request through the tunnel can move `ai_paths_open_last_at`, signed in or not.
+
+Never ask for, paste or log the gate's header or cookie values.
+
 ### The built-in screen as an installed app (PWA)
 
 The screen at `/` installs as an app on phones and computers, for any
@@ -2019,12 +2326,24 @@ business data in them:
   maskable 512 px one.
 - `GET /sw.js` (`Service-Worker-Allowed: /`, `Cache-Control: no-store`), a
   service worker that keeps only the app shell: the page, its icons and the
-  manifest, under a name made of the engine version and a hash of the page,
-  so an update replaces it on the next visit. The page comes from the
-  network first; the kept copy is used only offline, where the screen says
-  "You're offline" instead of showing anything. It never answers for
-  `/api/`, `/mcp`, `/oauth/`, documents or files: data and sign-in always go
-  to the server.
+  manifest, under a name made of the engine version and a hash of the page
+  (the build, e.g. `0.9.0-1a2b3c4d`), so an update replaces it. Opening the
+  app shows the kept page at once and checks for a newer one behind it. It
+  never answers for `/api/`, `/mcp`, `/oauth/`, documents or files: data and
+  sign-in always go to the server.
+
+**Which build and contract are live.** `GET /api/v1/whoami` gives `version`
+(the engine), `build` (the screen now served) and `contract_version`. The
+served page carries its own build (`<meta name="keelson-build">`), and the
+menu's foot shows "Keelson vX" (hover: the screen's build) and "Contract
+vN". An open screen asks `whoami` when it comes back into view and once a
+minute; when the build or the contract version differs from what it was
+drawn with, it shows "Update available — Refresh". Refresh drops the kept
+page and reloads, so the new one shows at once. If someone says a screen
+looks old or a page is empty where a count says otherwise: compare the
+foot's contract version with `whoami`, and have them press Refresh (or
+close and reopen the installed app). The Approvals page reads the contract
+again by itself when a waiting record is of a kind the screen does not know.
 
 **Notifications on a device (Web Push).** The native program makes a VAPID
 key pair on its first start and keeps it in the database; only the public
@@ -2042,7 +2361,24 @@ push services see (default: the public https address). The built-in screen
 does all this: Notifications in the menu (and a bell on phones) with the
 unread count, the list, and "Turn on notifications" (permission is asked
 only when the person clicks it); a click on a notification opens its
-record. Android and computers: in the browser, over https (or localhost).
+record and marks it read. The list shows unread ones first, 20 at a time,
+with repeats of the same rule about the same record folded into one row
+("3 times"; `GET /api/v1/notifications?unread=1&group=1`, each item with
+`count` and `ids`); read ones show under "Show earlier" (`read=1`). Each
+row has a × (or swipe it aside on a phone): on an unread row it marks it
+read, on a read row it clears it. "Mark all read" and "Clear read" act on
+the whole list. Clearing keeps the row on the server (`archived_at`), so
+nothing is lost. Read notifications older than 30 days drop off the list
+on their own (also kept). If a person says a notification is missing, it
+may be cleared or past 30 days: it is still in the database
+(`_notifications`). To check that notifications arrive, "Send a test notification"
+(beside the switch, once it is on; `POST /api/v1/push/test`, MCP
+`send_test_notification`) sends the signed-in person a fixed "Test
+notification" on each of their own devices and to their list: people
+only (403 for an API key), 409 `no_devices` when no device has them on,
+429 within 30 seconds of the last one. If a person says notifications do
+not show: have them open the app once (it updates its service worker),
+send a test, and check `GET /api/v1/push/key` `devices` is at least 1. Android and computers: in the browser, over https (or localhost).
 iPhone and iPad (iOS/iPadOS 16.4 or later): only once the app is added to
 the Home Screen and opened from there, over https.
 
@@ -2116,6 +2452,33 @@ returns `marked`; the status shows `rereading` until the syncs have read them
 fails when read again becomes an ordinary failed item. Never write an `error`
 into `_connector_items` to force a read.
 
+### Background jobs stalled
+
+Open **Settings → Connectors → Background jobs** as an admin, or read
+`connector_status.jobs` over MCP or `GET /api/v1/connectors` over REST.
+`running` means the worker is processing or waiting for its next tick.
+`stalled` means the next tick is more than 120 seconds overdue or the active
+tick has been running for more than 10 minutes. `not_started` means the server
+has yet to begin a tick or the process does not run background jobs.
+
+Check `last_tick` and `stalled_since` to see when the worker last finished.
+Check the timestamp on `last_error` to see whether the last recorded error is
+current. `queue.waiting` and `queue.oldest_at` show how many attempts are
+queued and when the oldest entered the queue. Check `rows` for the last and next
+run of a particular sending or syncing entity. Check `disk_free_bytes` or
+**Disk free now**. If it is low or unavailable, run `df -h <data-directory>` on
+the server to check the filesystem that holds its data.
+
+Press **Restart background jobs** or call
+`POST /api/v1/connectors/jobs/restart` or `connector_restart_jobs` over the
+server's MCP connection with owner scope. The watchdog and the restart action
+can replace an exited worker. If a live worker is occupied, the action requests a tick as soon
+as it finishes. Check that `last_tick` advances and that the queue drains. If
+the worker remains stalled after resolving the reported problem, have the
+operator restart the `keelson serve` process. Queued emails go out automatically
+when sending resumes. Admins receive one notification when a stall starts and
+one when it clears.
+
 ## Sending email
 
 Give an entity a `send:` connector and name the move that queues the mail.
@@ -2182,7 +2545,8 @@ Recipient:
   composed mail, use `GET /api/v1/records/{Entity}/{id}/email` or MCP
   `preview_email({entity, id})` with use scope or higher. The response has
   `from`, `from_name`, `to`, `cc`, `subject`, `text`, `html`,
-  `attachments: [{name, mime, size}]` (bytes), `reply`, `problems`, `stage`,
+  `attachments: [{name, mime, size, url, from}]` (size in bytes; `url` opens
+  the file as the caller, `from` is its field's label), `reply`, `problems`, `stage`,
   `error` and `sent_at`. It shows the intended recipients and readable
   message parts without queuing or sending. Check `problems` before asking
   for approval. Unreadable records and entities without `send:` return 404.
@@ -2270,6 +2634,9 @@ portal it is `OutgoingMail`), draft through it; never send mail any other way.
   creates a Task for them. Schedules in a named time zone with daylight
   saving (`app.timezone` is a fixed offset).
 - Serving your front-end from Keelson: build it as its own app.
+- Hiding a merged record from link pickers, or undoing a merge. Say so; mark
+  the merged record (`drop: { set }`, e.g. a status and a name suffix) so
+  people see it, and keep a backup before a large clean-up.
 - File attachments and push notifications on the Cloudflare Worker (the native program and container have them; the Worker keeps the in-app notification list).
 - Making many documents at once. A sending connector can attach a kept
   document with `to: attach_document`. A PDF from a free HTML

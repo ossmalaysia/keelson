@@ -5,12 +5,12 @@ use keelson_core::import::{self, Options, Report};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <import.jsonl>
-                      [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+                      [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs] [--actor <name>]
        keelson import --from <source> --map map.yaml [--also extra.jsonl] [--files-dir <dir>] [--dry-run] [--replace] [--check-refs] [--json]
        keelson import --verify --from <source> --map map.yaml [--also extra.jsonl] [--files-dir <dir>] [--all | --sample N] [--json]";
 
 /// Options that take a value; every other `--option` stands alone.
-const WITH_VALUE: [&str; 8] = ["--contract", "--db", "--database-url", "--files-dir", "--from", "--map", "--also", "--sample"];
+const WITH_VALUE: [&str; 9] = ["--contract", "--db", "--database-url", "--files-dir", "--from", "--map", "--also", "--sample", "--actor"];
 
 #[derive(Debug, PartialEq, Default)]
 pub struct Args {
@@ -28,6 +28,8 @@ pub struct Args {
     pub verify: bool,
     pub all: bool,
     pub sample: Option<usize>,
+    /// `--actor`: the name the audit log gives the import's writes (default `local`).
+    pub actor: Option<String>,
 }
 
 /// Reads the command line. The input file may come before or after the options.
@@ -52,6 +54,13 @@ pub fn parse_args(rest: &[String]) -> Result<Args, String> {
                     "--map" => a.map = Some(v.clone()),
                     "--also" => a.also.push(v.clone()),
                     "--sample" => a.sample = Some(v.parse().map_err(|_| format!("--sample takes a number of rows, not {}", v))?),
+                    "--actor" => {
+                        let name = v.trim();
+                        if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+                            return Err("--actor takes a short name for the audit log, such as topup".to_string());
+                        }
+                        a.actor = Some(name.to_string());
+                    }
                     _ => {}
                 }
                 i += 1;
@@ -73,6 +82,10 @@ pub fn main(rest: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(name) = &args.actor {
+        // only a label in the audit log: whoever runs the command already has the database
+        keelson_core::set_ctx(name, "cli");
+    }
     if args.from.is_some() || args.map.is_some() || args.verify {
         return crate::migrate_cli::main(&args, rest);
     }
@@ -135,16 +148,19 @@ fn print_report(r: &Report, opts: &Options) {
     for w in &r.warnings {
         eprintln!("warning: {}", w);
     }
-    let mut ents: Vec<&String> = r.created.keys().chain(r.replaced.keys()).collect();
+    let mut ents: Vec<&String> = r.created.keys().chain(r.replaced.keys()).chain(r.merged.keys()).collect();
     ents.sort();
     ents.dedup();
     for e in ents {
-        let (c, rp) = (r.created.get(e).copied().unwrap_or(0), r.replaced.get(e).copied().unwrap_or(0));
+        let (c, rp, m) = (r.created.get(e).copied().unwrap_or(0), r.replaced.get(e).copied().unwrap_or(0), r.merged.get(e).copied().unwrap_or(0));
+        let mut line = format!("  {:<24} {} new", e, c);
         if rp > 0 {
-            println!("  {:<24} {} new, {} replaced", e, c, rp);
-        } else {
-            println!("  {:<24} {} new", e, c);
+            line += &format!(", {} replaced", rp);
         }
+        if m > 0 {
+            line += &format!(", {} changed by merge lines", m);
+        }
+        println!("{}", line);
     }
     for (ent, field, series, last) in &r.sequences {
         println!("  numbering {}.{} {}: next is {}", ent, field, series, last + 1);
@@ -181,6 +197,9 @@ mod tests {
         assert!(parse_args(&v(&["--files-dir"])).is_err());
         assert!(parse_args(&v(&["--force", "in.jsonl"])).is_err());
         assert!(parse_args(&v(&["a.jsonl", "b.jsonl"])).is_err());
+        assert_eq!(parse_args(&v(&["in.jsonl", "--actor", "topup"])).unwrap().actor.as_deref(), Some("topup"));
+        assert!(parse_args(&v(&["in.jsonl", "--actor", " "])).is_err());
+        assert!(parse_args(&v(&["in.jsonl", "--actor"])).is_err());
     }
 
     #[test]

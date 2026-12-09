@@ -26,7 +26,7 @@ npx wrangler login        # or: wrangler login
 
 In Settings → Backups the owner picks **Connect with: This server's
 Cloudflare login (Wrangler)**, then **Show my accounts**, picks the account and
-bucket, and saves. Keelson stores no token or key: before it uses R2 it runs
+bucket, and saves. Keelson saves no token or key to disk: before it uses R2 it runs
 `wrangler auth token --json`, which returns a current token and renews
 Wrangler's login on its own. Keelson asks again after five minutes.
 
@@ -126,6 +126,16 @@ adds a recovery notification. Pending notifications are retried on the next
 scheduler tick. Provider errors and file errors are replaced by plain messages
 without credentials. A state-file write failure is reported in the server log.
 
+Status returns the last fetched archive list and its `listed_at` time. If the
+list is more than five minutes old, one background refresh starts and status
+returns immediately. If a refresh fails, status keeps the list and timestamp,
+reports `list_error`, and retries in the background on the next visit. Status
+waits for the provider when there is no list for the current settings and run
+history. Status can use the cached list while a run is in progress. A completed
+run, settings update, provider check or Cloudflare sign-in change clears the
+list. The server fetches the list in the background at startup when backups are
+configured, and refreshes it after a scheduled run finishes.
+
 Retention defaults to 30. Only this app's `keelson-<app>-<UTC
 YYYYMMDD-HHMMSS>.kbak` objects are considered. After a successful upload the
 oldest objects beyond N are deleted. An upload failure never triggers retention.
@@ -139,7 +149,7 @@ API-key and CSRF rules apply. Restore is CLI only.
 
 | Route | Purpose |
 |---|---|
-| `GET /backups` | Public settings, status and provider archive list; `cloudflare_signin` and `wrangler.available` say which R2 connections this server offers |
+| `GET /backups` | Returns public settings, status and the provider archive list. `listed_at` is the UTC time of the last successful listing, when available. `cloudflare_signin` and `wrangler.available` describe the R2 connections this server offers. |
 | `PUT /backups/settings` | Partial settings update; initial setup returns recovery key once |
 | `POST /backups/run` | Run now; returns archive name and size |
 | `POST /backups/check` | Check saved provider |

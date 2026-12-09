@@ -23,12 +23,14 @@
 //!       subtitle: [customer, deal]    # one or two fields, on one line under the title
 //!       amount: display_total         # a number or money value, on the right
 //!       badge: status                 # a short value shown as a chip (a choice, yes/no ...)
+//!       meta: [days_open, next_follow_up_at]  # one or two more fields, each with its label,
+//!                                     # on a small line of their own; an empty one is left out
 //! ```
 //!
 //! Without `card`, a front-end takes the record's name for the title, the next
 //! one or two `list` columns for the subtitle, the first money column for the
-//! amount and the first choice column for the badge. `/meta` gives `page_size`
-//! (a number or `null`) and `card` (`{ title, subtitle: [..], amount, badge }`
+//! amount and the first choice column for the badge, and no meta line. `/meta` gives `page_size`
+//! (a number or `null`) and `card` (`{ title, subtitle: [..], amount, badge, meta: [..] }`
 //! with only the names this person may read, or `null`).
 //!
 //! Menu groups can nest: `menu: { group: [Sales, Quotations] }` puts an
@@ -276,7 +278,7 @@ fn sections_check(ename: &str, edef: &Value, sections: &Value, errs: &mut Vec<St
 /// The most records one page of a list may hold.
 pub const MAX_PAGE_SIZE: u64 = 200;
 
-const CARD_KEYS: [&str; 4] = ["title", "subtitle", "amount", "badge"];
+const CARD_KEYS: [&str; 5] = ["title", "subtitle", "amount", "badge", "meta"];
 
 fn field_type<'a>(edef: &'a Value, n: &str) -> Option<&'a str> {
     edef.get("fields").and_then(|f| f.get(n)).or_else(|| edef.get("computed").and_then(|f| f.get(n))).and_then(|f| f.get("type")).and_then(|t| t.as_str())
@@ -284,19 +286,19 @@ fn field_type<'a>(edef: &'a Value, n: &str) -> Option<&'a str> {
 
 fn card_check(ename: &str, edef: &Value, c: &Value, errs: &mut Vec<String>) {
     let Some(o) = c.as_object() else {
-        errs.push(format!("{}.card: must be {{ title, subtitle, amount, badge }}, each naming a field (e.g. {{ subtitle: [customer], amount: total, badge: status }})", ename));
+        errs.push(format!("{}.card: must be {{ title, subtitle, amount, badge, meta }}, each naming a field (e.g. {{ subtitle: [customer], amount: total, badge: status, meta: [days_open] }})", ename));
         return;
     };
     for k in o.keys() {
         if !CARD_KEYS.contains(&k.as_str()) {
-            errs.push(format!("{}.card: unknown option `{}` (use title, subtitle, amount, badge)", ename, k));
+            errs.push(format!("{}.card: unknown option `{}` (use title, subtitle, amount, badge, meta)", ename, k));
         }
     }
     for (k, v) in o {
         let names: Vec<&Value> = match (k.as_str(), v) {
-            ("subtitle", Value::Array(a)) => {
+            (list @ ("subtitle" | "meta"), Value::Array(a)) => {
                 if a.is_empty() || a.len() > 2 {
-                    errs.push(format!("{}.card.subtitle: one or two fields", ename));
+                    errs.push(format!("{}.card.{}: one or two fields", ename, list));
                 }
                 a.iter().collect()
             }
@@ -324,13 +326,42 @@ fn card_check(ename: &str, edef: &Value, c: &Value, errs: &mut Vec<String>) {
 fn card_of(full: &Value, readable: &dyn Fn(&str) -> bool) -> Value {
     let Some(o) = full.get("card").and_then(|c| c.as_object()) else { return Value::Null };
     let one = |k: &str| o.get(k).and_then(|v| v.as_str()).filter(|n| readable(n)).map(|n| json!(n)).unwrap_or(Value::Null);
-    let sub: Vec<Value> = match o.get("subtitle") {
-        Some(Value::String(s)) => vec![json!(s)],
-        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(|x| json!(x)).collect(),
-        _ => vec![],
+    let many = |k: &str| -> Vec<Value> {
+        let names: Vec<&str> = match o.get(k) {
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect(),
+            _ => vec![],
+        };
+        names.into_iter().filter(|n| readable(n)).map(|n| json!(n)).collect()
     };
-    let sub: Vec<Value> = sub.into_iter().filter(|n| n.as_str().is_some_and(readable)).collect();
-    json!({"title": one("title"), "subtitle": sub, "amount": one("amount"), "badge": one("badge")})
+    json!({"title": one("title"), "subtitle": many("subtitle"), "amount": one("amount"), "badge": one("badge"), "meta": many("meta")})
+}
+
+/// The fields a compact summary of a record carries (MCP `list_records` without
+/// `fields`): the card's title, subtitle, amount (and `currency` beside a money
+/// amount), badge and meta, plus the name (`label`) fields, only those this person
+/// may read. `None` when the entity has no `card`.
+pub fn card_fields(edef: &Value, readable: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    let c = card_of(edef, readable);
+    if c.is_null() { return None; }
+    let mut out: Vec<String> = vec![];
+    let mut add = |n: &str| if readable(n) && crate::declared(edef, n) && !out.iter().any(|x| x == n) { out.push(n.to_string()) };
+    match edef.get("label").and_then(Value::as_str) {
+        Some(l) if l.contains('{') => for part in l.split('{').skip(1) {
+            let name: String = part.chars().take_while(|ch| ch.is_alphanumeric() || *ch == '_').collect();
+            add(&name);
+        },
+        Some(l) => add(l.trim()),
+        None => {}
+    }
+    for k in ["title", "amount", "badge"] {
+        if let Some(n) = c[k].as_str() { add(n); }
+    }
+    for k in ["subtitle", "meta"] {
+        for n in c[k].as_array().into_iter().flatten().filter_map(Value::as_str) { add(n); }
+    }
+    if c["amount"].as_str().is_some_and(|n| field_type(edef, n) == Some("money")) { add("currency"); }
+    Some(out)
 }
 
 /// Groups inside groups, at most this deep.
@@ -563,6 +594,9 @@ mod tests {
         assert!(c(json!({"card": {"badge": "nme"}})).contains("card.badge: `nme` is not a field of A"));
         assert!(c(json!({"card": {"subtitle": ["name", "n", "id"]}})).contains("card.subtitle: one or two"));
         assert!(c(json!({"card": {"colour": "name"}})).contains("unknown option `colour`"));
+        assert_eq!(c(json!({"card": {"meta": ["n", "name"]}})), "");
+        assert!(c(json!({"card": {"meta": []}})).contains("card.meta: one or two"));
+        assert!(c(json!({"card": {"meta": ["nme"]}})).contains("card.meta: `nme` is not a field of A"));
         assert!(c(json!({"card": "name"})).contains("A.card: must be"));
         let req = check(&json!({"entities": {"A": {"fields": {"name": {"type": "text", "required": true}, "note": {"type": "text"}}, "form": ["note"]}}})).join("\n");
         assert!(req.contains("A.form: `name` is required, so the form must show it"), "{}", req);

@@ -590,6 +590,127 @@ fn the_server_follows_the_settings_without_a_restart() {
     assert_eq!(audit.len(), 5, "{:?}", audit);
 }
 
+// ------------------------------------------------------------ a sign-in gate in front (informational)
+
+const GATE_JWT: &str = "eyJhbGciOiJSUzI1NiJ9.GATE-MARKER-never-shown.c2ln";
+const PUBLIC: (&str, &str) = ("Host", "crm.example.com");
+const VIA_TUNNEL: (&str, &str) = ("X-Forwarded-For", "203.0.113.7");
+
+fn gate_of(t: &mut T) -> Value {
+    let c = t.owner_cookie.clone();
+    let st = body(&send(&mut t.s, "GET", "/api/v1/remote-access", "", "127.0.0.1", &[LOCAL, ("Cookie", &c)]));
+    st["gate"].clone()
+}
+
+/// `seen` only for a signed-in request that came through the tunnel carrying
+/// the gate's header: not for a stranger who adds the header, not for a direct
+/// connection, not for an empty header.
+#[test]
+fn remote_gate_seen_only_through_the_tunnel_and_signed_in() {
+    let mut t = setup(false, None);
+    let g = gate_of(&mut t);
+    assert_eq!((g["seen"].clone(), g["kind"].clone(), g["last_seen_at"].clone()), (json!(false), Value::Null, Value::Null), "{}", g);
+    assert!(g["watching_since"].is_string() && g["note"].as_str().unwrap().contains("Informational"), "{}", g);
+    let c = t.owner_cookie.clone();
+    // a stranger through the tunnel, with the header: not seen
+    send(&mut t.s, "GET", "/api/v1/auth/state", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cf-Access-Jwt-Assertion", GATE_JWT)]);
+    // signed in, but a direct connection: not seen
+    send(&mut t.s, "GET", "/api/v1/whoami", "", "127.0.0.1", &[LOCAL, ("Cookie", &c), ("Cf-Access-Jwt-Assertion", GATE_JWT)]);
+    // signed in through the tunnel, the header empty: not seen
+    send(&mut t.s, "GET", "/api/v1/whoami", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c), ("cf-access-jwt-assertion", "  ")]);
+    assert_eq!(gate_of(&mut t)["seen"], false);
+    // signed in through the tunnel with the header: seen, at that time
+    keelson_core::set_time(Some(1_796_000_000_000));
+    send(&mut t.s, "GET", "/api/v1/whoami", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c), ("cf-access-jwt-assertion", GATE_JWT)]);
+    keelson_core::set_time(None);
+    let g = gate_of(&mut t);
+    assert_eq!((g["seen"].clone(), g["kind"].clone(), g["last_seen_at"].clone()), (json!(true), json!("cloudflare-access"), json!(keelson_core::iso(1_796_000_000_000))), "{}", g);
+    // the threads of one server share what was seen
+    let db = crate::open_db(":memory:").unwrap();
+    let app = App { db, contract: t.s.app.contract.clone(), contract_path: String::new(), throttle: Throttle::default(), files: None };
+    let mut other = Server::new(app, "", false, false);
+    other.gate = t.s.gate.clone();
+    assert_eq!(other.gate.status()["seen"], true);
+}
+
+/// The header's value is never returned (REST, MCP), never written to the audit
+/// log and never used for sign-in: alone it does not let anyone in.
+#[test]
+fn remote_gate_header_value_is_never_returned_or_trusted() {
+    let mut t = setup(false, None);
+    let c = t.owner_cookie.clone();
+    send(&mut t.s, "GET", "/api/v1/whoami", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c), ("Cf-Access-Jwt-Assertion", GATE_JWT)]);
+    // the header is no sign-in: without Keelson's own, refused
+    for (m, p) in [("GET", "/api/v1/whoami"), ("GET", "/api/v1/remote-access"), ("POST", "/mcp")] {
+        let r = send(&mut t.s, m, p, "{}", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cf-Access-Jwt-Assertion", GATE_JWT), ("Cookie", "CF_Authorization=x")]);
+        assert_eq!(r.status, 401, "{} {}", m, p);
+    }
+    let rest = send(&mut t.s, "GET", "/api/v1/remote-access", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c), ("Cf-Access-Jwt-Assertion", GATE_JWT)]);
+    assert_eq!(body(&rest)["gate"]["seen"], true);
+    let key = format!("Bearer {}", t.owner_key);
+    let r = send(&mut t.s, "POST", "/mcp", &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remote_access_status", "arguments": {}}}).to_string(), "127.0.0.1", &[LOCAL, ("Authorization", &key)]);
+    let text = String::from_utf8_lossy(&r.body).to_string();
+    assert!(text.contains("cloudflare-access"), "{}", text);
+    let mut audit = String::new();
+    let mut st = t.s.app.db.prepare("SELECT COALESCE(entity,'') || COALESCE(record_id,'') || COALESCE(action,'') || COALESCE(actor,'') || COALESCE(ip,'') FROM _audit").unwrap();
+    for row in st.query_map(keelson_core::params![], |r| r.get::<_, String>(0)).unwrap() {
+        audit.push_str(&row.unwrap());
+    }
+    for out in [String::from_utf8_lossy(&rest.body).to_string(), text, audit] {
+        assert!(!out.contains("GATE-MARKER") && !out.contains(GATE_JWT), "{}", out);
+    }
+}
+
+/// AI clients past the gate: a request to /mcp, /oauth/token or /oauth/register
+/// through the tunnel without the gate's header. Not a direct one, not one
+/// with the header, not another path.
+#[test]
+fn remote_gate_notes_ai_clients_past_the_gate() {
+    let mut t = setup(false, None);
+    let c = t.owner_cookie.clone();
+    send(&mut t.s, "POST", "/mcp", "{}", "127.0.0.1", &[LOCAL]);
+    send(&mut t.s, "POST", "/mcp", "{}", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c), ("Cf-Access-Jwt-Assertion", GATE_JWT)]);
+    send(&mut t.s, "GET", "/api/v1/whoami", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &c)]);
+    send(&mut t.s, "GET", "/oauth/authorize", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL]);
+    assert_eq!(gate_of(&mut t)["ai_paths_open_last_at"], Value::Null);
+    for (i, p) in ["/mcp", "/oauth/token", "/oauth/register"].iter().enumerate() {
+        let at = 1_796_000_000_000 + i as u64 * 1000;
+        keelson_core::set_time(Some(at));
+        send(&mut t.s, "POST", p, "{}", "127.0.0.1", &[PUBLIC, ("Cf-Connecting-Ip", "203.0.113.9")]);
+        keelson_core::set_time(None);
+        assert_eq!(gate_of(&mut t)["ai_paths_open_last_at"], json!(keelson_core::iso(at)), "{}", p);
+    }
+}
+
+/// `gate` is part of the remote-access status, so only those who see that status
+/// see it: an admin (session, admin key, admin's AI client), not a builder.
+#[test]
+fn remote_gate_only_for_who_sees_remote_access_status() {
+    let mut t = setup(false, None);
+    let (bc, bk, ok) = (t.builder_cookie.clone(), format!("Bearer {}", t.builder_key), format!("Bearer {}", t.owner_key));
+    let r = send(&mut t.s, "GET", "/api/v1/remote-access", "", "127.0.0.1", &[PUBLIC, VIA_TUNNEL, ("Cookie", &bc)]);
+    assert_eq!(r.status, 403);
+    assert!(body(&r)["gate"].is_null());
+    let r = send(&mut t.s, "GET", "/api/v1/remote-access", "", "127.0.0.1", &[LOCAL, ("Authorization", &bk)]);
+    assert_eq!(r.status, 403);
+    assert!(!String::from_utf8_lossy(&r.body).contains("gate"));
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remote_access_status", "arguments": {}}}).to_string();
+    let r = body(&send(&mut t.s, "POST", "/mcp", &call, "127.0.0.1", &[LOCAL, ("Authorization", &bk)]));
+    assert!(r["error"].is_object() && !r.to_string().contains("watching_since"), "{}", r);
+    // an admin key: REST and MCP both carry it
+    let r = send(&mut t.s, "GET", "/api/v1/remote-access", "", "127.0.0.1", &[LOCAL, ("Authorization", &ok)]);
+    assert_eq!(r.status, 200);
+    assert_eq!(body(&r)["gate"]["seen"], false);
+    let r = body(&send(&mut t.s, "POST", "/mcp", &call, "127.0.0.1", &[LOCAL, ("Authorization", &ok)]));
+    let st: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(st["gate"].is_object() && st["gate"]["watching_since"].is_string(), "{}", st);
+    // stdio MCP and other answers outside the web server: no notes, still a `gate` part
+    keelson_core::remote_access::set_gate(None);
+    let actor = auth::Actor { via: keelson_core::auth::Via::Api, client: None, owner: None, name: "local".into(), scope: Scope::Owner, roles: vec![], all_data: true, key: false };
+    let st = keelson_core::remote_access::status(&actor, false).unwrap();
+    assert_eq!((st["gate"]["seen"].clone(), st["gate"]["watching_since"].clone()), (json!(false), Value::Null));
+}
+
 #[test]
 fn ui_has_the_remote_access_page() {
     let ui = include_str!("../../../ui/index.html");
@@ -600,6 +721,11 @@ fn ui_has_the_remote_access_page() {
     let page = ui.split("async function remotePage()").nth(1).unwrap().split("async function settingsPage()").next().unwrap();
     assert!(!page.contains("console.log("));
     assert!(page.contains("token.value=''"));
+    // the sign-in gate card: plain words, no header names, the guide linked
+    for text in ["Sign-in gate", "No sign-in gate seen", "AI clients", "a-sign-in-gate-in-front-cloudflare-access"] {
+        assert!(page.contains(text), "missing {}", text);
+    }
+    assert!(!page.to_lowercase().contains("cf-access") && !page.contains("CF_Authorization"));
 }
 
 #[test]

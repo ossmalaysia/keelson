@@ -8,6 +8,7 @@ globalThis.captureEmail = async (page) => {
   const entity = 'OutgoingMail';
   const from = 'sales@example.test', shared = 'billing@example.test', to = 'maya@example.test';
   const account = { name: 'Dana Example', address: from };
+  const customerName = 'Juniper Works';
   const text = 'Hi Maya,\n\nI’ve attached the quotation for the June service visit. Let me know if you’d like us to hold a date.\n\nThanks,\nDana';
   const html = `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:20px;color:#222222">${text.replaceAll('\n', '<br>')}</div>
 <table cellpadding="0" cellspacing="0" style="font-family:Arial,Helvetica,sans-serif;margin-top:18px;color:#18212e"><tbody><tr>
@@ -36,7 +37,11 @@ globalThis.captureEmail = async (page) => {
   const meta = { app: { title: 'Northwind service' }, entities: { [entity]: {
     title: 'Outgoing email', sends: true, send: { results }, label: '{title}', list: ['subject', 'stage'],
     can: { create: false, update: true, delete: false },
-    fields: { title: { type: 'text', title: 'Name' }, subject: { type: 'text', title: 'Subject' }, stage: { type: 'enum', title: 'Stage' } },
+    fields: {
+      title: { type: 'text', title: 'Name' }, subject: { type: 'text', title: 'Subject' }, stage: { type: 'enum', title: 'Stage' },
+      created_at: { type: 'datetime', title: 'Created at' }, customer: { type: 'ref', entity: 'Customer', title: 'Customer' },
+      contact: { type: 'ref', entity: 'Contact', title: 'To contact' },
+    },
     lifecycle: { field: 'stage', initial: 'Draft', lock_states: ['Sending'], terminal: ['Sent'], lock_terminal: true, transitions: decisions },
   } } };
   const connector = {
@@ -48,8 +53,9 @@ globalThis.captureEmail = async (page) => {
     record: id, label: labels[id], mailbox: i === 1 ? shared : from, recipients: { to: [to], cc: draft.cc },
     state: id, error: emails[id].error,
   }));
-  const inbox = { count: 2, can_approve: true, items: ['ready', 'problem'].map(id => ({
+  const inbox = { count: 2, can_approve: true, _labels: { Customer: { juniper: customerName }, Contact: { maya: 'Maya Example' } }, items: ['ready', 'problem'].map(id => ({
     entity, id, label: labels[id], subject: emails[id].subject, state: 'Submitted', waiting_since: '2026-12-05T04:20:00Z',
+    summary: { created_at: '2026-12-05T04:00:00Z', customer: 'juniper', ...(id === 'ready' ? { contact: 'maya' } : {}) },
     decisions: decisions.map(d => ({ ...d, field: 'stage', inputs: [] })),
   })) };
   const answers = {
@@ -97,6 +103,7 @@ globalThis.captureEmail = async (page) => {
         await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
         await page.locator(ready).waitFor();
         if (ready.startsWith('iframe')) await page.frameLocator(ready).getByText('FIELD SERVICE').waitFor();
+        if (name === 'approvals' && !await page.getByText(customerName, { exact: true }).first().isVisible()) errors.push(`${name} ${w} ${cs}: customer name is missing`);
         const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         if (over > 0) errors.push(`${name} ${w} ${cs}: the page scrolls sideways by ${over}px`);
         await page.screenshot({ path: `${OUT}email-${name}-${w}-${cs}.png`, fullPage: true });

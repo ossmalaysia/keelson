@@ -52,16 +52,19 @@ pub fn parse(contract: &Value, edef: &Value, actor: &Actor, query: &str) -> Resu
 }
 
 /// The request with the entity's own starting order (`sort: -at` in the
-/// contract) added when it names none and the person may see that field.
+/// contract) added when it names none and the person may see that field;
+/// without one, the newest record made comes first (`-created_at`).
 /// Every path below reads the order from the request, so it is put there.
-fn with_starting_order(contract: &Value, actor: &Actor, edef: &Value, query: &str) -> String {
-    let asked = query.split('&').any(|p| pct(p.split('=').next().unwrap_or("")) == "sort");
-    match edef.get("sort").and_then(|s| s.as_str()) {
-        Some(v) if !asked && !access::hidden(contract, edef, actor).contains(v.strip_prefix('-').unwrap_or(v)) => {
-            if query.is_empty() { format!("sort={}", v) } else { format!("{}&sort={}", query, v) }
-        }
-        _ => query.to_string(),
-    }
+fn with_starting_order(contract: &Value, actor: &Actor, edef: &Value, query: &str, seek: bool) -> String {
+    let hide = access::hidden(contract, edef, actor);
+    // a sort on a field the person may not see is dropped, so it counts as
+    // none; keyset paging keeps it, to refuse a walk on a hidden field
+    let asked = query.split('&').filter_map(|p| p.split_once('=').or(Some((p, "")))).any(|(k, v)| pct(k) == "sort" && (seek || { let v = pct(v); !hide.contains(v.strip_prefix('-').unwrap_or(&v)) }));
+    let v = match edef.get("sort").and_then(|s| s.as_str()) {
+        Some(v) if !hide.contains(v.strip_prefix('-').unwrap_or(v)) => v,
+        _ => "-created_at",
+    };
+    if asked { query.to_string() } else if query.is_empty() { format!("sort={}", v) } else { format!("{}&sort={}", query, v) }
 }
 
 pub fn list(db: &Db, contract: &Value, actor: &Actor, ent: &str, edef: &Value, query: &str) -> Result<Value, ApiErr> {
@@ -85,7 +88,7 @@ fn seek_parse(edef: &Value, q: &mut ListQuery, seek: Option<&Seek>) -> Result<()
 
 /// `list`, with keyset paging when `seek` is given (see `Seek`).
 pub fn list_with(db: &Db, contract: &Value, actor: &Actor, ent: &str, edef: &Value, query: &str, seek: Option<&Seek>) -> Result<Value, ApiErr> {
-    let query = &with_starting_order(contract, actor, edef, query);
+    let query = &with_starting_order(contract, actor, edef, query, seek.is_some());
     #[cfg(feature = "test-hooks")]
     if STRATEGY.with(|s| s.get()) == Strategy::Reference { return reference_with(db, contract, actor, ent, edef, query, seek); }
     let mut q = parse(contract, edef, actor, query)?;
@@ -157,6 +160,7 @@ pub fn reference(db: &Db, contract: &Value, actor: &Actor, ent: &str, edef: &Val
 
 /// The reference implementation, with keyset paging when `seek` is given.
 pub fn reference_with(db: &Db, contract: &Value, actor: &Actor, ent: &str, edef: &Value, query: &str, seek: Option<&Seek>) -> Result<Value, ApiErr> {
+    let query = &with_starting_order(contract, actor, edef, query, seek.is_some());
     let mut parsed = parse(contract, edef, actor, query)?;
     seek_parse(edef, &mut parsed, seek)?;
     let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{ent}\" ORDER BY {}", db.order_tail());
@@ -247,6 +251,30 @@ fn render(db: &Db, contract: &Value, actor: &Actor, ent: &str, edef: &Value, que
             access::strip(&mut v, &hide);
             v
         }).collect()
+    };
+    // A link sorts by the name of the record it points at, as this person
+    // may see it (a name they may not read counts as none and goes last),
+    // never by its id. Keyset paging keeps the id order.
+    let by_name = match (&exact, &parsed.sort, &parsed.seek) {
+        (None, Some((f, desc)), None) if edef["fields"][f.as_str()]["type"] == "ref" => Some((f.clone(), *desc)),
+        _ => None,
+    };
+    let unsorted;
+    let (items, query) = match by_name {
+        Some((f, desc)) => {
+            let mut items = items;
+            let target = edef["fields"][f.as_str()]["entity"].as_str().unwrap_or("").to_string();
+            let names = labels::for_items(db, contract, actor, ent, edef, &items, Some(&BTreeSet::from([f.clone()])));
+            let name_of = |r: &Value| r.get(f.as_str()).and_then(Value::as_str).and_then(|id| names[target.as_str()][id].as_str()).map(str::to_lowercase);
+            items.sort_by_cached_key(|r| name_of(r));
+            // records with no name go last either way
+            let (mut named, none): (Vec<Value>, Vec<Value>) = items.into_iter().partition(|r| name_of(r).is_some());
+            if desc { named.reverse(); }
+            named.extend(none);
+            unsorted = query.split('&').filter(|p| pct(p.split('=').next().unwrap_or("")) != "sort").collect::<Vec<_>>().join("&");
+            (named, unsorted.as_str())
+        }
+        None => (items, query),
     };
     let (mut items, next_offset, total, missing) = match exact { Some((total, next, missing)) => (items, next, total, missing), None => query_page_at(edef, query, items, timezone_offset(contract).unwrap_or(0), parsed.seek.as_ref())? };
     if !all_first { prefetch(&mut items)?; }

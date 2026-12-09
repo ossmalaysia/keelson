@@ -178,7 +178,7 @@ pub fn check(contract: &Value) -> Vec<String> {
                             Some(_) if f == *fname => errs.push(format!("{}.pattern: the number cannot contain itself", at)),
                             Some(d) if is_numbered(d) => errs.push(format!("{}.pattern: `{{{}}}` is itself numbered", at, f)),
                             Some(d) => {
-                                if d.get("required").and_then(|r| r.as_bool()) != Some(true) && d.get("default").is_none() {
+                                if d.get("required").and_then(|r| r.as_bool()) != Some(true) && d.get("default").is_none() && d.get("code").is_none() {
                                     errs.push(format!("{}.pattern: `{{{}}}` must be `required` (or have a `default`), or numbers would have a gap where it is empty", at, f));
                                 }
                                 if !reads_within(fdef, d) {
@@ -242,7 +242,8 @@ fn check_linked(contract: &Value, edef: &Value, fname: &str, fdef: &Value, f: &s
         Ok(t) => t,
         Err(e) => return vec![e],
     };
-    let filled = |d: &Value| d.get("required").and_then(|r| r.as_bool()) == Some(true) || d.get("default").is_some();
+    // a `code:` field is filled when its record is made and can never be emptied
+    let filled = |d: &Value| d.get("required").and_then(|r| r.as_bool()) == Some(true) || d.get("default").is_some() || d.get("code").is_some();
     let mut errs = vec![];
     // the links on the way, then the value
     let mut def = edef;

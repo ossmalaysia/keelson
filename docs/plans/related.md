@@ -108,6 +108,12 @@ that the viewer cannot read is dropped from it, and the other sources still show
 On the record page, after its fields and line items:
 - **A plain section** is a card with a table of the first rows (`cardsOnPhone`), its total, and
   "See all", which opens the normal list already filtered (`?via=id`).
+- **Expand a row in place**. A row of a plain section whose entity has
+  sections of its own gets an arrow. Clicking it loads that record's sections under the row
+  (`GET /records/{Entity}/{id}/related`), drawn the same way, one level deep, only when clicked.
+  A second click folds them; opening again does not ask the server again (a failed load does).
+  Under the row, a plain section listing the page's own entity is left out, so it does not point
+  back; timelines stay. Timeline items do not expand.
 - **A timeline** is a card of items, newest first: date, kind, title and short text, with in/out
   marked when `direction` is given. Each item opens its record. "Load more" fetches the next page.
 - Empty sections say so in one line ("No mail yet").

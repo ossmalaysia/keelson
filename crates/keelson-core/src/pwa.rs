@@ -15,6 +15,10 @@
 //!   background, notifying the page when an update is available. It never answers for `/api/`, `/mcp`, `/oauth/`, documents or
 //!   files: business data and sign-in always go to the server. It also shows
 //!   Web Push notifications (see push.rs) and opens their link on a click.
+//!   A notification's picture is the manifest's first `any` icon (the app's
+//!   square logo when it has one, else Keelson's); its badge, the small
+//!   status-bar icon, is `/assets/badge.png`: one colour on a see-through
+//!   ground, because Android draws a badge from its transparency alone.
 use serde_json::{json, Value};
 
 /// The UI's accent colour (ui/index.html `--accent`), used when the contract gives none.
@@ -78,12 +82,24 @@ pub fn manifest(contract: &Value, logo: Option<u32>) -> Value {
     m
 }
 
-/// The service worker, with its cache named by the engine's version and the page.
-pub fn service_worker(page: &str) -> String {
+/// The build of the screen: the engine's version and a short hash of the page
+/// (`0.9.0-1a2b3c4d`). The page carries the tag it was served with (`__BUILD__`
+/// in ui/index.html, see `page`) and `GET /whoami` gives the running one, so a
+/// screen left open finds out that a newer one was deployed.
+pub fn build_tag(page: &str) -> String {
     use sha2::{Digest, Sha256};
     let h = Sha256::digest(page.as_bytes());
-    let tag = format!("{}-{:02x}{:02x}{:02x}{:02x}", env!("CARGO_PKG_VERSION"), h[0], h[1], h[2], h[3]);
-    include_str!("../../../ui/sw.js").replace("__VERSION__", &tag)
+    format!("{}-{:02x}{:02x}{:02x}{:02x}", env!("CARGO_PKG_VERSION"), h[0], h[1], h[2], h[3])
+}
+
+/// The page as served: its own build tag written in.
+pub fn page(page: &str) -> String {
+    page.replace("__BUILD__", &build_tag(page))
+}
+
+/// The service worker, with its cache named by the build (see `build_tag`).
+pub fn service_worker(page: &str) -> String {
+    include_str!("../../../ui/sw.js").replace("__VERSION__", &build_tag(page))
 }
 
 #[cfg(test)]
@@ -128,5 +144,15 @@ mod tests {
             assert!(sw.contains(p), "{} is listed as network-only", p);
         }
         assert_ne!(service_worker("<html>"), service_worker("<html> "), "a new page is a new cache");
+    }
+
+    #[test]
+    fn the_page_carries_the_build_the_server_reports() {
+        let tpl = "<meta name=keelson-build content=\"__BUILD__\">";
+        let served = page(tpl);
+        assert!(!served.contains("__BUILD__"));
+        assert!(served.contains(&build_tag(tpl)), "the page's tag is the one whoami and the service worker use");
+        assert!(service_worker(tpl).contains(&build_tag(tpl)));
+        assert_ne!(build_tag(tpl), build_tag("<html>"));
     }
 }

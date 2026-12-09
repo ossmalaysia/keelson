@@ -1,0 +1,371 @@
+//! Merging two records into one (`merge:`), end to end on a real SQLite
+//! database: links move (locked records included), children collapse, the
+//! kept record's blanks are filled, the dropped record is deleted or marked,
+//! and the preview's token, the people allowed and every refusal hold.
+use crate::test_support::{self, root, who};
+use keelson_core::auth::Actor;
+use keelson_core::db::Db;
+use keelson_core::{handle, merge, params};
+use serde_json::{json, Value};
+
+pub const CONTRACT: &str = r#"
+app: { name: crm, timezone: "+08:00" }
+roles:
+  manager: { title: Manager }
+  sales: { title: Sales }
+entities:
+  Customer:
+    label: name
+    fields:
+      name: { type: text, required: true }
+      code: { type: text, required: true, unique: true }
+      phone: { type: text }
+      status: { type: enum, values: [ACTIVE, MERGED], default: ACTIVE }
+      merged_into: { type: ref, entity: Customer }
+      merged_codes: { type: text }
+      main_contact: { type: ref, entity: Contact }
+      owner: { type: text }
+    computed:
+      accepted_quotes: { type: number, rollup: { entity: Quotation, via: customer, op: count, where: "status == 'Accepted'" } }
+    access:
+      - { roles: [manager], allow: [all] }
+      - { roles: [sales], allow: [read, update], where: "owner == user.name" }
+    merge:
+      roles: [manager]
+      refuse:
+        - { when: "drop.accepted_quotes > 0", message: "This customer has an accepted quotation: keep it and merge the other one into it" }
+      collapse:
+        - { entity: Contact, via: customer, key: email_key }
+      keep:
+        set: { merged_codes: "trim(keep.merged_codes + ' ' + drop.code + ' ' + drop.merged_codes)" }
+      drop:
+        set: { status: "'MERGED'", merged_into: "keep.id" }
+  Contact:
+    label: name
+    fields:
+      customer: { type: ref, entity: Customer, required: true }
+      name: { type: text, required: true }
+      email: { type: text }
+      title: { type: text }
+    computed:
+      email_key: { type: text, expr: "lower(trim(email))", index: true }
+    access:
+      - { roles: [manager], allow: [all] }
+    merge:
+      roles: [manager]
+      refuse:
+        - { when: "drop.customer != keep.customer", message: "Both people must be at the same customer" }
+      drop: delete
+  Deal:
+    label: name
+    fields:
+      customer: { type: ref, entity: Customer, required: true }
+      name: { type: text, required: true }
+      touched: { type: number }
+    computed:
+      open_for: { type: text, expr: "customer", index: true }
+    access:
+      - { roles: [manager], allow: [all] }
+    merge:
+      roles: [manager]
+      drop: delete
+  Quotation:
+    label: number
+    fields:
+      number: { type: text }
+      customer: { type: ref, entity: Customer, required: true }
+      deal: { type: ref, entity: Deal, required: true, part_of: true }
+      attention: { type: ref, entity: Contact }
+      status: { type: enum, values: [Draft, Issued, Accepted], default: Draft }
+    invariants:
+      - { id: same_customer, expr: "customer == deal.customer", message: "A quotation is for its deal's customer" }
+    access:
+      - { roles: [manager], allow: [all] }
+    lifecycle:
+      field: status
+      initial: Draft
+      states: [Draft, Issued, Accepted]
+      terminal: [Accepted]
+      lock_terminal: true
+      lock_states: [Issued]
+      transitions:
+        - { name: issue, from: [Draft], to: Issued }
+        - { name: accept, from: [Issued], to: Accepted }
+automations:
+  touch_deal:
+    when: { entity: Deal, changed: [customer] }
+    run_as: manager
+    do:
+      - update: { set: { touched: "coalesce(touched, 0) + 1" } }
+"#;
+
+type Res = Result<Value, (u16, String, String)>;
+fn call(db: &Db, c: &Value, method: &str, path: &str, body: Value) -> Value {
+    handle(db, c, &root(), method, &format!("/api/v1/{}", path), &body.to_string()).map(|(_, r)| r).unwrap_or_else(|e| panic!("{} {}: {:?}", method, path, e))
+}
+fn id(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+fn merge_as(db: &Db, c: &Value, a: &Actor, ent: &str, keep: &str, body: Value) -> Res {
+    merge::run(db, c, a, ent, keep, &body.to_string()).map(|(_, r)| r).map_err(|e| (e.0, e.1.to_string(), e.2))
+}
+fn get(db: &Db, c: &Value, ent: &str, i: &str) -> Value {
+    call(db, c, "GET", &format!("records/{}/{}", ent, i), json!({}))
+}
+fn exists(db: &Db, ent: &str, i: &str) -> bool {
+    db.query_row(&format!("SELECT 1 FROM \"{}\" WHERE id = ?1", ent), params![i], |_| Ok(())).is_ok()
+}
+fn manager() -> Actor {
+    who("mo", &["manager"])
+}
+
+struct World {
+    keep: String,
+    drop: String,
+    twin_keep: String,
+    twin_drop: String,
+    other_contact: String,
+    deal: String,
+    quote: String,
+}
+
+/// Two customers for one company. The duplicate has a contact with the same
+/// email as one of the kept customer's (in other letters), another contact,
+/// a deal and an issued (locked) quotation addressed to the twin contact.
+fn world(db: &Db, c: &Value) -> World {
+    let keep = id(&call(db, c, "POST", "records/Customer", json!({"name": "Harbour College", "code": "HBC"})));
+    let drop = id(&call(db, c, "POST", "records/Customer", json!({"name": "Harbour College (dup)", "code": "HAR", "phone": "03-1234", "owner": "sam"})));
+    let twin_keep = id(&call(db, c, "POST", "records/Contact", json!({"customer": keep, "name": "Ali", "email": "ali@harbour-college.example"})));
+    let twin_drop = id(&call(db, c, "POST", "records/Contact", json!({"customer": drop, "name": "Ali B", "email": " ALI@harbour-college.example", "title": "IT head"})));
+    let other_contact = id(&call(db, c, "POST", "records/Contact", json!({"customer": drop, "name": "Siti", "email": "siti@harbour-college.example"})));
+    call(db, c, "PATCH", &format!("records/Customer/{}", drop), json!({"main_contact": twin_drop}));
+    let deal = id(&call(db, c, "POST", "records/Deal", json!({"customer": drop, "name": "Laptops"})));
+    let quote = id(&call(db, c, "POST", "records/Quotation", json!({"customer": drop, "deal": deal, "attention": twin_drop, "number": "HAR-2026-Q0001"})));
+    call(db, c, "PATCH", &format!("records/Quotation/{}", quote), json!({"status": "Issued"}));
+    World { keep, drop, twin_keep, twin_drop, other_contact, deal, quote }
+}
+
+#[test]
+fn a_customer_merge_moves_everything_and_marks_the_duplicate() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    let touched_before = get(&db, &c, "Deal", &w.deal)["touched"].clone();
+    let p = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    assert_eq!(p["drop_action"]["set"], json!({"status": "MERGED", "merged_into": w.keep}));
+    assert_eq!(p["fill"]["phone"], "03-1234");
+    assert_eq!(p["fill"]["main_contact"], json!(w.twin_keep), "the main contact is taken through the collapse");
+    assert_eq!(p["collapse"][0]["from"], json!(w.twin_drop));
+    assert_eq!(p["collapse"][0]["into"], json!(w.twin_keep));
+    assert!(p["confirm_token"].as_str().unwrap().starts_with("mt_"));
+    assert!(p["warnings"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("Who may see")));
+    // nothing changed yet
+    assert_eq!(get(&db, &c, "Deal", &w.deal)["customer"], json!(w.drop));
+
+    let token = p["confirm_token"].as_str().unwrap();
+    let done = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop, "confirm_token": token})).unwrap();
+    assert_eq!(done["merged"], true);
+
+    // the duplicate: kept, marked, pointing at the kept customer
+    let d = get(&db, &c, "Customer", &w.drop);
+    assert_eq!((d["status"].as_str(), d["merged_into"].as_str()), (Some("MERGED"), Some(w.keep.as_str())));
+    // the kept customer: its blanks filled, its own values kept, the codes remembered
+    let k = get(&db, &c, "Customer", &w.keep);
+    assert_eq!((k["name"].as_str(), k["code"].as_str(), k["phone"].as_str()), (Some("Harbour College"), Some("HBC"), Some("03-1234")));
+    assert_eq!(k["main_contact"], json!(w.twin_keep));
+    assert_eq!(k["merged_codes"], "HAR");
+    // the twin contact is merged into the kept one and deleted; its title fills the blank
+    assert!(!exists(&db, "Contact", &w.twin_drop));
+    assert_eq!(get(&db, &c, "Contact", &w.twin_keep)["title"], "IT head");
+    // the other contact, the deal and the locked quotation follow
+    assert_eq!(get(&db, &c, "Contact", &w.other_contact)["customer"], json!(w.keep));
+    let dl = get(&db, &c, "Deal", &w.deal);
+    assert_eq!(dl["customer"], json!(w.keep));
+    assert_eq!(dl["touched"], touched_before, "no automation runs on a merge");
+    let stored: String = db.query_row(&format!("SELECT data FROM \"Deal\" WHERE id = ?1"), params![w.deal], |r| r.get(0)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap()["open_for"], json!(w.keep), "indexed computed values are worked out again");
+    let q = get(&db, &c, "Quotation", &w.quote);
+    assert_eq!((q["customer"].as_str(), q["attention"].as_str(), q["status"].as_str(), q["number"].as_str()), (Some(w.keep.as_str()), Some(w.twin_keep.as_str()), Some("Issued"), Some("HAR-2026-Q0001")));
+    // the quotation is still locked to everyone else
+    let e = handle(&db, &c, &root(), "PATCH", &format!("/api/v1/records/Quotation/{}", w.quote), &json!({"number": "X"}).to_string()).unwrap_err();
+    assert_eq!(e.1, "record_locked");
+    // the merge is recorded
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM _merges WHERE entity = 'Customer' AND keep_id = ?1 AND drop_id = ?2", params![w.keep, w.drop], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    let a: i64 = db.query_row("SELECT COUNT(*) FROM _audit WHERE record_id = ?1 AND action LIKE 'merge:%'", params![w.quote], |r| r.get(0)).unwrap();
+    assert_eq!(a, 2, "one audit line per link moved (customer, and attention through the collapse)");
+}
+
+#[test]
+fn the_token_is_single_use_personal_and_bound_to_the_plan() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    let p = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    let token = p["confirm_token"].as_str().unwrap().to_string();
+    // someone else cannot spend it (and it is gone for everyone)
+    let e = merge_as(&db, &c, &who("max", &["manager"]), "Customer", &w.keep, json!({"drop": w.drop, "confirm_token": token})).unwrap_err();
+    assert_eq!(e.1, "bad_token");
+    let e = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop, "confirm_token": token})).unwrap_err();
+    assert_eq!(e.1, "bad_token", "spent first, so never tried twice");
+    // a plan that changed after the preview is refused, and nothing is merged
+    let p = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    call(&db, &c, "POST", "records/Contact", json!({"customer": w.drop, "name": "New", "email": "new@x.my"}));
+    let e = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop, "confirm_token": p["confirm_token"]})).unwrap_err();
+    assert_eq!(e.1, "stale_preview");
+    assert_eq!(get(&db, &c, "Deal", &w.deal)["customer"], json!(w.drop));
+    // a token for another pair is refused
+    let p = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    let third = id(&call(&db, &c, "POST", "records/Customer", json!({"name": "Third", "code": "THR"})));
+    let e = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": third, "confirm_token": p["confirm_token"]})).unwrap_err();
+    assert_eq!(e.1, "bad_token");
+}
+
+#[test]
+fn only_a_person_with_the_role_who_may_change_both_records_merges() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    // a key may preview (its roles allow it) but never confirm
+    let mut key = manager();
+    key.key = true;
+    let p = merge_as(&db, &c, &key, "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    assert_eq!(p["can_confirm"], false);
+    let e = merge_as(&db, &c, &key, "Customer", &w.keep, json!({"drop": w.drop, "confirm_token": p["confirm_token"]})).unwrap_err();
+    assert_eq!((e.0, e.1.as_str()), (403, "person_required"));
+    // sam may update the duplicate (his) but cannot read the kept customer: not found
+    let e = merge_as(&db, &c, &who("sam", &["sales"]), "Customer", &w.keep, json!({"drop": w.drop})).unwrap_err();
+    assert_eq!(e.0, 404);
+    // given both, still not in merge.roles
+    call(&db, &c, "PATCH", &format!("records/Customer/{}", w.keep), json!({"owner": "sam"}));
+    let e = merge_as(&db, &c, &who("sam", &["sales"]), "Customer", &w.keep, json!({"drop": w.drop})).unwrap_err();
+    assert_eq!(e.0, 403);
+    // /meta says who may merge
+    let meta = |a: &Actor| keelson_core::access::contract_for(&c, a)["entities"]["Customer"].clone();
+    assert_eq!((meta(&manager())["can"]["merge"].clone(), meta(&who("sam", &["sales"]))["can"]["merge"].clone(), meta(&key)["can"]["merge"].clone()), (json!(true), json!(false), json!(false)));
+    assert!(meta(&manager()).get("merge").is_some() && meta(&who("sam", &["sales"])).get("merge").is_none(), "the merge rules only for those who may merge");
+    // an administrator gets the whole contract: an entity is mergeable when it has `merge`
+    let all = keelson_core::access::contract_for(&c, &root());
+    assert!(all["entities"]["Customer"].get("merge").is_some() && all["entities"]["Quotation"].get("merge").is_none());
+}
+
+#[test]
+fn the_contract_refuses_and_a_broken_rule_undoes_the_merge() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    // an accepted quotation on the duplicate: merge the other way round
+    call(&db, &c, "PATCH", &format!("records/Quotation/{}", w.quote), json!({"status": "Accepted"}));
+    let e = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap_err();
+    assert_eq!((e.1.as_str(), e.2.contains("accepted quotation")), ("merge_refused", true));
+    // two contacts at different customers
+    let e = merge_as(&db, &c, &manager(), "Contact", &w.twin_keep, json!({"drop": w.other_contact})).unwrap_err();
+    assert_eq!(e.1, "merge_refused");
+    // a deal of another customer: its quotation would break `same_customer`, so nothing moves
+    let other_deal = id(&call(&db, &c, "POST", "records/Deal", json!({"customer": w.keep, "name": "Other"})));
+    let p = merge_as(&db, &c, &manager(), "Deal", &other_deal, json!({"drop": w.deal})).unwrap();
+    let e = merge_as(&db, &c, &manager(), "Deal", &other_deal, json!({"drop": w.deal, "confirm_token": p["confirm_token"]})).unwrap_err();
+    assert_eq!(e.1, "merge_refused");
+    assert!(e.2.contains("A quotation is for its deal's customer"), "{}", e.2);
+    assert!(exists(&db, "Deal", &w.deal), "undone: the deal is still there");
+    assert_eq!(get(&db, &c, "Quotation", &w.quote)["deal"], json!(w.deal));
+    // same record, unknown record, an entity without merge
+    assert_eq!(merge_as(&db, &c, &manager(), "Deal", &w.deal, json!({"drop": w.deal})).unwrap_err().1, "same_record");
+    assert_eq!(merge_as(&db, &c, &manager(), "Deal", &w.deal, json!({"drop": "nope"})).unwrap_err().0, 404);
+    assert_eq!(merge_as(&db, &c, &root(), "Quotation", &w.quote, json!({"drop": w.quote})).unwrap_err().1, "not_mergeable");
+}
+
+#[test]
+fn a_merge_that_deletes_moves_links_first() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    let same = id(&call(&db, &c, "POST", "records/Contact", json!({"customer": w.drop, "name": "Siti A", "email": "siti.a@harbour-college.example"})));
+    let q2 = id(&call(&db, &c, "POST", "records/Quotation", json!({"customer": w.drop, "deal": w.deal, "attention": same})));
+    let p = merge_as(&db, &c, &manager(), "Contact", &w.other_contact, json!({"drop": same})).unwrap();
+    assert_eq!(p["drop_action"], "delete");
+    merge_as(&db, &c, &manager(), "Contact", &w.other_contact, json!({"drop": same, "confirm_token": p["confirm_token"]})).unwrap();
+    assert!(!exists(&db, "Contact", &same));
+    assert_eq!(get(&db, &c, "Quotation", &q2)["attention"], json!(w.other_contact));
+}
+
+#[test]
+fn the_contract_is_checked() {
+    let bad = CONTRACT
+        .replace("roles: [manager]\n      refuse:\n        - { when: \"drop.accepted_quotes > 0\"", "roles: [boss]\n      refuse:\n        - { when: \"count(Quotation, customer, drop.id) > 0\"")
+        .replace("key: email_key", "key: nothing")
+        .replace("drop: delete\n  Deal:", "drop: vanish\n  Deal:");
+    let errs = keelson_core::changes::parse_and_check(&bad).unwrap_err();
+    let all = format!("{:?}", errs);
+    for want in ["Customer.merge.roles: `boss` is not a role", "work in automations only", "collapse[0].key: `nothing`", "Contact.merge.drop: must be `delete`"] {
+        assert!(all.contains(want), "missing {}: {}", want, all);
+    }
+}
+
+#[test]
+fn a_record_being_sent_holds_the_merge_until_it_is_sent() {
+    // the email-send test app, with its issued documents mergeable
+    let src = include_str!("send_contract.yaml").replace(
+        "    documents:\n      notice:",
+        "    merge:\n      roles: [clerk]\n      drop: delete\n    documents:\n      notice:",
+    );
+    crate::send_tests::register();
+    let (db, c) = test_support::open(&src);
+    let keep = id(&call(&db, &c, "POST", "records/Issued", json!({"detail": "kept"})));
+    let drop = id(&call(&db, &c, "POST", "records/Issued", json!({"detail": "twin"})));
+    let mail = id(&call(&db, &c, "POST", "records/OutgoingMail", json!({"subject": "Your notice", "document": drop})));
+    // the mail is on its way (Sending is in lock_states of an entity with `send`)
+    db.execute("UPDATE \"OutgoingMail\" SET data = json_set(data, '$.stage', 'Sending') WHERE id = ?1", params![mail]).unwrap();
+    let admin = root(); // the clerk only reads issued documents
+    let e = merge_as(&db, &c, &admin, "Issued", &keep, json!({"drop": drop})).unwrap_err();
+    assert_eq!((e.0, e.1.as_str()), (409, "merge_busy"), "{}", e.2);
+    // once sent, the link moves like any other (into a locked record too)
+    db.execute("UPDATE \"OutgoingMail\" SET data = json_set(data, '$.stage', 'Sent') WHERE id = ?1", params![mail]).unwrap();
+    let p = merge_as(&db, &c, &admin, "Issued", &keep, json!({"drop": drop})).unwrap();
+    merge_as(&db, &c, &admin, "Issued", &keep, json!({"drop": drop, "confirm_token": p["confirm_token"]})).unwrap();
+    assert_eq!(get(&db, &c, "OutgoingMail", &mail)["document"], json!(keep));
+    assert!(!exists(&db, "Issued", &drop));
+}
+
+#[test]
+fn the_ai_agent_previews_over_mcp_and_a_person_confirms() {
+    let (db, c) = test_support::open(CONTRACT);
+    let w = world(&db, &c);
+    let mut app = keelson_core::App { db, contract: c, contract_path: String::new(), throttle: Default::default(), files: None };
+    let call = |app: &mut keelson_core::App, a: &Actor, name: &str, args: Value| {
+        keelson_core::mcp::handle(app, a, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()
+    };
+    let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let args = json!({"entity": "Customer", "keep": w.keep, "drop": w.drop});
+    // the AI agent's key (a manager key) sees the plan, but cannot confirm it
+    let mut key = manager();
+    key.key = true;
+    let r = call(&mut app, &key, "preview_merge", args.clone());
+    let plan: Value = serde_json::from_str(&text(&r)).unwrap_or_else(|_| panic!("{}", r));
+    assert_eq!(plan["can_confirm"], false);
+    let mut confirm = args.clone();
+    confirm["confirm_token"] = plan["confirm_token"].clone();
+    let r = call(&mut app, &key, "merge_records", confirm.clone());
+    assert!(r["result"]["isError"] == json!(true) && text(&r).contains("person_required") || r.to_string().contains("person_required"), "{}", r);
+    // no token, no merge
+    let r = call(&mut app, &manager(), "merge_records", args.clone());
+    assert!(r.to_string().contains("call preview_merge first"), "{}", r);
+    // a person signed in through MCP: preview, then confirm
+    let r = call(&mut app, &manager(), "preview_merge", args.clone());
+    let plan: Value = serde_json::from_str(&text(&r)).unwrap();
+    confirm["confirm_token"] = plan["confirm_token"].clone();
+    let r = call(&mut app, &manager(), "merge_records", confirm);
+    assert!(r["result"]["isError"] != json!(true), "{}", r);
+    assert_eq!(get(&app.db, &app.contract, "Deal", &w.deal)["customer"], json!(w.keep));
+}
+
+#[test]
+fn records_the_caller_cannot_read_are_counted_but_not_named() {
+    // sales may merge their own customers here, but read no deals
+    let src = CONTRACT.replacen("    merge:\n      roles: [manager]\n      refuse:", "    merge:\n      roles: [manager, sales]\n      refuse:", 1);
+    let (db, c) = test_support::open(&src);
+    let w = world(&db, &c);
+    call(&db, &c, "PATCH", &format!("records/Customer/{}", w.keep), json!({"owner": "sam"}));
+    let p = merge_as(&db, &c, &who("sam", &["sales"]), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    let deals = p["moves"].as_array().unwrap().iter().find(|m| m["entity"] == "Deal").cloned().unwrap();
+    assert_eq!((deals["count"].clone(), deals["ids"].clone(), deals["hidden"].clone()), (json!(1), json!([]), json!(1)));
+    // a manager sees them all, and no `hidden`
+    let p = merge_as(&db, &c, &manager(), "Customer", &w.keep, json!({"drop": w.drop})).unwrap();
+    let deals = p["moves"].as_array().unwrap().iter().find(|m| m["entity"] == "Deal").cloned().unwrap();
+    assert_eq!((deals["ids"].as_array().unwrap().len(), deals.get("hidden").is_none()), (1, true));
+}

@@ -1,5 +1,6 @@
 use super::{contract, message::Draft, result_fact, sender, text, Delivery, Lookup, SendOutcome};
 use crate::auth::{Actor, Scope};
+use crate::db::OptionalExtension;
 use crate::{connectors, dberr, get_one, iso, new_id, params, ApiErr, App, Connection};
 use serde_json::{json, Value};
 
@@ -14,11 +15,42 @@ CREATE TABLE IF NOT EXISTS _sends (
 CREATE INDEX IF NOT EXISTS _sends_due ON _sends (due_at);
 CREATE INDEX IF NOT EXISTS _sends_apply ON _sends (apply_at);
 CREATE INDEX IF NOT EXISTS _sends_log ON _sends (entity, created_at, id);
+CREATE INDEX IF NOT EXISTS _sends_waiting ON _sends (entity, created_at) WHERE state = 'queued';
 ";
 
 const MINUTE: i64 = 60_000;
 const CLAIM: i64 = 5 * MINUTE;
 const POLL: i64 = 30_000;
+
+pub struct Waiting {
+    pub waiting: i64,
+    pub oldest_at: String,
+}
+
+/// Count attempts that have yet to be claimed, grouped by sending entity.
+pub fn waiting(db: &Connection) -> Result<std::collections::HashMap<String, Waiting>, ApiErr> {
+    let mut stmt = db.prepare("SELECT entity, COUNT(*), MIN(created_at) FROM _sends WHERE state = 'queued' GROUP BY entity").map_err(dberr)?;
+    stmt.query_map(params![], |row| Ok((row.get(0)?, Waiting { waiting: row.get(1)?, oldest_at: row.get(2)? })))
+        .map_err(dberr)?.collect::<Result<_, _>>().map_err(dberr)
+}
+
+/// For a readable record in its queue stage, report a stall only if its
+/// latest attempt has yet to be claimed. The record's own queue time is the
+/// time of its approval move. No worker diagnostics are needed here.
+pub(crate) fn stalled_record(db: &Connection, ent: &str, edef: &Value, id: &str, record: &Value) -> Option<(u64, String)> {
+    let since = connectors::service::stalled_since()?;
+    let connector = super::connector_of(edef)?;
+    let stage = record.get(edef["lifecycle"]["field"].as_str()?)?;
+    if stage != &contract::on_move(edef)?["to"] { return None; }
+    let (state, at, provider): (String, String, String) = db.query_row(
+        "SELECT latest.state, COALESCE(first.created_at, latest.created_at), latest.connector
+         FROM _sends AS latest LEFT JOIN _sends AS first ON first.entity = latest.entity AND first.record = latest.record
+             AND first.record_version = latest.record_version AND first.attempt = 1
+         WHERE latest.entity = ?1 AND latest.record = ?2 ORDER BY latest.record_version DESC, latest.attempt DESC LIMIT 1",
+        params![ent, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().ok().flatten()?;
+    (state == "queued" && provider == connector).then_some((since, at))
+}
 
 pub(crate) fn enqueue(db: &Connection, ent: &str, edef: &Value, id: &str, version: i64, mv: Option<&Value>, actor: &Actor) -> Result<(), ApiErr> {
     let Some(connector) = super::connector_of(edef) else { return Ok(()) };
@@ -119,9 +151,12 @@ pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: i
             "queued" => {
                 if let Some(lease) = row.claim(&app.db, "sending", now)? {
                     let settings = settings(&row.entity);
-                    let outcome = send(app, &row, edef, delivery, &settings, lease)?;
+                    let (outcome, down) = send(app, &row, edef, delivery, &settings, lease)?;
+                    let error = match &outcome { SendOutcome::Failed { error, .. } => Some(settings.redact(error.clone())), _ => None };
+                    let last_sent = last_sent(&app.db, &row.entity);
                     let after = clock();
-                    finish(app, &row, "sending", lease, outcome, &settings, now, after)?;
+                    let done = finish(app, &row, "sending", lease, outcome, &settings, now, after)?;
+                    connection_alerts(app, &row, done, down, error.as_deref(), last_sent.as_deref(), after);
                 }
             }
             "sending" => {
@@ -146,8 +181,11 @@ pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: i
     Ok(())
 }
 
-fn send(app: &App, row: &Attempt, edef: &Value, delivery: &Delivery, settings: &Settings, lease: i64) -> Result<SendOutcome, ApiErr> {
-    let failed = |error| Ok(SendOutcome::Failed { error, code: None, retry_after: None });
+/// The outcome, and whether it shows that the connector cannot send at all
+/// (it is not ready, or the provider refused the sign-in), rather than a
+/// problem with this one email.
+fn send(app: &App, row: &Attempt, edef: &Value, delivery: &Delivery, settings: &Settings, lease: i64) -> Result<(SendOutcome, bool), ApiErr> {
+    let failed = |error| Ok((SendOutcome::Failed { error, code: None, retry_after: None }, false));
     if super::connector_of(edef) != Some(row.connector.as_str()) {
         return failed("The record's sending connector has changed".into());
     }
@@ -169,7 +207,9 @@ fn send(app: &App, row: &Attempt, edef: &Value, delivery: &Delivery, settings: &
     let redirect = match delivery.target() { Ok(target) => target, Err(error) => return failed(error) };
     let Some(sender) = sender(&row.connector) else { return failed("This server has no sender for the connector".into()) };
     let Some(options) = edef["send"].as_object() else { return failed("The sending connector has no options".into()) };
-    if let Err(error) = sender.ready(&row.entity, options) { return failed(error); }
+    if let Err(error) = sender.ready(&row.entity, options) {
+        return Ok((SendOutcome::Failed { error, code: None, retry_after: None }, true));
+    }
     if !settings.allows(mailbox) {
         return failed(super::MAILBOX_NOT_ALLOWED.into());
     }
@@ -181,7 +221,9 @@ fn send(app: &App, row: &Attempt, edef: &Value, delivery: &Delivery, settings: &
                     params![row.id, intended.log().to_string(), lease]).map_err(dberr)?;
                 if logged == 0 { return failed("The send claim expired".into()); }
             }
-            Ok(sender.send(&row.entity, options, &message))
+            let outcome = sender.send(&row.entity, options, &message);
+            let down = matches!(&outcome, SendOutcome::Failed { code: Some(c), .. } if c == "401" || c == "403");
+            Ok((outcome, down))
         }
         Err(error) => failed(error),
     }
@@ -200,7 +242,10 @@ fn retry_ms(attempt: i64, code: Option<&str>, after: Option<std::time::Duration>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish(app: &App, row: &Attempt, held: &str, lease: i64, outcome: SendOutcome, settings: &Settings, started: i64, now: i64) -> Result<(), ApiErr> {
+/// Saves the outcome. Returns the final state when this attempt settled the
+/// send (`sent`, `failed` or `unknown`), `None` when another attempt follows
+/// or the claim had expired.
+fn finish(app: &App, row: &Attempt, held: &str, lease: i64, outcome: SendOutcome, settings: &Settings, started: i64, now: i64) -> Result<Option<&'static str>, ApiErr> {
     let (state, error, code, sent_at, message_id, next, retry) = match outcome {
         SendOutcome::Sent { sent_at, message_id } => ("sent", None, None, Some(sent_at), Some(message_id), None, None),
         SendOutcome::Unknown { error } => ("unknown", Some(settings.redact(error)), None, None, None, Some(now), None),
@@ -218,7 +263,7 @@ fn finish(app: &App, row: &Attempt, held: &str, lease: i64, outcome: SendOutcome
              WHERE id = ?1 AND state = ?11 AND due_at = ?12",
             params![row.id, state, error, code, sent_at, message_id, next, apply, at, started, held, lease],
         ).map_err(dberr)?;
-        if n == 0 { return Ok(()); }
+        if n == 0 { return Ok(None); }
         if let Some(delay) = retry {
             let tag = new_id();
             let due = now.saturating_add(delay);
@@ -227,11 +272,46 @@ fn finish(app: &App, row: &Attempt, held: &str, lease: i64, outcome: SendOutcome
                  SELECT ?2, entity, record, connector, record_version, attempt + 1, 'queued', ?2, mailbox, recipients, ?3, ?3, owner, ?4 FROM _sends WHERE id = ?1",
                 params![row.id, tag, at, due],
             ).map_err(dberr)?;
+            return Ok(None);
         } else if matches!(state, "failed" | "unknown") {
-            notify(app, row, state)?;
+            notify(app, row, state, error.as_deref())?;
         }
-        Ok(())
+        Ok(Some(state))
     }).map_err(dberr)?
+}
+
+/// When the entity last sent an email (`sent_at` of its latest sent email),
+/// the mark of one stretch of sending that works.
+fn last_sent(db: &Connection, entity: &str) -> Option<String> {
+    db.query_row("SELECT MAX(sent_at) FROM _sends WHERE entity = ?1 AND state = 'sent'", params![entity], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+}
+
+/// Tells the admins once when sending stops because the connector cannot
+/// send at all, and once when an email goes out again after that. One
+/// stretch of failures is keyed by the last email sent before it, so a
+/// hundred failed emails tell them once.
+fn connection_alerts(app: &App, row: &Attempt, done: Option<&str>, down: bool, error: Option<&str>, last_sent: Option<&str>, now: i64) {
+    let mark = last_sent.unwrap_or("never");
+    let down_id = format!("send-down-{}-{}", row.entity, mark);
+    match done {
+        Some("failed") if down => {
+            // the mailbox is logged during the attempt, after `row` was read
+            let mailbox: Option<String> = app.db.query_row("SELECT mailbox FROM _sends WHERE id = ?1", params![row.id], |r| r.get(0)).ok().flatten();
+            let from = mailbox.or_else(|| row.mailbox.clone()).filter(|m| !m.is_empty()).map(|m| format!(" from {}", m)).unwrap_or_default();
+            let error = error.unwrap_or("the connector is not ready").trim().trim_end_matches('.');
+            let body = format!(
+                "An email{} could not be sent at {}: {}. Every email will fail the same way until this is fixed, and the person who sent each one is told. Open Settings > Connectors and press Connect again.",
+                from, crate::local_time(&app.contract, now.max(0) as u64), error,
+            );
+            crate::push::notify_admins(&app.db, &down_id, "Email sending stopped", &body, "#/Connectors");
+        }
+        Some("sent") if crate::push::admins_told(&app.db, &down_id) => {
+            let body = format!("An email went out again at {}. Emails that failed while it was stopped are not sent again by themselves: send them again from their records.",
+                crate::local_time(&app.contract, now.max(0) as u64));
+            crate::push::notify_admins(&app.db, &format!("send-up-{}-{}", row.entity, mark), "Email sending working again", &body, "#/Connectors");
+        }
+        _ => {}
+    }
 }
 
 fn reconcile(app: &App, row: &Attempt, edef: &Value, lease: i64, clock: &impl Fn() -> i64) -> Result<(), ApiErr> {
@@ -246,14 +326,14 @@ fn reconcile(app: &App, row: &Attempt, edef: &Value, lease: i64, clock: &impl Fn
     let now = clock();
     let (next, first) = match lookup {
         Lookup::Found { sent_at, message_id } => {
-            return finish(app, row, "unknown", lease, SendOutcome::Sent { sent_at, message_id }, &Settings::default(), started, now);
+            return finish(app, row, "unknown", lease, SendOutcome::Sent { sent_at, message_id }, &Settings::default(), started, now).map(|_| ());
         }
         Lookup::CannotLook => (None, row.first_empty),
         Lookup::NotFound { complete: false } => (Some(now + POLL), row.first_empty),
         Lookup::NotFound { complete: true } => match row.first_empty {
             Some(first) if now >= first + 10 * MINUTE => {
                 let outcome = SendOutcome::Failed { error: "The email did not leave".into(), code: None, retry_after: None };
-                return finish(app, row, "unknown", lease, outcome, &Settings::default(), started, now);
+                return finish(app, row, "unknown", lease, outcome, &Settings::default(), started, now).map(|_| ());
             }
             Some(first) => (Some(first + 10 * MINUTE), Some(first)),
             None if now >= started + 3 * MINUTE => (Some(now + 10 * MINUTE), Some(now)),
@@ -310,19 +390,33 @@ fn apply(app: &App, row: &Attempt, now: i64) -> Result<(), ApiErr> {
     Ok(())
 }
 
-fn notify(app: &App, row: &Attempt, state: &str) -> Result<(), ApiErr> {
+/// Tells the person who sent it. The body names the email and gives the
+/// error itself (already redacted), so the notification alone says what
+/// happened; both only when the person may still read the email.
+fn notify(app: &App, row: &Attempt, state: &str, error: Option<&str>) -> Result<(), ApiErr> {
     let Some(user) = row.owner.as_deref().and_then(|u| crate::users::actor_for(&app.db, u)) else { return Ok(()) };
     let edef = &app.contract["entities"][&row.entity];
-    let can_open = get_one(&app.db, &row.entity, &row.record).is_ok_and(|rec| crate::access::can(&app.db, &app.contract, edef, &user, "read", &rec));
-    let (title, body) = if state == "failed" {
-        ("Email send failed", "Open the record or email log to see what happened.")
+    let rec = get_one(&app.db, &row.entity, &row.record).ok().filter(|rec| crate::access::can(&app.db, &app.contract, edef, &user, "read", rec));
+    let can_open = rec.is_some();
+    let (title, next) = if state == "failed" {
+        ("Email send failed", "Open the email to check it and send it again.")
     } else {
         ("Email send result unknown", "Check the email log before trying to send again.")
+    };
+    let error = error.map(|e| e.trim().trim_end_matches('.')).filter(|e| !e.is_empty());
+    let body = match (&rec, error) {
+        (Some(rec), Some(error)) => {
+            let name = crate::labels::template_for(&app.contract, edef, &user).and_then(|t| crate::labels::of(&t, rec));
+            let name = name.map(|n| format!("“{}”: ", n.chars().take(120).collect::<String>())).unwrap_or_default();
+            format!("{}{}. {}", name, error, next)
+        }
+        _ if state == "failed" => "Open the record or email log to see what happened.".to_string(),
+        _ => next.to_string(),
     };
     let id = format!("send-{}-{}", row.id, state);
     let url = format!("#/{}/{}", row.entity, crate::path_encode(&row.record));
     let record = can_open.then_some((row.entity.as_str(), row.record.as_str()));
-    crate::push::enqueue(&app.db, &user.name, &id, (title, Some(body), can_open.then_some(url.as_str())), record, None)
+    crate::push::enqueue(&app.db, &user.name, &id, (title, Some(body.as_str()), can_open.then_some(url.as_str())), record, None)
 }
 
 pub(crate) fn list(app: &App, actor: &Actor, entity: &str, query: &str) -> Result<Value, ApiErr> {

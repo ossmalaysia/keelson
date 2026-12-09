@@ -34,6 +34,12 @@ entities:
       kind: { type: enum, values: [OURS, FREE_MAIL, NOT_A_CUSTOMER, FORM_SERVICE] }
     access:
       - { roles: [filer, narrow_bot, sales, viewer], allow: [read] }
+  FollowUpRule:
+    fields:
+      step: { type: number, unique: true, required: true }
+      days: { type: number }
+    access:
+      - { roles: [filer, narrow_bot, sales], allow: [read] }
   Mail:
     fields:
       subject: { type: text }

@@ -82,7 +82,7 @@ pub fn to_yaml(cases: &[Value]) -> String {
     serde_yaml::to_string(cases).unwrap_or_default()
 }
 
-const KINDS: [&str; 6] = ["create", "update", "delete", "move", "run", "view"];
+const KINDS: [&str; 7] = ["create", "update", "delete", "move", "run", "view", "merge"];
 const KEYWORDS: [&str; 5] = ["count", "refused", "notified", "failed_runs", "view"];
 
 fn entity<'a>(c: &'a Value, name: &str) -> Option<&'a Value> {
@@ -145,12 +145,12 @@ pub fn check(contract: &Value, case: &Value) -> Vec<String> {
     }
     let acts = actions(case);
     if acts.is_empty() {
-        errs.push("when: an action (create, update, delete, move, run or view), or a list of them".into());
+        errs.push("when: an action (create, update, delete, move, run, view or merge), or a list of them".into());
     }
     for (i, a) in acts.iter().enumerate() {
         let at = format!("when[{}]", i);
         let Some((kind, body)) = kind_of(a) else {
-            errs.push(format!("{}: one of create, update, delete, move, run or view", at));
+            errs.push(format!("{}: one of create, update, delete, move, run, view or merge", at));
             continue;
         };
         if kind == "view" {
@@ -202,6 +202,9 @@ pub fn check(contract: &Value, case: &Value) -> Vec<String> {
         }
         if kind == "move" && body.get("name").and_then(|n| n.as_str()).is_none() {
             errs.push(format!("{}.move: give the move's `name`", at));
+        }
+        if kind == "merge" && body.get("drop").is_none() {
+            errs.push(format!("{}.merge: give the record kept, `id:`, and the one merged into it, `drop:`", at));
         }
         if let Some(n) = body.get("name").and_then(|n| n.as_str()).filter(|_| kind == "create") {
             ids.push(n.to_string());
@@ -475,7 +478,7 @@ impl<'a> Case<'a> {
 
     fn act(&mut self, contract: &Value, a: &Value) -> Result<(), ApiErr> {
         let bad = |m: String| (422, "bad_case", m, None);
-        let (kind, body) = kind_of(a).ok_or_else(|| bad("an action is one of create, update, delete, move, run or view".into()))?;
+        let (kind, body) = kind_of(a).ok_or_else(|| bad("an action is one of create, update, delete, move, run, view or merge".into()))?;
         if kind == "view" {
             self.last_view = None;
             let name = body["name"].as_str().unwrap_or("");
@@ -514,6 +517,14 @@ impl<'a> Case<'a> {
             "delete" => {
                 let id = id.unwrap_or_default();
                 handle(db, contract, &who, "DELETE", &path(&id), "")?;
+                json!(id)
+            }
+            "merge" => {
+                // the preview, then its confirmation, as the person would
+                let id = id.unwrap_or_default();
+                let drop = text(&self.real(body.get("drop").unwrap_or(&Value::Null)));
+                let p = crate::merge::run(db, contract, &who, &ent, &id, &json!({"drop": drop}).to_string())?.1;
+                crate::merge::run(db, contract, &who, &ent, &id, &json!({"drop": drop, "confirm_token": p["confirm_token"]}).to_string())?;
                 json!(id)
             }
             _ => {
@@ -735,8 +746,15 @@ pub fn draft(app: &mut App, name: &str, id: &str) -> Result<Value, ApiErr> {
     let mut looked: Vec<(String, Vec<String>)> = vec![];
     for s in trial["steps"].as_array().into_iter().flatten().filter(|s| s["kind"] == "lookup") {
         let e = s["entity"].as_str().unwrap_or("").to_string();
-        let mut fields = vec![s["field"].as_str().unwrap_or("").to_string()];
-        fields.extend(s["pick"].as_str().map(String::from));
+        let edef = entity(&contract, &e);
+        let mut fields = vec![];
+        for field in [s["field"].as_str(), s["pick"].as_str()].into_iter().flatten() {
+            fields.push(field.to_string());
+            // a computed field needs the stored fields its expression reads
+            let Some(src) = edef.and_then(|d| d["computed"][field]["expr"].as_str()) else { continue };
+            let Ok(ast) = keelson_expr::parse(src) else { continue };
+            fields.extend(keelson_expr::paths(&ast).into_iter().filter_map(|p| p.into_iter().next()));
+        }
         looked.push((e.clone(), fields));
         for m in s["matched"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
             if !wanted.contains(&(e.clone(), m.to_string())) {

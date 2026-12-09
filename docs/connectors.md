@@ -185,10 +185,19 @@ up, settings incomplete, no start date, turned off, or the server cannot sync); 
 the next; the counts of the last run and the totals (new, updated, unchanged, removed, failed); the
 last error; the items that failed with their errors; and a banner while a run is in progress.
 
-Admins get an in-app notification (linking to `#/Connectors`) when:
+Admins get a notification, in the app and as a push on each device where they turned
+notifications on (linking to `#/Connectors`), when:
 
-- a sync has been failing for 15 minutes (once), and when it recovers;
+- the provider no longer accepts the saved sign-in: at once, because it cannot come back by
+  itself ("Mail sync stopped: sign in to Microsoft again", naming the mailboxes, the time in the
+  app's time zone, the account and Microsoft's reason, and saying to press **Connect again**).
+  A sync already stopped this way when the server starts is told by the loop, once;
+- any other error has made the sync fail for 15 minutes (once), with the last error and when it
+  last read;
+- it works again after either (once), with how many new items came in;
 - items fail for the first time (once, until none fail).
+
+Sending tells the admins too, once per stretch (see "Sending email" below).
 
 ## REST, MCP and CLI
 
@@ -196,7 +205,9 @@ Everything the screen does is also available to other clients.
 
 | Call | Scope | What it does |
 | --- | --- | --- |
-| `GET /api/v1/connectors` | build or owner | Status of every connector entity. Without the native server: `{"available": false, "note": "..."}` |
+| `GET /api/v1/connectors` | build or owner | Status of every connector entity. Admins also receive [`jobs`](spec.md#471-connectors). Without the native server: `{"available": false, "note": "..."}` |
+| `GET /api/v1/connectors/jobs` | admin with build scope or higher | The same `jobs` block, for background worker health and queue status |
+| `POST /api/v1/connectors/jobs/restart` | owner | Requests a tick now or after the active tick finishes. Respawns an exited worker. Returns `{requested, respawned}` |
 | `PUT /api/v1/connectors/<Entity>/settings` | owner | Any of the settings above; returns the entity's status. A missing or empty `client_secret` keeps the saved one. 400 `invalid_settings` with a message |
 | `POST /api/v1/connectors/<Entity>/check` | owner | `{"ok": true, "message": "..."}` |
 | `POST /api/v1/connectors/<Entity>/sync` | owner | `{"started": true}`. 409 `sync_running` or `not_ready` with a message |
@@ -220,7 +231,8 @@ The status field `rereading` counts those still waiting. A marked item is not a 
 in `failed_items`, `failed_count` or the totals and raises no alert; its mark is cleared once it is
 read. Only an item that fails when read again becomes an ordinary failed item.
 
-MCP tools: `connector_status` (build scope), `connector_sync_now` and `connector_reread` (owner).
+MCP tools: `connector_status` (build scope, with `jobs` for admins), `connector_sync_now`
+and `connector_reread` (owner), and `connector_restart_jobs` (owner).
 
 CLI, from the machine that holds the database:
 
@@ -402,7 +414,17 @@ longer when the provider asks. When acceptance is uncertain the worker searches 
 tag starting two minutes before the attempt. A match settles the result. A complete empty result
 counts after three minutes and must be confirmed by another complete empty result at least ten
 minutes later. When the connector cannot look, the mail stays Unknown for a person to check.
-The person who queued the mail is notified of a final failure or an unknown result.
+A failure before anything reached the provider (the sign-in service gave no usable answer, or the
+send request could not find the provider's address) is also retried after 1, 5 and 30 minutes:
+nothing was sent. A refused sign-in is final.
+The person who queued the mail is notified of a final failure or an unknown result. The
+notification names the email and gives the error, when the person may still read the email.
+When a send fails because the connector cannot send at all (not signed in for sending, or the
+provider answers 401 or 403), the admins are also told, once until an email goes out again:
+"Email sending stopped", with the mailbox, the time and the error. A problem with one email (a
+bad address, a large attachment) does not tell them. The first email that goes out after that
+tells them "Email sending working again"; emails that failed meanwhile are not sent again by
+themselves.
 
 Read attempts newest first with `GET /api/v1/connectors/<Entity>/sends?limit=&offset=` or
 `connector_sends` in MCP. Both need build scope or higher. The log keeps the record id,
@@ -454,4 +476,5 @@ takes one body, so new emails send the HTML body when it is available and use pl
 | The attachment is larger than 3 MB | The file must be reduced before sending. |
 | Microsoft's error message (`400`) | Microsoft rejected the request. Correct the issue described in the log. |
 | Microsoft 365 is limiting how fast email can be sent or is temporarily unavailable (`429` or `503`) | The worker retries and waits at least as long as Microsoft's `Retry-After` asks. A `504` (gateway timeout) is not retried: Microsoft may already have taken the email, so it is looked up in Sent Items first. |
+| sign-in failed: the Microsoft sign-in service could not be reached (why) | The sign-in service gave no usable answer: a network fault (`Dns Failed`, `Connection Failed`, `Io`) or an answer that was not a sign-in result. The sign-in is first asked once more on a new connection; sign-in and sending each open their own connection, never an idle one that may have quietly died. Nothing was sent; the worker retries after 1, 5 and 30 minutes. If it keeps failing, check this machine's connection to `login.microsoftonline.com`. |
 | Unknown | A timeout, a lost response, or another server error left acceptance uncertain. The worker checks up to five pages of Sent Items by tag. Leave the attempt for lookup or verify Sent Items before sending again. |

@@ -79,6 +79,24 @@ fn the_change_report_says_how_an_entity_is_shown_changes() {
 }
 
 #[test]
+fn a_proposed_change_tells_each_owner_it_waits_for_review() {
+    let mut t = workspace(APP);
+    keelson_core::users::ensure(&t.s.app.db).unwrap();
+    for (name, role) in [("olive", "owner"), ("uma", "use")] {
+        t.s.app.db.execute("INSERT INTO _users (name, role, salt, hash, rounds, created_at) VALUES (?1, ?2, '', '', 1, '')", keelson_core::params![name, role]).unwrap();
+    }
+    let admin = t.admin.clone();
+    let next = APP.replace("title: Business partner", "title: Client");
+    let (c, r) = t.json(&admin, "POST", "/api/v1/changes", json!({"contract": next, "summary": "Call customers clients"}));
+    assert_eq!(c, 201, "{}", r);
+    let mut q = t.s.app.db.prepare("SELECT \"user\", title, body, url FROM _notifications").unwrap();
+    let told: Vec<(String, String, String, String)> = q.query_map(keelson_core::params![], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().flatten().collect();
+    assert_eq!(told.len(), 1, "only the owner, not a user: {:?}", told);
+    assert_eq!((told[0].0.as_str(), told[0].1.as_str(), told[0].3.as_str()), ("olive", "Contract change to review", "#/Changes"));
+    assert!(told[0].2.starts_with("Call customers clients (proposed by "), "{:?}", told[0]);
+}
+
+#[test]
 fn meta_describes_the_menu() {
     let mut t = workspace(APP);
     let admin = t.admin.clone();
@@ -132,7 +150,7 @@ fn meta_gives_the_page_size_and_the_phone_card() {
     let (admin, sales) = (t.admin.clone(), t.sales.clone());
     let q = &meta(&mut t, &admin)["entities"]["Quotation"];
     assert_eq!(q["page_size"], json!(40));
-    assert_eq!(q["card"], json!({"title": null, "subtitle": ["customer"], "amount": "display_total", "badge": "status"}));
+    assert_eq!(q["card"], json!({"title": null, "subtitle": ["customer"], "amount": "display_total", "badge": "status", "meta": []}));
     let m = meta(&mut t, &sales);
     assert_eq!(m["entities"]["Customer"]["page_size"], Value::Null, "none unless the contract says");
     assert_eq!(m["entities"]["Customer"]["card"], Value::Null);
@@ -141,10 +159,18 @@ fn meta_gives_the_page_size_and_the_phone_card() {
     let mut t = workspace(&hidden);
     let sales = t.sales.clone();
     assert_eq!(meta(&mut t, &sales)["entities"]["Quotation"]["card"]["subtitle"], json!(["customer"]));
+    // the meta line: one or two more fields, the same read check
+    let with_meta = APP.replace("    list: [number, customer, status, display_total, cost]\n", "    card: { badge: status, meta: [cost, created_by] }\n");
+    let mut t = workspace(&with_meta);
+    let (admin, sales) = (t.admin.clone(), t.sales.clone());
+    assert_eq!(meta(&mut t, &admin)["entities"]["Quotation"]["card"]["meta"], json!(["cost", "created_by"]));
+    assert_eq!(meta(&mut t, &sales)["entities"]["Quotation"]["card"]["meta"], json!(["created_by"]), "not a field they may not read");
     let bad = |extra: &str| check(&APP.replace("    list: [number, customer, status, display_total, cost]\n", &format!("    list: [number, customer, status, display_total, cost]\n{}", extra)));
     assert!(bad("    page_size: 500\n").contains("Quotation.page_size: must be a whole number from 1 to 200"));
     assert!(bad("    card: { amount: status }\n").contains("Quotation.card.amount: `status` must be a money or number"));
     assert!(bad("    card: { badge: stat }\n").contains("`stat` is not a field of Quotation"));
+    assert!(bad("    card: { meta: [cost, number, status] }\n").contains("Quotation.card.meta: one or two fields"));
+    assert!(bad("    card: { meta: [cots] }\n").contains("Quotation.card.meta: `cots` is not a field of Quotation"));
 }
 
 #[test]

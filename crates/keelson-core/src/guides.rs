@@ -180,7 +180,7 @@ pub fn instructions(actor: &Actor) -> String {
         "Keelson is a governed business app backend. Call describe_app first to learn the entities and rules. All writes are validated by the engine (required fields, enums, lifecycle transitions, invariants); when a write is refused, read the error and fix the input rather than retrying. Use explain_record to answer 'why' from engine facts.",
     );
     if actor.scope >= Scope::Build {
-        s.push_str(" To change the app itself (fields, rules), use get_contract, validate_change and propose_change: a human owner must approve in the Keelson UI before anything goes live.");
+        s.push_str(" To change the app itself (fields, rules), read the part you need with get_contract (outline, then `part`) and send propose_change with small `edits` and the `base_version` you read: a human owner must approve in the Keelson UI before anything goes live.");
         s.push_str(&format!(
             " Guides, as MCP resources: {} (this app, as your account sees it), {} (build or change a Keelson app) and {} (port an existing app and its data). Prompts: work-with-this-app, build-an-app, port-an-app.",
             APP_URI, BUILD_URI, PORT_URI
@@ -272,6 +272,9 @@ pub fn app_guide(app: &mut App, actor: &Actor) -> String {
         if !fields.is_empty() {
             o.push_str(&format!("Fields: {}.\n", fields.join(", ")));
         }
+        if e.get("card").is_some_and(|c| c.is_object()) {
+            o.push_str("list_records gives a compact summary (the fields of its phone card, named under `summary` in the result); pass all_fields=true or fields for more.\n");
+        }
         let computed: Vec<String> = e.get("computed").and_then(|f| f.as_object()).into_iter().flatten().map(|(k, _)| format!("`{}`", k)).collect();
         if !computed.is_empty() {
             o.push_str(&format!("Worked out by the engine (never send these): {}.\n", computed.join(", ")));
@@ -298,7 +301,7 @@ pub fn app_guide(app: &mut App, actor: &Actor) -> String {
             .map(|(k, d)| format!("`{}` ({})", k, d.get("title").and_then(|t| t.as_str()).unwrap_or(k)))
             .collect();
         if !docs.is_empty() {
-            o.push_str(&format!("Documents: {} (list_documents, get_document_data).\n", docs.join(", ")));
+            o.push_str(&format!("Documents: {} (list_documents, get_document_data, get_document for the PDF).\n", docs.join(", ")));
         }
         if let Some(lc) = e.get("lifecycle") {
             let field = lc.get("field").and_then(|f| f.as_str()).unwrap_or("status");
@@ -350,7 +353,7 @@ pub fn app_guide(app: &mut App, actor: &Actor) -> String {
     }
     o.push_str("- Deleting a record is permanent: ask the user first, then call delete_record (or batch_records) with confirm=true.\n");
     if build {
-        o.push_str("- Changing the app itself (entities, fields, rules, roles, moves): get_contract, validate_change to see the diff and its impact on data, then propose_change. Nothing changes until a human admin approves it in the Keelson UI; list_changes shows its status.\n");
+        o.push_str("- Changing the app itself (entities, fields, rules, roles, moves): get_contract for the outline, then `part` for the entity or section you change; propose_change with `edits` (exact `old` text, its `new` text) and the `base_version` you read. Do not re-send the whole contract: for a large one that takes minutes. propose_change validates, runs the contract tests and returns the diff and impact, so validate_change is only for trying something you may not propose. A test that already fails on the live contract (run_tests) is not caused by your change. Likewise the report's `impact` is only what your change brings in; `already_true` is already so on the live contract. Nothing changes until a human admin approves it in the Keelson UI. Use list_changes with a `limit` for a light page of statuses. Use get_change with the change `id` for its report, and set `contract` to true if you need the proposed text and test cases.\n");
     } else {
         o.push_str("- Changing the app itself (fields, rules, roles) is not open to your account: tell the user what an admin would need to change.\n");
     }
@@ -359,7 +362,7 @@ pub fn app_guide(app: &mut App, actor: &Actor) -> String {
 The engine checks every write and a refusal says why: a `code`, a plain `message` and usually the `field`. Common codes: `required`, `invalid_reference` (a link to a record that does not exist), `not_unique`, `invariant_failed` (a rule above), `transition_not_allowed` (not one of the moves above, or not yours to make), `guard_failed`, `record_locked` (a finished record), `forbidden`. Read the message, fix the input or ask the user; do not retry the same call unchanged. A batch saves nothing if any operation fails, and the error names the operation. To explain a value or a rule, call explain_record.\n",
     );
     // the client's own tool list is already the caller's; naming tools here would go stale
-    o.push_str("\n## Tools\n\nYour client's tool list is exactly what your account may use. Start with describe_app; update_record also makes moves; batch_records saves a record with its lines in one step; explain_record answers \"why\"; to put a file (a photo, a PDF) in a file field, upload_file first, then set the field to the id it returns; read_file shows a file you may read.\n");
+    o.push_str("\n## Tools\n\nYour client's tool list is exactly what your account may use. Start with describe_app; update_record also makes moves; batch_records saves a record with its lines in one step; explain_record answers \"why\"; to put a file (a photo, a PDF) in a file field, upload_file first (or, for anything but a small file, create_upload_link and send the bytes there with your code tool), then set the field to the id it returns; read_file shows a file you may read.\n");
     o
 }
 

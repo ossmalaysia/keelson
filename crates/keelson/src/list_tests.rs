@@ -636,7 +636,7 @@ fn list_created_at_range_keeps_milliseconds_at_both_ends() {
     let q = "created_at.from=2026-11-01&created_at.to=2026-11-30";
     let out = listing::list(&db, &c, &root(), "Deal", e, q).unwrap();
     let ids: Vec<&str> = out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["b", "c"], "{out}");
+    assert_eq!(ids, ["c", "b"], "{out}");
     assert_eq!(out, listing::reference(&db, &c, &root(), "Deal", e, q).unwrap());
 }
 
@@ -652,4 +652,54 @@ fn list_id_in_returns_exactly_those_records_with_labels() {
     let ids: Vec<&str> = out["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["a", "c"], "{out}");
     assert_eq!(out, listing::reference(&db, &c, &root(), "Deal", e, q).unwrap());
+}
+
+#[test]
+fn a_list_without_a_starting_order_puts_the_newest_record_made_first() {
+    let (db, c) = open(include_str!("list_diff_contract.yaml"));
+    assert!(c["entities"]["Deal"].get("sort").is_none(), "the contract names no starting order");
+    for (id, at) in [("old", "2026-11-01T00:00:00.000Z"), ("new", "2026-11-03T00:00:00.000Z"), ("mid", "2026-11-02T00:00:00.000Z")] {
+        crate::test_support::insert_raw(&db, "Deal", id, Some(at), Some(at), &json!({"stage":"Open","amount":1}).to_string());
+    }
+    let e = &c["entities"]["Deal"];
+    let ids = |q: &str| -> Vec<String> { listing::list(&db, &c, &root(), "Deal", e, q).unwrap()["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect() };
+    assert_eq!(ids(""), ["new", "mid", "old"]);
+    assert_eq!(ids("limit=2"), ["new", "mid"]);
+    assert_eq!(ids("limit=2&offset=2"), ["old"]);
+    assert_eq!(ids("sort=created_at"), ["old", "mid", "new"], "the order a person asks for still wins");
+    assert_eq!(listing::list(&db, &c, &root(), "Deal", e, "limit=2"), listing::reference(&db, &c, &root(), "Deal", e, "limit=2"));
+}
+
+// A `card` makes list_records a compact summary unless the caller asks for more.
+#[test]
+fn mcp_lists_a_card_entity_as_a_compact_summary() {
+    let contract = CONTRACT.replace("    label: title\n", "    label: title\n    card: { badge: stage, amount: amount, meta: [secret, days] }\n")
+        .replace("      file: {type: file}\n", "      file: {type: file}\n      stage: {type: enum, values: [Open, Won]}\n      days: {type: number}\n      note: {type: text}\n      currency: {type: text}\n");
+    let (db, c) = open(&contract);
+    for i in 0..3 { crate::test_support::insert_raw(&db, "Deal", &format!("d{i}"), Some("x"), Some("x"), &json!({"title": format!("T{i}"), "amount": 10, "secret": 7, "stage": "Open", "days": i, "note": if i == 0 {"keep"} else {"drop"}, "currency": "MYR"}).to_string()); }
+    let mut app = keelson_core::App {db, contract: c, contract_path: String::new(), throttle: keelson_core::users::Throttle::default(), files: None};
+    let call = |app: &mut keelson_core::App, a: &keelson_core::auth::Actor, args: Value| {
+        let out = keelson_core::mcp::handle(app, a, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_records","arguments":args}})).unwrap();
+        serde_json::from_str::<Value>(out["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let boss = who("b", &["boss"]);
+    let out = call(&mut app, &boss, json!({"entity": "Deal"}));
+    assert_eq!(out["summary"]["fields"], json!(["title", "amount", "stage", "secret", "days", "currency"]), "{out}");
+    let r = &out["items"][0];
+    assert!(r.get("note").is_none() && r.get("title").is_some() && r.get("secret").is_some() && r.get("id").is_some(), "{r}");
+    // a card field this caller may not read is left out, and the call still works
+    let out = call(&mut app, &who("a", &["own"]), json!({"entity": "Deal"}));
+    assert_eq!(out["summary"]["fields"], json!(["title", "amount", "stage", "days", "currency"]), "{out}");
+    assert!(out["items"][0].get("secret").is_none());
+    // a filter on a field outside the card still filters, on both paths
+    for filter in [json!({"note": "keep"}), json!({"note.in": "keep"})] {
+        let out = call(&mut app, &boss, json!({"entity": "Deal", "filter": filter}));
+        assert_eq!(out["total"], 1, "{filter} {out}");
+        assert!(out["items"][0].get("note").is_none());
+    }
+    // all_fields or fields: as before, no summary
+    let out = call(&mut app, &boss, json!({"entity": "Deal", "all_fields": true}));
+    assert!(out.get("summary").is_none() && out["items"][0]["note"].is_string(), "{out}");
+    let out = call(&mut app, &boss, json!({"entity": "Deal", "fields": ["note"]}));
+    assert!(out.get("summary").is_none() && out["items"][0]["note"].is_string() && out["items"][0].get("title").is_none(), "{out}");
 }

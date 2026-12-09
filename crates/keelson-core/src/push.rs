@@ -39,7 +39,7 @@ use serde_json::{json, Map, Value};
 pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _push_keys (id INTEGER PRIMARY KEY, public_key TEXT NOT NULL, private_key TEXT NOT NULL, created_at TEXT);
 CREATE TABLE IF NOT EXISTS _push_subscriptions (id TEXT PRIMARY KEY, \"user\" TEXT NOT NULL, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT, last_ok_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_push_subscriptions_user ON _push_subscriptions (\"user\");
-CREATE TABLE IF NOT EXISTS _notifications (id TEXT PRIMARY KEY, \"user\" TEXT NOT NULL, title TEXT NOT NULL, body TEXT, url TEXT, entity TEXT, record_id TEXT, automation TEXT, created_at TEXT NOT NULL, read_at TEXT);
+CREATE TABLE IF NOT EXISTS _notifications (id TEXT PRIMARY KEY, \"user\" TEXT NOT NULL, title TEXT NOT NULL, body TEXT, url TEXT, entity TEXT, record_id TEXT, automation TEXT, created_at TEXT NOT NULL, read_at TEXT, archived_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_notifications_user ON _notifications (\"user\", created_at);
 CREATE TABLE IF NOT EXISTS _push_outbox (id TEXT PRIMARY KEY, notification_id TEXT NOT NULL, subscription_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due_at BIGINT NOT NULL, status TEXT NOT NULL, error TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS kq_push_outbox_due ON _push_outbox (status, due_at);
@@ -56,7 +56,17 @@ pub const RETRY_MS: [u64; 3] = [60_000, 600_000, 3_600_000];
 pub const SEND_SLICE: usize = 50;
 
 pub fn ensure(db: &Connection) -> Result<(), String> {
-    db.execute_batch(DDL).map_err(|e| e.to_string())
+    db.execute_batch(DDL).map_err(|e| e.to_string())?;
+    migrate(db);
+    Ok(())
+}
+
+/// Databases from before "Clear read": the notification list gains `archived_at`.
+pub fn migrate(db: &Connection) {
+    let _ = db.execute(
+        if db.is_postgres() { "ALTER TABLE _notifications ADD COLUMN IF NOT EXISTS archived_at TEXT" } else { "ALTER TABLE _notifications ADD COLUMN archived_at TEXT" },
+        params![],
+    );
 }
 
 // ---- base64url (no padding), as Web Push writes keys
@@ -226,36 +236,133 @@ pub fn key_info(db: &Connection, actor: &Actor) -> Value {
     json!({"public_key": public_key(db), "devices": devices(db, &actor.name)})
 }
 
+/// Seconds between two test notifications for one person.
+pub const TEST_GAP_SECS: i64 = 30;
+
+/// `POST /api/v1/push/test`: a "Test notification" to the caller's own devices
+/// (and their list), so a person can see that notifications reach them. Takes
+/// nothing: the title, body and link are fixed, and it names no record.
+pub fn send_test(db: &Connection, actor: &Actor) -> Result<Value, ApiErr> {
+    person(actor)?;
+    if public_key(db).is_none() {
+        return Err((501, "push_not_configured", "this server sends no push notifications (the notification list still works)".into(), None));
+    }
+    let n = devices(db, &actor.name);
+    if n == 0 {
+        return Err((409, "no_devices", "notifications are not turned on on any of your devices: turn them on first (Notifications, On this device)".into(), None));
+    }
+    // ISO times of one format sort as text
+    let since = crate::iso(crate::unix_millis().saturating_sub(TEST_GAP_SECS as u64 * 1000));
+    let recent: i64 = db.query_row(
+        "SELECT COUNT(*) FROM _notifications WHERE \"user\" = ?1 AND automation = 'push_test' AND created_at > ?2",
+        params![actor.name, since], |r| r.get(0)).map_err(dberr)?;
+    if recent > 0 {
+        return Err((429, "too_soon", format!("a test notification was sent in the last {} seconds; wait a moment and try again", TEST_GAP_SECS), None));
+    }
+    let id = crate::new_id();
+    enqueue(db, &actor.name, &id, ("Test notification", Some("Notifications reach this device."), Some("#/Notifications")), None, Some("push_test"))?;
+    Ok(json!({"id": id, "devices": n}))
+}
+
 // ---- the notification list
 
-/// `GET /api/v1/notifications?unread=1&limit=&offset=`: the person's own, newest first.
+/// A read notification drops off the list once it is this many days old
+/// (by when it was made). Unread ones never do. Nothing is deleted: the row
+/// stays in the database, only the list leaves it out.
+pub const EXPIRE_DAYS: u64 = 30;
+
+/// Rows one grouped list reads at most, newest first, before grouping.
+pub const GROUP_SCAN: i64 = 1000;
+
+/// What every list shows: the person's own rows, not cleared, and not read
+/// and older than `EXPIRE_DAYS` (?2 is that cutoff).
+const SHOWN: &str = "\"user\" = ?1 AND archived_at IS NULL AND (read_at IS NULL OR created_at >= ?2)";
+
+fn cutoff() -> String {
+    crate::iso(crate::unix_millis().saturating_sub(EXPIRE_DAYS * 86_400_000))
+}
+
+/// `GET /api/v1/notifications?unread=1|read=1&group=1&limit=&offset=`: the
+/// person's own, newest first, without the cleared ones and the read ones
+/// past `EXPIRE_DAYS`. `group=1` folds repeats into one item: the same rule
+/// about the same record, or (with no record) the same title and link. A
+/// group is shown as its newest member, with `count` and every member's id in
+/// `ids`; it is unread while any member is. `limit` and `offset` count groups.
+/// The answer also has `unread` (all unread), `read` (read ones still listed)
+/// and `more` (another page follows).
 pub fn list(db: &Connection, actor: &Actor, query: &str) -> Result<Value, ApiErr> {
-    let (mut limit, mut offset, mut unread) = (50i64, 0i64, false);
+    let (mut limit, mut offset, mut unread, mut read, mut group) = (50i64, 0i64, false, false, false);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let v = crate::pct(v);
+        let yes = matches!(v.as_str(), "1" | "true" | "yes");
         let num = |n: &str| v.parse::<i64>().ok().filter(|x| *x >= 0).ok_or((400, "bad_request", format!("{} must be a number", n), Some(n.to_string())));
         match crate::pct(k).as_str() {
             "limit" => limit = num("limit")?.clamp(1, 200),
             "offset" => offset = num("offset")?,
-            "unread" => unread = matches!(v.as_str(), "1" | "true" | "yes"),
-            other => return Err((400, "unknown_filter", format!("notifications take limit, offset and unread, not `{}`", other), Some(other.to_string()))),
+            "unread" => unread = yes,
+            "read" => read = yes,
+            "group" => group = yes,
+            other => return Err((400, "unknown_filter", format!("notifications take limit, offset, unread, read and group, not `{}`", other), Some(other.to_string()))),
         }
     }
-    let only = if unread { " AND read_at IS NULL" } else { "" };
+    if unread && read {
+        return Err((400, "bad_request", "give unread=1 or read=1, not both".into(), Some("read".into())));
+    }
+    let only = if unread { " AND read_at IS NULL" } else if read { " AND read_at IS NOT NULL" } else { "" };
+    let cut = cutoff();
+    // grouped: read a window of rows and fold them here, so a group is never split across pages
+    let (lim, off) = if group { (GROUP_SCAN, 0) } else { (limit + 1, offset) };
     let mut st = db
-        .prepare(&format!("SELECT id, title, body, url, entity, record_id, created_at, read_at FROM _notifications WHERE \"user\" = ?1{} ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3", only))
+        .prepare(&format!("SELECT id, title, body, url, entity, record_id, created_at, read_at, automation FROM _notifications WHERE {}{} ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4", SHOWN, only))
         .map_err(dberr)?;
-    let items: Vec<Value> = st
-        .query_map(params![actor.name, limit, offset], |r| {
-            Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "body": r.get::<_, Option<String>>(2)?, "url": r.get::<_, Option<String>>(3)?,
-                "entity": r.get::<_, Option<String>>(4)?, "record_id": r.get::<_, Option<String>>(5)?, "created_at": r.get::<_, String>(6)?, "read_at": r.get::<_, Option<String>>(7)?}))
+    let rows: Vec<(Value, String)> = st
+        .query_map(params![actor.name, cut, lim, off], |r| {
+            let (title, url, ent, rid, auto) = (r.get::<_, String>(1)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(8)?);
+            // the rule's name stays on the server (it is the builder's word): it only decides the group
+            let key = match &rid {
+                Some(rid) => format!("r\u{1}{}\u{1}{}\u{1}{}", auto.as_deref().unwrap_or(""), ent.as_deref().unwrap_or(""), rid),
+                None => format!("t\u{1}{}\u{1}{}", title, url.as_deref().unwrap_or("")),
+            };
+            Ok((json!({"id": r.get::<_, String>(0)?, "title": title, "body": r.get::<_, Option<String>>(2)?, "url": url,
+                "entity": ent, "record_id": rid, "created_at": r.get::<_, String>(6)?, "read_at": r.get::<_, Option<String>>(7)?}), key))
         })
         .map_err(dberr)?
         .flatten()
         .collect();
-    let unread_n: i64 = db.query_row("SELECT COUNT(*) FROM _notifications WHERE \"user\" = ?1 AND read_at IS NULL", params![actor.name], |r| r.get(0)).unwrap_or(0);
-    Ok(json!({"items": items, "unread": unread_n}))
+    let (items, more): (Vec<Value>, bool) = if group {
+        let mut groups: Vec<(String, Value)> = vec![];
+        for (item, key) in rows {
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, g)) => {
+                    g["count"] = json!(g["count"].as_i64().unwrap_or(1) + 1);
+                    if let Some(ids) = g["ids"].as_array_mut() {
+                        ids.push(item["id"].clone());
+                    }
+                    if item["read_at"].is_null() {
+                        g["read_at"] = Value::Null;
+                    }
+                }
+                None => {
+                    let mut g = item.clone();
+                    g["count"] = json!(1);
+                    g["ids"] = json!([item["id"].clone()]);
+                    groups.push((key, g));
+                }
+            }
+        }
+        let total = groups.len() as i64;
+        (groups.into_iter().skip(offset as usize).take(limit as usize).map(|(_, g)| g).collect(), total > offset + limit)
+    } else {
+        let more = rows.len() as i64 > limit;
+        (rows.into_iter().take(limit as usize).map(|(v, _)| v).collect(), more)
+    };
+    let count = |extra: &str| -> i64 { db.query_row(&format!("SELECT COUNT(*) FROM _notifications WHERE {}{}", SHOWN, extra), params![actor.name, cut], |r| r.get(0)).unwrap_or(0) };
+    Ok(json!({"items": items, "unread": count(" AND read_at IS NULL"), "read": count(" AND read_at IS NOT NULL"), "more": more}))
+}
+
+fn counts(db: &Connection, actor: &Actor) -> Result<Value, ApiErr> {
+    list(db, actor, "limit=1").map(|v| json!({"unread": v["unread"], "read": v["read"]}))
 }
 
 /// `POST /api/v1/notifications/{id}/read`, or `read-all`.
@@ -272,7 +379,29 @@ pub fn mark_read(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Val
             db.execute("UPDATE _notifications SET read_at = ?2 WHERE \"user\" = ?1 AND read_at IS NULL", params![actor.name, now]).map_err(dberr)?;
         }
     }
-    list(db, actor, "limit=1").map(|v| json!({"unread": v["unread"]}))
+    counts(db, actor)
+}
+
+/// `POST /api/v1/notifications/{id}/clear` (one, marked read too), or
+/// `clear-read` (every read one): takes them off the person's list. The rows
+/// are kept (`archived_at`), never deleted, so the record of what was sent
+/// stays.
+pub fn clear(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Value, ApiErr> {
+    let now = crate::now();
+    match id {
+        Some(id) => {
+            let n = db
+                .execute("UPDATE _notifications SET read_at = COALESCE(read_at, ?3), archived_at = COALESCE(archived_at, ?3) WHERE id = ?1 AND \"user\" = ?2", params![id, actor.name, now])
+                .map_err(dberr)?;
+            if n == 0 {
+                return Err((404, "not_found", format!("notification `{}` not found", id), None));
+            }
+        }
+        None => {
+            db.execute("UPDATE _notifications SET archived_at = ?2 WHERE \"user\" = ?1 AND read_at IS NOT NULL AND archived_at IS NULL", params![actor.name, now]).map_err(dberr)?;
+        }
+    }
+    counts(db, actor)
 }
 
 // ---- the `notify` action
@@ -426,6 +555,40 @@ pub fn notify_deciding(app: &App, automation: &str, deciding: &[String], ent: &s
     Ok(sent)
 }
 
+/// Tell every admin (owner scope): an in-app notification and a push to each
+/// of their devices. The id is `<id>-<admin>`, so the same id tells each
+/// admin once. Returns how many admins are newly told.
+pub fn notify_admins(db: &Connection, id: &str, title: &str, body: &str, url: &str) -> usize {
+    notify_admins_checked(db, id, title, body, url).unwrap_or_default()
+}
+
+/// Queue the notifications and their device deliveries together, so callers
+/// can retry the same id after a failed write, including a full disk.
+pub fn notify_admins_checked(db: &Connection, id: &str, title: &str, body: &str, url: &str) -> Result<usize, ApiErr> {
+    ensure(db).map_err(|message| (500, "db_error", message, None))?;
+    db.transaction(|| {
+        let mut query = db.prepare("SELECT name FROM _users WHERE role = 'owner'").map_err(dberr)?;
+        let admins = query.query_map(params![], |row| row.get::<_, String>(0)).map_err(dberr)?
+            .collect::<Result<Vec<_>, _>>().map_err(dberr)?;
+        let mut told = 0;
+        for name in admins {
+            let nid = format!("{}-{}", id, name);
+            let before: i64 = db.query_row("SELECT COUNT(*) FROM _notifications WHERE id = ?1", params![nid], |r| r.get(0)).map_err(dberr)?;
+            enqueue(db, &name, &nid, (title, Some(body), Some(url)), None, None)?;
+            if before == 0 { told += 1; }
+        }
+        Ok(told)
+    }).map_err(dberr)?
+}
+
+/// Whether any admin was already told under this id (see `notify_admins`).
+pub fn admins_told(db: &Connection, id: &str) -> bool {
+    let _ = ensure(db);
+    db.query_row("SELECT COUNT(*) FROM _notifications WHERE id LIKE ?1 ESCAPE '\\'", params![format!("{}-%", id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))], |r| r.get::<_, i64>(0))
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
 /// Store an in-app notification and queue it for each of the user's devices.
 pub(crate) fn enqueue(db: &Connection, user: &str, id: &str, (title, body, url): (&str, Option<&str>, Option<&str>), record: Option<(&str, &str)>, automation: Option<&str>) -> Result<(), ApiErr> {
     let (ent, rid) = record.unzip();
@@ -442,6 +605,20 @@ pub(crate) fn enqueue(db: &Connection, user: &str, id: &str, (title, body, url):
             params![crate::new_id(), id, s.map_err(dberr)?, crate::unix_millis() as i64, now],
         ).map_err(dberr)?;
     }
+    Ok(())
+}
+
+/// A record was deleted (or merged away and deleted): its notifications would
+/// only lead to "not found", so they are cleared (read and archived) for
+/// everyone. Kept on the server like any cleared notification, not deleted.
+/// Runs inside the delete's transaction.
+pub fn on_delete(db: &Connection, ent: &str, id: &str) -> Result<(), ApiErr> {
+    let now = crate::now();
+    db.execute(
+        "UPDATE _notifications SET read_at = COALESCE(read_at, ?3), archived_at = COALESCE(archived_at, ?3) WHERE entity = ?1 AND record_id = ?2",
+        params![ent, id, now],
+    )
+    .map_err(dberr)?;
     Ok(())
 }
 

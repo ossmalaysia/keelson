@@ -734,14 +734,61 @@ fn hidden_at(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: 
     hidden_with_paths(contract, edef, actor, depth, memo).0
 }
 
+/// What `hidden_with_paths` found, shared by every question asked while one
+/// contract is checked (`with_shared_memo`): the leak checks of approvals,
+/// numbering and automations ask it again for each combination of roles and
+/// each field, each with a fresh `Memo`, repeating the same walk. Checking a
+/// large app's contract took 13.6 s. The answer depends only on
+/// the entity, the depth and the person's effective roles (`field_blocked`,
+/// `reaches` and `reads_all` read nothing else of them), so it is keyed by
+/// those. Only on while the contract is borrowed unchanged, so an address
+/// names one definition; keyed by the contract's address too.
+type Shared = HashMap<(usize, usize, bool, Vec<String>), (BTreeSet<String>, BTreeSet<String>)>;
+
+thread_local! {
+    static SHARED: std::cell::RefCell<Option<(usize, Shared)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (checks that only read `contract`) with `hidden_with_paths`
+/// answers shared between its questions. Off again afterwards, panic or not.
+pub fn with_shared_memo<T>(contract: &Value, f: impl FnOnce() -> T) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            SHARED.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    SHARED.with(|s| *s.borrow_mut() = Some((contract as *const Value as usize, HashMap::new())));
+    let _off = Off;
+    f()
+}
+
 /// The hidden fields, and those plus the hidden lookup paths.
 fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> (BTreeSet<String>, BTreeSet<String>) {
     let key = (edef as *const Value as usize, depth);
     if let Some(found) = memo.get(&key) {
         return found.clone();
     }
+    let cptr = contract as *const Value as usize;
+    let shared_key = || (key.0, depth, actor.all_data, effective(contract, &actor.roles).into_iter().collect::<Vec<_>>());
+    let on = SHARED.with(|s| s.borrow().as_ref().is_some_and(|(c, _)| *c == cptr));
+    if on {
+        if let Some(found) = SHARED.with(|s| s.borrow().as_ref().and_then(|(_, m)| m.get(&shared_key()).cloned())) {
+            memo.insert(key, found.clone());
+            return found;
+        }
+    }
     let found = hidden_with_paths_uncached(contract, edef, actor, depth, memo);
     memo.insert(key, found.clone());
+    if on {
+        SHARED.with(|s| {
+            if let Some((c, m)) = s.borrow_mut().as_mut() {
+                if *c == cptr {
+                    m.insert(shared_key(), found.clone());
+                }
+            }
+        });
+    }
     found
 }
 
@@ -826,7 +873,8 @@ pub fn contract_for(contract: &Value, actor: &Actor) -> Value {
         }
         if e.get("source").is_some() {
             let update = e.pointer("/can/update").cloned().unwrap_or(json!(true));
-            e["can"] = json!({"create": false, "update": update, "delete": false});
+            let merge = e.pointer("/can/merge").cloned().unwrap_or(json!(false));
+            e["can"] = json!({"create": false, "update": update, "delete": false, "merge": merge});
         }
     }
     c
@@ -861,6 +909,8 @@ fn contract_for_unmarked(contract: &Value, actor: &Actor) -> Value {
         }
         // related sections that would read a field or entity they may not see (related.rs)
         crate::related::filter_entity(contract, actor, e);
+        // create_from buttons they may not use (create_from.rs)
+        crate::create_from::filter_entity(contract, actor, &name, e);
         // fields unique together, without any set that names a hidden field
         if e.get("unique").is_some() {
             let keys: Vec<Vec<String>> = crate::unique_keys(&edef).into_iter().filter(|k| !k.iter().any(|f| hide.contains(f))).collect();
@@ -902,7 +952,14 @@ fn contract_for_unmarked(contract: &Value, actor: &Actor) -> Value {
             "create": may_ever(contract, &edef, actor, "create"),
             "update": may_ever(contract, &edef, actor, "update"),
             "delete": may_ever(contract, &edef, actor, "delete"),
+            "merge": crate::merge::may_merge(contract, &edef, actor),
         });
+        // how a merge decides (its rules read both records in full) is for those who may merge
+        if e["can"]["merge"] != json!(true) {
+            if let Some(o) = e.as_object_mut() {
+                o.remove("merge");
+            }
+        }
     }
     c
 }
@@ -1262,7 +1319,7 @@ mod tests {
         assert_eq!(ts[1]["guard"], "amount > 0");
         assert!(!d["access"].to_string().contains("cost"), "{}", d["access"]);
         assert_eq!(d["access"][0]["where"], "owner == user.name");
-        assert_eq!(d["can"], json!({"create": true, "update": true, "delete": false}));
+        assert_eq!(d["can"], json!({"create": true, "update": true, "delete": false, "merge": false}));
         assert!(!seen.to_string().contains("deal_cost") && seen["entities"]["Company"]["computed"].get("note_count").is_some());
         assert!(contract_for(&c, &who("fin", &[]))["entities"].get("Deal").is_none(), "an entity you can never read is left out");
     }

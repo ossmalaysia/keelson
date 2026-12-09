@@ -51,6 +51,7 @@ Screen renderers compose the shared `ui.*` helpers:
   cards and Load more.
 - Overlays: `ui.dialog`, `ui.sheet`, `ui.menu`, and promise-based `ui.confirm`, `ui.prompt`, `ui.notice`, with focus trapping/return and explicit layer tokens.
 - Lists: `ui.table`, `ui.listItem`, `ui.pager`, `ui.loadMore`; tables retain numeric alignment, sortable headers, one record-link Tab stop per row, truncation titles, optional phone cards and scrolling inside `.table-wrap`.
+- Related records: `relatedSections` draws a record's `related` sections as `ui.card`s (a `ui.table` with phone cards, or a timeline list with Load more). A table row whose entity has its own sections ends with a chevron IconButton ("Show related for …", `aria-expanded`, `aria-controls`) that opens a `tr.related-nested` under the row with that record's cards, one level deep, kept between toggles.
 - Layout: `ui.pageHeader`, `ui.toolbar`, `ui.actionBar`. Moves, tools and destructive/dismiss actions remain separate; phones show one action plus More at equal widths.
 - Navigation: `ui.navItem`, `ui.navGroup`, `ui.segmented`, `ui.user`, and IconButtons for the top bar and collapse control. The expanded sidebar and phone drawer remain words-only; rail tiles and counters remain available. The top title hides while the page heading is visible.
 
@@ -61,7 +62,7 @@ Explain details, and the compact `cardEl` renderer's `.rc`, `.rm`, `.rt`, `.rs`,
 `.rr`, `.ra` and base `.chip`. `.fbtn` and `.cbtn` remain review-fixture hooks.
 Remove a rule only after its last user disappears; the class test checks both
 directions. Default component variants and structural subparts have explicit
-selectors sharing their existing styles. No new screen-specific classes are needed.
+selectors sharing their existing styles.
 
 ## Preferences
 
@@ -122,9 +123,13 @@ The gallery validation/import test checks all 264 fixture records. No browser,
 server or additional dependency is needed for these tests. Screenshot and
 interactive verification remain separate from these source checks.
 
+## Build > Changes
+
+`#/Changes` shows 25 changes per page with proposals first and the newest in each group first. Cards show the proposer and status, plus the applied contract version, breaking-change hint and test counts when available. “Show details” loads the report and failed test names and messages on first open. Proposals open automatically, and owners get “Approve and apply” and “Reject” after the report loads. The pager shows the page number and range and returns focus to the list after a page turn.
+
 ## Build > Tests
 
-`#/Tests` (build scope and up, beside Changes and Contract) has three cards: the kept test cases (run one or all; results live only while the page is open), a form that writes a new case (owner), and a trial of one rule on one record that can be kept as a case (owner). The form writes the case as YAML text and the text is what Check runs and Save keeps: a hand edit stops the form rewriting it. The page reads and writes that text itself (`caseText`, `caseRead`: the shapes cases use, no library; `node --test ui/case-text.test.cjs`). It adds no class; one rule lets text wrap inside a table cell that holds a folding row or a hint. `ui/fixtures/capture-tests.js` answers the page's calls with made-up data for each state (empty, several, after a run, the form filled in, a trace, a draft).
+`#/Tests` (build scope and up, beside Changes and Contract) has three cards: the kept test cases (run one or all; results live only while the page is open), a form that writes a new case (owner), and a trial of one rule on one record that can be kept as a case (owner). The form writes the case as YAML text and the text is what Check runs and Save keeps: a hand edit stops the form rewriting it. The page reads and writes that text itself (`caseText`, `caseRead`: the shapes cases use, no library; `node --test ui/case-text.test.cjs`). The kept cases are a compact list (`.test-list`, a `.list` whose menus may overflow it): one `.test-row` per case, a `<details>` whose summary is a `.list-item` (name, what it does in words, a Passed / Failed / Not run chip; one line each, wrapped in full once the row is open) and whose `.test-row-body` holds the notes, the failures as danger banners, the rules that ran, Run and, for an owner, a More menu (Edit, Delete). Above it: the totals line, then `.test-tools` (a toolbar whose search takes a whole line on a phone): a search by name, All / Failed / Passed, and Run all. 25 rows show at a time with Load more. After Run all the filter goes to Failed when any failed (up to 5 failed rows open themselves) and All lists failed first, then not run, then passed. One rule lets text wrap inside a table cell that holds a folding row or a hint. `ui/fixtures/capture-tests.js` answers the page's calls with made-up data for each state (empty, several, after a run, the form filled in, a trace, a draft).
 
 ## Build > Automations
 
@@ -136,19 +141,36 @@ interactive verification remain separate from these source checks.
 startup `GET /api/v1/views` returns items. The cached catalogue supplies cards in
 API order; only this page runs `GET /api/v1/views/<name>`. The heading is
 “Summaries” and the hint is “Worked out now from the records you can see. Ask your
-AI client for charts.” Labelled “From” / “To” date inputs keep bounds in the hash
-and apply to views with a date; other cards say “All time”.
+AI client for charts.” The period bar (`.sum-period`) shows only when some view has
+a date: labelled “From” / “To” date inputs side by side (also on a phone), a ghost
+“Clear” when a bound is set, and a hint naming the views it bounds (“The period
+applies to …. The others cover all time.”). Bounds stay in the hash; cards for
+views without a date say “All time”.
 
-Each card shows the label, muted description, and a `cardsOnPhone` table of groups
-and visible measures. Enums, reference labels, calendar buckets, counts and money
-are formatted for the reader. Table subpart `.table-bar` uses `--share` for its
-width, `--color-accent-subtle`, `--radius-sm`, and `--size-handle-h`. Its first
-measure is scaled separately for each grouped currency. The default `--share`
-lives in the token block; only that property is set by the page.
+On a desktop each card shows the label, muted description, and a `cardsOnPhone`
+table of groups and visible measures. Enums, reference labels, calendar buckets,
+counts and money are formatted for the reader. Table subpart `.table-bar` uses
+`--share` for its width, `--color-accent-subtle`, `--radius-sm`, and
+`--size-handle-h`. The bar follows the first money measure whose currency is
+grouped (else the first measure) and is scaled separately for each grouped
+currency. The default `--share` lives in the token block; only that property is
+set by the page.
+
+On a phone (`.sum-list`) the groups are split by every grouped currency. Each part
+has a `.sum-head` (the currency, “No currency” last, and the part's totals of
+every visible measure, added in cents within that one currency and left out when
+groups were truncated), then one `ui.listItem` per group: the other group keys as
+the title (“All records” when none), the bar measure as the amount, the other
+measures and “N without <measure>” as the subtitle, and the bar under them. A view
+without a grouped currency gets a “Total” heading when it has more than one group.
+Totals never add different currencies.
 
 Footers say “N records · as of <time>”, “M without <measure name>” when applicable,
-and “Showing X of Y groups” when truncated. Null groups say “None”; empty tables
-say “Nothing in this period.” Skeletons show pending calls; server errors stay
+and “Showing X of Y groups” when truncated. A null group is named after its field
+(“No currency”, “No customer”); a sum whose every record lacks the field (known
+when the view also counts) says “No <measure>” instead of 0.00. An empty view says
+“Nothing in this period.” (dated) or “Nothing to show yet.”: an empty state on a
+desktop, one line on a phone. Skeletons show pending calls; server errors stay
 inside their card, including the `too_many_records` message.
 
 A row has one Tab stop. It calls the same view with JSON scalar `group.<entry>`
@@ -272,7 +294,11 @@ row has one native record-link Tab stop in its first cell; other cell links
 remain clickable but are removed from the Tab sequence. If the first cell
 already contains links, an arrow record link precedes them to avoid nested
 anchors. Phone lists use semantic lists of ListItem links; Audit retains
-labelled stacked cells. Table's `tall` option uses table height tokens.
+labelled stacked cells. The Files page on a phone is a list of compact rows
+(`li.rc.fr`, about 88 px each): a file icon, the name (its link is stretched
+over the whole row, so a tap anywhere opens it, a PDF in the viewer) and its
+version chip; the document type and the record's link (raised above the
+stretched link, 44 px tall); then type, size and date in muted text. Table's `tall` option uses table height tokens.
 
 Existing empty-state and paging wording is preserved. Added text comprises
 visible “Search this list” and filter labels, “N filters”, active “Label: value”
@@ -341,7 +367,10 @@ selects and labelled role toggles still save immediately; reset passwords retain
 the masked prompt. Access descriptions use definition lists inside a card.
 Contract and summary controls have visible associated labels. Remote status uses
 success/info/danger banners, retaining detached-page polling guards and immediate
-token clearing. Changes and asset uploads have no primary action.
+token clearing. Changes and asset uploads have no primary action. Remote access also
+has a "Sign-in gate" card (plain words from `gate` in the status, shown also when changes
+are not allowed here, no header names); `ui/fixtures/capture-gate.js` fakes the status for
+four states (gate seen with AI clients past it, seen without, not seen, off and not seen).
 
 Sign-in and setup use non-dismissible sign-in-layer dialogs containing cards and
 associated fields, with the local logo and app name above the title. Setup hides

@@ -296,14 +296,19 @@ entities:
 - **Record names** (`label` on the entity): what a record is called where
   another points at it (lists, pickers, AI clients). One field
   (`label: company_name`) or a text with `{field}` placeholders and the
-  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only the
-  entity's own stored fields and `id`: not a `ref`, a `file` or a computed
-  value (the check refuses them). Without `label`: the first required `text`
+  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only
+  stored fields and `id`: not a `ref`, a `file` or a computed value (the
+  check refuses them). A placeholder may read one step through a link: a
+  stored field of the record a `ref` points at, so a record is named by its
+  parents (`label: "{bin.code} / {product.sku}"` names a stock location
+  "A-01 / WID-100"; `"{customer.code} {number}"` a quote). It always shows
+  the linked record's current value. Without `label`: the first required `text`
   field, else a field called `title` or `name`, else a numbered field; with
   none of these a record is shown by its id. `/api/v1/meta` (MCP `describe_app`) gives each
   entity's `label` (`null` when there is none, or the person may not read a
   field it is made from). A person gets a record's name only if they may
-  read that record and every field of its label.
+  read that record and every field of its label (through a link: the link,
+  every record it could point at, and the field there).
 - **File kind** (`file_kind` on the entity, optional): an `enum` or `text`
   field of the entity whose value names the kind of each file the record
   holds on the Files page (`file_kind: kind` on a Document with kinds RFP,

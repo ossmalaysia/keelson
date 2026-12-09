@@ -1675,12 +1675,12 @@ async function mergeInto(rec,ent,name){const E=meta.entities[ent],et=etitle(ent)
   const rows=fs.map(f=>({f,after:f in set?set[f]:f in fill?fill[f]:k[f],changed:f in set||f in fill}));
   out.append(ui.table({columns:[['f','Field'],['keep',p.keep.label||name],['drop',(p.drop.label||drop)+' (duplicate)'],['after','After the merge']].map(([key,title])=>({key,title})),rows,cardsOnPhone:true,
    cell:(r,c)=>c.key==='f'?ftitle(ent,r.f):c.key==='keep'?val(r.f,k[r.f]):c.key==='drop'?val(r.f,x[r.f]):r.changed?$('b',0,val(r.f,r.after)):val(r.f,r.after)}).el);
-  const said=[];for(const m of p.moves||[])said.push(m.count+' '+etitle(m.entity).toLowerCase()+(m.count===1?' record':' records')+' linked through '+ftitle(m.entity,m.field).toLowerCase()+(m.count===1?' moves':' move')+' to '+(p.keep.label||name)+(m.hidden?' ('+m.hidden+' of them you cannot see)':'')+'.');
+  const said=[];for(const m of p.moves||[])said.push(m.count+' '+etitle(m.entity).toLowerCase()+(m.count===1?' record':' records')+(m.field?' linked through '+ftitle(m.entity,m.field).toLowerCase():' linked through a hidden field')+(m.count===1?' moves':' move')+' to '+(p.keep.label||name)+(m.field&&m.hidden?' ('+m.hidden+' of them you cannot see)':'')+'.');
   const describeCollapses=plan=>{
    for(const c of plan.collapse||[]){const match=c.value==null?'':': both have '+ftitle(c.entity,c.key).toLowerCase()+' '+c.value;
     said.push(etitle(c.entity)+' “'+(c.plan?.drop?.label||c.from)+'” becomes one with “'+(c.plan?.keep?.label||c.into)+'”'+match+'.');
     if(c.plan)describeCollapses(c.plan)}
-   for(const[e,n]of Object.entries(plan.hidden_collapses||{}))said.push(n+' '+etitle(e).toLowerCase()+(n===1?' merge involves':' merges involve')+' records you cannot see.');
+   for(const[e,n]of Object.entries(plan.hidden_collapses||{}))said.push(n+' '+etitle(e).toLowerCase()+(n===1?' merge has':' merges have')+' hidden details.');
   };describeCollapses(p);
   if(!said.length)said.push('Nothing links to the duplicate.');
   if(p.drop_action==='delete')said.push('The duplicate is then deleted.');else said.push('The duplicate stays, marked: '+Object.entries(p.drop_action?.set||{}).map(([f,v])=>ftitle(ent,f)+' “'+(txt(f,v)||'(empty)')+'”').join(', ')+'.');

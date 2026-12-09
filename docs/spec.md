@@ -823,6 +823,7 @@ The preview and result use read access before the merge, count unreadable moves
 as `hidden` per link, and count omitted collapses in `hidden_collapses` by child
 entity if either record is unreadable. They omit matching `value`s when the key
 or a field it uses is hidden and use `null` for hidden labels.
+Hidden link fields leave `field` out of moves, count every id as `hidden`, and put omitted collapses in `hidden_collapses`.
 
 ### 4.13 Tests
 

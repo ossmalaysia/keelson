@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS _merges (id TEXT PRIMARY KEY, entity TEXT NOT NULL, k
 
 const STALE: &str = "something about these records changed since the preview; preview the merge again and check what it will do now";
 const BAD_TOKEN: &str = "that confirmation is not valid: it has expired, was already used, or belongs to a different merge; preview the merge again";
+const BUSY: &str = "the merge is blocked by a record being sent; try again when it is sent";
+const LOCKED: &str = "the merge is blocked by a locked record";
+const RULE_ERROR: &str = "a merge rule could not be evaluated";
 
 fn bad(m: String) -> ApiErr {
     (400, "bad_request", m, None)
@@ -107,9 +110,64 @@ fn bindings(db: &Connection, contract: &Value, ent: &str, edef: &Value, keep: &V
     json!({"keep": side(keep), "drop": side(drop), "user": user})
 }
 
-fn eval(src: &str, b: &Value) -> Result<Value, ApiErr> {
-    let ast = keelson_expr::parse(src).map_err(|e| (422, "rule_error", format!("`{}`: {}", src, e.0), None))?;
-    keelson_expr::eval(&ast, b).map_err(|e| (422, "rule_error", format!("`{}`: {}", src, e.0), None))
+struct View<'a> {
+    db: &'a Connection,
+    contract: &'a Value,
+    actor: &'a Actor,
+}
+
+impl View<'_> {
+    fn record(&self, ent: &str, id: &str) -> Option<Value> {
+        let def = self.contract["entities"].get(ent)?;
+        get_one(self.db, ent, id).ok().filter(|rec| access::can(self.db, self.contract, def, self.actor, "read", rec))
+    }
+
+    fn hidden(&self, def: &Value) -> BTreeSet<String> {
+        access::hidden(self.contract, def, self.actor)
+    }
+
+    fn ref_readable(&self, def: &Value, field: &str, value: &Value) -> bool {
+        self.actor.all_data || crate::lookups::ref_target(def, field).zip(value.as_str()).is_none_or(|(ent, id)| self.record(ent, id).is_some())
+    }
+
+    fn collapse_readable(&self, ent: &str, via: &str, from: &str, into: &str) -> bool {
+        !self.hidden(&self.contract["entities"][ent]).contains(via)
+            && [from, into].iter().all(|id| self.record(ent, id).is_some())
+    }
+
+    fn path_readable(&self, def: &Value, rec: &Value, path: &[String]) -> bool {
+        let Some((field, rest)) = path.split_first() else { return false };
+        if !crate::declared(def, field) || self.hidden(def).contains(field) {
+            return false;
+        }
+        if rest.is_empty() {
+            return self.ref_readable(def, field, &rec[field]);
+        }
+        let Some(target) = crate::lookups::ref_target(def, field) else { return true };
+        let linked = rec[field].as_str().and_then(|id| self.record(target, id));
+        linked.is_some_and(|rec| self.path_readable(&self.contract["entities"][target], &rec, rest))
+    }
+
+    fn expr_readable(&self, def: &Value, keep: &Value, drop: &Value, ast: &keelson_expr::Expr) -> bool {
+        self.actor.all_data || keelson_expr::paths(ast).iter().all(|p| match p[0].as_str() {
+            "keep" => self.path_readable(def, keep, &p[1..]),
+            "drop" => self.path_readable(def, drop, &p[1..]),
+            _ => true,
+        })
+    }
+
+    fn api_error(&self, mut e: ApiErr) -> ApiErr {
+        if e.1 == "db_error" && !self.actor.all_data {
+            e.2 = "the database could not complete the merge request".into();
+        }
+        e
+    }
+}
+
+// The rule that generated each collapse, in plan order, kept outside the plan and its digest.
+struct CollapseVia<'a> {
+    field: &'a str,
+    children: Vec<CollapseVia<'a>>,
 }
 
 /// The fields of a kept record that a merge may fill from the dropped one:
@@ -139,7 +197,12 @@ fn fillable(edef: &Value) -> Vec<(String, Value)> {
 /// another merge, whose own `refuse` rules are not asked (they guard a merge
 /// started on that entity; inside another merge the parent's rules decide).
 pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id: &str, user: &Value, top: bool) -> Result<Value, ApiErr> {
-    let ents = entities(contract);
+    plan_with_vias(db, contract, ent, keep_id, drop_id, user, top, None).map(|(plan, _)| plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with_vias<'a>(db: &Connection, contract: &'a Value, ent: &str, keep_id: &str, drop_id: &str, user: &Value, top: bool, view: Option<&View<'_>>) -> Result<(Value, Vec<CollapseVia<'a>>), ApiErr> {
+    let ents = &contract["entities"];
     let edef = ents.get(ent).ok_or((404, "unknown_entity", format!("unknown entity `{}`", ent), None))?;
     let m = edef.get("merge").filter(|m| m.is_object()).ok_or((400, "not_mergeable", format!("{} records cannot be merged (the contract has no `merge` for {})", ent, ent), None))?;
     if keep_id == drop_id {
@@ -147,14 +210,27 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
     }
     let keep = get_one(db, ent, keep_id)?;
     let drop = get_one(db, ent, drop_id)?;
+    let locked = |message| {
+        let stage = edef.pointer("/lifecycle/field").and_then(Value::as_str);
+        let hidden_stage = view.zip(stage).is_some_and(|(v, f)| v.hidden(edef).contains(f));
+        (409, "record_locked", if hidden_stage { LOCKED.into() } else { message }, None)
+    };
     if crate::lock_of(edef, &drop).is_some() {
-        return Err((409, "record_locked", format!("this {} is locked in its current stage and cannot be merged away; merge the other way round", ent), None));
+        return Err(locked(format!("this {} is locked in its current stage and cannot be merged away; merge the other way round", ent)));
     }
     let b = bindings(db, contract, ent, edef, &keep, &drop, user);
+    let eval = |src: &str| {
+        let error = |e: keelson_expr::ExprError, readable| {
+            let message = if readable { format!("`{}`: {}", src, e.0) } else { RULE_ERROR.into() };
+            (422, "rule_error", message, None)
+        };
+        let ast = keelson_expr::parse(src).map_err(|e| error(e, view.is_none_or(|v| v.actor.all_data)))?;
+        keelson_expr::eval(&ast, &b).map_err(|e| error(e, view.is_none_or(|v| v.expr_readable(edef, &keep, &drop, &ast))))
+    };
     if top {
         for r in m.get("refuse").and_then(|r| r.as_array()).into_iter().flatten() {
             let when = r.get("when").and_then(|w| w.as_str()).unwrap_or("false");
-            if eval(when, &b)? == Value::Bool(true) {
+            if eval(when)? == Value::Bool(true) {
                 let msg = r.get("message").and_then(|m| m.as_str()).unwrap_or("the contract refuses this merge");
                 return Err((422, "merge_refused", msg.to_string(), None));
             }
@@ -162,6 +238,7 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
     }
     // children that are the same thing, merged first
     let mut collapse = vec![];
+    let mut vias = vec![];
     let mut collapsed: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new(); // entity -> from -> into
     let mut deleted: BTreeSet<(String, String)> = BTreeSet::new();
     for c in m.get("collapse").and_then(|c| c.as_array()).into_iter().flatten() {
@@ -179,18 +256,30 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
         for id in ids_where(db, cent, via, drop_id) {
             let Some(Value::String(k)) = raw(db, cent, &id).and_then(|r| r.get(key).cloned()) else { continue };
             let Some(into) = twins.get(&k).filter(|_| !k.trim().is_empty()) else { continue };
-            let sub = plan(db, contract, cent, into, &id, user, false)?;
+            let (sub, children) = plan_with_vias(db, contract, cent, into, &id, user, false, view).map_err(|mut e| {
+                if view.is_some_and(|v| !v.collapse_readable(cent, via, &id, into)) {
+                    e.2 = match e.1 {
+                        "record_locked" => LOCKED,
+                        "merge_busy" => BUSY,
+                        "rule_error" => RULE_ERROR,
+                        "not_found" => "a record needed for the merge was not found",
+                        _ => return e,
+                    }.into();
+                }
+                e
+            })?;
             if sub.get("drop_action") == Some(&json!("delete")) {
                 deleted.insert((cent.to_string(), id.clone()));
             }
             collapsed.entry(cent.to_string()).or_default().insert(id.clone(), into.clone());
             collapse.push(json!({"entity": cent, "key": key, "value": k, "from": id, "into": into, "plan": sub}));
+            vias.push(CollapseVia { field: via, children });
         }
     }
     // every link to the dropped record moves to the kept one
     let mut moves = vec![];
     for (other, field) in links_to(contract, ent) {
-        let odef = &ents[&other];
+        let odef = &ents[other.as_str()];
         let ids: Vec<String> = ids_where(db, &other, &field, drop_id)
             .into_iter()
             .filter(|id| !(other == ent && id == drop_id) && !deleted.contains(&(other.clone(), id.clone())))
@@ -203,7 +292,15 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
             for id in &ids {
                 if let Ok(rec) = get_one(db, &other, id) {
                     if crate::lock_of(odef, &rec) == Some(crate::Lock::Moves) {
-                        return Err((409, "merge_busy", format!("a {} of this {} is being sent; try the merge again when it is sent", other, ent), None));
+                        let message = if view.is_none_or(|v| {
+                            let hide = v.hidden(odef);
+                            !hide.contains(&field)
+                                && odef["lifecycle"]["field"].as_str().is_none_or(|f| !hide.contains(f))
+                                && access::can(db, contract, odef, v.actor, "read", &rec)
+                        }) {
+                            format!("a {} of this {} is being sent; try the merge again when it is sent", other, ent)
+                        } else { BUSY.into() };
+                        return Err((409, "merge_busy", message, None));
                     }
                 }
             }
@@ -237,23 +334,23 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
     }
     let mut keep_set = Map::new();
     for (k, src) in m.pointer("/keep/set").and_then(|s| s.as_object()).into_iter().flatten() {
-        keep_set.insert(k.clone(), eval(src.as_str().unwrap_or("null"), &b)?);
+        keep_set.insert(k.clone(), eval(src.as_str().unwrap_or("null"))?);
     }
     if keep_locked && !keep_set.is_empty() {
-        return Err((409, "record_locked", format!("the kept {} is locked in its current stage, so the merge cannot change it", ent), None));
+        return Err(locked(format!("the kept {} is locked in its current stage, so the merge cannot change it", ent)));
     }
     let drop_action = match m.get("drop") {
         Some(Value::String(s)) if s == "delete" => json!("delete"),
         Some(d) => {
             let mut set = Map::new();
             for (k, src) in d.get("set").and_then(|s| s.as_object()).into_iter().flatten() {
-                set.insert(k.clone(), eval(src.as_str().unwrap_or("null"), &b)?);
+                set.insert(k.clone(), eval(src.as_str().unwrap_or("null"))?);
             }
             json!({"set": set})
         }
         None => json!("delete"),
     };
-    Ok(json!({
+    Ok((json!({
         "entity": ent,
         "keep": {"id": keep_id, "label": label_of(edef, &keep)},
         "drop": {"id": drop_id, "label": label_of(edef, &drop)},
@@ -262,7 +359,7 @@ pub fn plan(db: &Connection, contract: &Value, ent: &str, keep_id: &str, drop_id
         "fill": fill,
         "keep_set": keep_set,
         "drop_action": drop_action,
-    }))
+    }), vias))
 }
 
 fn digest(plan: &Value) -> String {
@@ -290,30 +387,29 @@ pub fn may_merge(contract: &Value, edef: &Value, actor: &Actor) -> bool {
 
 /// The caller's view of the plan, using access before any records change.
 /// Unreadable moves are counted per link and unreadable collapses per entity.
-fn shown(db: &Connection, contract: &Value, actor: &Actor, plan: &Value) -> Value {
-    let ents = &contract["entities"];
-    let readable = |ent: &str, id: &str| {
-        ents.get(ent).is_some_and(|edef| get_one(db, ent, id).is_ok_and(|rec| access::can(db, contract, edef, actor, "read", &rec)))
-    };
-    let ref_readable = |edef: &Value, field: &str, value: &Value| {
-        actor.all_data || crate::lookups::ref_target(edef, field).zip(value.as_str()).is_none_or(|(ent, id)| readable(ent, id))
-    };
+fn shown(view: &View<'_>, plan: &Value, vias: &[CollapseVia<'_>]) -> Value {
+    let ents = &view.contract["entities"];
     let mut p = plan.clone();
     if let Some(moves) = p.get_mut("moves").and_then(|m| m.as_array_mut()) {
         let mut kept = vec![];
         for mv in moves.iter() {
             let ent = mv["entity"].as_str().unwrap_or("");
+            let field = mv["field"].as_str().unwrap_or("");
+            let field_readable = !view.hidden(&ents[ent]).contains(field);
             let ids: Vec<Value> = mv["ids"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|i| i.as_str())
-                .filter(|id| readable(ent, id))
+                .filter(|id| field_readable && view.record(ent, id).is_some())
                 .map(|id| json!(id))
                 .collect();
             // records the caller cannot read move too: the person is told how many, never which
             let all = mv["ids"].as_array().map_or(0, |a| a.len());
-            let mut shown_mv = json!({"entity": ent, "field": mv["field"], "count": all, "ids": ids});
+            let mut shown_mv = json!({"entity": ent, "count": all, "ids": ids});
+            if field_readable {
+                shown_mv["field"] = json!(field);
+            }
             if all > ids.len() {
                 shown_mv["hidden"] = json!(all - ids.len());
             }
@@ -325,35 +421,59 @@ fn shown(db: &Connection, contract: &Value, actor: &Actor, plan: &Value) -> Valu
     }
     let mut hidden_collapses = BTreeMap::<String, usize>::new();
     if let Some(cs) = p.get_mut("collapse").and_then(|c| c.as_array_mut()) {
+        let mut vias = vias.iter();
         cs.retain_mut(|c| {
+            let via = vias.next().expect("one via for each planned collapse");
             let ent = c["entity"].as_str().unwrap_or("");
-            if !["from", "into"].iter().all(|&side| c[side].as_str().is_some_and(|id| readable(ent, id))) {
+            let from = c["from"].as_str().unwrap_or("");
+            let into = c["into"].as_str().unwrap_or("");
+            if !view.collapse_readable(ent, via.field, from, into) {
                 *hidden_collapses.entry(ent.to_string()).or_default() += 1;
                 return false;
             }
             let edef = &ents[ent];
-            let hide = access::hidden(contract, edef, actor);
-            if c["key"].as_str().is_some_and(|k| hide.contains(k) || !ref_readable(edef, k, &c["value"])) {
+            let hide = view.hidden(edef);
+            if c["key"].as_str().is_some_and(|k| hide.contains(k) || !view.ref_readable(edef, k, &c["value"])) {
                 c.as_object_mut().unwrap().remove("value");
             }
-            c["plan"] = shown(db, contract, actor, &c["plan"]);
+            c["plan"] = shown(view, &c["plan"], &via.children);
             true
         });
     }
     if !hidden_collapses.is_empty() {
         p["hidden_collapses"] = json!(hidden_collapses);
     }
-    if let Some(edef) = ents.get(plan["entity"].as_str().unwrap_or("")) {
-        if labels::template_for(contract, edef, actor).is_none() {
+    let ent = plan["entity"].as_str().unwrap_or("");
+    if let Some(edef) = ents.get(ent) {
+        if labels::template_for(view.contract, edef, view.actor).is_none() {
             p["keep"]["label"] = Value::Null;
             p["drop"]["label"] = Value::Null;
         }
-        let hide = access::hidden(contract, edef, actor);
-        for path in ["/fill", "/keep_set", "/drop_action/set"] {
-            if let Some(o) = p.pointer_mut(path).and_then(|o| o.as_object_mut()) {
-                // A filled reference can point to a child kept by a collapse.
-                o.retain(|f, v| !hide.contains(f) && ref_readable(edef, f, v));
-            }
+        let hide = view.hidden(edef);
+        let record = |side: &str| get_one(view.db, ent, plan[side]["id"].as_str().unwrap_or("")).unwrap_or_default();
+        let keep = record("keep");
+        let drop = record("drop");
+        let readable = |f: &str, v: &Value| !hide.contains(f) && view.ref_readable(edef, f, v);
+        let mut fill = p["fill"].take();
+        if let Some(o) = fill.as_object_mut() {
+            o.retain(|f, v| {
+                readable(f, v) && crate::lookups::ref_target(edef, f).is_none_or(|target| {
+                    // A rewritten reference can identify the two children of an omitted collapse.
+                    view.actor.all_data || drop[f] == *v || p["collapse"].as_array().into_iter().flatten().any(|c| {
+                        c["entity"] == target && c["from"] == drop[f] && c["into"] == *v
+                    })
+                })
+            });
+        }
+        p["fill"] = fill;
+        for (path, rules) in [("/keep_set", "/merge/keep/set"), ("/drop_action/set", "/merge/drop/set")] {
+            let Some(o) = p.pointer_mut(path).and_then(|o| o.as_object_mut()) else { continue };
+            let rules = edef.pointer(rules);
+            o.retain(|f, v| {
+                readable(f, v) && (view.actor.all_data || rules.and_then(|r| r[f].as_str())
+                    .and_then(|src| keelson_expr::parse(src).ok())
+                    .is_some_and(|ast| view.expr_readable(edef, &keep, &drop, &ast)))
+            });
         }
     }
     p
@@ -419,9 +539,11 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         return Err((501, "merge_not_supported", "this server's database cannot undo a half-finished merge (Cloudflare Worker), so merging is not available here".into(), None));
     }
     let user = access::user_binding(contract, actor);
+    let view = View { db, contract, actor };
+    let plan = || plan_with_vias(db, contract, ent, keep_id, &drop_id, &user, true, Some(&view));
     let token = b.get("confirm_token").and_then(|t| t.as_str()).unwrap_or("");
     if token.is_empty() {
-        let p = plan(db, contract, ent, keep_id, &drop_id, &user, true)?;
+        let (p, vias) = plan()?;
         let mut buf = [0u8; 32];
         getrandom::getrandom(&mut buf).map_err(|e| (500, "no_random", e.to_string(), None))?;
         let token = format!("mt_{}", hex(&buf));
@@ -431,8 +553,8 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
             "INSERT INTO _merge_tokens (hash, actor, via_key, entity, keep_id, drop_id, digest, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![hex(&Sha256::digest(token.as_bytes())), actor.name, if actor.key { "key" } else { "person" }, ent, keep_id, drop_id, digest(&p), expires as i64],
         )
-        .map_err(dberr)?;
-        let mut out = shown(db, contract, actor, &p);
+        .map_err(|e| view.api_error(dberr(e)))?;
+        let mut out = shown(&view, &p, &vias);
         out["warnings"] = json!(warnings(&out));
         out["confirm_token"] = json!(token);
         out["expires_at"] = json!(crate::iso(expires));
@@ -448,14 +570,14 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         return Err((409, "bad_token", BAD_TOKEN.into(), None));
     }
     let done = db.transaction(|| -> Result<Value, ApiErr> {
-        let p = plan(db, contract, ent, keep_id, &drop_id, &user, true)?;
+        let (p, vias) = plan()?;
         if digest(&p) != want {
             return Err((409, "stale_preview", STALE.into(), None));
         }
-        let out = shown(db, contract, actor, &p);
-        let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
-        apply(db, contract, &p, &mut touched)?;
-        check_end(db, contract, actor, &out, &touched)?;
+        let out = shown(&view, &p, &vias);
+        let mut touched = BTreeMap::new();
+        apply(&view, &p, &mut touched)?;
+        check_end(&view, &out, &touched)?;
         let (who, surface) = crate::ctx();
         db.execute(
             "INSERT INTO _merges (id, entity, keep_id, drop_id, at, actor, surface, plan) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -464,7 +586,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         .map_err(dberr)?;
         Ok(out)
     });
-    let mut out = done.map_err(dberr)??;
+    let mut out = done.map_err(dberr).and_then(|r| r).map_err(|e| view.api_error(e))?;
     out["merged"] = json!(true);
     Ok((200, out))
 }
@@ -490,15 +612,21 @@ fn put(db: &Connection, ent: &str, edef: &Value, id: &str, mut data: Map<String,
     Ok(())
 }
 
-fn apply(db: &Connection, contract: &Value, p: &Value, touched: &mut BTreeSet<(String, String)>) -> Result<(), ApiErr> {
+fn apply(view: &View<'_>, p: &Value, touched: &mut BTreeMap<(String, String), Map<String, Value>>) -> Result<(), ApiErr> {
+    let View { db, contract, actor } = *view;
     let ents = entities(contract);
     let ent = p["entity"].as_str().unwrap_or("");
     let edef = &ents[ent];
     let keep_id = p["keep"]["id"].as_str().unwrap_or("");
     let drop_id = p["drop"]["id"].as_str().unwrap_or("");
     for c in p["collapse"].as_array().into_iter().flatten() {
-        apply(db, contract, &c["plan"], touched)?;
+        apply(view, &c["plan"], touched)?;
     }
+    let mut remember = |entity: &str, id: &str, data: &Map<String, Value>| {
+        touched.entry((entity.to_string(), id.to_string())).or_insert_with(|| {
+            if actor.all_data { Map::new() } else { data.clone() }
+        });
+    };
     for mv in p["moves"].as_array().into_iter().flatten() {
         let other = mv["entity"].as_str().unwrap_or("");
         let field = mv["field"].as_str().unwrap_or("");
@@ -508,17 +636,18 @@ fn apply(db: &Connection, contract: &Value, p: &Value, touched: &mut BTreeSet<(S
             if data.get(field) != Some(&json!(drop_id)) {
                 continue;
             }
+            remember(other, id, &data);
             // a link of the kept record to the dropped one would point at itself
             let to = if other == ent && id == keep_id { Value::Null } else { json!(keep_id) };
             data.insert(field.to_string(), to);
             put(db, other, odef, id, data, &format!("merge: {} {} → {}", field, drop_id, keep_id))?;
-            touched.insert((other.to_string(), id.to_string()));
         }
     }
     // the kept record: empty fields filled, then what the contract sets
     let fill = p["fill"].as_object().cloned().unwrap_or_default();
     let keep_set = p["keep_set"].as_object().cloned().unwrap_or_default();
     if let Some(mut data) = raw(db, ent, keep_id) {
+        remember(ent, keep_id, &data);
         for (k, v) in fill.iter().chain(keep_set.iter()) {
             data.insert(k.clone(), v.clone());
         }
@@ -537,7 +666,6 @@ fn apply(db: &Connection, contract: &Value, p: &Value, touched: &mut BTreeSet<(S
             }
         }
         put(db, ent, edef, keep_id, data, &format!("merged {} into this", drop_id))?;
-        touched.insert((ent.to_string(), keep_id.to_string()));
     }
     match &p["drop_action"] {
         Value::String(s) if s == "delete" => {
@@ -545,7 +673,12 @@ fn apply(db: &Connection, contract: &Value, p: &Value, touched: &mut BTreeSet<(S
             for (other, field) in links_to(contract, ent) {
                 let n = ids_where(db, &other, &field, drop_id).into_iter().filter(|i| !(other == ent && i == drop_id)).count();
                 if n > 0 {
-                    return Err((409, "in_use", format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, field), None));
+                    let message = if actor.all_data {
+                        format!("cannot delete this {}: {} {} record(s) still refer to it through `{}`", ent, n, other, field)
+                    } else {
+                        "cannot delete a record that another record still refers to".into()
+                    };
+                    return Err((409, "in_use", message, None));
                 }
             }
             db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![drop_id]).map_err(dberr)?;
@@ -556,11 +689,11 @@ fn apply(db: &Connection, contract: &Value, p: &Value, touched: &mut BTreeSet<(S
         }
         d => {
             if let Some(mut data) = raw(db, ent, drop_id) {
+                remember(ent, drop_id, &data);
                 for (k, v) in d.get("set").and_then(|s| s.as_object()).into_iter().flatten() {
                     data.insert(k.clone(), v.clone());
                 }
                 put(db, ent, edef, drop_id, data, &format!("merged into {}", keep_id))?;
-                touched.insert((ent.to_string(), drop_id.to_string()));
             }
         }
     }
@@ -578,23 +711,29 @@ fn lists_record(view: &Value, ent: &str, id: &str) -> bool {
 
 /// Every record the merge wrote must still keep its own rules and `unique`
 /// fields, as it is left; the first that does not undoes the merge.
-fn check_end(db: &Connection, contract: &Value, actor: &Actor, view: &Value, touched: &BTreeSet<(String, String)>) -> Result<(), ApiErr> {
+fn check_end(view: &View<'_>, shown: &Value, touched: &BTreeMap<(String, String), Map<String, Value>>) -> Result<(), ApiErr> {
+    let View { db, contract, actor } = *view;
     let ents = entities(contract);
     let loader = crate::lookups::Loader::new(db, contract);
-    for (ent, id) in touched {
+    for ((ent, id), before) in touched {
         let Some(edef) = ents.get(ent) else { continue };
         let Ok(rec) = get_one(db, ent, id) else { continue };
         // A change that fails its checks cannot grant access to the error's details.
-        let readable = || lists_record(view, ent, id) && access::can(db, contract, edef, actor, "read", &rec);
+        let readable = || lists_record(shown, ent, id) && access::can(db, contract, edef, actor, "read", &rec);
         let mut worked = rec.clone();
         crate::work_out(&loader, ent, edef, Some(id), &mut worked);
         if let Some((rule, v)) = keelson_engine::invariant_failures(edef, &worked).next() {
             let mut message = format!("the merge would break a rule of {}", ent);
             if readable() {
-                let who = labels::template_for(contract, edef, actor).and_then(|t| labels::of(&t, &rec)).unwrap_or_else(|| id.clone());
+                let label_rec = if actor.all_data { rec.clone() } else { Value::Object(before.clone()) };
+                let who = labels::template_for(contract, edef, actor).and_then(|t| labels::of(&t, &label_rec)).unwrap_or_else(|| id.clone());
                 message.push_str(&format!(" {}", who));
                 let hide = access::hidden_paths(contract, edef, actor);
-                if rule["expr"].as_str().is_some_and(|expr| !access::expr_reveals(expr, &hide)) && v.field.as_ref().is_none_or(|f| !hide.contains(f)) {
+                // Diagnostics can describe values produced only inside this failed merge.
+                if (actor.all_data || v.code == "invariant_failed")
+                    && rule["expr"].as_str().is_some_and(|expr| !access::expr_reveals(expr, &hide))
+                    && v.field.as_ref().is_none_or(|f| !hide.contains(f))
+                {
                     return Err((422, "merge_refused", format!("{}: {}", message, v.message), v.field));
                 }
             }
@@ -603,9 +742,13 @@ fn check_end(db: &Connection, contract: &Value, actor: &Actor, view: &Value, tou
         if let Some(data) = raw(db, ent, id) {
             if let Err(e) = crate::check_unique(db, ent, edef, &data, Some(id)) {
                 let hide = access::hidden(contract, edef, actor);
+                // A value written during a failed merge could come from a hidden input.
+                let private_value = |f: &str| hide.contains(f) || (!actor.all_data && data.get(f).is_some_and(|v| {
+                    before.get(f) != Some(v) || crate::lookups::ref_target(edef, f).is_some()
+                }));
                 let hidden_field = e.3.as_ref().is_some_and(|f| {
-                    hide.contains(f)
-                        || edef["fields"][f].pointer("/code/from").and_then(Value::as_str).is_some_and(|from| hide.contains(from))
+                    private_value(f)
+                        || edef["fields"][f].pointer("/code/from").and_then(Value::as_str).is_some_and(private_value)
                         || crate::unique_keys(edef).iter().any(|key| key.first() == Some(f) && key.iter().any(|k| hide.contains(k)))
                 });
                 if !readable() || hidden_field {

@@ -939,7 +939,7 @@ Customer:
 
 Two steps, both as the person merging: `POST
 /api/v1/records/{Entity}/{keep}/merge` with `{"drop": "<id>"}` answers the
-preview (`keep` and `drop` with labels, `moves: [{entity, field, count,
+preview (`keep` and `drop` with labels, `moves: [{entity, field?, count,
 ids, hidden?}]`: every linked record moves, but only those the caller may
 read are listed by id; `hidden` says how many others move too), `fill`,
 `keep_set`, `drop_action`, `collapse`, `warnings`) and a `confirm_token`
@@ -961,6 +961,7 @@ The preview and result list a collapse only if both child records are readable
 before the merge, with `hidden_collapses` counting omitted entries by child entity.
 They omit the matching `value` if the key or any field it uses is hidden and use
 `null` for hidden labels.
+Hidden link fields leave `field` out of moves, count every id as `hidden`, and put omitted collapses in `hidden_collapses`.
 
 Test it with a case: `when: { merge: { entity: Customer, id: c1, drop: c2, as:
 { user: kim, roles: [admin] } } }` runs the preview and its confirmation.

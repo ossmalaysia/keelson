@@ -9,6 +9,12 @@
 //! replacing it, clearing it or deleting the record detaches it. Downloading
 //! needs read access to the record and to the field, the same as reading the
 //! value itself.
+//!
+//! Reuse: a file field marked `reuse: true` may also name a file that is
+//! already attached to another record, when the writer may read that file
+//! right now. It is linked, not copied (`_file_links`): the file keeps its
+//! owner, removing it from the field removes only the link, and whoever may
+//! read the field the link is in may read the file through it.
 use crate::auth::Actor;
 use crate::{access, audit, get_one, label, new_id, now, params, ApiErr, App, Connection};
 use serde_json::{json, Map, Value};
@@ -111,7 +117,10 @@ pub fn forget_unstored(db: &Connection, id: &str, bytes: &[u8]) -> Unstored {
     Unstored::Unknown
 }
 
-pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL, entity TEXT, record_id TEXT, field TEXT, detached_at TEXT);";
+pub const DDL: &str = "CREATE TABLE IF NOT EXISTS _files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL, entity TEXT, record_id TEXT, field TEXT, detached_at TEXT);
+CREATE TABLE IF NOT EXISTS _file_links (file_id TEXT NOT NULL, entity TEXT NOT NULL, record_id TEXT NOT NULL, field TEXT NOT NULL, linked_by TEXT NOT NULL, linked_at TEXT NOT NULL, removed_at TEXT);
+CREATE INDEX IF NOT EXISTS _file_links_file ON _file_links (file_id);
+CREATE INDEX IF NOT EXISTS _file_links_record ON _file_links (entity, record_id);";
 
 /// One row of `_files`.
 #[derive(Debug, Clone)]
@@ -198,12 +207,18 @@ pub fn accepted(accept: Option<&Value>, name: &str, mime: &str) -> bool {
     })
 }
 
-fn not_configured() -> ApiErr {
+pub(crate) fn not_configured() -> ApiErr {
     (501, "files_not_configured", "this Keelson server has no file storage set up, so attachments are not available".to_string(), None)
 }
 
 /// Store an upload as a pending file owned by the uploader.
 pub fn upload(app: &App, actor: &Actor, raw_name: &str, raw_mime: &str, bytes: &[u8]) -> Result<Value, ApiErr> {
+    upload_as(app, &actor.name, raw_name, raw_mime, bytes)
+}
+
+/// `upload` for the person or key named `uploader` (an upload link carries
+/// who asked for it, not a sign-in).
+pub(crate) fn upload_as(app: &App, uploader: &str, raw_name: &str, raw_mime: &str, bytes: &[u8]) -> Result<Value, ApiErr> {
     let store = app.files.as_ref().ok_or_else(not_configured)?;
     if bytes.is_empty() {
         return Err((400, "empty_file", "the upload is empty: send the file's bytes as the request body".to_string(), None));
@@ -216,7 +231,7 @@ pub fn upload(app: &App, actor: &Actor, raw_name: &str, raw_mime: &str, bytes: &
     app.db
         .execute(
             "INSERT INTO _files (id, name, mime, size, sha256, uploaded_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, name, mime, bytes.len(), sha, actor.name, now()],
+            params![id, name, mime, bytes.len(), sha, uploader, now()],
         )
         .map_err(crate::dberr)?;
     audit(&app.db, "_file", &id, &format!("upload {}", name));
@@ -246,19 +261,47 @@ pub fn readable(app: &App, actor: &Actor, id: &str) -> Result<FileRow, ApiErr> {
         if f.uploaded_by != actor.name {
             return Err(missing());
         }
-    } else {
-        let (ent, rid, field) = (f.entity.clone().unwrap_or_default(), f.record_id.clone().unwrap_or_default(), f.field.clone().unwrap_or_default());
-        let edef = app.contract.get("entities").and_then(|e| e.get(&ent)).ok_or_else(missing)?;
-        // the field must still be in the contract and visible to this person
-        if edef.get("fields").and_then(|fs| fs.get(&field)).is_none() || access::hidden(&app.contract, edef, actor).contains(&field) {
-            return Err(missing());
-        }
-        let rec = get_one(&app.db, &ent, &rid).map_err(|_| missing())?;
-        if !access::can(&app.db, &app.contract, edef, actor, "read", &rec) {
-            return Err(missing());
-        }
+    } else if !(owner_reads(&app.db, &app.contract, actor, &f) || links_of(&app.db, &f.id).iter().any(|(e, r, fl)| field_reads(&app.db, &app.contract, actor, e, r, fl))) {
+        return Err(missing());
     }
     Ok(f)
+}
+
+/// May this person read the record field that owns the file?
+fn owner_reads(db: &Connection, contract: &Value, actor: &Actor, f: &FileRow) -> bool {
+    match (&f.entity, &f.record_id, &f.field) {
+        (Some(e), Some(r), Some(fl)) => field_reads(db, contract, actor, e, r, fl),
+        _ => false,
+    }
+}
+
+/// May this person read this field of this record? The field must still be in
+/// the contract and visible to them, and the record readable.
+pub(crate) fn field_reads(db: &Connection, contract: &Value, actor: &Actor, ent: &str, rid: &str, field: &str) -> bool {
+    let Some(edef) = contract.get("entities").and_then(|e| e.get(ent)) else { return false };
+    if edef.get("fields").and_then(|fs| fs.get(field)).is_none() || access::hidden(contract, edef, actor).iter().any(|h| h == field) {
+        return false;
+    }
+    get_one(db, ent, rid).map(|rec| access::can(db, contract, edef, actor, "read", &rec)).unwrap_or(false)
+}
+
+/// The record fields a file is linked into (live links only).
+fn links_of(db: &Connection, id: &str) -> Vec<(String, String, String)> {
+    let Ok(mut st) = db.prepare("SELECT entity, record_id, field FROM _file_links WHERE file_id = ?1 AND removed_at IS NULL") else { return vec![] };
+    st.query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+/// Is this file linked (not owned) into this record field?
+fn linked_here(db: &Connection, id: &str, ent: &str, rid: &str, field: &str) -> bool {
+    db.query_row(
+        "SELECT COUNT(*) FROM _file_links WHERE file_id = ?1 AND entity = ?2 AND record_id = ?3 AND field = ?4 AND removed_at IS NULL",
+        params![id, ent, rid, field],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 thread_local! {
@@ -325,6 +368,10 @@ pub struct Plan {
     pub attach: Vec<(String, String)>,
     /// (file id, name) no longer referenced.
     pub detach: Vec<(String, String)>,
+    /// (field, file id) newly linked: owned by another record, not moved.
+    pub link: Vec<(String, String)>,
+    /// (field, file id, name) links taken out of a field.
+    pub unlink: Vec<(String, String, String)>,
 }
 
 pub(crate) fn ids_in(v: Option<&Value>) -> Vec<String> {
@@ -342,9 +389,11 @@ pub(crate) fn ids_in(v: Option<&Value>) -> Vec<String> {
 
 /// Checks the `file` fields of a write and replaces each file id with its
 /// description. A file may be named if it is already attached to this same
-/// record field, or if it is pending and was uploaded by this caller; any
-/// other id is refused as unknown, so ids cannot be borrowed.
-pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, actor: &Actor, data: &mut Map<String, Value>, old: Option<&Value>) -> Result<Plan, ApiErr> {
+/// record field, or if it is pending and was uploaded by this caller. A field
+/// with `reuse: true` also takes a file attached elsewhere that the caller may
+/// read now (it is linked, not moved). Any other id is refused as unknown, the
+/// same as an id that does not exist, so ids cannot be borrowed.
+pub fn check(db: &Connection, contract: &Value, ent: &str, own_id: Option<&str>, edef: &Value, actor: &Actor, data: &mut Map<String, Value>, old: Option<&Value>) -> Result<Plan, ApiErr> {
     let mut plan = Plan::default();
     let Some(fields) = edef.get("fields").and_then(|f| f.as_object()) else { return Ok(plan) };
     for (name, def) in fields {
@@ -352,6 +401,7 @@ pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, act
             continue;
         }
         let multiple = def.get("multiple").and_then(|m| m.as_bool()).unwrap_or(false);
+        let reuse = def.get("reuse").and_then(|m| m.as_bool()).unwrap_or(false);
         // only file ids (or descriptions sent back unchanged), never numbers or other shapes
         let is_ref = |x: &Value| matches!(x, Value::String(_)) || x.get("id").map(|i| i.is_string()).unwrap_or(false);
         let shape_ok = match data.get(name) {
@@ -376,9 +426,15 @@ pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, act
         for id in &new_ids {
             let unknown = || err("invalid_file", format!("{}: file `{}` was not found; upload it first with POST /api/v1/files (MCP upload_file)", label(name, def), id));
             let f = row(db, id).ok_or_else(unknown)?;
-            let here = own_id.is_some() && f.record_id.as_deref() == own_id && f.entity.as_deref() == Some(ent) && f.field.as_deref() == Some(name.as_str()) && !f.detached;
-            if !here {
-                if !f.pending() || f.uploaded_by != actor.name {
+            let owned_here = own_id.is_some() && f.record_id.as_deref() == own_id && f.entity.as_deref() == Some(ent) && f.field.as_deref() == Some(name.as_str()) && !f.detached;
+            // a link already in the field stays without a new check, even when its owner has let go
+            // of the file since: an approver's edit or a move must not fail on it, and the email's
+            // preview names it as missing and the send refuses it, so nothing is dropped unseen
+            let linked = old_ids.contains(id) && own_id.is_some_and(|rid| linked_here(db, id, ent, rid, name));
+            if !owned_here && !linked {
+                let mine = f.pending() && f.uploaded_by == actor.name;
+                let borrowable = reuse && !f.detached && !f.pending() && owner_reads(db, contract, actor, &f);
+                if !mine && !borrowable {
                     return Err(unknown());
                 }
                 if !accepted(def.get("accept"), &f.name, &f.mime) {
@@ -390,15 +446,24 @@ pub fn check(db: &Connection, ent: &str, own_id: Option<&str>, edef: &Value, act
                         return Err(err("file_too_large", format!("{} accepts files up to {} MB; {} is larger", label(name, def), def["max_mb"], f.name)));
                     }
                 }
-                if !plan.attach.iter().any(|(_, i)| i == id) {
-                    plan.attach.push((name.clone(), id.clone()));
+                if mine {
+                    if !plan.attach.iter().any(|(_, i)| i == id) {
+                        plan.attach.push((name.clone(), id.clone()));
+                    }
+                } else if !plan.link.iter().any(|(fl, i)| fl == name && i == id) {
+                    plan.link.push((name.clone(), id.clone()));
                 }
             }
             metas.push(f.meta());
         }
         for id in old_ids.iter().filter(|i| !new_ids.contains(i)) {
             let fname = row(db, id).map(|f| f.name).unwrap_or_default();
-            plan.detach.push((id.clone(), fname));
+            // a link is taken out; the file stays with its owner
+            if own_id.is_some_and(|rid| linked_here(db, id, ent, rid, name)) {
+                plan.unlink.push((name.clone(), id.clone(), fname));
+            } else {
+                plan.detach.push((id.clone(), fname));
+            }
         }
         let value = if multiple { Value::Array(metas) } else { metas.into_iter().next().unwrap_or(Value::Null) };
         if data.contains_key(name) || old.is_some() {
@@ -416,13 +481,36 @@ pub fn apply(db: &Connection, ent: &str, record_id: &str, plan: &Plan) {
         audit(db, ent, record_id, &format!("attach file {} to {}", name, field));
     }
     for (id, name) in &plan.detach {
-        let _ = db.execute("UPDATE _files SET detached_at = ?1 WHERE id = ?2 AND detached_at IS NULL", params![now(), id]);
+        // only a file this record field owns; never one it merely links to
+        let _ = db.execute("UPDATE _files SET detached_at = ?1 WHERE id = ?2 AND entity = ?3 AND record_id = ?4 AND detached_at IS NULL", params![now(), id, ent, record_id]);
         audit(db, ent, record_id, &format!("detach file {}", name));
     }
+    for (field, id) in &plan.link {
+        let _ = db.execute(
+            "INSERT INTO _file_links (file_id, entity, record_id, field, linked_by, linked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, ent, record_id, field, crate::ctx().0, now()],
+        );
+        let name = row(db, id).map(|f| f.name).unwrap_or_default();
+        audit(db, ent, record_id, &format!("link file {} into {}", name, field));
+    }
+    for (field, id, name) in &plan.unlink {
+        let _ = db.execute(
+            "UPDATE _file_links SET removed_at = ?1 WHERE file_id = ?2 AND entity = ?3 AND record_id = ?4 AND field = ?5 AND removed_at IS NULL",
+            params![now(), id, ent, record_id, field],
+        );
+        audit(db, ent, record_id, &format!("unlink file {} from {}", name, field));
+    }
+}
+
+/// A field given new files (an import's merge line) lets go of the ones it held.
+pub fn detach_field(db: &Connection, ent: &str, record_id: &str, field: &str) {
+    let _ = db.execute("UPDATE _file_links SET removed_at = ?1 WHERE entity = ?2 AND record_id = ?3 AND field = ?4 AND removed_at IS NULL", params![now(), ent, record_id, field]);
+    let _ = db.execute("UPDATE _files SET detached_at = ?1 WHERE entity = ?2 AND record_id = ?3 AND field = ?4 AND detached_at IS NULL", params![now(), ent, record_id, field]);
 }
 
 /// A deleted record lets go of all its files.
 pub fn detach_record(db: &Connection, ent: &str, record_id: &str) {
+    let _ = db.execute("UPDATE _file_links SET removed_at = ?1 WHERE entity = ?2 AND record_id = ?3 AND removed_at IS NULL", params![now(), ent, record_id]);
     let _ = db.execute("UPDATE _files SET detached_at = ?1 WHERE entity = ?2 AND record_id = ?3 AND detached_at IS NULL", params![now(), ent, record_id]);
 }
 
@@ -439,10 +527,15 @@ pub fn check_field(where_: &str, fdef: &Value) -> Vec<String> {
             errs.push(format!("{}: `max_mb` must be a number above 0", where_));
         }
     }
-    if let Some(m) = fdef.get("multiple") {
-        if !m.is_boolean() {
-            errs.push(format!("{}: `multiple` must be true or false", where_));
+    for opt in ["multiple", "reuse"] {
+        if let Some(m) = fdef.get(opt) {
+            if !m.is_boolean() {
+                errs.push(format!("{}: `{}` must be true or false", where_, opt));
+            }
         }
+    }
+    if fdef.get("reuse").and_then(|r| r.as_bool()).unwrap_or(false) && fdef.get("from").is_some() {
+        errs.push(format!("{}: a field filled by a connector (`from`) cannot `reuse` files", where_));
     }
     for flag in ["unique", "searchable", "index"] {
         if fdef.get(flag).and_then(|v| v.as_bool()).unwrap_or(false) {

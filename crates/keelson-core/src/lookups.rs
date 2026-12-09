@@ -545,23 +545,32 @@ impl keelson_expr::Finder for Finding<'_> {
             return fail(format!("{}(): one run may make at most {} lookups (find, count and unique_code)", what, MAX_FINDS));
         }
         let Some(edef) = entity(self.contract, q.entity) else { return fail(format!("{}(): `{}` is not an entity", what, q.entity)) };
-        // the values to match: text, or a list of text; the empty ones match nothing
+        let field_type = edef["fields"].get(q.field).or_else(|| edef["computed"].get(q.field)).and_then(|f| f["type"].as_str());
+        let numeric = matches!(field_type, Some("number" | "money"));
         let email = email_field(edef, q.field);
         let norm = |s: &str| if email { s.trim().to_ascii_lowercase() } else { s.to_string() };
         let mut values: Vec<String> = vec![];
-        match q.value {
-            Value::Null => {}
-            Value::String(s) => values.push(norm(s)),
-            Value::Array(a) => {
-                for v in a {
-                    match v {
-                        Value::Null => {}
-                        Value::String(s) => values.push(norm(s)),
-                        v => return fail(format!("{}(): the values to match must be text, not {}", what, keelson_expr::kind_of(v))),
-                    }
+        let list = q.value.as_array();
+        for v in list.map_or(std::slice::from_ref(q.value), Vec::as_slice) {
+            match (v, numeric) {
+                (Value::Null, _) | (Value::String(_), true) => {}
+                (Value::String(s), false) => values.push(norm(s)),
+                (Value::Number(n), true) => {
+                    // Use the same numeric precision as the SQL sort key when deduping.
+                    let n = n.as_f64().unwrap();
+                    values.push(if n == 0.0 { "0".into() } else { n.to_string() });
+                }
+                (Value::Number(_), false) => return fail(format!("{}(): {}.{} holds text. The value to match must be text, not a number", what, q.entity, q.field)),
+                (v, _) => {
+                    let expected = match (numeric, list.is_some()) {
+                        (true, true) => "the values to match must be numbers",
+                        (true, false) => "the value to match must be a number or a list of numbers",
+                        (false, true) => "the values to match must be text",
+                        (false, false) => "the value to match must be text or a list of text",
+                    };
+                    return fail(format!("{}(): {}, not {}", what, expected, keelson_expr::kind_of(v)));
                 }
             }
-            v => return fail(format!("{}(): the value to match must be text or a list of text, not {}", what, keelson_expr::kind_of(v))),
         }
         values.retain(|v| !v.is_empty());
         values.sort();
@@ -578,11 +587,17 @@ impl keelson_expr::Finder for Finding<'_> {
         if !crate::access::may_ever(self.contract, edef, self.actor, "read") || hidden(q.field) || q.pick.is_some_and(hidden) {
             return Ok(if q.count { Value::from(0) } else { Value::Null });
         }
-        let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{}", i)).collect();
+        let col = if numeric { self.db.sort_key(q.field, crate::db::SortKind::Number) } else { match_sql(self.db, edef, q.field) };
+        let marks: Vec<String> = (1..=values.len()).map(|i| match (numeric, self.db.is_postgres()) {
+            // Keep the PostgreSQL parameter typed as text for Param::Text.
+            (true, true) => format!("CAST(?{i}::text AS DOUBLE PRECISION)"),
+            (true, false) => format!("CAST(?{i} AS REAL)"),
+            (false, _) => format!("?{i}"),
+        }).collect();
         let sql = format!(
             "SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} IN ({}) ORDER BY id LIMIT {}",
             q.entity,
-            match_sql(self.db, edef, q.field),
+            col,
             marks.join(", "),
             MAX_MATCHES + 1
         );

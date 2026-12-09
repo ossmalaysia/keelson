@@ -248,7 +248,7 @@ and flagged. A file fact is {\"name\", \"mime\", \"data\": base64} or
 tried again the next time it is ingested; the others are applied.",
         "import" => "\
 keelson import [--contract contract.yaml] [--db keelson.db | --database-url postgres://...] <records.jsonl>
-               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs]
+               [--files-dir <dir>] [--dry-run] [--replace] [--lenient] [--check-refs] [--actor <name>]
 
 Loads records from another system, one JSON object per line:
   {\"entity\":\"Customer\",\"id\":\"...\",\"created_at\":\"...\",\"updated_at\":\"...\",\"data\":{...}}
@@ -258,12 +258,15 @@ numbering series carries on after the highest imported number.
 A document already issued in the old system is kept as final (no DRAFT
 banner) with \"documents\": {\"quotation\": {\"final\": true, \"file\": \"<path>\"}}
 (the archived PDF), {\"field\": \"<file field>\"}, or {} to draw it at import.
+A line with \"merge\": true changes a record that is there: only the fields in
+its data are set (the rest stay), the version goes up by one (docs/import.md).
 
   --files-dir   folder that file fields' {\"file\": \"<path>\"} are relative to
   --dry-run     check everything and print the counts; write nothing
   --replace     overwrite records whose id already exists
   --lenient     drop unknown fields (and skip unknown entities) with a warning
   --check-refs  list ref values that point at no record
+  --actor       the name the audit log gives the import's writes (default local)
 
 From another app's database or CSV files, through a map (docs/migrate.md):
 keelson import --from <postgres://... | env:NAME | file.sqlite | csv-folder> --map map.yaml

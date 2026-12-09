@@ -8,6 +8,7 @@ is rendered from it, so change the SVG first and render again.
 |---|---|---|
 | `keelson-icon.png` | 1024 | Anywhere a PNG is needed (social posts, slides) |
 | `ui/assets/icon.png` | 192 | The portal (sidebar, favicon, OAuth sign-in page); built into the program |
+| `ui/assets/badge.png` | 96 | A notification's status-bar badge: the K and ribs only, white on transparent (no tile), cropped to the glyph |
 | `site/public/icon.png` | 512 | keelson.ossmalaysia.com (header, favicon, apple-touch-icon) |
 | `site/public/favicon.ico` | 32 | keelson.ossmalaysia.com, for browsers that ask for `/favicon.ico` |
 | `docs/images/icon.png` | 1024 | README and docs |

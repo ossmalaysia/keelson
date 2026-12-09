@@ -427,7 +427,7 @@ fn mcp_refuses_from_fields_create_and_delete() {
     let meta: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(meta["entities"]["Item"]["fields"]["title"]["readonly"], true);
     assert!(meta["entities"]["Item"]["fields"]["memo"].get("readonly").is_none());
-    assert_eq!(meta["entities"]["Item"]["can"], json!({"create": false, "update": true, "delete": false}));
+    assert_eq!(meta["entities"]["Item"]["can"], json!({"create": false, "update": true, "delete": false, "merge": false}));
 }
 
 #[test]

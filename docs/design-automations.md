@@ -101,11 +101,12 @@ automation that sends notifications), three functions read other records:
 For "there is none", write `count(...) == 0`: `find(...) == null` also holds
 when several match (two contacts with one address, a domain listed twice).
 
-- The value is text or a list of text (any of them): `find(Contact, email,
-  addresses(to)).customer` is the customer of the known contacts among the
-  recipients, null when they belong to two customers.
+- Use numbers for `number` and `money` fields, and text for other fields.
+  A list matches any of its values. Text is ignored on number and money fields.
+  `find(Contact, email, addresses(to)).customer` gives the customer of the known
+  contacts among the recipients, null when they belong to two customers.
 - An `email` field is compared ignoring case and surrounding spaces (with its
-  own index on the lower-cased, trimmed text); any other field exactly.
+  own index on the lower-cased, trimmed text). Other text matches exactly.
 - As the automation's role: a record its `where` hides, or a field it may not
   read (to match on or to give back), is not found.
 - Bounded: the field must be indexed (`index: true`, `unique`, `searchable`, a

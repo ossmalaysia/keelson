@@ -1,7 +1,7 @@
 //! Send and lookup against the local Graph stub.
 use super::{json_mail, reply_mime, SENT_PROPERTY_ID, SEND_SCOPE};
 use crate::backup::Scratch;
-use crate::connector_m365::{self as m365, MailPuller, BASE_SCOPES, NAME};
+use crate::connector_m365::{self as m365, GErr, MailPuller, BASE_SCOPES, NAME, SIGN_IN_UNREACHABLE};
 use crate::connector_m365_tests::{stub, Seen, Stub, CONTRACT, MAILBOX};
 use crate::connector_server::Manager;
 use keelson_core::assets::{base64, unbase64};
@@ -72,7 +72,7 @@ fn message() -> Message {
         tag: TAG.into(), from: MAILBOX.into(), from_name: Some("Shared".into()),
         recipients: Recipients { to: vec!["one@example.test".into(), "two@example.test".into()], cc: vec!["copy@example.test".into()] },
         subject: "Estimate".into(), text: "Here is the estimate.".into(), html: "<p>Here is the estimate.</p>".into(),
-        reply_to: None, attachments: vec![Attachment { name: "Estimate.pdf".into(), mime: "application/pdf".into(), bytes: b"%PDF-made-up".to_vec() }],
+        reply_to: None, attachments: vec![Attachment { name: "Estimate.pdf".into(), mime: "application/pdf".into(), bytes: b"%PDF-made-up".to_vec(), url: None, from: "Attach quotation".into() }],
     }
 }
 
@@ -262,7 +262,7 @@ fn graph_refusals_have_plain_errors_and_only_temporary_ones_retry() {
 fn timeout_and_other_server_errors_leave_the_send_unknown() {
     let s = stub();
     let mut p = sender(&s);
-    p.agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_millis(200)).build();
+    p.poster = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_millis(200)).build();
     s.w().send_delay = Duration::from_millis(450);
     assert!(matches!(send(&p, &message()), SendOutcome::Unknown { error } if error.contains("Checking Sent Items")));
     assert_eq!(posts(&s).len(), 1);
@@ -383,4 +383,69 @@ fn send_settings_offer_the_account_and_shared_mailboxes_and_reject_other_senders
         assert_eq!(error, format!("{} is not one of the connector's sender choices", address));
     }
     assert_eq!(call("settings", json!({})).unwrap()["settings"]["send_from"], json!([OWN, MAILBOX]));
+}
+
+#[test]
+fn an_unreachable_sign_in_service_is_tried_again_and_sends_nothing() {
+    // After a restart cleared the token cache, a brief sign-in outage caused
+    // a permanent send failure before any mail was sent.
+    let s = stub();
+    let mut raw = settings(&s);
+    raw["login_url"] = json!("http://127.0.0.1:1");
+    let p = MailPuller::with_settings(raw).with_token(token("out-refresh", true));
+    match send(&p, &message()) {
+        SendOutcome::Failed { error, code: None, retry_after: Some(_) } => assert!(error.starts_with("sign-in failed: the Microsoft sign-in service could not be reached (") && error.contains("Connection Failed"), "{}", error),
+        other => panic!("expected a retryable failure, got {:?}", other),
+    }
+    assert!(posts(&s).is_empty());
+
+    // a refusal by the sign-in service is not "unreachable": it stays final
+    assert!(GErr::SignIn(SIGN_IN_UNREACHABLE.into()).unreachable() && GErr::Network("Dns".into()).unreachable());
+    assert!(!GErr::SignIn("AADSTS70008: made-up".into()).unreachable() && !GErr::Reconnect("made-up".into()).unreachable());
+}
+
+/// A sign-in service on a local port: the first connection is closed without an answer,
+/// the rest get a token, keep-alive. Gives the URL and the count of connections.
+fn flaky_sign_in() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if n == 0 => return,
+                        Ok(_) => {
+                            let body = r#"{"access_token":"at-1","expires_in":3600}"#;
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                            if conn.write_all(format!("{}{}", head, body).as_bytes()).is_err() { return; }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, count)
+}
+
+#[test]
+fn a_sign_in_request_never_reuses_a_connection_and_a_dropped_one_is_tried_again() {
+    // A sign-in POST on a pooled connection that has quietly died can fail
+    // immediately with "Network Error" because ureq does not retry it.
+    let (url, connections) = flaky_sign_in();
+    let p = sender(&stub());
+    // the first connection is dropped without an answer: asked again on a new one
+    assert_eq!(p.token_request(&url, &[("grant_type", "refresh_token")]).unwrap()["access_token"], "at-1");
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // the server keeps the connection open, yet the next request opens its own
+    assert_eq!(p.token_request(&url, &[("grant_type", "refresh_token")]).unwrap()["access_token"], "at-1");
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

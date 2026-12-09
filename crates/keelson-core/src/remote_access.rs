@@ -73,10 +73,106 @@ pub fn status(actor: &Actor, can_change: bool) -> Result<Value, Refusal> {
     let overridden = v.get("overridden_by").map(|o| !o.is_null()).unwrap_or(false);
     let available = v.get("available").and_then(|a| a.as_bool()).unwrap_or(true);
     v["can_change"] = json!(can_change && available && !overridden);
+    v["gate"] = gate_status();
     if !can_change {
         v["change_note"] = json!("Changes can only be made on the computer running Keelson.");
     } else if overridden {
         v["change_note"] = json!(format!("Remote access is set by {} when the server starts; remove it there to manage remote access here.", v["overridden_by"].as_str().unwrap_or("the command line")));
     }
     Ok(v)
+}
+
+// ------------------------------------------------------------ a sign-in gate in front
+
+/// Request headers a sign-in gate in front of the server (an identity-aware
+/// proxy) adds to the requests it let through, with the gate's name. Only the
+/// header's presence is looked at: its value is never read for meaning, kept,
+/// logged or returned, and nothing is trusted because of it.
+pub const GATE_HEADERS: &[(&str, &str)] = &[("Cf-Access-Jwt-Assertion", "cloudflare-access")];
+
+/// The paths AI clients use without a person's browser. A gate must let these
+/// through for AI clients to connect (the consent page `/oauth/authorize` is
+/// opened in the person's browser and can stay behind the gate).
+/// A path ending in `/` stands for everything under it (an upload link carries its token).
+pub const AI_PATHS: &[&str] = &["/mcp", "/oauth/token", "/oauth/register", "/api/v1/uploads/"];
+
+/// Is this one of the AI paths?
+pub fn is_ai_path(path: &str) -> bool {
+    AI_PATHS.iter().any(|p| path == *p || (p.ends_with('/') && path.starts_with(p)))
+}
+
+/// What this process has noticed about a sign-in gate, in memory only (no
+/// database write per request; gone after a restart). One per server process,
+/// shared by every request thread. Informational: "seen" means a request
+/// carried a gate's header, which anyone who can reach the server could add.
+pub struct Gate {
+    since: u64,
+    seen_at: std::sync::atomic::AtomicU64,
+    kind: std::sync::atomic::AtomicUsize,
+    ai_open_at: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate { since: crate::unix_millis(), seen_at: Default::default(), kind: Default::default(), ai_open_at: Default::default() }
+    }
+}
+
+impl Gate {
+    /// Notes one request. `forwarded`: it came through a tunnel or proxy.
+    /// `signed_in`: it carries a valid Keelson session, so a stranger cannot
+    /// make the screen say a gate is in front by adding the header.
+    pub fn note(&self, path: &str, headers: &[(String, String)], forwarded: bool, signed_in: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !forwarded {
+            return;
+        }
+        // presence only: the value is not copied
+        let gate = GATE_HEADERS.iter().position(|(h, _)| headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(h) && !v.trim().is_empty()));
+        let now = crate::unix_millis().max(1);
+        match gate {
+            Some(i) if signed_in => {
+                self.seen_at.store(now, Relaxed);
+                self.kind.store(i, Relaxed);
+            }
+            Some(_) => {}
+            None if is_ai_path(path) => self.ai_open_at.store(now, Relaxed),
+            None => {}
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = |v: u64| if v == 0 { Value::Null } else { json!(crate::iso(v)) };
+        let seen = self.seen_at.load(Relaxed);
+        json!({
+            "seen": seen != 0,
+            "kind": if seen != 0 { json!(GATE_HEADERS[self.kind.load(Relaxed)].1) } else { Value::Null },
+            "last_seen_at": at(seen),
+            "ai_paths_open_last_at": at(self.ai_open_at.load(Relaxed)),
+            "watching_since": at(self.since),
+            "note": GATE_NOTE,
+        })
+    }
+}
+
+const GATE_NOTE: &str = "Informational only: what this server noticed since it started, kept in memory. `seen` means a signed-in request \
+     arrived through the tunnel carrying a sign-in gate's header; Keelson does not check that header and never uses it to decide who someone is. \
+     `ai_paths_open_last_at` is the last request to /mcp, /oauth/token, /oauth/register or an upload link (/api/v1/uploads/...) through the tunnel without that header: AI clients get past the gate.";
+
+thread_local! {
+    static GATE: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
+}
+
+/// The gate notes for requests answered on this thread (set around each request
+/// by `http::Server::handle`, like `set_host`).
+pub fn set_gate(g: Option<Arc<Gate>>) {
+    GATE.with(|c| *c.borrow_mut() = g);
+}
+
+fn gate_status() -> Value {
+    GATE.with(|c| c.borrow().as_ref().map(|g| g.status())).unwrap_or_else(|| {
+        json!({"seen": false, "kind": null, "last_seen_at": null, "ai_paths_open_last_at": null, "watching_since": null,
+            "note": "This answer did not come through the web server, so nothing about a sign-in gate is known here."})
+    })
 }

@@ -17,9 +17,9 @@ async (page) => {
   // one notification for the bell and the Notifications page (import makes none)
   await page.evaluate(async () => { const g = await (await fetch('/api/v1/records/Request/r-7')).json();
     if (g.status === 'Draft') await fetch('/api/v1/records/Request/r-7', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'Submitted', version: g.version }) }); });
-  // one proposed change (Changes page: status chip, report box) and one API key (Settings: keys table)
+  // One proposed change (Changes page: details open after the report loads) and one API key (Settings: keys table).
   await page.evaluate(async () => {
-    const ch = await (await fetch('/api/v1/changes')).json();
+    const ch = await (await fetch('/api/v1/changes?limit=25&offset=0')).json();
     if (!ch.items.some(c => c.status === 'proposed')) { const c = await (await fetch('/api/v1/contract')).json();
       await fetch('/api/v1/changes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ summary: 'Gallery: retitle the app', contract: c.contract.replace('title: UI Gallery', 'title: UI Gallery (proposed)') }) }); }
     const ks = await (await fetch('/api/v1/keys')).json();
@@ -73,8 +73,10 @@ async (page) => {
     await safe('approvals', async () => { await go('#/Approvals'); await shot('approvals', true); });
     await safe('notifs', async () => { await go('#/Notifications'); await shot('notifications', true); });
     await safe('palette', async () => { await go('#/Sample'); await page.keyboard.press('/'); await wait(200); await page.keyboard.type('Sam'); await wait(900); await shot('search-palette'); });
-    for (const p of ['Settings', 'Remote', 'Contract', 'Changes', 'Assets', 'Connect', 'Audit'])
+    for (const p of ['Settings', 'Remote', 'Contract', 'Assets', 'Connect', 'Audit'])
       await safe(p, async () => { await go('#/' + p); await shot('page-' + p.toLowerCase(), true); });
+    await safe('Changes', async () => { await go('#/Changes');
+      await page.getByRole('button', { name: 'Approve and apply' }).first().waitFor(); await shot('page-changes', true); });
     // the one-time key warning ("Copy this key now") only shows right after creating a key in the page
     await safe('key-created', async () => { await go('#/Settings'); await page.fill('input[placeholder^="Key name"]', `k-${w}-${cs}-${Date.now()}`);
       await page.click('button:has-text("Create key")'); await wait(800);

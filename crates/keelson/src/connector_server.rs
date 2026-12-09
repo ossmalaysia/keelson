@@ -21,7 +21,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+
+mod jobs;
 
 /// Sync failing this long tells the admins.
 pub const ALERT_AFTER_MS: u64 = 15 * 60 * 1000;
@@ -97,6 +98,7 @@ struct Inner {
     signins: Mutex<HashMap<String, SignIn>>,
     /// One read-modify-write of a settings file at a time.
     settings_lock: Mutex<()>,
+    jobs: jobs::Jobs,
 }
 
 /// A sign-in (device code) of one entity.
@@ -177,6 +179,7 @@ impl Manager {
             running: Mutex::default(),
             signins: Mutex::default(),
             settings_lock: Mutex::default(),
+            jobs: jobs::Jobs::default(),
         }))
     }
 
@@ -688,6 +691,7 @@ impl Manager {
         st.totals[2] += report.removed as u64;
         st.totals[3] += report.failed.len() as u64;
         st.next_run = Some(now + Manager::interval(raw) * 60_000);
+        let contract = app.as_ref().map(|a| a.contract.clone()).unwrap_or(Value::Null);
         let mut alerts: Vec<(&str, String, String)> = vec![];
         match &result {
             Ok(()) => {
@@ -695,21 +699,32 @@ impl Manager {
                 st.last_error = None;
                 st.reconnect_needed = false;
                 if st.failing_alerted {
-                    alerts.push(("recovered", format!("{} sync is working again", ent), "It failed for a while; it has caught up.".into()));
+                    alerts.push(("recovered", format!("{} sync is working again", ent), format!(
+                        "{} read {} again at {}. {} new item(s) came in on this run.",
+                        ent, self.sources(raw), keelson_core::local_time(&contract, now), report.created,
+                    )));
                 }
                 st.failing_since = None;
                 st.failing_alerted = false;
             }
             Err(e) => {
-                st.last_error = Some(redact(e, &secret));
-                // the saved sign-in was refused: say so until someone signs in again
+                let error = redact(e, &secret);
+                st.last_error = Some(error.clone());
+                let since = *st.failing_since.get_or_insert(now);
+                // the saved sign-in was refused: it cannot come back by itself, so tell the admins at once
                 if e.contains(m365::RECONNECT) {
                     st.reconnect_needed = true;
-                }
-                let since = *st.failing_since.get_or_insert(now);
-                if !st.failing_alerted && now.saturating_sub(since) >= ALERT_AFTER_MS {
+                    if !st.failing_alerted {
+                        st.failing_alerted = true;
+                        let (title, body) = self.signin_alert(ent, raw, &contract, since, &error);
+                        alerts.push(("signin", title, body));
+                    }
+                } else if !st.failing_alerted && now.saturating_sub(since) >= ALERT_AFTER_MS {
                     st.failing_alerted = true;
-                    alerts.push(("failing", format!("{} sync is failing", ent), redact(e, &secret)));
+                    alerts.push(("failing", format!("{} sync failing for 15 minutes", ent), format!(
+                        "{} has not read {} since {}. Last error: {} It keeps trying every {} minute(s). If this goes on, open Settings > Connectors > {} and press Check connection.",
+                        ent, self.sources(raw), keelson_core::local_time(&contract, since), sentence(&error), Manager::interval(raw), ent,
+                    )));
                 }
             }
         }
@@ -721,13 +736,56 @@ impl Manager {
         self.save_state(ent, &st)?;
         if let Ok(app) = &app {
             for (kind, title, body) in alerts {
-                notify(app, ent, kind, &st, &title, &body);
+                notify(app, ent, kind, &st.last_run.clone().unwrap_or_default(), &title, &body);
             }
         }
         match result {
             Ok(()) => Ok(json!({"report": report.to_json()})),
             Err(e) => Err((502, "sync_failed", redact(&e, &secret))),
         }
+    }
+
+    /// What the entity reads, for people: its mailboxes, or the entity's name.
+    fn sources(&self, raw: &Option<Value>) -> String {
+        let r = raw.clone().unwrap_or(Value::Null);
+        let mut list: Vec<String> = r["mailboxes"].as_array().into_iter().flatten()
+            .filter_map(|m| m["address"].as_str().or(m.as_str()).map(String::from)).collect();
+        if list.is_empty() {
+            if let Some(m) = r["mailbox"].as_str().filter(|m| !m.trim().is_empty()) { list.push(m.to_string()); }
+        }
+        if list.is_empty() { "its source".into() } else { list.join(", ") }
+    }
+
+    /// The alert for a sign-in the provider no longer accepts.
+    fn signin_alert(&self, ent: &str, raw: &Option<Value>, contract: &Value, since: u64, error: &str) -> (String, String) {
+        let account = self.connect_state(ent).pointer("/account/address").and_then(|a| a.as_str()).map(|a| format!(" for {}", a)).unwrap_or_default();
+        // "reconnect: sign in again (a multi-factor sign-in is required again)" → the part in brackets
+        let why = error.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map(|(w, _)| w.trim().to_string()).filter(|w| !w.is_empty());
+        let sends = if self.send_from(ent).is_empty() { "" } else { ", and email sent from the app fails" };
+        (
+            format!("{} sync stopped: sign in to Microsoft again", ent),
+            format!(
+                "{} stopped reading {} at {}. Microsoft no longer accepts the saved sign-in{}{}. Nothing new comes in{} until someone signs in again. Open Settings > Connectors > {} and press Connect again.",
+                ent, self.sources(raw), keelson_core::local_time(contract, since), account,
+                why.map(|w| format!(": {}", w)).unwrap_or_default(), sends, ent,
+            ),
+        )
+    }
+
+    /// A sync stopped by a refused sign-in is not run again, so the loop tells
+    /// the admins here (once) when the run itself did not (a state saved
+    /// before this check existed, or a refusal seen outside a run).
+    fn alert_blocked_signin(&self, ent: &str, raw: &Option<Value>) {
+        let mut st = self.state(ent);
+        if !st.reconnect_needed || st.failing_alerted { return; }
+        let Ok(app) = self.open() else { return };
+        let now = keelson_core::unix_millis();
+        let since = *st.failing_since.get_or_insert(now);
+        st.failing_alerted = true;
+        if self.save_state(ent, &st).is_err() { return; }
+        let error = st.last_error.clone().unwrap_or_else(|| m365::RECONNECT.into());
+        let (title, body) = self.signin_alert(ent, raw, &app.contract, since, &error);
+        notify(&app, ent, "signin", &keelson_core::iso(since), &title, &body);
     }
 
     /// "Read again": marks the entity's items (with `since`, those first seen
@@ -767,44 +825,59 @@ impl Manager {
     }
 
     /// One turn of the loop: every entity that is due and ready is run.
-    pub fn tick(&self) {
-        let Ok(contract) = self.contract() else { return };
+    pub(crate) fn tick(&self) -> bool {
+        let report = |message: String| {
+            self.job_error(message, keelson_core::unix_millis());
+        };
+        // A fresh server may be waiting for someone to set up its contract.
+        if matches!(Path::new(&self.0.contract).try_exists(), Ok(false)) { return false; }
+        let contract = match self.contract() {
+            Ok(contract) => contract,
+            Err(e) => { report(e.2); return true; }
+        };
+        let mut failed = false;
         if contract["entities"].as_object().is_some_and(|e| e.values().any(|d| connectors::sending::connector_of(d).is_some())) {
-            if let Ok(app) = self.open() {
-                keelson_core::set_clock(&app.contract);
-                if let Err(e) = self.send_tick(&app, || keelson_core::unix_millis() as i64) {
-                    eprintln!("keelson: email send worker: {}", e.2);
+            self.0.jobs.lock().send_last_run = Some(keelson_core::unix_millis());
+            match self.open() {
+                Ok(app) => {
+                    keelson_core::set_clock(&app.contract);
+                    if let Err(e) = self.send_tick(&app, || keelson_core::unix_millis() as i64) {
+                        report(format!("Email send worker: {}", e.2));
+                        failed = true;
+                    }
+                }
+                Err(_) => {
+                    report("Email send worker: the database could not be opened".into());
+                    failed = true;
                 }
             }
         }
-        if self.postgres() { return; }
+        if self.postgres() { return failed; }
+        // Syncs have their own schedule. Record their errors without delaying the next tick.
         let now = keelson_core::unix_millis();
         for (ent, connector) in connectors::service::entities(&contract) {
             let raw = match self.raw(&ent) {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(e) => { report(format!("{} sync: {}", ent, e.2)); continue; }
             };
             if self.blocked(&ent, &connector, &raw).is_some() {
+                self.alert_blocked_signin(&ent, &raw);
                 continue;
             }
             if self.state(&ent).next_run.is_some_and(|t| t > now) {
                 continue;
             }
             // a sync already running (sync now, ingest) is left to finish
-            let Ok(_guard) = self.guard(&ent) else { continue };
-            if self.run_held(&ent, &connector, &raw).is_err() {
-                eprintln!("keelson: connectors: a sync of {} failed; see Settings > Connectors", ent);
+            let _guard = match self.guard(&ent) {
+                Ok(guard) => guard,
+                Err(e) if e.1 == "sync_running" => continue,
+                Err(e) => { report(format!("{} sync: {}", ent, e.2)); continue; }
+            };
+            if let Err(e) = self.run_held(&ent, &connector, &raw) {
+                report(format!("{} sync: {}", ent, e.2));
             }
         }
-    }
-
-    /// The loop of `keelson serve`: a turn every 30 seconds.
-    pub fn start(&self) {
-        let me = self.clone();
-        std::thread::spawn(move || loop {
-            me.tick();
-            std::thread::sleep(Duration::from_secs(30));
-        });
+        failed
     }
 }
 
@@ -827,25 +900,27 @@ fn redact(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// An in-app notification for every admin, once (a stable id per event).
-fn notify(app: &App, ent: &str, kind: &str, st: &State, title: &str, body: &str) {
-    let db = &app.db;
-    let _ = keelson_core::push::ensure(db);
-    let owners: Vec<String> = db
-        .prepare("SELECT name FROM _users WHERE role = 'owner'")
-        .and_then(|mut q| q.query_map(keelson_core::params![], |r| r.get::<_, String>(0)).map(|it| it.filter_map(|x| x.ok()).collect()))
-        .unwrap_or_default();
-    let at = st.last_run.clone().unwrap_or_default();
-    for name in owners {
-        let id = format!("connector-{}-{}-{}-{}", ent, kind, at, name);
-        let _ = db.execute(
-            "INSERT INTO _notifications (id, \"user\", title, body, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING",
-            keelson_core::params![id, name, title, body, "#/Connectors", keelson_core::now()],
-        );
-    }
+/// An error as the end of a sentence.
+fn sentence(error: &str) -> String {
+    let e = error.trim();
+    if e.ends_with(['.', '!', '?']) { e.to_string() } else { format!("{}.", e) }
+}
+
+/// A notification for every admin, in the app and as a push to their
+/// devices, once (a stable id per event).
+fn notify(app: &App, ent: &str, kind: &str, at: &str, title: &str, body: &str) {
+    keelson_core::push::notify_admins(&app.db, &format!("connector-{}-{}-{}", ent, kind, at), title, body, "#/Connectors");
 }
 
 impl Host for Manager {
+    fn jobs_status(&self, app: &App) -> Value {
+        self.background_jobs(app)
+    }
+
+    fn stalled_since(&self) -> Option<u64> {
+        self.0.jobs.lock().stalled_since
+    }
+
     fn send_from(&self, entity: &str) -> Vec<String> {
         let raw = self.raw(entity).ok().flatten().unwrap_or(Value::Null);
         raw["send_from"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
@@ -855,6 +930,7 @@ impl Host for Manager {
         let connector = entity.and_then(|e| connectors::service::entities(contract).into_iter().find(|(n, _)| n == e).map(|(_, c)| c)).unwrap_or_default();
         match (action, entity) {
             ("status", _) => Ok(self.status(contract)),
+            ("restart_jobs", None) => self.restart_jobs(),
             ("settings", Some(e)) => self.update(e, body),
             ("check", Some(e)) => self.check(e, &connector),
             ("sync", Some(e)) => self.sync_now(e, &connector),

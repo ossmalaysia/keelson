@@ -54,6 +54,8 @@ mod oauth_tests;
 #[cfg(test)]
 mod locked_tests;
 #[cfg(test)]
+mod wms_template_tests;
+#[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
 mod lookup_tests;

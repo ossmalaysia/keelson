@@ -106,7 +106,8 @@ check("login gives a session", st == 200 and "keelson_session=" in hd.get("set-c
 
 # --- setup mode: gallery, start from EMPTY workspace
 c, r = http("GET", "/api/v1/meta"); check("setup mode", c == 200 and r.get("setup") is True)
-c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty"})
+c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty", "wms"})
+check("the warehouse template is offered", any(t["id"] == "wms" and t["title"] == "Warehouse" and len(t["entities"]) == 17 for t in r["items"]), str(r))
 c, r = http("GET", "/assets/icon.png"); check("icon served", c == 200 and r[1:4] == b"PNG")
 c, r = http("POST", "/api/v1/workspace", {"template": "empty"}); check("empty workspace created", c == 201)
 c, r = http("POST", "/api/v1/workspace", {"template": "crm"}); check("workspace not overwritten", c == 409)

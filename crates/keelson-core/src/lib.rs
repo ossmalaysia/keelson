@@ -204,12 +204,13 @@ pub fn template_text(id: &str) -> Option<String> {
     std::fs::read_to_string(format!("templates/{}/contract.yaml", id)).ok().or_else(|| match id {
         "crm" => Some(include_str!("../../../templates/crm/contract.yaml").to_string()),
         "empty" => Some(include_str!("../../../templates/empty/contract.yaml").to_string()),
+        "wms" => Some(include_str!("../../../templates/wms/contract.yaml").to_string()),
         _ => None,
     })
 }
 
 pub fn template_ids() -> Vec<String> {
-    let mut ids = vec!["crm".to_string(), "empty".to_string()];
+    let mut ids = vec!["crm".to_string(), "empty".to_string(), "wms".to_string()];
     if let Ok(rd) = std::fs::read_dir("templates") {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();

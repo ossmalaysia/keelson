@@ -1,0 +1,709 @@
+keelson: 1
+app:
+  name: wms
+  title: Warehouse
+  version: "0.1.0"
+  description: "Warehouse management: receiving, putaway, stock by bin, picking, shipping, cycle counts and adjustments"
+  timezone: "+08:00"
+settings:
+  currency_default: MYR
+
+roles:
+  receiver:   { title: Receiver }
+  picker:     { title: Picker }
+  supervisor: { title: Supervisor, inherits: [receiver, picker] }
+  manager:    { title: Warehouse manager, inherits: [supervisor] }
+  ops_bot:    { title: Warehouse automations }
+
+menu_groups:
+  Inbound:  { order: 10 }
+  Stock:    { order: 20 }
+  Outbound: { order: 30 }
+  Control:  { order: 40 }
+  Setup:    { order: 90 }
+
+entities:
+
+  # ---------------------------------------------------------------- setup
+  Warehouse:
+    description: A site that holds stock.
+    menu: { group: Setup, order: 900 }
+    label: "{code} {name}"
+    fields:
+      code: { type: text, required: true, unique: true, searchable: true }
+      name: { type: text, required: true }
+      address: { type: text }
+    access:
+      - { roles: [receiver, picker, ops_bot], allow: [read] }
+      - { roles: [manager], allow: [all] }
+
+  Zone:
+    description: An area of a warehouse with one purpose (receiving dock, storage, pick face, shipping, quarantine).
+    menu: { group: Setup, order: 910 }
+    label: "{code}"
+    fields:
+      warehouse: { type: ref, entity: Warehouse, required: true }
+      code: { type: text, required: true, unique: true, searchable: true }
+      name: { type: text }
+      kind: { type: enum, values: [RECEIVING, STORAGE, PICKING, SHIPPING, QUARANTINE], default: STORAGE }
+      count_every_days: { type: number, label: Count every (days), default: 30 }
+      last_counted: { type: date, label: Last counted }
+    computed:
+      count_due: { type: bool, expr: "last_counted == null || days_between(last_counted, today()) >= count_every_days" }
+    list: [code, name, warehouse, kind, last_counted, count_due]
+    access:
+      - { roles: [receiver, picker], allow: [read] }
+      - { roles: [ops_bot], allow: [read, update] }
+      - { roles: [manager], allow: [all] }
+
+  Bin:
+    description: One storage location. Its code is printed as a barcode on the shelf label.
+    menu: { group: Setup, order: 920 }
+    label: "{code}"
+    fields:
+      zone: { type: ref, entity: Zone, required: true }
+      code: { type: text, required: true, unique: true, searchable: true, label: Bin code }
+      pickable: { type: bool, default: true }
+      active: { type: bool, default: true }
+    computed:
+      zone_kind: { type: text, expr: "zone.kind" }
+      on_hand: { type: number, label: Units in bin, rollup: { entity: BinStock, via: bin, op: sum, field: on_hand } }
+    list: [code, zone, zone_kind, pickable, active, on_hand]
+    access:
+      - { roles: [receiver, picker, ops_bot], allow: [read] }
+      - { roles: [manager], allow: [all] }
+
+  Product:
+    description: A stock-keeping unit.
+    menu: { group: Setup, order: 930 }
+    label: "{sku} {name}"
+    fields:
+      sku: { type: text, label: SKU, required: true, unique: true, searchable: true }
+      name: { type: text, required: true, searchable: true }
+      barcode: { type: text, unique: true, searchable: true, label: Barcode (EAN/UPC) }
+      uom: { type: enum, label: Unit, values: [EA, BOX, CTN, KG, L, M], default: EA }
+      unit_cost: { type: money, currency: MYR, read: [manager], write: [manager] }
+      reorder_point: { type: number, default: 0 }
+      reorder_qty: { type: number, default: 0 }
+      active: { type: bool, default: true }
+    computed:
+      on_hand: { type: number, label: On hand, rollup: { entity: BinStock, via: product, op: sum, field: on_hand } }
+      reserved: { type: number, rollup: { entity: BinStock, via: product, op: sum, field: reserved } }
+      available: { type: number, expr: "coalesce(on_hand, 0) - coalesce(reserved, 0)" }
+      below_reorder: { type: bool, label: Below reorder point, expr: "active && reorder_point > 0 && coalesce(on_hand, 0) <= reorder_point" }
+      stock_value: { type: money, currency: MYR, expr: "coalesce(on_hand, 0) * unit_cost" }
+    list: [sku, name, barcode, uom, on_hand, reserved, available, below_reorder]
+    card: { title: name, subtitle: [sku, barcode], amount: available }
+    sections:
+      - { title: Replenishment, fields: [reorder_point, reorder_qty, below_reorder] }
+      - { title: Costing, fields: [unit_cost, stock_value], folded: true }
+    related:
+      stock: { title: Stock by bin, entity: BinStock, via: product, sort: -on_hand, limit: 20 }
+    invariants:
+      - { id: reorder_not_negative, expr: "reorder_point >= 0 && reorder_qty >= 0", message: "Reorder point and quantity cannot be negative" }
+    access:
+      - { roles: [receiver, picker, ops_bot], allow: [read] }
+      - { roles: [manager], allow: [all] }
+
+  Supplier:
+    menu: { group: Setup, order: 940 }
+    fields:
+      name: { type: text, required: true, searchable: true }
+      email: { type: email }
+      phone: { type: phone }
+    access:
+      - { roles: [receiver], allow: [read] }
+      - { roles: [manager], allow: [all] }
+
+  Customer:
+    menu: { group: Setup, order: 950 }
+    fields:
+      name: { type: text, required: true, searchable: true }
+      address: { type: text }
+      phone: { type: phone }
+    access:
+      - { roles: [picker], allow: [read] }
+      - { roles: [supervisor], allow: [read, create, update] }
+      - { roles: [manager], allow: [all] }
+
+  # ---------------------------------------------------------------- stock
+  BinStock:
+    title: Bin stock
+    description: >-
+      The balance of one product in one bin. Never typed: on_hand is the sum of
+      the stock movements posted to it, and no movement may take it below zero.
+    menu: { group: Stock, order: 200 }
+    label: name
+    unique: [product, bin]
+    fields:
+      name: { type: text, label: Location, numbering: { pattern: "{bin.code} / {product.sku} {seq}" } }
+      product: { type: ref, entity: Product, required: true }
+      bin: { type: ref, entity: Bin, required: true }
+    computed:
+      on_hand: { type: number, label: On hand, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty } }
+      reserved: { type: number, label: Reserved for picks, rollup: { entity: PickTask, via: bin_stock, op: sum, field: qty, where: "status == 'OPEN'" } }
+      available: { type: number, expr: "coalesce(on_hand, 0) - coalesce(reserved, 0)" }
+      last_movement: { type: datetime, rollup: { entity: StockMovement, via: bin_stock, op: max, field: posted_at } }
+      sku: { type: text, expr: "product.sku" }
+      bin_code: { type: text, expr: "bin.code" }
+      barcode: { type: text, expr: "product.barcode" }
+    invariants:
+      - { id: no_negative_stock, expr: "coalesce(on_hand, 0) >= 0", message: "Not enough stock in this bin: the movement would take it below zero" }
+      - { id: no_over_allocation, expr: "coalesce(reserved, 0) <= coalesce(on_hand, 0)", message: "Not enough unreserved stock in this bin for this pick" }
+    list: [name, sku, bin_code, on_hand, reserved, available]
+    card: { title: name, subtitle: [sku, bin_code], amount: available }
+    sort: name
+    related:
+      movements: { title: Movements, entity: StockMovement, via: bin_stock, sort: -posted_at, limit: 20 }
+      picks: { title: Open picks, entity: PickTask, via: bin_stock, where: "status == 'OPEN'" }
+    access:
+      - { roles: [receiver, picker, ops_bot], allow: [read] }
+      - { roles: [receiver], allow: [read, create] }
+      - { roles: [manager], allow: [all] }
+
+  StockMovement:
+    title: Stock movement
+    description: >-
+      The stock ledger. One signed quantity into (+) or out of (-) one bin
+      stock, posted together with the task or document that caused it.
+      Append-only: nobody but an admin edits or deletes a movement; a mistake
+      is corrected by another movement.
+    menu: { group: Stock, order: 210 }
+    label: number
+    fields:
+      number: { type: text, numbering: { pattern: "MV-{yyyy}-{seq:6}" } }
+      bin_stock: { type: ref, entity: BinStock, required: true, part_of: true }
+      qty: { type: number, required: true, label: "Quantity (+ in, - out)" }
+      kind: { type: enum, required: true, values: [RECEIPT, PUTAWAY, TRANSFER, PICK, ADJUSTMENT, COUNT] }
+      posted_at: { type: datetime, index: true }
+      posted_by: { type: user, default: current_user }
+      note: { type: text }
+      receipt_line: { type: ref, entity: ReceiptLine, part_of: true }
+      transfer: { type: ref, entity: StockTransfer, part_of: true }
+      pick_task: { type: ref, entity: PickTask, part_of: true }
+      count_line: { type: ref, entity: CountLine }
+      adjustment: { type: ref, entity: Adjustment }
+    computed:
+      sku: { type: text, expr: "bin_stock.product.sku" }
+      bin_code: { type: text, expr: "bin_stock.bin.code" }
+    invariants:
+      - { id: qty_not_zero, expr: "qty != 0", message: "A movement needs a quantity other than zero" }
+      - { id: has_source, expr: "receipt_line != null || transfer != null || pick_task != null || count_line != null || adjustment != null", message: "A movement must come from a receipt, transfer, pick, count or adjustment" }
+      - { id: receipt_in, expr: "kind != 'RECEIPT' || (receipt_line != null && qty > 0)", message: "A receipt movement adds stock and names its receipt line" }
+      - { id: pick_out, expr: "kind != 'PICK' || (pick_task != null && qty < 0)", message: "A pick movement takes stock out and names its pick task" }
+      # count and adjustment movements are posted by the approval move itself, so their
+      # documents are locked (SUBMITTED) while the movement is written: no part_of, and
+      # these rules stop a second posting once the document is POSTED
+      - { id: count_while_submitted, expr: "count_line == null || count_line.count.status == 'SUBMITTED'", message: "Count movements are posted only when the count is approved" }
+      - { id: adjustment_while_submitted, expr: "adjustment == null || adjustment.status == 'SUBMITTED'", message: "Adjustment movements are posted only when the adjustment is approved" }
+    list: [number, posted_at, kind, sku, bin_code, qty, posted_by]
+    sort: -posted_at
+    page_size: 50
+    access:
+      - { roles: [receiver, picker], allow: [read, create] }
+      - { roles: [ops_bot], allow: [read] }
+
+  StockTransfer:
+    title: Stock transfer
+    description: Moves stock between two bins of the same product (putaway from the dock, replenishing a pick face, relocating).
+    menu: { group: Stock, order: 220 }
+    label: number
+    fields:
+      number: { type: text, numbering: { pattern: "TR-{yyyy}-{seq:5}" } }
+      kind: { type: enum, values: [PUTAWAY, REPLENISH, RELOCATE], default: PUTAWAY }
+      from_stock: { type: ref, entity: BinStock, required: true, label: From }
+      to_stock: { type: ref, entity: BinStock, required: true, label: To }
+      qty: { type: number, required: true }
+      assigned_to: { type: user }
+      scanned_bin: { type: text, label: Scanned destination bin }
+      done_by: { type: user }
+      done_at: { type: datetime }
+      status: { type: enum, values: [OPEN, DONE, CANCELLED], default: OPEN }
+    computed:
+      sku: { type: text, expr: "from_stock.product.sku" }
+      from_bin: { type: text, expr: "from_stock.bin.code" }
+      to_bin: { type: text, expr: "to_stock.bin.code" }
+      moved_out: { type: number, rollup: { entity: StockMovement, via: transfer, op: sum, field: qty, where: "qty < 0" } }
+      moved_in: { type: number, rollup: { entity: StockMovement, via: transfer, op: sum, field: qty, where: "qty > 0" } }
+    invariants:
+      - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
+      - { id: same_product, expr: "from_stock.product == to_stock.product", message: "Both bins must hold the same product" }
+      - { id: different_bins, expr: "from_stock != to_stock", message: "Choose two different bins" }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, DONE, CANCELLED]
+      terminal: [DONE, CANCELLED]
+      lock_terminal: true
+      transitions:
+        - name: confirm
+          title: Confirm move
+          from: [OPEN]
+          to: DONE
+          inputs: [scanned_bin]
+          guard: "scanned_bin == to_bin && coalesce(moved_out, 0) == -qty && coalesce(moved_in, 0) == qty"
+          message: "Scan the destination bin, and post the stock out of the source and into the destination in the same step"
+          set: { done_by: current_owner, done_at: now }
+        - { name: cancel, from: [OPEN], to: CANCELLED, guard: "coalesce(moved_out, 0) == 0", message: "Stock was already moved for this transfer" }
+    list: [number, kind, sku, from_bin, to_bin, qty, assigned_to, status]
+    card: { title: sku, subtitle: [from_bin, to_bin], amount: qty, badge: status }
+    access:
+      - { roles: [receiver], allow: [read, create, update] }
+      - { roles: [manager], allow: [all] }
+
+  # ---------------------------------------------------------------- inbound
+  Receipt:
+    title: Goods receipt
+    description: An expected delivery (ASN) from a supplier, received line by line into a receiving bin.
+    menu: { group: Inbound, order: 100 }
+    label: number
+    fields:
+      number: { type: text, label: GRN number, numbering: { pattern: "GRN-{yyyy}-{seq:5}" } }
+      supplier: { type: ref, entity: Supplier, required: true }
+      warehouse: { type: ref, entity: Warehouse, required: true }
+      supplier_ref: { type: text, label: Supplier DO / ASN number, searchable: true }
+      expected_on: { type: date }
+      received_on: { type: date }
+      received_by: { type: user }
+      short_reason: { type: text }
+      status: { type: enum, values: [EXPECTED, RECEIVING, RECEIVED, CANCELLED], default: EXPECTED }
+    computed:
+      line_count: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: count } }
+      expected_units: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: sum, field: expected_qty } }
+      received_units: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: sum, field: received_qty } }
+      short_lines: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: count, where: "coalesce(received_qty, 0) < expected_qty" } }
+      supplier_name: { type: text, expr: "supplier.name" }
+      warehouse_name: { type: text, expr: "warehouse.name" }
+    lifecycle:
+      field: status
+      initial: EXPECTED
+      states: [EXPECTED, RECEIVING, RECEIVED, CANCELLED]
+      terminal: [RECEIVED, CANCELLED]
+      lock_terminal: true
+      transitions:
+        - { name: start, title: Start receiving, from: [EXPECTED], to: RECEIVING, guard: "line_count > 0", message: "Add the expected lines first" }
+        - name: complete
+          title: Complete receipt
+          from: [RECEIVING]
+          to: RECEIVED
+          inputs: [short_reason]
+          guard: "coalesce(received_units, 0) > 0 && (short_lines == 0 || trim(short_reason) != '')"
+          message: "Receive at least one line, and give a reason when anything arrived short"
+          set: { received_on: today, received_by: current_owner }
+        - { name: cancel, from: [EXPECTED], to: CANCELLED }
+    list: [number, supplier, supplier_ref, expected_on, line_count, received_units, short_lines, status]
+    card: { title: number, subtitle: [supplier_name, supplier_ref], amount: expected_units, badge: status }
+    sort: -expected_on
+    documents:
+      grn:
+        title: Goods received note
+        audience: internal
+        lines: { entity: ReceiptLine, via: receipt, sort: position }
+        filename: "{number}.pdf"
+        freeze_on: complete
+        page: { size: A4, margin: 14mm, footer: "Page {page} of {pages}" }
+        layout:
+          - header: { title: GOODS RECEIVED NOTE, text: ["**{warehouse_name}**"] }
+          - boxes:
+              - { title: SUPPLIER, width: 2, text: ["**{supplier_name}**", "DO / ASN: {supplier_ref}"] }
+              - { title: "GRN #", text: ["{number}"], then: { title: RECEIVED, text: ["{received_on|DD/MM/YYYY}", "{received_by}"] } }
+          - table:
+              rows: lines
+              columns:
+                - { title: SKU, value: sku }
+                - { title: DESCRIPTION, value: product_name, width: 3 }
+                - { title: EXPECTED, value: expected_qty, align: right }
+                - { title: RECEIVED, value: received_qty, align: right }
+                - { title: SHORT, value: short_qty, align: right }
+              total: { label: TOTAL UNITS, sums: { expected_qty: expected_units, received_qty: received_units } }
+          - terms:
+              title: NOTES
+              rows:
+                - { label: Short delivery, value: "{short_reason}" }
+          - spacer: 16mm
+          - boxes:
+              - { title: RECEIVED BY (SIGN), text: [" "] }
+              - { title: CHECKED BY (SIGN), text: [" "] }
+    access:
+      - { roles: [receiver], allow: [read, create, update] }
+      - { roles: [manager], allow: [all] }
+
+  ReceiptLine:
+    title: Receipt line
+    menu: false
+    fields:
+      receipt: { type: ref, entity: Receipt, required: true, part_of: true }
+      position: { type: number, default: 1 }
+      product: { type: ref, entity: Product, required: true }
+      expected_qty: { type: number, required: true }
+    computed:
+      received_qty: { type: number, rollup: { entity: StockMovement, via: receipt_line, op: sum, field: qty } }
+      short_qty: { type: number, expr: "max(expected_qty - coalesce(received_qty, 0), 0)" }
+      sku: { type: text, expr: "product.sku" }
+      product_name: { type: text, expr: "product.name" }
+      barcode: { type: text, expr: "product.barcode" }
+    invariants:
+      - { id: expected_positive, expr: "expected_qty > 0", message: "Expected quantity must be more than zero" }
+      - { id: no_over_receipt, expr: "coalesce(received_qty, 0) <= expected_qty * 1.1", message: "More than 10% over the expected quantity: check the delivery with a supervisor" }
+    list: [position, sku, product_name, expected_qty, received_qty, short_qty]
+    access:
+      - { roles: [receiver], allow: [read, create, update, delete] }
+
+  # ---------------------------------------------------------------- outbound
+  OutboundOrder:
+    title: Outbound order
+    description: A customer order to pick, pack and ship.
+    menu: { group: Outbound, order: 300 }
+    label: number
+    fields:
+      number: { type: text, label: Order number, numbering: { pattern: "SO-{yyyy}-{seq:5}" } }
+      customer: { type: ref, entity: Customer, required: true }
+      warehouse: { type: ref, entity: Warehouse, required: true }
+      customer_ref: { type: text, label: Customer PO, searchable: true }
+      ship_by: { type: date }
+      carrier: { type: text }
+      tracking_no: { type: text, label: Tracking number }
+      cartons: { type: number }
+      shipped_on: { type: date }
+      shipped_by: { type: user }
+      status: { type: enum, values: [DRAFT, RELEASED, PICKED, PACKED, SHIPPED, CANCELLED], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: OrderLine, via: order, op: count } }
+      ordered_units: { type: number, rollup: { entity: OrderLine, via: order, op: sum, field: qty } }
+      picked_units: { type: number, rollup: { entity: OrderLine, via: order, op: sum, field: picked_qty } }
+      unallocated_lines: { type: number, rollup: { entity: OrderLine, via: order, op: count, where: "coalesce(allocated_qty, 0) < qty" } }
+      open_picks: { type: number, rollup: { entity: PickTask, via: order, op: count, where: "status == 'OPEN'" } }
+      customer_name: { type: text, expr: "customer.name" }
+      customer_address: { type: text, expr: "customer.address" }
+      warehouse_name: { type: text, expr: "warehouse.name" }
+      late: { type: bool, expr: "ship_by != null && ship_by < today() && !(status in ['SHIPPED', 'CANCELLED'])" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, RELEASED, PICKED, PACKED, SHIPPED, CANCELLED]
+      terminal: [SHIPPED, CANCELLED]
+      lock_terminal: true
+      lock_states: [PACKED]
+      transitions:
+        - { name: release, title: Release to warehouse, from: [DRAFT], to: RELEASED, guard: "line_count > 0", message: "Add the order lines first" }
+        - { name: picked, title: Picking done, from: [RELEASED], to: PICKED, guard: "open_picks == 0 && coalesce(picked_units, 0) > 0", message: "Finish or cancel every open pick first" }
+        - { name: pack, from: [PICKED], to: PACKED, inputs: [cartons], guard: "cartons > 0", message: "Give the number of cartons" }
+        - name: ship
+          from: [PACKED]
+          to: SHIPPED
+          inputs: [carrier, tracking_no]
+          guard: "trim(carrier) != ''"
+          message: "Give the carrier"
+          set: { shipped_on: today, shipped_by: current_owner }
+        - { name: cancel, from: [DRAFT, RELEASED], to: CANCELLED, guard: "coalesce(picked_units, 0) == 0 && open_picks == 0", message: "Return picked stock and cancel open picks first" }
+    list: [number, customer, customer_ref, ship_by, line_count, ordered_units, picked_units, status, late]
+    card: { title: number, subtitle: [customer_name, customer_ref], amount: ordered_units, badge: status }
+    sort: ship_by
+    related:
+      picks: { title: Pick tasks, entity: PickTask, via: order, sort: number, limit: 50 }
+    documents:
+      pick_list:
+        title: Pick list
+        audience: internal
+        lines: { entity: PickTask, via: order, sort: number }
+        filename: "{number}-pick.pdf"
+        page: { size: A4, margin: 12mm, footer: "Page {page} of {pages}" }
+        layout:
+          - header: { title: PICK LIST, text: ["**{number}**  {warehouse_name}", "Ship by {ship_by|DD/MM/YYYY}"] }
+          - table:
+              rows: lines
+              columns:
+                - { title: BIN, value: bin_code }
+                - { title: SKU, value: sku }
+                - { title: DESCRIPTION, value: product_name, width: 3 }
+                - { title: QTY, value: qty, align: right }
+                - { title: PICKED, value: picked_qty, align: right }
+                - { title: STATUS, value: status }
+      packing_slip:
+        title: Packing slip
+        audience: customer
+        lines: { entity: OrderLine, via: order, sort: position }
+        filename: "{number}-packing-slip.pdf"
+        freeze_on: ship
+        page: { size: A4, margin: 14mm, footer: "Page {page} of {pages}" }
+        layout:
+          - header: { title: PACKING SLIP, text: ["**{warehouse_name}**"] }
+          - boxes:
+              - { title: SHIP TO, width: 2, text: ["**{customer_name}**", "{customer_address}", "PO: {customer_ref}"] }
+              - { title: "ORDER #", text: ["{number}"], then: { title: SHIPPED, text: ["{shipped_on|DD/MM/YYYY}", "{carrier} {tracking_no}"] } }
+          - table:
+              rows: lines
+              columns:
+                - { title: SKU, value: sku }
+                - { title: DESCRIPTION, value: product_name, width: 3 }
+                - { title: ORDERED, value: qty, align: right }
+                - { title: SHIPPED, value: picked_qty, align: right }
+              total: { label: TOTAL UNITS, sums: { qty: ordered_units, picked_qty: picked_units } }
+          - text: "Cartons: {cartons}"
+    access:
+      - { roles: [picker], allow: [read] }
+      - { roles: [supervisor], allow: [read, create, update] }
+      - { roles: [manager], allow: [all] }
+
+  OrderLine:
+    title: Order line
+    menu: false
+    fields:
+      order: { type: ref, entity: OutboundOrder, required: true, part_of: true }
+      position: { type: number, default: 1 }
+      product: { type: ref, entity: Product, required: true }
+      qty: { type: number, required: true }
+    computed:
+      allocated_qty: { type: number, rollup: { entity: PickTask, via: order_line, op: sum, field: qty, where: "status != 'CANCELLED'" } }
+      picked_qty: { type: number, rollup: { entity: PickTask, via: order_line, op: sum, field: picked_qty, where: "status == 'PICKED'" } }
+      sku: { type: text, expr: "product.sku" }
+      product_name: { type: text, expr: "product.name" }
+    invariants:
+      - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
+      - { id: not_over_allocated, expr: "coalesce(allocated_qty, 0) <= qty", message: "Picks for this line would be more than the quantity ordered" }
+    list: [position, sku, product_name, qty, allocated_qty, picked_qty]
+    access:
+      - { roles: [picker], allow: [read] }
+      - { roles: [supervisor], allow: [read, create, update, delete] }
+
+  PickTask:
+    title: Pick task
+    description: >-
+      Take a quantity of one product from one bin for an order line. Creating
+      it reserves the stock; confirming it needs the bin and item scanned and
+      posts the pick movement in the same step.
+    menu: { group: Outbound, order: 310 }
+    label: number
+    fields:
+      number: { type: text, numbering: { pattern: "PK-{yyyy}-{seq:6}" } }
+      order: { type: ref, entity: OutboundOrder, required: true }
+      order_line: { type: ref, entity: OrderLine, required: true, part_of: true }
+      bin_stock: { type: ref, entity: BinStock, required: true, part_of: true, label: Pick from }
+      qty: { type: number, required: true }
+      assigned_to: { type: user }
+      scanned_bin: { type: text }
+      scanned_item: { type: text }
+      picked_qty: { type: number }
+      short_reason: { type: text }
+      picked_by: { type: user }
+      picked_at: { type: datetime }
+      status: { type: enum, values: [OPEN, PICKED, CANCELLED], default: OPEN }
+    computed:
+      bin_code: { type: text, expr: "bin_stock.bin.code" }
+      sku: { type: text, expr: "bin_stock.product.sku" }
+      barcode: { type: text, expr: "bin_stock.product.barcode" }
+      product_name: { type: text, expr: "bin_stock.product.name" }
+      posted: { type: number, rollup: { entity: StockMovement, via: pick_task, op: sum, field: qty } }
+    invariants:
+      - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
+      - { id: order_matches_line, expr: "order == order_line.order" }
+      - { id: product_matches_line, expr: "bin_stock.product == order_line.product", message: "The bin holds a different product from the order line" }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, PICKED, CANCELLED]
+      terminal: [PICKED, CANCELLED]
+      lock_terminal: true
+      transitions:
+        - name: confirm
+          title: Confirm pick
+          from: [OPEN]
+          to: PICKED
+          inputs: [scanned_bin, scanned_item, picked_qty, short_reason]
+          guard: >-
+            scanned_bin == bin_code && (scanned_item == barcode || scanned_item == sku)
+            && picked_qty > 0 && picked_qty <= qty
+            && (picked_qty == qty || trim(short_reason) != '')
+            && coalesce(posted, 0) == -picked_qty
+          message: "Scan the bin and the item, give the quantity picked (with a reason if short), and post the pick movement in the same step"
+          set: { picked_by: current_owner, picked_at: now }
+        - { name: cancel, from: [OPEN], to: CANCELLED, roles: [supervisor], guard: "coalesce(posted, 0) == 0", message: "Stock was already posted for this pick" }
+    list: [number, order, bin_code, sku, qty, picked_qty, assigned_to, status]
+    card: { title: bin_code, subtitle: [sku, product_name], amount: qty, badge: status }
+    sort: number
+    access:
+      - { roles: [picker], allow: [read, update], where: "assigned_to == null || assigned_to == user.name" }
+      - { roles: [supervisor], allow: [all] }
+
+  # ---------------------------------------------------------------- control
+  CycleCount:
+    title: Cycle count
+    description: A blind count of the bins in one zone. Variances are posted as count movements once approved; large ones need a manager.
+    menu: { group: Control, order: 400 }
+    label: number
+    fields:
+      number: { type: text, numbering: { pattern: "CC-{yyyy}-{seq:5}" } }
+      zone: { type: ref, entity: Zone, required: true, part_of: true }
+      planned_on: { type: date }
+      counted_by: { type: user }
+      approved_by: { type: user }
+      approved_on: { type: date }
+      reject_reason: { type: text }
+      status: { type: enum, values: [PLANNED, COUNTING, SUBMITTED, POSTED, CANCELLED], default: PLANNED }
+    computed:
+      line_count: { type: number, rollup: { entity: CountLine, via: count, op: count } }
+      uncounted: { type: number, rollup: { entity: CountLine, via: count, op: count, where: "counted_qty == null" } }
+      variance_units: { type: number, label: Absolute variance (units), rollup: { entity: CountLine, via: count, op: sum, field: abs_variance } }
+      unposted_lines: { type: number, rollup: { entity: CountLine, via: count, op: count, where: "variance != 0" } }
+    lifecycle:
+      field: status
+      initial: PLANNED
+      states: [PLANNED, COUNTING, SUBMITTED, POSTED, CANCELLED]
+      terminal: [POSTED, CANCELLED]
+      lock_terminal: true
+      lock_states: [SUBMITTED]
+      transitions:
+        - { name: start, title: Start counting, from: [PLANNED], to: COUNTING, guard: "line_count > 0", message: "Add the bins to count first" }
+        - { name: submit, from: [COUNTING], to: SUBMITTED, guard: "uncounted == 0", message: "Count every line first", set: { counted_by: current_owner } }
+        - name: post
+          title: Approve and post
+          from: [SUBMITTED]
+          to: POSTED
+          roles: [supervisor]
+          approval: true
+          guard: "counted_by != user.name && unposted_lines == 0 && (variance_units <= 10 || 'manager' in user.roles)"
+          message: "Someone other than the counter approves; post a count movement for every variance; over 10 units of variance a manager must approve"
+          set: { approved_by: current_owner, approved_on: today }
+        - name: recount
+          title: Send back for recount
+          from: [SUBMITTED]
+          to: COUNTING
+          roles: [supervisor]
+          inputs: [reject_reason]
+          guard: "trim(reject_reason) != ''"
+          approval: { title: Recount }
+        - { name: cancel, from: [PLANNED, COUNTING], to: CANCELLED }
+    list: [number, zone, planned_on, line_count, uncounted, variance_units, status]
+    access:
+      - { roles: [picker, receiver], allow: [read, update] }
+      - { roles: [supervisor], allow: [all] }
+      - { roles: [ops_bot], allow: [read, create] }
+
+  CountLine:
+    title: Count line
+    menu: false
+    fields:
+      count: { type: ref, entity: CycleCount, required: true, part_of: true }
+      bin_stock: { type: ref, entity: BinStock, required: true }
+      counted_qty: { type: number }
+    computed:
+      bin_code: { type: text, expr: "bin_stock.bin.code" }
+      sku: { type: text, expr: "bin_stock.product.sku" }
+      system_qty: { type: number, expr: "bin_stock.on_hand" }
+      posted: { type: number, rollup: { entity: StockMovement, via: count_line, op: sum, field: qty } }
+      variance: { type: number, label: Variance still to post, expr: "if(counted_qty == null, 0, counted_qty - coalesce(bin_stock.on_hand, 0))" }
+      abs_variance: { type: number, expr: "abs(variance) + abs(coalesce(posted, 0))" }
+    invariants:
+      - { id: counted_not_negative, expr: "counted_qty == null || counted_qty >= 0", message: "A count cannot be negative" }
+    list: [bin_code, sku, counted_qty, variance]
+    access:
+      - { roles: [picker, receiver], allow: [read, update] }
+      - { roles: [supervisor], allow: [all] }
+
+  Adjustment:
+    description: A stock correction outside a count (damage, expiry, found stock). Needs a supervisor's approval; over RM 500 a manager's.
+    menu: { group: Control, order: 410 }
+    label: number
+    fields:
+      number: { type: text, numbering: { pattern: "ADJ-{yyyy}-{seq:5}" } }
+      bin_stock: { type: ref, entity: BinStock, required: true }
+      qty: { type: number, required: true, label: "Quantity (+ found, - lost)" }
+      reason: { type: enum, required: true, values: [DAMAGED, EXPIRED, LOST, FOUND, OTHER] }
+      note: { type: text }
+      requested_by: { type: user, default: current_user }
+      approved_by: { type: user }
+      status: { type: enum, values: [DRAFT, SUBMITTED, POSTED, REJECTED], default: DRAFT }
+      reject_reason: { type: text }
+    computed:
+      sku: { type: text, expr: "bin_stock.product.sku" }
+      bin_code: { type: text, expr: "bin_stock.bin.code" }
+      value: { type: money, currency: MYR, expr: "abs(qty) * bin_stock.product.unit_cost" }
+      posted: { type: number, rollup: { entity: StockMovement, via: adjustment, op: sum, field: qty } }
+    invariants:
+      - { id: qty_not_zero, expr: "qty != 0", message: "Give a quantity other than zero" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, SUBMITTED, POSTED, REJECTED]
+      terminal: [POSTED, REJECTED]
+      lock_terminal: true
+      lock_states: [SUBMITTED]
+      transitions:
+        - { name: submit, from: [DRAFT], to: SUBMITTED }
+        - name: post
+          title: Approve and post
+          from: [SUBMITTED]
+          to: POSTED
+          roles: [supervisor]
+          approval: true
+          guard: "requested_by != user.name && posted == qty && (coalesce(value, 0) <= 500 || 'manager' in user.roles)"
+          message: "Someone other than the requester approves, the adjustment movement is posted in the same step, and over RM 500 a manager must approve"
+          set: { approved_by: current_owner }
+        - name: reject
+          from: [SUBMITTED]
+          to: REJECTED
+          roles: [supervisor]
+          inputs: [reject_reason]
+          guard: "trim(reject_reason) != ''"
+          approval: { title: Reject }
+    list: [number, sku, bin_code, qty, reason, requested_by, status]
+    access:
+      - { roles: [receiver, picker], allow: [read, create, update], where: "requested_by == user.name" }
+      - { roles: [supervisor], allow: [all] }
+
+views:
+  stock_by_product:
+    label: Stock by product
+    description: Units on hand per product across all bins.
+    on: BinStock
+    group_by: [product]
+    measures: { bins: "count()", on_hand: "sum(on_hand)", reserved: "sum(reserved)" }
+    sort: -on_hand
+  movements_by_day:
+    label: Movements by day and kind
+    description: Posted stock movements per day and kind, in units (signed).
+    on: StockMovement
+    date: posted_at
+    filters: [kind]
+    group_by: ["day(posted_at)", kind]
+    measures: { movements: "count()", units: "sum(qty)" }
+  open_picks:
+    label: Open picks by picker
+    on: PickTask
+    where: "status == 'OPEN'"
+    group_by: [assigned_to]
+    measures: { picks: "count()", units: "sum(qty)" }
+
+automations:
+  reorder_alert:
+    title: Tell managers about products below their reorder point
+    run_as: ops_bot
+    every: daily at 07:00
+    for: { entity: Product, where: "below_reorder" }
+    do:
+      - notify: { to: manager, title: "Reorder {sku}: {on_hand} on hand", body: "{name} is at or below its reorder point of {reorder_point}; suggested order {reorder_qty} {uom}", url: "#/Product/{id}" }
+  plan_cycle_counts:
+    title: Plan a cycle count for each zone that is due
+    run_as: ops_bot
+    every: daily at 06:00
+    for: { entity: Zone, where: "count_due && kind != 'SHIPPING'" }
+    do:
+      - create: { entity: CycleCount, data: { zone: "id", planned_on: "today()" } }
+  count_posted:
+    title: Record when a zone was last counted
+    run_as: ops_bot
+    when: { entity: CycleCount, moves: { to: POSTED } }
+    do:
+      - update: { record: zone, set: { last_counted: "today()" } }
+  count_waiting:
+    title: Tell supervisors a count waits for approval
+    run_as: ops_bot
+    when: { entity: CycleCount, moves: { to: SUBMITTED } }
+    do:
+      - notify: { to: supervisor, title: "Count {number} waits for approval", body: "{variance_units} units of variance", url: "#/Approvals" }
+  adjustment_waiting:
+    title: Tell supervisors an adjustment waits for approval
+    run_as: ops_bot
+    when: { entity: Adjustment, moves: { to: SUBMITTED } }
+    do:
+      - notify: { to: supervisor, title: "Adjustment {number} waits for approval", body: "{qty} of {sku} in {bin_code}: {reason}", url: "#/Approvals" }

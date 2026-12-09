@@ -526,6 +526,9 @@ entities:
       number: { type: text, numbering: { pattern: "{customer.code}-Q{seq:3}" } }
       customer: { type: ref, entity: Customer, required: true }
       amount: { type: money, required: true }
+    computed:
+      customer_code: { type: text, expr: "customer.code" }
+    sort: customer_code
     invariants:
       - { id: within_limit, expr: "amount <= customer.credit_limit", message: "Over the customer's credit limit" }
   OrderLine:
@@ -546,6 +549,8 @@ entities:
 open(DEVC, "w").write(LOOK)
 c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
 c, o = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
+c, cu2 = dj("POST", "/api/v1/records/Customer", {"name": "Alpha", "code": "ALP", "credit_limit": 1000}); dj("POST", "/api/v1/records/Order", {"customer": cu2["id"], "amount": 10})
+c, r = dj("GET", "/api/v1/records/Order"); check("sort: a list starts in the order of a value read through a link", [x["customer_code"] for x in r["items"]] == ["ALP", "SMA"], str(r))
 c, r = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 1400}); check("lookup: invariant reads the linked customer", c == 422 and r["error"]["code"] == "invariant_failed", str(r))
 c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})
 c, ln = dj("POST", "/api/v1/records/OrderLine", {"product": pr["id"], "quantity": 2}); dj("PATCH", f"/api/v1/records/OrderLine/{ln['id']}", {"status": "Priced"})

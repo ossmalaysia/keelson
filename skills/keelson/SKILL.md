@@ -376,7 +376,7 @@ use them, so any other front-end can show records the same way.
 - `form: [customer, contact, notes]`: the fields a form shows, in that
   order. Every required field without a default must be on it.
 - `page_size: 25`: records per page (1 to 200).
-- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. Without it, the newest record made comes first (`-created_at`), on the screen, REST and MCP alike. A sort on a field the caller may not read is dropped and the starting order used.
+- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. It may be a computed value, such as a code read through a link (`sort: bin_code` with `bin_code: { expr: "bin.code" }` lists picks in walking order); the list then works out that value for every record before paging, so prefer a stored field on very large lists. Without it, the newest record made comes first (`-created_at`), on the screen, REST and MCP alike. A sort on a field the caller may not read is dropped and the starting order used.
 - `sections`: groups of fields on the record view and the form, after the
   fields in no section:
 

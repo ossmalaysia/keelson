@@ -467,6 +467,30 @@ c2, l = dj("GET", "/api/v1/records/Quotation?number=Q-003")
 check("batch: one failure saves nothing", c == 422 and r["error"]["operation"] == 1 and l["total"] == 0, f"{r} {l}")
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+# --- kept totals: a rollup with store: true is a running balance with a floor
+KEPT = """keelson: 1
+app: { name: stock, title: Stock }
+entities:
+  Bin:
+    fields:
+      code: { type: text, required: true }
+    computed:
+      on_hand: { type: number, rollup: { entity: Move, via: bin, op: sum, field: qty, store: true, min: 0, message: "Not enough stock in this bin" } }
+      moves: { type: number, rollup: { entity: Move, via: bin, op: count, store: true } }
+  Move:
+    fields:
+      bin: { type: ref, entity: Bin, required: true, part_of: true }
+      qty: { type: number, required: true }
+"""
+open(DEVC, "w").write(KEPT)
+c, kb = dj("POST", "/api/v1/records/Bin", {"code": "A-01"}); KB = f"/api/v1/records/Bin/{kb['id']}"
+check("kept total: a new record has nothing counted", c == 201 and kb["on_hand"] == 0 and kb["moves"] == 0, str(kb))
+c, m1 = dj("POST", "/api/v1/records/Move", {"bin": kb["id"], "qty": 5})
+c, r = dj("POST", "/api/v1/records/Move", {"bin": kb["id"], "qty": -6}); check("kept total: the floor refuses a write that would cross it", c == 422 and r["error"]["message"] == "Not enough stock in this bin", str(r))
+c, r = dj("PATCH", f"/api/v1/records/Move/{m1['id']}", {"qty": 8}); c, r = dj("GET", KB); check("kept total: follows a changed child", r["on_hand"] == 8 and r["moves"] == 1, str(r))
+c, r = dj("DELETE", f"/api/v1/records/Move/{m1['id']}"); c, r = dj("GET", KB); check("kept total: follows a deleted child", r["on_hand"] == 0 and r["moves"] == 0, str(r))
+bad = os.path.join(dev_dir, "bad-kept.yaml"); open(bad, "w").write(KEPT.replace("op: count, store: true", "op: max, field: qty, store: true"))
+r = cli("validate", bad); check("kept total: only sum and count can be kept", r.returncode == 1 and "can be kept" in r.stderr, r.stderr)
 # --- locked stages: an issued record takes its moves and nothing else
 LOCKS = """keelson: 1
 app: { name: billing, title: Billing }

@@ -460,6 +460,29 @@ a `ref` to its parent, then:
   leave balances, amount paid, open jobs per technician, stock in and out.
 - Rollups are worked out before other computed fields, guards and invariants,
   so all of those can use them. They are always current when a record is read.
+- **Kept totals (`store: true`)**: a rollup is worked out from every child on
+  each read, so a parent with thousands of children (a stock ledger, an
+  account's postings) gets slower with every one. Add `store: true` and the
+  total is kept as a running balance, changed by each child write in the
+  same transaction: reading it costs one row however many children there
+  are. Add `min` (and `message`) for a floor no write may cross, checked in
+  the same statement that changes the total, so two writes at once (even two
+  servers on one PostgreSQL database) cannot both pass:
+
+  ```yaml
+  BinStock:
+    computed:
+      on_hand: { type: number, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty, store: true, min: 0, message: "Not enough stock in this bin" } }
+  ```
+
+  Only `op: sum` (of a stored `number` or `money` field of the child) and
+  `op: count`, with a `where` that reads only the child's own stored fields
+  and no `today()`/`now()`: then what each child adds is known from the child
+  alone. The floor is checked at every write, also inside a batch: put the
+  write that adds before the one that takes away. Kept totals are built from
+  the children when the contract loads (once per definition) and after
+  `keelson import`. Use it for balances (stock on hand, amount paid, leave
+  days taken); keep an ordinary rollup for small groups of lines.
 - A parent's invariants are checked when the parent is saved, and when a
   child changes only if the child's link is `part_of: true` (next section).
 - **`lock_terminal: true`** makes a record read-only once it reaches a

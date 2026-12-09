@@ -193,6 +193,7 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
                                         _ => {}
                                     }
                                     errs.extend(rollup_where_errors(&c, &at, child, cd, r.get("where")));
+                                    errs.extend(crate::stored_rollups::check(&at, r, child, cd));
                                 }
                             }
                             if !["sum", "count", "min", "max", "avg", "latest", "earliest"].contains(&op) {

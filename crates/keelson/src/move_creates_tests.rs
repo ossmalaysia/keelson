@@ -94,102 +94,132 @@ entities:
       - { roles: [picker, boss], allow: [read, create, update] }
 "#;
 
-type Res = Result<Value, (u16, String, String)>;
-fn call_as(db: &Db, c: &Value, a: &Actor, method: &str, path: &str, body: Value) -> Res {
-    handle(db, c, a, method, &format!("/api/v1/{}", path), &body.to_string()).map(|(_, r)| r).map_err(|e| (e.0, e.1.to_string(), e.2))
-}
-fn call(db: &Db, c: &Value, method: &str, path: &str, body: Value) -> Res {
-    call_as(db, c, &root(), method, path, body)
-}
-fn id(v: &Value) -> String {
-    v["id"].as_str().unwrap().to_string()
-}
-fn movements(db: &Db, c: &Value) -> Vec<Value> {
-    call(db, c, "GET", "records/Movement?sort=number", json!({})).unwrap()["items"].as_array().unwrap().clone()
-}
-fn on_hand(db: &Db, c: &Value, bin: &str) -> f64 {
-    call(db, c, "GET", &format!("records/Bin/{}", bin), json!({})).unwrap()["on_hand"].as_f64().unwrap()
+/// A database with `CONTRACT` (or a variant), and the calls these tests make.
+struct Stock {
+    db: Db,
+    c: Value,
 }
 
-/// A bin holding `qty`.
-fn bin(db: &Db, c: &Value, code: &str, qty: i64) -> String {
-    let b = id(&call(db, c, "POST", "records/Bin", json!({"code": code, "cost": 5})).unwrap());
-    call(db, c, "POST", "records/Movement", json!({"bin": b, "qty": qty, "kind": "IN"})).unwrap();
-    b
+type Refusal = (u16, String, String);
+
+impl Stock {
+    fn new(src: &str) -> Self {
+        let (db, c) = test_support::open(src);
+        Stock { db, c }
+    }
+    fn send(&self, a: &Actor, method: &str, path: &str, body: Value) -> Result<Value, Refusal> {
+        handle(&self.db, &self.c, a, method, &format!("/api/v1/{}", path), &body.to_string()).map(|(_, r)| r).map_err(|e| (e.0, e.1.to_string(), e.2))
+    }
+    fn make(&self, ent: &str, body: Value) -> String {
+        self.send(&root(), "POST", &format!("records/{}", ent), body).unwrap_or_else(|e| panic!("{} {:?}", ent, e))["id"].as_str().unwrap().to_string()
+    }
+    /// A bin holding `qty`.
+    fn bin(&self, code: &str, qty: i64) -> String {
+        let b = self.make("Bin", json!({"code": code, "cost": 5}));
+        self.make("Movement", json!({"bin": b, "qty": qty, "kind": "IN"}));
+        b
+    }
+    /// A movement made directly, as `a`.
+    fn movement(&self, a: &Actor, body: Value) -> Result<Value, Refusal> {
+        self.send(a, "POST", "records/Movement", body)
+    }
+    /// Confirms pick `p`, as `a`, with one save.
+    fn confirm(&self, a: &Actor, p: &str, picked: f64) -> Result<Value, Refusal> {
+        self.send(a, "PATCH", &format!("records/Pick/{}", p), json!({"status": "PICKED", "picked_qty": picked}))
+    }
+    fn movements(&self) -> Vec<Value> {
+        self.send(&root(), "GET", "records/Movement?sort=number", json!({})).unwrap()["items"].as_array().unwrap().clone()
+    }
+    fn on_hand(&self, bin: &str) -> f64 {
+        self.send(&root(), "GET", &format!("records/Bin/{}", bin), json!({})).unwrap()["on_hand"].as_f64().unwrap()
+    }
+    fn status(&self, ent: &str, id: &str) -> Value {
+        self.send(&root(), "GET", &format!("records/{}/{}", ent, id), json!({})).unwrap()["status"].clone()
+    }
+    /// A new pick of `qty` from `bin` confirmed in one batch, as root.
+    fn pick_in_a_batch(&self, bin: &str, qty: f64) -> Result<(u16, Value), keelson_core::ApiErr> {
+        let ops = json!({"operations": [
+            {"method": "POST", "path": "/api/v1/records/Pick", "body": {"bin": bin, "qty": qty}, "ref": "p"},
+            {"method": "PATCH", "path": "/api/v1/records/Pick/$p.id", "body": {"status": "PICKED", "picked_qty": qty}}]});
+        keelson_core::parts::batch(&self.db, &self.c, &root(), &ops.to_string())
+    }
 }
 
 #[test]
 fn a_pick_confirmed_by_one_save_posts_its_movement() {
-    let (db, c) = test_support::open(CONTRACT);
+    let s = Stock::new(CONTRACT);
     let pak = who("pak", &["picker"]);
-    let b = bin(&db, &c, "A-01", 10);
+    let b = s.bin("A-01", 10);
     // the pick reserves all ten; the movement only passes once the pick no longer does
-    let p = id(&call_as(&db, &c, &pak, "POST", "records/Pick", json!({"bin": b, "qty": 10})).unwrap());
-    let got = call_as(&db, &c, &pak, "PATCH", &format!("records/Pick/{}", p), json!({"status": "PICKED", "picked_qty": 10})).unwrap();
-    assert_eq!(got["status"], "PICKED");
-    let mv = movements(&db, &c);
+    let p = s.make("Pick", json!({"bin": b, "qty": 10}));
+    assert_eq!(s.confirm(&pak, &p, 10.0).unwrap()["status"], "PICKED");
+    let mv = s.movements();
     assert_eq!(mv.len(), 2);
     assert_eq!((mv[1]["qty"].as_f64(), mv[1]["kind"].as_str(), mv[1]["pick"].as_str()), (Some(-10.0), Some("PICK"), Some(p.as_str())));
     assert_eq!(mv[1]["number"], "MV-002", "an ordinary create: numbered");
-    assert_eq!(on_hand(&db, &c, &b), 0.0);
+    assert_eq!(s.on_hand(&b), 0.0);
     // the pick is now locked, and so are its movements: no second posting
-    let e = call_as(&db, &c, &pak, "POST", "records/Movement", json!({"bin": b, "qty": -1, "kind": "PICK", "pick": p})).unwrap_err();
+    let e = s.movement(&pak, json!({"bin": b, "qty": -1, "kind": "PICK", "pick": p})).unwrap_err();
     assert_eq!(e.0, 409, "{}", e.2);
 }
 
 #[test]
 fn a_refused_movement_refuses_the_move() {
-    let (db, c) = test_support::open(CONTRACT);
-    let b = bin(&db, &c, "A-01", 5);
+    let s = Stock::new(CONTRACT);
+    let b = s.bin("A-01", 5);
     // a pick for more than the bin holds (a pick is not a part of its bin, so making it passes)
-    let p2 = id(&call(&db, &c, "POST", "records/Pick", json!({"bin": b, "qty": 8})).unwrap());
-    let before = movements(&db, &c).len();
-    let e = call(&db, &c, "PATCH", &format!("records/Pick/{}", p2), json!({"status": "PICKED", "picked_qty": 8})).unwrap_err();
+    let p = s.make("Pick", json!({"bin": b, "qty": 8}));
+    let e = s.confirm(&root(), &p, 8.0).unwrap_err();
     assert_eq!((e.0, e.1.as_str()), (422, "invariant_failed"), "{}", e.2);
     assert!(e.2.contains("the move confirm could not make its Movement") && e.2.contains("Not enough stock in this bin"), "{}", e.2);
-    assert_eq!(movements(&db, &c).len(), before, "nothing kept");
-    let p2 = call(&db, &c, "GET", &format!("records/Pick/{}", p2), json!({})).unwrap();
-    assert_eq!(p2["status"], "OPEN", "the move is not kept either");
+    assert_eq!(s.movements().len(), 1, "nothing kept");
+    assert_eq!(s.status("Pick", &p), "OPEN", "the move is not kept either");
 }
 
 #[test]
 fn an_approved_count_posts_one_movement_per_line_with_a_variance() {
-    let (db, c) = test_support::open(CONTRACT);
-    let (a, b2, b3) = (bin(&db, &c, "A-01", 10), bin(&db, &c, "A-02", 4), bin(&db, &c, "A-03", 7));
-    let cnt = id(&call(&db, &c, "POST", "records/Count", json!({})).unwrap());
-    for (bn, n) in [(&a, 8), (&b2, 4), (&b3, 9)] {
-        call(&db, &c, "POST", "records/CountLine", json!({"count": cnt, "bin": bn, "counted": n})).unwrap();
-    }
-    call(&db, &c, "PATCH", &format!("records/Count/{}", cnt), json!({"status": "SUBMITTED"})).unwrap();
+    let s = Stock::new(CONTRACT);
+    let bins = [s.bin("A-01", 10), s.bin("A-02", 4), s.bin("A-03", 7)];
+    let cnt = s.make("Count", json!({}));
+    let lines: Vec<String> = bins.iter().zip([8, 4, 9]).map(|(bn, n)| s.make("CountLine", json!({"count": cnt, "bin": bn, "counted": n}))).collect();
+    let path = format!("records/Count/{}", cnt);
+    s.send(&root(), "PATCH", &path, json!({"status": "SUBMITTED"})).unwrap();
     // SUBMITTED is locked: a movement on its line is refused, except from its own post move
-    let line = call(&db, &c, "GET", "records/CountLine", json!({})).unwrap()["items"][0]["id"].as_str().unwrap().to_string();
-    let e = call(&db, &c, "POST", "records/Movement", json!({"bin": a, "qty": -2, "kind": "COUNT", "count_line": line})).unwrap_err();
-    assert_eq!(e.0, 409, "{}", e.2);
-    call(&db, &c, "PATCH", &format!("records/Count/{}", cnt), json!({"status": "POSTED"})).unwrap();
-    let made: Vec<(f64, String)> = movements(&db, &c)
-        .iter()
-        .filter(|m| m["kind"] == "COUNT")
-        .map(|m| (m["qty"].as_f64().unwrap(), m["note"].as_str().unwrap().to_string()))
-        .collect();
+    let extra = json!({"bin": bins[0], "qty": -2, "kind": "COUNT", "count_line": lines[0]});
+    assert_eq!(s.movement(&root(), extra.clone()).unwrap_err().0, 409);
+    s.send(&root(), "PATCH", &path, json!({"status": "POSTED"})).unwrap();
+    let made: Vec<(f64, String)> = s.movements().iter().filter(|m| m["kind"] == "COUNT").map(|m| (m["qty"].as_f64().unwrap(), m["note"].as_str().unwrap().to_string())).collect();
     assert_eq!(made, vec![(-2.0, "A-01".to_string()), (2.0, "A-03".to_string())], "no movement for the line that matched");
-    assert_eq!((on_hand(&db, &c, &a), on_hand(&db, &c, &b2), on_hand(&db, &c, &b3)), (8.0, 4.0, 9.0));
+    assert_eq!(bins.iter().map(|b| s.on_hand(b)).collect::<Vec<_>>(), vec![8.0, 4.0, 9.0]);
     // POSTED: no more movements on its lines
-    let e = call(&db, &c, "POST", "records/Movement", json!({"bin": a, "qty": 1, "kind": "COUNT", "count_line": line})).unwrap_err();
-    assert_eq!(e.0, 409, "{}", e.2);
+    assert_eq!(s.movement(&root(), extra).unwrap_err().0, 409);
 }
 
 #[test]
 fn a_move_never_copies_a_value_its_maker_cannot_read() {
-    let src = CONTRACT.replace("data: { bin: \"bin\", qty: \"-picked_qty\", kind: \"'PICK'\", pick: \"id\" }", "data: { bin: \"bin\", qty: \"-picked_qty\", kind: \"'PICK'\", pick: \"id\", value: \"bin.cost * picked_qty\" }");
-    let (db, c) = test_support::open(&src);
-    let b = bin(&db, &c, "A-01", 10);
-    let p = id(&call(&db, &c, "POST", "records/Pick", json!({"bin": b, "qty": 1})).unwrap());
-    let e = call_as(&db, &c, &who("pak", &["picker"]), "PATCH", &format!("records/Pick/{}", p), json!({"status": "PICKED", "picked_qty": 1})).unwrap_err();
+    let s = Stock::new(&CONTRACT.replace("pick: \"id\" }", "pick: \"id\", value: \"bin.cost * picked_qty\" }"));
+    let b = s.bin("A-01", 10);
+    let p = s.make("Pick", json!({"bin": b, "qty": 1}));
+    let e = s.confirm(&who("pak", &["picker"]), &p, 1.0).unwrap_err();
     assert_eq!(e.0, 403, "{}", e.2);
-    assert_eq!(movements(&db, &c).len(), 1, "nothing kept");
+    assert_eq!(s.movements().len(), 1, "nothing kept");
     // the boss may read the cost, so the boss may make the move
-    call_as(&db, &c, &who("maya", &["boss"]), "PATCH", &format!("records/Pick/{}", p), json!({"status": "PICKED", "picked_qty": 1})).unwrap();
-    assert_eq!(movements(&db, &c)[1]["value"].as_f64(), Some(5.0));
+    s.confirm(&who("maya", &["boss"]), &p, 1.0).unwrap();
+    assert_eq!(s.movements()[1]["value"].as_f64(), Some(5.0));
+}
+
+#[test]
+fn a_move_that_makes_records_works_inside_a_batch() {
+    let s = Stock::new(CONTRACT);
+    let b = s.bin("A-01", 6);
+    let (status, r) = s.pick_in_a_batch(&b, 4.0).unwrap();
+    assert_eq!(status, 200, "{}", r);
+    assert_eq!(s.on_hand(&b), 2.0);
+    // a batch whose move would take the bin below zero is refused as a whole
+    let before = s.movements().len();
+    let refused = s.pick_in_a_batch(&b, 9.0);
+    assert!(refused.as_ref().map(|(st, _)| *st >= 400).unwrap_or(true), "{:?}", refused);
+    assert_eq!((s.movements().len(), s.on_hand(&b)), (before, 2.0), "nothing kept");
 }
 
 #[test]
@@ -199,35 +229,14 @@ fn the_contract_check_catches_mistakes_in_creates() {
         assert_ne!(src, CONTRACT, "the replacement must apply");
         changes::parse_and_check(&src).map(|_| ()).unwrap_err().join("\n")
     };
-    let e = bad("- entity: Movement\n              data: { bin: \"bin\", qty: \"-picked_qty\"", "- entity: Moves\n              data: { bin: \"bin\", qty: \"-picked_qty\"");
-    assert!(e.contains("Pick.lifecycle.confirm.creates.0.entity: `Moves` is not an entity"), "{}", e);
-    let e = bad("pick: \"id\" }", "pick: \"id\", colour: \"'red'\" }");
-    assert!(e.contains("creates.0.data.colour: not a field of Movement"), "{}", e);
-    let e = bad("qty: \"-picked_qty\"", "qty: \"-picked_qtty\"");
-    assert!(e.contains("creates.0.data.qty"), "{}", e);
-    let e = bad("qty: \"-picked_qty\"", "qty: 5");
-    assert!(e.contains("creates.0.data.qty: must be an expression in quotes"), "{}", e);
-    let e = bad("via: count, where", "via: bin, where");
-    assert!(e.contains("Count.lifecycle.post.creates.0.for_each.via: must be a ref field of CountLine that points to Count"), "{}", e);
-}
-
-#[test]
-fn a_move_that_makes_records_works_inside_a_batch() {
-    let (db, c) = test_support::open(CONTRACT);
-    let b = bin(&db, &c, "A-01", 6);
-    let ops = json!({"operations": [
-        {"method": "POST", "path": "/api/v1/records/Pick", "body": {"bin": b, "qty": 4}, "ref": "p"},
-        {"method": "PATCH", "path": "/api/v1/records/Pick/$p.id", "body": {"status": "PICKED", "picked_qty": 4}}]});
-    let (status, r) = keelson_core::parts::batch(&db, &c, &root(), &ops.to_string()).unwrap();
-    assert_eq!(status, 200, "{}", r);
-    assert_eq!(on_hand(&db, &c, &b), 2.0);
-    // a batch whose move would empty the bin twice over is refused as a whole
-    let ops = json!({"operations": [
-        {"method": "POST", "path": "/api/v1/records/Pick", "body": {"bin": b, "qty": 9}, "ref": "p"},
-        {"method": "PATCH", "path": "/api/v1/records/Pick/$p.id", "body": {"status": "PICKED", "picked_qty": 9}}]});
-    let before = movements(&db, &c).len();
-    let refused = keelson_core::parts::batch(&db, &c, &root(), &ops.to_string());
-    assert!(refused.is_err() || refused.as_ref().unwrap().0 >= 400, "{:?}", refused);
-    assert_eq!(movements(&db, &c).len(), before, "nothing kept");
-    assert_eq!(on_hand(&db, &c, &b), 2.0);
+    for (from, to, says) in [
+        ("- entity: Movement\n              data: { bin: \"bin\", qty: \"-picked_qty\"", "- entity: Moves\n              data: { bin: \"bin\", qty: \"-picked_qty\"", "Pick.lifecycle.confirm.creates.0.entity: `Moves` is not an entity"),
+        ("pick: \"id\" }", "pick: \"id\", colour: \"'red'\" }", "creates.0.data.colour: not a field of Movement"),
+        ("qty: \"-picked_qty\"", "qty: \"-picked_qtty\"", "creates.0.data.qty"),
+        ("qty: \"-picked_qty\"", "qty: 5", "creates.0.data.qty: must be an expression in quotes"),
+        ("via: count, where", "via: bin, where", "Count.lifecycle.post.creates.0.for_each.via: must be a ref field of CountLine that points to Count"),
+    ] {
+        let e = bad(from, to);
+        assert!(e.contains(says), "{}", e);
+    }
 }

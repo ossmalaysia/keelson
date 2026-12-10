@@ -28,7 +28,7 @@
 //! - Images: PNG (decoded, with transparency) and JPEG (embedded as they
 //!   are). WebP is not drawn in a PDF and is reported.
 //! - The output is deterministic: the same document gives the same bytes.
-use crate::blocks::{Align, Block, BoxDef, Cell, Column, Doc, Img, Line, Run, TotalRow, Width, DRAFT_TEXT, MM};
+use crate::blocks::{cell_code_size, Align, Block, BoxDef, Cell, Column, Doc, Img, Line, Run, TotalRow, Width, DRAFT_TEXT, MM};
 use pdf_writer::types::{CidFontType, FontFlags, Predictor, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use std::cell::RefCell;
@@ -771,6 +771,24 @@ impl<'a> Lay<'a> {
                     items.push(Item::Atom(Atom { h, ops: vec![Op::Image { idx, x, y: 0.0, w, h }], ..Default::default() }));
                 }
             }
+            Block::Barcode { code, width, height, align, text } => {
+                let mut a = Atom::default();
+                let w = width.min(self.w);
+                // a QR code stays square when the page is narrower than asked
+                let h = if matches!(code, crate::barcode::Code::Matrix { .. }) { w } else { *height };
+                let x = match align {
+                    Align::Left => 0.0,
+                    Align::Center => (self.w - w) / 2.0,
+                    Align::Right => self.w - w,
+                };
+                code_ops(&mut a.ops, code, x, 0.0, w, h);
+                a.h = h;
+                if let Some(t) = text {
+                    let st = Style { spacing: 1.0, ..self.base() };
+                    a.h += 1.0 * MM + self.para(&mut a.ops, &[vec![Run { text: t.clone(), bold: false }]], x, h + 1.0 * MM, w, Align::Center, st);
+                }
+                items.push(Item::Atom(a));
+            }
             Block::Table { columns, rows, totals } => self.table(columns, rows, totals, items, headers),
         }
     }
@@ -998,7 +1016,20 @@ impl<'a> Lay<'a> {
             for (i, (c, cell)) in columns.iter().zip(r).enumerate() {
                 let left = left_pads[i];
                 let cw = ws[i] - left - px;
-                let mut y = px + self.para(&mut a.ops, &cell.lines, xs[i] + left, px, cw, c.align, base);
+                let mut top = px;
+                if let Some(code) = &cell.code {
+                    let (w, h) = cell_code_size(code);
+                    let k = (cw / w).min(1.0);
+                    let (w, h) = if matches!(code, crate::barcode::Code::Matrix { .. }) { (w * k, h * k) } else { (w * k, h) };
+                    let x = xs[i] + left + match c.align {
+                        Align::Left => 0.0,
+                        Align::Center => (cw - w) / 2.0,
+                        Align::Right => cw - w,
+                    };
+                    code_ops(&mut a.ops, code, x, top, w, h);
+                    top += h + 0.8 * MM;
+                }
+                let mut y = top + self.para(&mut a.ops, &cell.lines, xs[i] + left, top, cw, c.align, base);
                 if !cell.bullets.is_empty() {
                     y += 1.0 * MM;
                     let indent = 4.0 * MM;
@@ -1193,6 +1224,13 @@ fn too_much(what: String) -> String {
 }
 
 /// The characters of text a document draws.
+/// A barcode or QR code as black rectangles in a `w` by `h` box.
+fn code_ops(ops: &mut Vec<Op>, code: &crate::barcode::Code, x: f32, y: f32, w: f32, h: f32) {
+    for (rx, ry, rw, rh) in crate::barcode::rects(code, w, h) {
+        ops.push(Op::Rect { x: x + rx, y: y + ry, w: rw, h: rh, fill: Some([0, 0, 0]), stroke: None, dash: false });
+    }
+}
+
 fn chars(d: &Doc) -> usize {
     let lines = |ls: &[Line]| -> usize { ls.iter().flatten().map(|r| r.text.len()).sum() };
     let block = |b: &Block| -> usize {
@@ -1208,6 +1246,7 @@ fn chars(d: &Doc) -> usize {
                     + totals.iter().map(|t| t.label.len() + t.cells.iter().flatten().map(|c| c.len()).sum::<usize>()).sum::<usize>()
             }
             Block::Terms { title, rows } => title.as_ref().map(|t| t.len()).unwrap_or(0) + rows.iter().map(|(l, v)| l.len() + lines(v)).sum::<usize>(),
+            Block::Barcode { text, .. } => text.as_ref().map(|t| t.len()).unwrap_or(0),
             Block::Image { .. } | Block::Spacer(_) | Block::PageBreak => 0,
         }
     };

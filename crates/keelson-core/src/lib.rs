@@ -8,6 +8,7 @@ pub mod assets;
 pub mod auth;
 pub mod automations;
 pub mod cases;
+pub mod barcode;
 pub mod blocks;
 pub mod changes;
 pub mod codes;

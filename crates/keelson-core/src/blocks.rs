@@ -40,12 +40,13 @@
 //! - Checking and resolving are separate from drawing: `resolve` turns the
 //!   blocks and the data into `Doc` (text already filled in, images read),
 //!   and both `html` and `pdf::render` draw that same `Doc`.
+use crate::barcode::Code;
 use crate::documents::Embeds;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub const BLOCKS: [&str; 9] = ["header", "boxes", "box", "text", "table", "terms", "image", "spacer", "page_break"];
+pub const BLOCKS: [&str; 10] = ["header", "boxes", "box", "text", "table", "terms", "image", "barcode", "spacer", "page_break"];
 pub const SIZES: [&str; 4] = ["A4", "A5", "Letter", "80mm"];
 /// Points in a millimetre.
 pub const MM: f32 = 72.0 / 25.4;
@@ -846,6 +847,24 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             s.len(errs, &format!("{}.height", at), body.get("height"));
             s.align(errs, &format!("{}.align", at), body.get("align"));
         }
+        "barcode" => match body {
+            Value::String(_) => s.text(errs, at, body, false, &[]),
+            Value::Object(o) => {
+                keys(errs, at, body, &["value", "kind", "width", "height", "align", "text", "when"]);
+                match o.get("value") {
+                    Some(v) => s.text(errs, &format!("{}.value", at), v, false, &[]),
+                    None => errs.push(format!("{}: needs `value`, the text to encode, e.g. \"{{code}}\"", at)),
+                }
+                check_barcode_kind(errs, at, o.get("kind"));
+                if o.get("text").is_some_and(|t| !t.is_boolean()) {
+                    errs.push(format!("{}.text: must be true or false (print the value under the code)", at));
+                }
+                s.len(errs, &format!("{}.width", at), o.get("width"));
+                s.len(errs, &format!("{}.height", at), o.get("height"));
+                s.align(errs, &format!("{}.align", at), o.get("align"));
+            }
+            _ => errs.push(format!("{}: must be the value to encode, e.g. \"{{code}}\", or {{ value, kind, width, height, align, text }}", at)),
+        },
         "table" => {
             keys(errs, at, body, &["rows", "columns", "notes", "total", "when"]);
             if body.get("rows").and_then(|r| r.as_str()) != Some("lines") {
@@ -861,7 +880,10 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             let mut values = vec![];
             for (i, c) in cols.iter().enumerate() {
                 let at = format!("{}.columns[{}]", at, i);
-                keys(errs, &at, c, &["title", "value", "text", "bullets", "width", "align", "money", "when"]);
+                keys(errs, &at, c, &["title", "value", "text", "bullets", "width", "align", "money", "barcode", "when"]);
+                if c.get("barcode").is_some() {
+                    check_barcode_kind(errs, &at, c.get("barcode"));
+                }
                 if let Some(t) = c.get("title") {
                     s.text(errs, &format!("{}.title", at), t, false, &[]);
                 }
@@ -932,6 +954,14 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             }
         }
         _ => {}
+    }
+}
+
+fn check_barcode_kind(errs: &mut Vec<String>, at: &str, kind: Option<&Value>) {
+    if let Some(k) = kind {
+        if !k.as_str().is_some_and(|k| crate::barcode::KINDS.contains(&k)) {
+            errs.push(format!("{}.{}: must be one of {}", at, if at.contains(".columns[") { "barcode" } else { "kind" }, crate::barcode::KINDS.join(", ")));
+        }
     }
 }
 
@@ -1098,6 +1128,23 @@ pub enum Align {
     Right,
 }
 
+/// A code's size in points: a 1D code 0.33 mm a module (EAN's nominal size)
+/// and 15 mm tall, a QR code 25 mm square, unless given. A QR code is square:
+/// the smaller of width and height.
+pub fn barcode_size(code: &Code, w: Option<f32>, h: Option<f32>) -> (f32, f32) {
+    match code {
+        Code::Bars(b) => (w.unwrap_or(b.len() as f32 * 0.33 * MM), h.unwrap_or(15.0 * MM)),
+        Code::Matrix { .. } => {
+            let side = match (w, h) {
+                (Some(w), Some(h)) => w.min(h),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => 25.0 * MM,
+            };
+            (side, side)
+        }
+    }
+}
+
 fn align_of(v: Option<&Value>, default: Align) -> Align {
     match v.and_then(|a| a.as_str()) {
         Some("left") => Align::Left,
@@ -1165,12 +1212,16 @@ pub struct Column {
     pub title: String,
     pub width: Width,
     pub align: Align,
+    /// Each cell's value drawn as this kind of code, above the value.
+    pub barcode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Cell {
     pub lines: Vec<Line>,
     pub bullets: Vec<String>,
+    /// Drawn above the lines (a `barcode` column).
+    pub code: Option<Code>,
 }
 
 #[derive(Debug, Clone)]
@@ -1189,6 +1240,8 @@ pub enum Block {
     Table { columns: Vec<Column>, rows: Vec<Vec<Cell>>, totals: Vec<TotalRow> },
     Terms { title: Option<String>, rows: Vec<(String, Vec<Line>)> },
     Image { img: Img, width: Option<f32>, height: Option<f32>, align: Align },
+    /// `text`: printed under the code.
+    Barcode { code: Code, width: f32, height: f32, align: Align, text: Option<String> },
     Spacer(f32),
     PageBreak,
 }
@@ -1351,17 +1404,37 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                     None => continue,
                 }
             }
+            "barcode" => {
+                let def = if body.is_string() { json!({ "value": body }) } else { body.clone() };
+                let value = one(def.get("value"));
+                if value.is_empty() {
+                    continue;
+                }
+                let kind = def.get("kind").and_then(Value::as_str).unwrap_or("code128");
+                match crate::barcode::encode(kind, &value) {
+                    Ok(code) => {
+                        let (width, height) = barcode_size(&code, def.get("width").and_then(length), def.get("height").and_then(length));
+                        let text = def.get("text").and_then(Value::as_bool).unwrap_or(kind != "qr").then_some(value);
+                        Block::Barcode { code, width, height, align: align_of(def.get("align"), Align::Left), text }
+                    }
+                    // the value itself, so the document still says what it is
+                    Err(e) => Block::Text { lines: vec![vec![Run { text: format!("{} ({} cannot be drawn: {})", value, kind, e), bold: false }]], size: None, align: Align::Left, color: None },
+                }
+            }
             "table" => {
                 let cols: Vec<&Value> = body.get("columns").and_then(|c| c.as_array()).into_iter().flatten().filter(|c| shown(c, &ctx)).collect();
                 let columns: Vec<Column> = cols
                     .iter()
                     .map(|c| {
                         let numeric = c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
-                        let align = align_of(c.get("align"), if numeric { Align::Right } else { Align::Left });
+                        let coded = c.get("barcode").is_some();
+                        let align = align_of(c.get("align"), if numeric { Align::Right } else if coded { Align::Center } else { Align::Left });
                         let w = c.get("width").and_then(width).unwrap_or(if numeric || align == Align::Right { Width::Auto } else { Width::Share(1.0) });
                         let title = c.get("title").and_then(Value::as_str).and_then(|s| fill_lines(s, &ctx))
                             .map(|lines| lines.iter().map(plain).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-                        Column { title, width: w, align }
+                        let barcode = c.get("barcode").and_then(Value::as_str).map(str::to_string);
+                        let w = if coded && c.get("width").is_none() { Width::Share(1.0) } else { w };
+                        Column { title, width: w, align, barcode }
                     })
                     .collect();
                 let mut rows = vec![];
@@ -1392,6 +1465,13 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                         if let Some(b) = c.get("bullets").and_then(|b| b.as_str()) {
                             cell.bullets = bullet_lines(l.get(b).unwrap_or(&null));
                         }
+                        if let Some(kind) = c.get("barcode").and_then(Value::as_str) {
+                            let value = cell.lines.iter().map(plain).collect::<Vec<_>>().join(" ");
+                            cell.code = crate::barcode::encode(kind, value.trim()).ok();
+                            if kind == "qr" && cell.code.is_some() {
+                                cell.lines.clear();
+                            }
+                        }
                         row.push(cell);
                     }
                     rows.push(row);
@@ -1404,7 +1484,7 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                             .map(|field| bullet_lines(&ctx.get(field))).unwrap_or_default();
                         if !text.is_empty() || !bullets.is_empty() {
                             let mut row = vec![Cell::default(); columns.len()];
-                            row[0] = Cell { lines: text, bullets };
+                            row[0] = Cell { lines: text, bullets, code: None };
                             rows.push(row);
                         }
                     }
@@ -1615,6 +1695,9 @@ tr {{ break-inside: avoid; page-break-inside: avoid; }}\n\
 h3 {{ font-size: 9pt; letter-spacing: 1px; color: {c}; margin: 0 0 2mm; }}\n\
 .terms td {{ border: 1px solid #ccc; padding: 1.5mm 2mm; vertical-align: top; }}\n\
 .terms td:first-child {{ width: 32%; font-weight: bold; background: #f3f5f8; }}\n\
+.code {{ display: inline-block; }}\n\
+.code svg {{ display: block; }}\n\
+.code-text {{ text-align: center; letter-spacing: 1px; margin-top: 1mm; }}\n\
 .bottom {{ break-inside: avoid; }}\n\
 .pb {{ break-after: page; page-break-after: always; }}\n\
 @media print {{ .sheet {{ padding: 0; max-width: none; }} }}\n\
@@ -1647,6 +1730,14 @@ h3 {{ font-size: 9pt; letter-spacing: 1px; color: {c}; margin: 0 0 2mm; }}\n\
     }
     o.push_str("</div></body></html>\n");
     o
+}
+
+/// A code in a table cell: a 1D code 0.25 mm a module and 9 mm tall, a QR code 16 mm.
+pub fn cell_code_size(code: &Code) -> (f32, f32) {
+    match code {
+        Code::Bars(b) => (b.len() as f32 * 0.25 * MM, 9.0 * MM),
+        Code::Matrix { .. } => (16.0 * MM, 16.0 * MM),
+    }
 }
 
 fn align_class(a: Align) -> &'static str {
@@ -1745,6 +1836,10 @@ fn block_html(b: &Block, d: &Doc) -> String {
             }
             format!("<div class=\"blk {}\">{}</div>\n", align_class(*align), img_html(img, &st, &img.name))
         }
+        Block::Barcode { code, width, height, align, text } => {
+            let caption = text.as_ref().map(|t| format!("<div class=\"code-text\" style=\"width:{}\">{}</div>", pt(*width), esc(t))).unwrap_or_default();
+            format!("<div class=\"blk {}\"><div class=\"code\">{}{}</div></div>\n", align_class(*align), crate::barcode::svg(code, *width, *height), caption)
+        }
         Block::Table { columns, rows, totals } => {
             let cls = |c: &Column| {
                 let mut v = vec![align_class(c.align)];
@@ -1766,7 +1861,12 @@ fn block_html(b: &Block, d: &Doc) -> String {
             for r in rows {
                 o.push_str("<tr>");
                 for (c, cell) in columns.iter().zip(r) {
-                    o.push_str(&format!("<td class=\"{}\">{}", cls(c), lines_html(&cell.lines)));
+                    o.push_str(&format!("<td class=\"{}\">", cls(c)));
+                    if let Some(code) = &cell.code {
+                        let (w, h) = cell_code_size(code);
+                        o.push_str(&format!("<div><div class=\"code\">{}</div></div>", crate::barcode::svg(code, w, h)));
+                    }
+                    o.push_str(&lines_html(&cell.lines));
                     if !cell.bullets.is_empty() {
                         o.push_str("<ul>");
                         for b in &cell.bullets {

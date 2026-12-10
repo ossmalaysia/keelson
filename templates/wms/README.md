@@ -77,8 +77,8 @@ the template works today without them.
 | An automation `for_each` can't create lines | Count lines are added by hand or by an agent | Lines from a `for_each` (PR 84) |
 | Scanning on the built-in screen | A scanner's Enter sends the dialog early | `input: barcode` fields (PR 85) |
 | Documents can't print codes | Bin labels and pick lists show codes as text | Barcode and QR blocks (PR 86) |
-| A date-time field can't default to now | `StockMovement.posted_at` is empty unless the client sends it | Proposed, not built |
-| An automation can't choose which bin to pick from | A supervisor or an agent creates each pick; the FEFO/FIFO rule checks it | Proposed, not built |
+| A date-time field can't default to now | `StockMovement.posted_at` is empty unless the client sends it | `default: now` (PR 87) |
+| An automation can't choose which bin to pick from | A supervisor or an agent creates each pick; the FEFO/FIFO rule checks it | `first()` in automations (PR 88) |
 
 ### Upgrading once they merge
 
@@ -103,3 +103,27 @@ the template works today without them.
 
   Then make `StockMovement.count_line` and `adjustment` `part_of: true` (so they
   lock with their document) and drop the `*_while_submitted` rules.
+- On `StockMovement.posted_at`, add `default: now` (and drop `posted_at` from
+  the `creates:` data above).
+- To allocate picks when an order is released, give `BinStock.product` nothing
+  new (a `ref` is indexed) and add an automation, e.g. one pick per line from
+  the lot to pick first:
+
+  ```yaml
+  allocate_line:
+    run_as: ops_bot
+    when: { entity: OrderLine, created: true }
+    if: "first(BinStock, product, product, pick_date, 'available > 0') != null"
+    do:
+      - create:
+          entity: PickTask
+          data:
+            order: "order"
+            order_line: "id"
+            bin_stock: "first(BinStock, product, product, pick_date, 'available > 0')"
+            qty: "min(qty, first(BinStock, product, product, pick_date, 'available > 0').available)"
+  ```
+
+  For `ANY` products `pick_date` is empty, so any bin with free stock is used.
+  A line larger than one lot's free stock gets the rest from a supervisor or
+  an agent (or a second automation on the pick).

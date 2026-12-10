@@ -1811,8 +1811,9 @@ function fieldInput(k,f,v,rec,lc,fl){const val=v==null?'':v,wrap=control=>({i:co
   case'user':{const chosen=v==null||(!rec&&v==='current_user')?(f.default==='current_user'&&!rec?me.actor:''):v;const options=people?people.map(n=>[n,n]):[];if(chosen&&!options.some(o=>o[0]===chosen))options.unshift([chosen,chosen]);const control=ui.select({blank:true,options,value:chosen});lazyOptions(control.control,async()=>{await peopleList();return people.map(n=>[n,n])});return wrap(control)};
   case'bool':return wrap(ui.checkbox({label:f.title||f.label||k,checked:!!v}));
   case'file':return fileInput(k,f,v,fl);
-  case'date':return wrap(ui.input({type:'date',value:v||''}));
-  case'datetime':return wrap(ui.input({type:'datetime-local',step:v&&new Date(v).getSeconds()?1:60,value:localDT(v)}));
+  // `default: today` / `now` on a new record: the current date or time, which the person may change
+  case'date':return wrap(ui.input({type:'date',value:!rec&&v==='today'?localDT(new Date()).slice(0,10):v||''}));
+  case'datetime':{const t=!rec&&v==='now'?new Date().toISOString():v;return wrap(ui.input({type:'datetime-local',step:t&&new Date(t).getSeconds()?1:60,value:localDT(t)}))}
   case'number':case'money':{const i=ui.input({type:'number',step:'any',inputMode:'decimal',value:val});i.classList.add('num');if(f.type==='money')i.onblur=()=>{if(i.value!==''&&Number.isFinite(Number(i.value)))i.value=Number(i.value).toFixed(2)};return wrap(i)};
   default:if(f.format==='html')return htmlInput(f,String(val));
    if(f.type==='text'&&(f.max>200||/(note|notes|description|details?|comment|remarks?|address|reason|message|body|summary|instructions?|terms)$/i.test(k)||/(note|notes|description|details?|comment|remarks?|address|reason|message|body|summary|instructions?|terms)$/i.test(f.title||'')||String(val).includes('\n')||String(val).length>80))return wrap(ui.textarea({value:val}));

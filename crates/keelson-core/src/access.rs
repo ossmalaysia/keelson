@@ -1020,6 +1020,12 @@ pub fn check(contract: &Value) -> Vec<String> {
                 if fdef.get("default").and_then(|d| d.as_str()) == Some("current_user") && fdef.get("type").and_then(|t| t.as_str()) != Some("user") && part == "fields" {
                     errs.push(format!("{}.{}: `default: current_user` needs `type: user`", ename, fname));
                 }
+                let ty = fdef.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                match fdef.get("default").and_then(|d| d.as_str()) {
+                    Some("now") if part == "fields" && ty != "datetime" => errs.push(format!("{}.{}: `default: now` needs `type: datetime` (a date field takes `default: today`)", ename, fname)),
+                    Some("today") if part == "fields" && ty != "date" => errs.push(format!("{}.{}: `default: today` needs `type: date` (a date-time field takes `default: now`)", ename, fname)),
+                    _ => {}
+                }
             }
         }
         let Some(access) = edef.get("access") else { continue };

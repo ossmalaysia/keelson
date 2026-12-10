@@ -499,6 +499,12 @@ fn written_entities(def: &Value) -> Vec<String> {
             add(e);
         } else if let Some(e) = a.pointer("/for_each/entity").and_then(|e| e.as_str()) {
             add(e);
+            // and the lines its creates make
+            for c in a.pointer("/for_each/do").and_then(|d| d.as_array()).into_iter().flatten() {
+                if let Some(t) = c.pointer("/create/entity").and_then(|e| e.as_str()) {
+                    add(t);
+                }
+            }
         } else if a.get("update").is_some() || a.get("move").is_some() {
             add(entity_of(def));
         }

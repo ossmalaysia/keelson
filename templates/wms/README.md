@@ -128,7 +128,7 @@ the template works today without them.
   them all) and the order lines: give `ops_bot` `read, create` on `PickTask`
   and `read` on `OrderLine` and `OutboundOrder`, and split the picker's
   PickTask rule into `read` for all and `update` with its `where`. The
-  contract check says so if one is missing.
+  contract check flags the missing reads.
   For `ANY` products `pick_date` is empty, so any bin with free stock is used.
   A line larger than one lot's free stock gets the rest from a supervisor or
   an agent (or a second automation on the pick).

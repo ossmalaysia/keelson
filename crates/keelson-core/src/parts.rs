@@ -124,9 +124,26 @@ pub fn union(mut a: Vec<Parent>, b: Vec<Parent>) -> Vec<Parent> {
     a
 }
 
+thread_local! {
+    /// The record whose move is making records right now (`creates:`): its own lock does not stop them.
+    static EXEMPT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with record `id` of `ent` exempt from the lock check of its parts:
+/// the records its own move makes.
+pub fn exempting<T>(ent: &str, id: &str, f: impl FnOnce() -> T) -> T {
+    let before = EXEMPT.with(|e| e.replace(Some((ent.to_string(), id.to_string()))));
+    let out = f();
+    EXEMPT.with(|e| *e.borrow_mut() = before);
+    out
+}
+
 /// Refuses a change to a part of a locked record.
 pub fn check_locks(db: &Connection, contract: &Value, actor: &Actor, ent: &str, parents: &[Parent]) -> Result<(), ApiErr> {
     for p in parents {
+        if EXEMPT.with(|e| e.borrow().as_ref().is_some_and(|(xe, xi)| *xe == p.entity && *xi == p.id)) {
+            continue;
+        }
         let (Some(pdef), Ok(prec)) = (entity(contract, &p.entity), get_one(db, &p.entity, &p.id)) else { continue };
         if crate::check_locked(&p.entity, pdef, &prec).is_err() {
             let field = pdef["lifecycle"]["field"].as_str().unwrap_or("");

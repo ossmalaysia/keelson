@@ -58,6 +58,8 @@ mod oauth_tests;
 #[cfg(test)]
 mod locked_tests;
 #[cfg(test)]
+mod move_creates_tests;
+#[cfg(test)]
 mod wms_template_tests;
 #[cfg(test)]
 mod merge_tests;

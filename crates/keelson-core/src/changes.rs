@@ -317,11 +317,25 @@ pub(crate) fn expr_errors_with(c: &Value, at: &str, ename: &str, edef: &Value, s
         if call == "unique_code" && fdef.pointer(&format!("/fields/{}/unique", field)) != Some(&Value::Bool(true)) {
             errs.push(format!("{}: unique_code(): mark {}.{} `unique: true`, so two runs that make the same code at once cannot both keep it", at, ent, field));
         }
-        if let Some(p) = pick {
+        if let Some(p) = pick.as_ref().filter(|_| call == "first") {
+            if p != "id" && fdef.pointer(&format!("/fields/{}", p)).is_none() && fdef.pointer(&format!("/computed/{}", p)).is_none() {
+                errs.push(format!("{}: first(...).{}: `{}` is not a field of {}", at, p, p, ent));
+            }
+        } else if let Some(p) = pick {
             let stored = p == "id" || fdef.pointer(&format!("/fields/{}", p)).is_some() || crate::stored_computed(fdef).contains(&p);
             if !stored {
                 errs.push(format!("{}: find(...).{}: `{}` is not a stored field of {}{}", at, p, p, ent, if fdef.pointer(&format!("/computed/{}", p)).is_some() { " (a computed field can be read this way only when it is `index: true`, so it is kept with the record)" } else { "" }));
             }
+        }
+    }
+    for (ent, by, cond) in keelson_expr::firsts(&ast).into_iter().filter(|_| finds) {
+        let Some(fdef) = c.pointer(&format!("/entities/{}", ent)) else { continue };
+        let has = |f: &str| f == "id" || fdef.pointer(&format!("/fields/{}", f)).is_some() || fdef.pointer(&format!("/computed/{}", f)).is_some();
+        if !has(&by) {
+            errs.push(format!("{}: first(): `{}` (what it orders by) is not a field of {}", at, by, ent));
+        }
+        if !cond.is_empty() {
+            errs.extend(expr_errors_with(c, &format!("{} (first() condition)", at), &ent, fdef, &cond, &[], false));
         }
     }
     errs.extend(keelson_expr::paths(&ast).iter().filter_map(|p| crate::lookups::check_path(c, edef, p)).map(|e| format!("{}: {}", at, e)));

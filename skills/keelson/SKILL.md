@@ -1357,6 +1357,16 @@ tool:
   - `find(Contact, email, sender).customer`: the one `customer` of the
     matching Contacts (those with none say nothing); null when none match
     or they differ. One field only (`.customer.name` is refused).
+  - `first(Lot, product, product, expiry, 'available > 0')`: the id of
+    the matching record that comes first by `expiry` (smallest first;
+    `-expiry` for largest first; empty values last, ties by id), among
+    those the condition in quotes holds for. Computed values are worked out
+    for the comparison and the condition, so `first(...).available` reads
+    one field, computed or stored. Null when none match. Use it to choose:
+    the lot to pick from (FEFO, FIFO), the technician with the fewest open
+    jobs (`first(Tech, team, team, open_jobs)`), the cheapest supplier price.
+    It reads `by` and the condition's fields as `run_as`; if the role may
+    not read one, nothing is found.
   - `count(Contact, email, sender)`: how many match. For "none", write
     `count(...) == 0`: `find(...) == null` also holds when several match.
   - Use numbers for `number` and `money` fields, and text for other fields.

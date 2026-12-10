@@ -103,6 +103,15 @@ pub fn humanise(name: &str) -> String {
 pub fn check(contract: &Value) -> Vec<String> {
     let mut errs = vec![];
     for (ename, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+        // how a person fills a field in: `input: barcode` (scanned), on a text field
+        for (fname, fdef) in edef.get("fields").and_then(|f| f.as_object()).into_iter().flatten() {
+            let Some(i) = fdef.get("input") else { continue };
+            if i.as_str() != Some("barcode") {
+                errs.push(format!("{}.fields.{}.input: must be `barcode` (filled in by a scanner or the phone camera)", ename, fname));
+            } else if fdef.get("type").and_then(|t| t.as_str()) != Some("text") {
+                errs.push(format!("{}.fields.{}.input: `barcode` is for a text field (a scanned code is text, whatever it encodes)", ename, fname));
+            }
+        }
         if let Some(t) = edef.get("title") {
             if !t.as_str().is_some_and(|s| !s.trim().is_empty()) {
                 errs.push(format!("{}.title: must be text, the name people see (e.g. \"Quotation line\")", ename));

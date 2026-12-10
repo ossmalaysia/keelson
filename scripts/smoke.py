@@ -516,7 +516,7 @@ entities:
   Customer:
     fields:
       name: { type: text, required: true }
-      code: { type: text, required: true }
+      code: { type: text, required: true, input: barcode }
       credit_limit: { type: money }
   Product:
     fields:
@@ -545,6 +545,7 @@ entities:
 """
 open(DEVC, "w").write(LOOK)
 c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
+c, m = dj("GET", "/api/v1/meta"); check("input: barcode is on the field in /meta, for scanning front ends", m["entities"]["Customer"]["fields"]["code"].get("input") == "barcode", str(m["entities"]["Customer"]["fields"]["code"]))
 c, o = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
 c, r = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 1400}); check("lookup: invariant reads the linked customer", c == 422 and r["error"]["code"] == "invariant_failed", str(r))
 c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})

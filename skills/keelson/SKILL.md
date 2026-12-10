@@ -304,6 +304,16 @@ entities:
   entity's `label` (`null` when there is none, or the person may not read a
   field it is made from). A person gets a record's name only if they may
   read that record and every field of its label.
+- **Scanned fields** (`input: barcode` on a `text` field): a field a person
+  fills in by scanning, such as a bin label or an item barcode (`scanned_bin:
+  { type: text, input: barcode }`). A hardware scanner types into it as
+  usual; on a phone whose browser reads barcodes, a button beside it scans
+  with the camera. In a move's dialog the first scanned field has the focus,
+  and Enter (which scanners send after the code) goes to the next empty
+  field, sending only from the last one. The value is plain text, so
+  `unique`, search, filters and guards (`scanned_item == barcode`) work as
+  on any text field; check a format such as EAN-13 with an invariant.
+  `/api/v1/meta` carries `input` on the field for other front ends and agents.
 - **File kind** (`file_kind` on the entity, optional): an `enum` or `text`
   field of the entity whose value names the kind of each file the record
   holds on the Files page (`file_kind: kind` on a Document with kinds RFP,

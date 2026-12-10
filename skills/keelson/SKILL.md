@@ -1921,8 +1921,21 @@ print only.
 | `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a line field of newline-separated items), align, money: true, width (2, "30%" or 25mm), when }]`, `notes: [{ text, bullets, when }]`, `total: { label, sums: { <column value>: <record field> or sum }, bold, when }` or a list of total rows (see below) |
 | `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
 | `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
+| `barcode` | the value to encode (`- barcode: "{code}"`, Code 128), or `{ value, kind: code128 \| ean13 \| qr, width, height, align, text: false }` (see Barcodes below) |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
+
+**Barcodes**: a `barcode` block draws its value as a Code 128 barcode
+(any printable ASCII; the default), an EAN-13 (12 digits, or 13 with a
+correct check digit) or a QR code (any text). Codes are drawn as shapes,
+not pictures, so they stay sharp on label printers. A 1D code is 0.33 mm
+a module and 15 mm tall, with its value printed under it (`text: false`
+to leave it out); a QR code is 25 mm square, `width` or `height` sets its
+side. An empty value draws nothing; a value the kind cannot encode
+prints the value and the reason instead. In a table, add `barcode: <kind>`
+to a column to draw each line's value as a code above it (centred unless
+`align` says otherwise), e.g. `{ title: SKU, value: sku, barcode: code128 }`
+on a pick list.
 
 Use `style.gap: 3mm` to set the spacing between blocks and above blocks
 anchored at the foot of a PDF page.

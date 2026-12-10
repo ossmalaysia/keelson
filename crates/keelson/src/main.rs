@@ -42,6 +42,8 @@ mod labels_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
+mod barcode_tests;
+#[cfg(test)]
 mod default_now_tests;
 #[cfg(test)]
 mod rollup_tests;

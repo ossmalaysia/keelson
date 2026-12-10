@@ -374,14 +374,14 @@ entities:
 "#;
 
 /// A quotation of LEAKY with a supplier's secret terms, a purchase order
-/// costing 777 and two lines (one internal). Returns (quotation, public line, internal line).
+/// costing 777.25 and two lines (one internal). Returns (quotation, public line, internal line).
 fn leaky_quotation(t: &mut T) -> (String, String, String) {
     let (admin, sales) = (t.admin.clone(), t.sales.clone());
     let (_, sup) = t.json(&admin, "POST", "/api/v1/records/Supplier", json!({"name": "SupCo", "secret_terms": "REBATE 40%"}));
     let (c, q) = t.json(&sales, "POST", "/api/v1/records/Quotation", json!({"number": "Q1", "note": "hello", "supplier": sup["id"]}));
     assert_eq!(c, 201, "{}", q);
     let id = q["id"].as_str().unwrap().to_string();
-    t.json(&admin, "POST", "/api/v1/records/PurchaseOrder", json!({"quotation": id, "cost": 777}));
+    t.json(&admin, "POST", "/api/v1/records/PurchaseOrder", json!({"quotation": id, "cost": 777.25}));
     let (_, l1) = t.json(&sales, "POST", "/api/v1/records/Line", json!({"quotation": id, "title": "public line"}));
     let (_, l2) = t.json(&admin, "POST", "/api/v1/records/Line", json!({"quotation": id, "title": "INTERNAL LINE", "internal": true, "position": 2}));
     (id, l1["id"].as_str().unwrap().to_string(), l2["id"].as_str().unwrap().to_string())
@@ -397,7 +397,7 @@ fn mcp_data(t: &mut T, key: &str, id: &str, doc: &str, extra: Value) -> (bool, S
 }
 
 fn leaks(s: &str) -> Vec<&'static str> {
-    ["777", "REBATE", "INTERNAL LINE", "hidden_total", "supplier_terms"].into_iter().filter(|x| s.contains(x)).collect()
+    ["777.25", "REBATE", "INTERNAL LINE", "hidden_total", "supplier_terms"].into_iter().filter(|x| s.contains(x)).collect()
 }
 
 #[test]
@@ -420,7 +420,7 @@ fn a_customer_document_shows_a_viewer_only_what_they_may_read() {
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), data, "MCP gives exactly the JSON");
     // a manager may read all of it, and a customer document has no `read` list in the way
     let (_, m) = t.json(&manager, "GET", &format!("{}?format=json", p), Value::Null);
-    assert_eq!(m["record"]["hidden_total"], json!(777.0));
+    assert_eq!(m["record"]["hidden_total"], json!(777.25));
     assert_eq!(m["record"]["supplier_terms"], json!("REBATE 40%"));
     assert_eq!(m["lines"].as_array().unwrap().len(), 2);
     assert!(m["record"].get("margin_note").is_none(), "a `read` list is never shown to a customer");
@@ -440,7 +440,7 @@ fn a_customer_document_shows_a_viewer_only_what_they_may_read() {
     assert_eq!(t.json(&manager, "PATCH", &q, json!({"status": "Issued"})).0, 200);
     let (c, html) = t.doc(&manager, &p);
     assert_eq!(c, 200);
-    assert!(!html.contains("keelson-draft") && html.contains("INTERNAL LINE") && html.contains("777"), "{}", html);
+    assert!(!html.contains("keelson-draft") && html.contains("INTERNAL LINE") && html.contains("777.25"), "{}", html);
     assert_eq!(t.doc(&sales, &p).0, 403);
     assert_eq!(t.json(&sales, "GET", &format!("{}?format=json", p), Value::Null).0, 403);
     let (err, text) = mcp_data(&mut t, &sales, &id, "quote", json!({}));
@@ -671,7 +671,7 @@ fn the_list_names_a_kept_version_only_to_someone_who_may_open_it() {
     let internal = |l: &Value| l["items"].as_array().unwrap().iter().find(|d| d["name"] == json!("internal")).unwrap()["versions"][0].clone();
     let (_, m) = t.json(&manager, "GET", &list, Value::Null);
     let mv = internal(&m);
-    assert_eq!(mv["filename"], json!("REBATE 40%-777.0.html"));
+    assert_eq!(mv["filename"], json!("REBATE 40%-777.25.html"));
     assert_eq!(mv["may_open"], json!(true));
     assert!(mv["sha256"].is_string() && mv["size"].is_number());
     let (c, s) = t.json(&sales, "GET", &list, Value::Null);
@@ -687,7 +687,7 @@ fn the_list_names_a_kept_version_only_to_someone_who_may_open_it() {
     let r = t.call(&sales, "GET", &format!("{}/internal?preview=1", list), vec![], &[]);
     assert_eq!(r.status, 200);
     let d = T::header(&r, "Content-Disposition");
-    assert!(!d.contains("REBATE") && !d.contains("777"), "{}", d);
+    assert!(!d.contains("REBATE") && !d.contains("777.25"), "{}", d);
 }
 
 #[test]

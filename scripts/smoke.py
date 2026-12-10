@@ -945,6 +945,7 @@ OFFER = """    documents:
         layout:
           - header: { logo: logo, title: OFFER, text: ["**{title}**"] }
           - text: "Amount: RM {amount|money}"
+          - barcode: { value: "{title}", kind: qr, width: 18mm }
 """
 DOCS = "assets:\n  logo: { kind: image, title: Company logo }\n  font: { kind: font, title: Document font }\n" + FILES.replace("    access:\n      - { roles: [sales]", OFFER + "    access:\n      - { roles: [sales]", 1)
 check("fixture edited (documents)", "documents:" in DOCS and DOCS.startswith("assets:"))
@@ -972,6 +973,9 @@ GROUPS = DOCS.replace('          - text: "Amount: RM {amount|money}"\n', '      
 c, r = http("POST", "/api/v1/changes/validate", {"contract": GROUPS}); check("a grouped total row is checked (lines needed, sums are its own)", c == 422 and "the document has no `lines`" in r["error"]["message"] and "write `sum`" in r["error"]["message"], str(r))
 st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/sheet", None, {"Cookie": mei})
 check("layout: a draft served as HTML", st == 200 and "OFFER" in text and "DRAFT" in text and "Amount: RM" in text, f"{st} {text[:300]}")
+check("layout: a QR code block drawn as inline SVG", text.count("<svg") == 1 and "crispEdges" in text, text[:300])
+c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace("kind: qr, width: 18mm", "kind: aztec")})
+check("a barcode block names a kind Keelson draws", c == 422 and "must be one of code128, ean13, qr" in r["error"]["message"], str(r))
 req = urllib.request.Request(f"{BASE}/api/v1/documents/Deal/{d['id']}/sheet?format=pdf", headers={"Cookie": mei})
 with urllib.request.urlopen(req, timeout=30) as resp:
     pdf, ph = resp.read(), {k.lower(): v for k, v in resp.headers.items()}

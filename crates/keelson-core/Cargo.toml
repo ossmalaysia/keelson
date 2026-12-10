@@ -25,6 +25,8 @@ url = "2.5"
 ammonia = "4.2"
 html5ever = "0.40"
 regex-lite = "0.1"
+# QR codes in documents: pure Rust, no dependencies
+qrcodegen = "1.8"
 
 # WebAssembly has no system clock or random source of its own: both come from the host.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

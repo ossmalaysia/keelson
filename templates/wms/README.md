@@ -18,6 +18,7 @@ Taken on this template with sample data (receiver, picker, supervisor and manage
 | ![Pick list on a phone](screenshots/09-phone-pick-list.png) A picker's list on a phone | ![Scan and confirm](screenshots/10-phone-scan-confirm.png) Scan the bin and item, give the quantity |
 | ![Approvals](screenshots/11-approvals-inbox.png) A supervisor's approvals inbox | ![Ledger](screenshots/12-stock-ledger.png) The stock movement ledger |
 | ![Summaries](screenshots/13-summaries.png) Summaries: stock by product, movements by day | |
+| ![Stock by lot, FEFO](screenshots/14-product-lots-fefo.png) A FEFO product: stock by lot and expiry, the next lot to pick | ![Pick list with lots](screenshots/15-pick-list-lots.png) The pick list shows each pick's lot and expiry |
 
 Two things in them change once the engine changes below merge: the location name drops its trailing number (labels through a link), and empty totals show `0`, not `-0`.
 
@@ -47,6 +48,15 @@ Roles: `receiver`, `picker`, `supervisor`, `manager`, and `ops_bot` for automati
   `-picked_qty`). Once the document is final, its movements are locked.
 - **Scans are guards.** A pick needs the scanned bin and barcode to match; a
   putaway needs the destination bin. A scanner that types into the field works.
+- **Pick rules by lot.** Each product has a *pick rule*. `ANY` (the default)
+  picks from any bin. `FEFO` keeps stock by lot with an expiry date and makes
+  picks take the earliest expiry that is still free (food, pharma,
+  cosmetics). `FIFO` keeps stock by lot with its received date and picks the
+  oldest first (stock that ages without expiring). Receiving must give the
+  lot and its date. Picking a later lot while an older one is free needs a
+  *reason to skip an older lot*, kept on the pick. Pick lists show the lot
+  and expiry, transfers keep lots apart, and lot numbers are searchable for
+  recalls.
 - **Approvals.** A count is approved by someone other than the counter;
   more than 10 units of variance needs a manager. An adjustment worth more than
   RM 500 needs a manager.
@@ -63,8 +73,12 @@ the template works today without them.
 | The built-in screen and inbox make a move as one save | A picker can't confirm a pick, and a supervisor can't approve a count or adjustment, from the built-in screen; it needs a client that sends a batch | `creates:` on a transition (PR 80) |
 | An empty sum showed `-0` | Cosmetic | PR 79 |
 | Move dialog spacing | Cosmetic | PR 77 |
-| A label or sort can't use a link's value | BinStock's label is a number pattern; a pick list can't sort by bin code | Not yet proposed |
-| An automation `for_each` can't create lines | Count lines are added by hand or by an agent | Not yet proposed |
+| A label or sort can't use a link's value | BinStock's label is a number pattern; a pick list can't sort by bin code | Sort by a computed value (PR 82), `{link.field}` in labels (PR 83) |
+| An automation `for_each` can't create lines | Count lines are added by hand or by an agent | Lines from a `for_each` (PR 84) |
+| Scanning on the built-in screen | A scanner's Enter sends the dialog early | `input: barcode` fields (PR 85) |
+| Documents can't print codes | Bin labels and pick lists show codes as text | Barcode and QR blocks (PR 86) |
+| A date-time field can't default to now | `StockMovement.posted_at` is empty unless the client sends it | Proposed, not built |
+| An automation can't choose which bin to pick from | A supervisor or an agent creates each pick; the FEFO/FIFO rule checks it | Proposed, not built |
 
 ### Upgrading once they merge
 

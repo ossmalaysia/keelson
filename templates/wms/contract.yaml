@@ -85,6 +85,7 @@ entities:
       unit_cost: { type: money, currency: MYR, read: [manager], write: [manager] }
       reorder_point: { type: number, default: 0 }
       reorder_qty: { type: number, default: 0 }
+      pick_rule: { type: enum, values: [ANY, FEFO, FIFO], default: ANY, label: Pick rule, hint: "ANY: pick from any bin. FEFO: stock is kept by lot with an expiry date, and picks take the earliest expiry first. FIFO: stock is kept by lot with its received date, and picks take the oldest first." }
       active: { type: bool, default: true }
     computed:
       on_hand: { type: number, label: On hand, rollup: { entity: BinStock, via: product, op: sum, field: on_hand } }
@@ -92,13 +93,15 @@ entities:
       available: { type: number, expr: "coalesce(on_hand, 0) - coalesce(reserved, 0)" }
       below_reorder: { type: bool, label: Below reorder point, expr: "active && reorder_point > 0 && coalesce(on_hand, 0) <= reorder_point" }
       stock_value: { type: money, currency: MYR, expr: "coalesce(on_hand, 0) * unit_cost" }
+      # the lot to pick next: the earliest expiry (FEFO) or received date (FIFO) with unreserved stock
+      next_pick_date: { type: date, label: Next lot to pick, rollup: { entity: BinStock, via: product, op: earliest, field: pick_date, by: pick_date, where: "available > 0" } }
     list: [sku, name, barcode, uom, on_hand, reserved, available, below_reorder]
     card: { title: name, subtitle: [sku, barcode], amount: available }
     sections:
       - { title: Replenishment, fields: [reorder_point, reorder_qty, below_reorder] }
       - { title: Costing, fields: [unit_cost, stock_value], folded: true }
     related:
-      stock: { title: Stock by bin, entity: BinStock, via: product, sort: -on_hand, limit: 20 }
+      stock: { title: Stock by bin and lot, entity: BinStock, via: product, sort: -on_hand, limit: 20 }
     invariants:
       - { id: reorder_not_negative, expr: "reorder_point >= 0 && reorder_qty >= 0", message: "Reorder point and quantity cannot be negative" }
     access:
@@ -134,23 +137,30 @@ entities:
       the stock movements posted to it, and no movement may take it below zero.
     menu: { group: Stock, order: 200 }
     label: name
-    unique: [product, bin]
+    unique: [product, bin, lot]
     fields:
       name: { type: text, label: Location, numbering: { pattern: "{bin.code} / {product.sku} {seq}" } }
       product: { type: ref, entity: Product, required: true }
       bin: { type: ref, entity: Bin, required: true }
+      lot: { type: text, label: Lot / batch, searchable: true }
+      expiry: { type: date, label: Expiry }
+      received_on: { type: date, label: Lot received on }
     computed:
       on_hand: { type: number, label: On hand, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty } }
       reserved: { type: number, label: Reserved for picks, rollup: { entity: PickTask, via: bin_stock, op: sum, field: qty, where: "status == 'OPEN'" } }
       available: { type: number, expr: "coalesce(on_hand, 0) - coalesce(reserved, 0)" }
       last_movement: { type: datetime, rollup: { entity: StockMovement, via: bin_stock, op: max, field: posted_at } }
+      pick_date: { type: date, label: Pick by date, expr: "if(product.pick_rule == 'FEFO', expiry, if(product.pick_rule == 'FIFO', received_on, null))" }
       sku: { type: text, expr: "product.sku" }
       bin_code: { type: text, expr: "bin.code" }
       barcode: { type: text, expr: "product.barcode" }
     invariants:
       - { id: no_negative_stock, expr: "coalesce(on_hand, 0) >= 0", message: "Not enough stock in this bin: the movement would take it below zero" }
       - { id: no_over_allocation, expr: "coalesce(reserved, 0) <= coalesce(on_hand, 0)", message: "Not enough unreserved stock in this bin for this pick" }
-    list: [name, sku, bin_code, on_hand, reserved, available]
+      - { id: lot_needed, expr: "product.pick_rule == 'ANY' || trim(coalesce(lot, '')) != ''", message: "This product is picked by lot (FEFO or FIFO): give the lot number" }
+      - { id: expiry_needed, expr: "product.pick_rule != 'FEFO' || expiry != null", message: "This product is picked earliest expiry first: give the lot's expiry date" }
+      - { id: received_needed, expr: "product.pick_rule != 'FIFO' || received_on != null", message: "This product is picked oldest first: give the date the lot was received" }
+    list: [name, lot, expiry, available, on_hand, reserved, received_on, sku, bin_code]
     card: { title: name, subtitle: [sku, bin_code], amount: available }
     sort: name
     related:
@@ -228,6 +238,7 @@ entities:
     invariants:
       - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
       - { id: same_product, expr: "from_stock.product == to_stock.product", message: "Both bins must hold the same product" }
+      - { id: same_lot, expr: "coalesce(from_stock.lot, '') == coalesce(to_stock.lot, '') && from_stock.expiry == to_stock.expiry && from_stock.received_on == to_stock.received_on", message: "Both bins must hold the same lot, with the same expiry and received date" }
       - { id: different_bins, expr: "from_stock != to_stock", message: "Choose two different bins" }
     lifecycle:
       field: status
@@ -416,6 +427,8 @@ entities:
                 - { title: BIN, value: bin_code }
                 - { title: SKU, value: sku }
                 - { title: DESCRIPTION, value: product_name, width: 3 }
+                - { title: LOT, value: lot }
+                - { title: EXPIRY, text: "{expiry|DD/MM/YYYY}", width: 22mm }
                 - { title: QTY, value: qty, align: right }
                 - { title: PICKED, value: picked_qty, align: right }
                 - { title: STATUS, value: status }
@@ -480,6 +493,7 @@ entities:
       order_line: { type: ref, entity: OrderLine, required: true, part_of: true }
       bin_stock: { type: ref, entity: BinStock, required: true, part_of: true, label: Pick from }
       qty: { type: number, required: true }
+      skip_reason: { type: text, label: Reason to skip an older lot, hint: "Only when picking a later lot while an older one is free, e.g. the customer asked for a lot, or the older stock is damaged" }
       assigned_to: { type: user }
       scanned_bin: { type: text }
       scanned_item: { type: text }
@@ -493,11 +507,16 @@ entities:
       sku: { type: text, expr: "bin_stock.product.sku" }
       barcode: { type: text, expr: "bin_stock.product.barcode" }
       product_name: { type: text, expr: "bin_stock.product.name" }
+      lot: { type: text, expr: "bin_stock.lot" }
+      expiry: { type: date, expr: "bin_stock.expiry" }
       posted: { type: number, rollup: { entity: StockMovement, via: pick_task, op: sum, field: qty } }
+      # true when this bin's lot is the one to pick first (always, for a product picked from any bin)
+      oldest_first: { type: bool, label: Oldest lot first, expr: "bin_stock.product.pick_rule == 'ANY' || bin_stock.product.next_pick_date == null || bin_stock.pick_date <= bin_stock.product.next_pick_date" }
     invariants:
       - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
       - { id: order_matches_line, expr: "order == order_line.order" }
       - { id: product_matches_line, expr: "bin_stock.product == order_line.product", message: "The bin holds a different product from the order line" }
+      - { id: pick_oldest_first, expr: "status != 'OPEN' || oldest_first || trim(coalesce(skip_reason, '')) != ''", message: "An older lot of this product is free in another bin (earliest expiry first for FEFO, oldest received first for FIFO): pick from it, or give a reason to skip it" }
     lifecycle:
       field: status
       initial: OPEN
@@ -518,7 +537,7 @@ entities:
           message: "Scan the bin and the item, give the quantity picked (with a reason if short), and post the pick movement in the same step"
           set: { picked_by: current_owner, picked_at: now }
         - { name: cancel, from: [OPEN], to: CANCELLED, roles: [supervisor], guard: "coalesce(posted, 0) == 0", message: "Stock was already posted for this pick" }
-    list: [number, order, bin_code, sku, qty, picked_qty, assigned_to, status]
+    list: [number, order, bin_code, sku, lot, expiry, qty, picked_qty, assigned_to, status]
     card: { title: bin_code, subtitle: [sku, product_name], amount: qty, badge: status }
     sort: number
     access:

@@ -88,6 +88,8 @@ mod for_each_tests;
 #[cfg(test)]
 mod find_tests;
 #[cfg(test)]
+mod first_tests;
+#[cfg(test)]
 mod cases_tests;
 #[cfg(test)]
 mod guides_tests;

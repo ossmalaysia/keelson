@@ -210,6 +210,8 @@ pub struct Loader<'a> {
     /// data, or `None` for a delete). Used to check a parent's rules against
     /// a change to one of its parts before that change is stored.
     pub pending: Option<(String, String, Option<Value>)>,
+    /// Kept totals (`store: true` rollups) read so far, by entity, id and name, as stored.
+    kept: RefCell<HashMap<(String, String, String), i64>>,
 }
 
 impl<'a> Loader<'a> {
@@ -223,6 +225,7 @@ impl<'a> Loader<'a> {
             needed: RefCell::new(HashMap::new()),
             worked: RefCell::new(HashMap::new()),
             pending: None,
+            kept: RefCell::new(HashMap::new()),
         }
     }
 
@@ -263,10 +266,17 @@ impl<'a> Loader<'a> {
         }
     }
 
-    pub fn prefetch_rollups(&self, _ent: &str, edef: &Value, ids: &[String], only: Option<&BTreeSet<String>>, depth: usize) {
+    pub fn prefetch_rollups(&self, ent: &str, edef: &Value, ids: &[String], only: Option<&BTreeSet<String>>, depth: usize) {
         let mut groups = BTreeSet::new();
         for (name, c) in edef.get("computed").and_then(Value::as_object).into_iter().flatten() {
             if only.is_some_and(|s| !s.contains(name)) { continue; }
+            // a kept total is one row per record, read for the whole page at once; its children are not needed
+            if crate::stored_rollups::is_stored(c) {
+                let found = crate::stored_rollups::read_many(self.db, ent, name, ids);
+                let mut kept = self.kept.borrow_mut();
+                for id in ids { kept.insert((ent.to_string(), id.clone(), name.clone()), found.get(id).copied().unwrap_or(0)); }
+                continue;
+            }
             if let (Some(child), Some(via)) = (c.pointer("/rollup/entity").and_then(Value::as_str), c.pointer("/rollup/via").and_then(Value::as_str)) { groups.insert((child, via)); }
         }
         for (child, via) in groups {
@@ -438,6 +448,29 @@ impl<'a> Loader<'a> {
         let v = bound(tdef, rec);
         self.cache.borrow_mut().insert(key, v.clone());
         v
+    }
+
+    /// The value of the kept total `name` of record `id` of `ent` (a rollup
+    /// with `store: true`): one row, read once, plus what the pending write
+    /// (if it is one of the rollup's children) would change. A record not
+    /// stored yet (`id` is `None`) has nothing counted towards it.
+    pub fn kept_rollup(&self, ent: &str, name: &str, id: Option<&str>) -> Value {
+        let Some(d) = crate::stored_rollups::def(self.contract, ent, name) else { return Value::Null };
+        let Some(id) = id else { return d.shown(0) };
+        let key = (ent.to_string(), id.to_string(), name.to_string());
+        let cached = self.kept.borrow().get(&key).copied();
+        let mut v = cached.unwrap_or_else(|| {
+            let v = crate::stored_rollups::read(self.db, ent, id, name);
+            self.kept.borrow_mut().insert(key, v);
+            v
+        });
+        if let Some((pent, pid, pdata)) = &self.pending {
+            if pent == d.child {
+                let old = self.stored(pent, pid);
+                v += d.deltas(old.as_ref(), pdata.as_ref()).get(id).copied().unwrap_or(0);
+            }
+        }
+        d.shown(v)
     }
 
     /// Record `id` of `ent` as stored, read once.

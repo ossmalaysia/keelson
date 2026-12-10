@@ -46,6 +46,8 @@ mod default_now_tests;
 #[cfg(test)]
 mod rollup_tests;
 #[cfg(test)]
+mod stored_rollup_tests;
+#[cfg(test)]
 mod numbering_tests;
 #[cfg(test)]
 mod matches_tests;

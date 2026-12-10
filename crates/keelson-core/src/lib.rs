@@ -39,6 +39,7 @@ pub mod create_from;
 pub mod remote_access;
 pub mod backups;
 pub mod search;
+pub mod stored_rollups;
 pub mod uploadlink;
 pub mod users;
 
@@ -263,6 +264,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(documents::DDL);
     ddl.push_str(automations::DDL);
     ddl.push_str(push::DDL);
+    ddl.push_str(stored_rollups::DDL);
     ddl.push_str(merge::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
@@ -286,6 +288,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     automations::clock::sync(db, contract);
     ensure_indexes(db, contract);
     refresh_stored(db, contract);
+    stored_rollups::refresh(db, contract);
     Ok(())
 }
 
@@ -940,6 +943,14 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
     for (name, cdef) in computed {
         if only.is_some_and(|s| !s.contains(name)) { continue; }
         let Some(r) = cdef.get("rollup") else { continue };
+        // a kept total (`store: true`): one stored row, not a walk over every child
+        if stored_rollups::is_stored(cdef) {
+            let v = loader.kept_rollup(ent, name, id);
+            if let Some(o) = rec.as_object_mut() {
+                o.insert(name.clone(), v);
+            }
+            continue;
+        }
         let child = r.get("entity").and_then(|e| e.as_str()).unwrap_or("");
         let via = r.get("via").and_then(|e| e.as_str()).unwrap_or("");
         let op = r.get("op").and_then(|e| e.as_str()).unwrap_or("count");
@@ -1574,6 +1585,8 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        // kept totals (`store: true` rollups) this write changes, and their floors
+        stored_rollups::on_write(db, contract, ent, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
         if numbered {
             numbering::assign(db, contract, ent, edef, creating, mv.as_ref(), &mut data)?;
             check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
@@ -1859,6 +1872,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                             }
                         }
                     }
+                    stored_rollups::on_write(db, contract, ent, Some(&cur), None)?;
                     db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
                     audit(db, ent, id, "delete");
                     automations::clock::on_delete(db, ent, id);

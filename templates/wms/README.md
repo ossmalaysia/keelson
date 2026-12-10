@@ -124,6 +124,11 @@ the template works today without them.
             qty: "min(qty, first(BinStock, product, product, pick_date, 'available > 0').available)"
   ```
 
+  The automation's role must read every pick (the rollup `reserved` counts
+  them all) and the order lines: give `ops_bot` `read, create` on `PickTask`
+  and `read` on `OrderLine` and `OutboundOrder`, and split the picker's
+  PickTask rule into `read` for all and `update` with its `where`. The
+  contract check says so if one is missing.
   For `ANY` products `pick_date` is empty, so any bin with free stock is used.
   A line larger than one lot's free stock gets the rest from a supervisor or
   an agent (or a second automation on the pick).

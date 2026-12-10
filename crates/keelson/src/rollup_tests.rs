@@ -229,3 +229,12 @@ fn latest_is_checked_when_the_contract_loads_and_hidden_when_its_order_is() {
     assert!(h.contains("first_cost") && !h.contains("unit_cost"), "{h:?}");
     assert!(keelson_core::access::hidden(&c, &c["entities"]["Product"], &buyer).is_empty());
 }
+
+#[test]
+fn a_sum_of_no_children_is_zero_not_negative_zero() {
+    let (db, c) = setup();
+    let e = post(&db, &c, "Employee", json!({"name": "Ben"}));
+    let (_, r) = handle(&db, &c, &root(), "GET", &format!("/api/v1/records/Employee/{}", e["id"].as_str().unwrap()), "").unwrap();
+    assert_eq!(r["days_taken"].to_string(), "0.0", "no leave yet: {}", r["days_taken"]);
+    assert!(r["days_taken"].as_f64().unwrap().is_sign_positive());
+}

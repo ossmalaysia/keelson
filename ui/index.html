@@ -121,7 +121,7 @@
 .toggle[data-ui]{width:var(--size-toggle-w);height:var(--size-toggle-h);min-height:0;padding:var(--border-w);border:0;border-radius:var(--radius-full);background:var(--color-border-input);flex:none}.toggle::before{content:'';display:block;width:calc(var(--size-toggle-h) - 2*var(--border-w));height:calc(var(--size-toggle-h) - 2*var(--border-w));background:var(--color-surface);border-radius:var(--radius-full);box-shadow:var(--shadow-1);transition:transform var(--dur-fast) var(--ease-out)}.toggle[aria-checked=true]{background:var(--color-accent)}.toggle[aria-checked=true]::before{transform:translateX(calc(var(--size-toggle-w) - var(--size-toggle-h)))}
 .file-drop{display:flex;flex-direction:column;gap:var(--space-2);position:relative;border:var(--border-w) dashed var(--color-border-input);border-radius:var(--radius-md);padding:var(--space-4);min-height:var(--tap);cursor:pointer}.file-drop .file-input{position:absolute;width:var(--border-w);height:var(--border-w);min-height:0;padding:0;opacity:0}.file-drop:focus-within{outline:var(--focus-w) solid var(--color-focus);outline-offset:var(--focus-offset)}.file-drop.is-active{background:var(--color-accent-subtle)}.file-list{display:flex;flex-direction:column;gap:var(--space-2)}.file-row{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
 /* Field and reference picker */
-.field{display:flex;flex-direction:column;gap:var(--space-2);min-width:0}:is(.sheet-body,.dialog-body)>form:not([class]){display:flex;flex-direction:column;gap:var(--space-4)}.field-label{font-size:var(--text-sm);font-weight:var(--weight-medium);color:var(--color-text)}.field-label.is-sr{position:absolute;width:var(--border-w);height:var(--border-w);margin:calc(-1*var(--border-w));padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}.field-hint,.field-error{margin:0;font-size:var(--text-sm)}.field-hint{color:var(--color-text-muted)}#main>.field-hint{margin-bottom:var(--space-4)}.field-error,.field.is-invalid .field-error{color:var(--color-danger-text)}.field-req{color:var(--color-danger-text)}.form-row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--space-3);margin-bottom:var(--space-3)}.form-row>.field{flex:1 1 var(--measure-field);min-width:0}.scan-input{display:flex;gap:var(--space-2);align-items:center}.scan-input>.input{flex:1;min-width:0}.scan-video{display:block;width:100%;max-height:60vh;background:var(--color-surface-sunken);border-radius:var(--radius-md);object-fit:cover}.scan-body{display:flex;flex-direction:column;gap:var(--space-3)}.scan-body>.banner{margin:0}.dialog-backdrop[data-layer=scan]{z-index:var(--z-palette)}.field-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--measure-field)),1fr));gap:var(--space-4)}
+.field{display:flex;flex-direction:column;gap:var(--space-2);min-width:0}:is(.sheet-body,.dialog-body)>form:not([class]){display:flex;flex-direction:column;gap:var(--space-4)}.field-stack{display:flex;flex-direction:column;gap:var(--space-4)}.field-stack>.banner{margin:0}.field-label{font-size:var(--text-sm);font-weight:var(--weight-medium);color:var(--color-text)}.field-label.is-sr{position:absolute;width:var(--border-w);height:var(--border-w);margin:calc(-1*var(--border-w));padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}.field-hint,.field-error{margin:0;font-size:var(--text-sm)}.field-hint{color:var(--color-text-muted)}#main>.field-hint{margin-bottom:var(--space-4)}.field-error,.field.is-invalid .field-error{color:var(--color-danger-text)}.field-req{color:var(--color-danger-text)}.form-row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--space-3);margin-bottom:var(--space-3)}.form-row>.field{flex:1 1 var(--measure-field);min-width:0}.scan-input{display:flex;gap:var(--space-2);align-items:center}.scan-input>.input{flex:1;min-width:0}.scan-video{display:block;width:100%;max-height:60vh;background:var(--color-surface-sunken);border-radius:var(--radius-md);object-fit:cover}.scan-body{display:flex;flex-direction:column;gap:var(--space-3)}.scan-body>.banner{margin:0}.dialog-backdrop[data-layer=scan]{z-index:var(--z-palette)}.field-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--measure-field)),1fr));gap:var(--space-4)}
 .ref-picker{position:relative;display:flex;gap:var(--space-2);align-items:center}.ref-picker>.input,.ref-picker>.select-wrap{flex:1;min-width:0}.ref-list{position:absolute;top:100%;left:0;right:0;max-height:var(--measure-picker);overflow:auto;background:var(--color-surface-raised);border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-2);z-index:var(--z-popover);margin:0;padding:var(--space-1);list-style:none}.ref-list li,.ref-option{padding:var(--space-2);cursor:pointer}.ref-list [aria-selected=true]{background:var(--color-selected)}
 /* Card, Banner, Toast, Empty, Skeleton */
 .card-image{display:block;width:100%;height:auto;background:var(--color-surface-sunken);border-radius:var(--radius-sm);margin-bottom:var(--space-3)}.file-preview{width:var(--space-8);height:var(--space-8);object-fit:contain}.card[data-ui] pre,.banner pre{max-width:100%;overflow:auto}.card[data-ui] .link{overflow-wrap:anywhere}.dialog[data-ui] .dialog-header:has(.user){flex-direction:column;align-items:flex-start}
@@ -335,6 +335,8 @@ const ICONS={
  alert:'M12 2L1 22h22zm-1 6h2v7h-2zm0 9h2v2h-2z',info:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 4h2v2h-2zm0 4h2v8h-2z',lock:'M6 10V7a6 6 0 0 1 12 0v3h2v12H4V10zm2 0h8V7a4 4 0 0 0-8 0z',external:'M14 2h8v8h-2V6l-9 9-2-2 9-9h-4zM2 6h8v2H4v12h12v-6h2v8H2z',
  'sort-asc':'M12 3l6 6h-5v12h-2V9H6z','sort-desc':'M11 3h2v12h5l-6 6-6-6h5z',collapse:'M2 3h2v18H2zm14 1 2 2-6 6 6 6-2 2-8-8z',expand:'M2 3h2v18H2zm8 1 8 8-8 8-2-2 6-6-6-6z',file:'M4 2h10l6 6v14H4zm10 2v6h4V9zM7 13v2h10v-2zm0 4v2h10v-2z',user:'M12 2a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM3 22v-3a9 6 0 0 1 18 0v3z','arrow-right':'M13 3l9 9-9 9-2-2 6-6H2v-2h15l-6-6z'
 };
+// built-in templates with a card image (ui/assets/template-<id>.jpg)
+const TEMPLATE_IMAGES=['crm','wms'];
 const NEG=/^(decline|reject|withdraw|cancel|delete|discard|void|abandon|lose|lost|remove|expire|fail|refuse|deny)/i;
 let uiId=0;
 const overlays=[],inertBefore=new Map();
@@ -527,7 +529,7 @@ function nav(){const person=ui.user(me.actor,{role:ROLE[me.scope]||me.scope});pe
  const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p,holds(x.items))}};
  walk(tree,side);
  grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b);item('Tests',b);if(hasAutos)item('Automations',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Tests','Automations','Assets','Connect','Audit'].includes(cur));
- grp('acct','Account',b=>{item('Settings',b);if(can('build'))item('Backups',b);if(can('owner')||(can('build')&&connectorEntities().length))item('Connectors',b);if(can('owner'))item('Remote',b,null,'Remote access');if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+ grp('acct','Account',b=>{item('Settings',b);if(can('build'))item('Backups',b);if(can('owner')||(can('build')&&connectorEntities().length))item('Connectors',b);if(can('owner'))item('Remote',b,null,'Remote access');if(!installed())item('Install app',b,installApp);
   item('Sign out',b,async()=>{if(!await leaveOk())return;dirty=false;
    // this device stops getting this person's notifications: the next person here must not see them
    try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
@@ -1811,8 +1813,9 @@ function fieldInput(k,f,v,rec,lc,fl){const val=v==null?'':v,wrap=control=>({i:co
   case'user':{const chosen=v==null||(!rec&&v==='current_user')?(f.default==='current_user'&&!rec?me.actor:''):v;const options=people?people.map(n=>[n,n]):[];if(chosen&&!options.some(o=>o[0]===chosen))options.unshift([chosen,chosen]);const control=ui.select({blank:true,options,value:chosen});lazyOptions(control.control,async()=>{await peopleList();return people.map(n=>[n,n])});return wrap(control)};
   case'bool':return wrap(ui.checkbox({label:f.title||f.label||k,checked:!!v}));
   case'file':return fileInput(k,f,v,fl);
-  case'date':return wrap(ui.input({type:'date',value:v||''}));
-  case'datetime':return wrap(ui.input({type:'datetime-local',step:v&&new Date(v).getSeconds()?1:60,value:localDT(v)}));
+  // `default: today` / `now` on a new record: the current date or time, which the person may change
+  case'date':return wrap(ui.input({type:'date',value:!rec&&v==='today'?localDT(new Date()).slice(0,10):v||''}));
+  case'datetime':{const t=!rec&&v==='now'?new Date().toISOString():v;return wrap(ui.input({type:'datetime-local',step:t&&new Date(t).getSeconds()?1:60,value:localDT(t)}))}
   case'number':case'money':{const i=ui.input({type:'number',step:'any',inputMode:'decimal',value:val});i.classList.add('num');if(f.type==='money')i.onblur=()=>{if(i.value!==''&&Number.isFinite(Number(i.value)))i.value=Number(i.value).toFixed(2)};return wrap(i)};
   default:if(f.format==='html')return htmlInput(f,String(val));
    if(f.type==='text'&&(f.max>200||/(note|notes|description|details?|comment|remarks?|address|reason|message|body|summary|instructions?|terms)$/i.test(k)||/(note|notes|description|details?|comment|remarks?|address|reason|message|body|summary|instructions?|terms)$/i.test(f.title||'')||String(val).includes('\n')||String(val).length>80))return wrap(ui.textarea({value:val}));
@@ -2135,9 +2138,10 @@ async function cameraScan(i){const v=$('video',{className:'scan-video',muted:tru
 // Moves to the next empty field of the form after `from`; false when there is none (the form is ready to send).
 function nextField(from){const fm=from.closest('form');if(!fm)return false;const all=[...fm.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=file]):not([disabled]),select:not([disabled]),textarea:not([disabled])')].filter(e=>e.offsetParent!==null||e===from);
  const next=all.slice(all.indexOf(from)+1).find(e=>e.value==='');if(next){next.focus();return true}return false}
-function askInputs(ent,t,ins,msg,prev,rec){const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle;rec=rec||{};const fm=$('form'),ii={},fieldViews={},body=[];fm.noValidate=true;
- for(const k of ins){const f=fields[k],{i,control,picker}=fieldInput(k,f,k in prev?prev[k]:rec[k],rec,lc,{});const field=ui.field({id:'m_'+k,label:(f.title||k),required:true,control:control||i,hideLabel:f.type==='bool'});ii[k]=[picker||i,f];fieldViews[k]=field;body.push(field.el)}
- const errors=$('div');const error=ui.formError(errors);body.push(errors);
+function askInputs(ent,t,ins,msg,prev,rec){const E=meta.entities[ent],fields=E.fields,lc=E.lifecycle;rec=rec||{};const fm=$('form'),ii={},fieldViews={},body=[],stack=ui.el('div','field-stack');fm.noValidate=true;
+ for(const k of ins){const f=fields[k],{i,control,picker}=fieldInput(k,f,k in prev?prev[k]:rec[k],rec,lc,{});const field=ui.field({id:'m_'+k,label:(f.title||k),required:!!f.required,control:control||i,hideLabel:f.type==='bool'});ii[k]=[picker||i,f];fieldViews[k]=field;body.push(field.el)}
+ // fields, then the message, one --space-4 apart (design system 3.11 / 3.15)
+ const error=ui.formError(stack);stack.prepend(...body);body.length=0;body.push(stack);
  // a scanner types the code and presses Enter: Enter goes to the next empty field, and sends only from the last one
  fm.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing&&e.target.matches('input')&&!e.target.closest('.ref-picker')&&nextField(e.target))e.preventDefault()});
  const firstScan=Object.values(ii).map(([i])=>i).find(i=>i.dataset&&'scan' in i.dataset);
@@ -2161,7 +2165,7 @@ async function linesBox(ent,rec,pt,locked){const L=pt.entity,d=meta.entities[L],
 async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('owner')){main.replaceChildren(ui.pageHeader({title:'Not set up yet'}),ui.el('p','field-hint','An admin needs to choose a template for this workspace first.'));return}
  const er=$('div');let t=[];try{t=(await api('GET','/templates')).items||[]}catch(e){ui.formError(er).set(e.message)}
  const g=ui.el('div','field-grid');
- for(const x of t){const c=ui.card(),body=c.querySelector('.card-body');c.classList.add('card-action');c.tabIndex=0;c.setAttribute('role','button');c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();c.click()}};if(x.id==='crm'||x.empty)body.append($('img',{className:'card-image',src:'/assets/template-'+(x.empty?'empty':'crm')+'.jpg',alt:''}));body.append($('b',0,x.empty?'Empty workspace':x.title),ui.el('p','field-hint',x.description||''));if(x.version&&!x.empty)body.append(ui.el('p','field-hint','Version '+x.version));
+ for(const x of t){const c=ui.card(),body=c.querySelector('.card-body');c.classList.add('card-action');c.tabIndex=0;c.setAttribute('role','button');c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();c.click()}};if(x.empty||TEMPLATE_IMAGES.includes(x.id))body.append($('img',{className:'card-image',src:'/assets/template-'+(x.empty?'empty':x.id)+'.jpg',alt:''}));body.append($('b',0,x.empty?'Empty workspace':x.title),ui.el('p','field-hint',x.description||''));if(x.version&&!x.empty)body.append(ui.el('p','field-hint','Version '+x.version));
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append(ui.chip({label:n}));body.append(d)}
   c.onclick=()=>ui.busy(c,async()=>{er.replaceChildren();try{await api('POST','/workspace',{template:x.id});await start()}catch(e){ui.formError(er).set(e.message)}});g.append(c)}
  main.replaceChildren(ui.pageHeader({title:'Start a workspace'}),ui.el('p','field-hint','Choose a template, or start from an empty workspace.'),g,er)}
@@ -2334,6 +2338,27 @@ document.addEventListener('keydown',e=>{if(!meta||overlays.some(d=>d.el.id==='si
 });
 mq.addEventListener('change',()=>{if(meta&&cur&&!dirty&&!PAGES[cur]){overlays.find(d=>d.el.id==='dl')?.close();route()}});
 let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;if(meta)nav()});
+addEventListener("appinstalled",()=>{installEvt=null;if(meta)nav()});
+function installed(){return matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: window-controls-overlay)').matches||navigator.standalone===true}
+function installSteps(ua=navigator.userAgent,secure=window.isSecureContext){
+ if(!secure)return['Apps can only be installed from the https address of this app (or localhost on the server itself). Open that address and choose Install app again.'];
+ const ios=/iP(hone|ad|od)/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1),android=/Android/.test(ua);
+ const edge=/Edg\//.test(ua),firefox=/Firefox\/|FxiOS/.test(ua),samsung=/SamsungBrowser/.test(ua),chrome=/Chrome\/|CriOS/.test(ua)&&!edge&&!samsung,safari=/Safari\//.test(ua)&&!chrome&&!edge&&!firefox&&!samsung;
+ if(ios)return['Tap the Share button (the square with an arrow).','Choose Add to Home Screen, then Add.','Open the app from its icon on the Home Screen.'];
+ if(android&&samsung)return['Open the menu (three lines at the bottom).','Tap Add page to, then Home screen.'];
+ if(android&&firefox)return['Open the menu (three dots).','Tap Add app to Home screen (or Install).'];
+ if(android)return['Open the browser menu (three dots).','Tap Add to Home screen or Install app, then Install.'];
+ if(edge)return['Click the app icon at the right end of the address bar, or open the menu (…).','Choose Apps, then Install this site as an app.'];
+ if(chrome)return['Click the install icon at the right end of the address bar (a screen with a down arrow), or open the menu (three dots).','Choose Cast, save, and share, then Install page as app (older versions: Install app).','If neither shows, the app may already be installed: look for it in your apps, or under chrome://apps.'];
+ if(safari)return['In the menu bar choose File, then Add to Dock (Safari 17 or later).','Open the app from the Dock or Launchpad.'];
+ if(firefox)return['Firefox on a computer cannot install this app. Open this address in Chrome, Edge or Safari and choose Install app there.'];
+ return['Open the browser menu and look for Install app, Add to Home Screen or Add to Dock.'];
+}
+async function installApp(){
+ if(installEvt){const e=installEvt;installEvt=null;e.prompt();try{await e.userChoice}catch(err){console.warn(err)}nav();return}
+ const list=ui.el('ol','');for(const t of installSteps())list.append(ui.el('li','',t));
+ const ok=ui.button({label:'Done',kind:'primary',onClick:()=>d.close()}),d=ui.dialog({title:'Install app',body:[ui.el('p','field-hint','Installing puts this app on your home screen or desktop and opens it in its own window.'),list],actions:[ok],size:'sm',initialFocus:ok});
+}
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
 start();
 </script></body></html>

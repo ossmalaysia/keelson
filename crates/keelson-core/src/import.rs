@@ -362,6 +362,9 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
             return Err(Abort::Errors(errors));
         }
         raise_series(db, contract, &items, &finals, &mut report).map_err(sql)?;
+        // kept totals over the records loaded around the rules: built again from what is stored now
+        let loaded: std::collections::BTreeSet<&str> = items.iter().map(|it| it.ent.as_str()).collect();
+        crate::stored_rollups::rebuild_over(db, contract, &loaded.into_iter().collect::<Vec<_>>()).map_err(sql)?;
         if opts.check_refs {
             report.dangling = dangling(db, contract, &items, &finals);
         }

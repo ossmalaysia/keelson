@@ -276,6 +276,7 @@ rollups:
 - `from: Child.ref_field` names the child entity and its `ref` back to this entity. `agg` ∈ `count/sum/min/max` (avg derived). `where` must be in the SQL-translatable subset and may only reference child fields.
 - The kernel recomputes affected parent rollups inside the same transaction whenever a child is created, updated (relevant fields or the ref) or deleted.
 - Adding a rollup is `additive` with a backfill step. Rollups are usable in expressions, filters and sorts like normal fields.
+- Implemented so far: rollups are worked out from the children on every read. `store: true` (on `sum` of a stored number/money field, or `count`, with a `where` over the child's own stored fields only) keeps the total in `_rollup_values`, changed by the difference each child write makes inside its transaction; `min` adds a floor checked in the same `INSERT ... ON CONFLICT DO UPDATE ... WHERE value + delta >= min` statement (race-free across processes). Values are integers scaled by 10^6. Built once per definition when the contract loads (`_rollup_defs`) and after an import. Design: `docs/plans/stored-rollups.md`.
 
 ### 4.6 Invariants
 

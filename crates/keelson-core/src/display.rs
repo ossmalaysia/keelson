@@ -156,6 +156,8 @@ pub fn check(contract: &Value) -> Vec<String> {
                 (Some("created_at" | "updated_at"), _) => {}
                 (Some(_), Some(f)) if f.get("type").and_then(|t| t.as_str()) != Some("file") => {}
                 (Some(n), Some(_)) => errs.push(format!("{}.sort: `{}` is a file field, which cannot be sorted on", ename, n)),
+                // a computed value (a lookup such as a bin's code, a total): worked out for the list, then sorted
+                (Some(n), None) if edef.get("computed").and_then(|c| c.get(n)).is_some() => {}
                 (Some(n), None) => errs.push(format!("{}.sort: `{}` is not a field of {} (write a field's name, with `-` in front for the largest or newest first)", ename, n, ename)),
                 (None, _) => errs.push(format!("{}.sort: must be a field's name, with `-` in front for the largest or newest first (for example `-at`)", ename)),
             }

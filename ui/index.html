@@ -529,7 +529,7 @@ function nav(){const person=ui.user(me.actor,{role:ROLE[me.scope]||me.scope});pe
  const walk=(items,p)=>{for(const x of items){if(x.entity)item(x.entity,p,null,x.title||etitle(x.entity));else if(x.items&&x.items.length)grp('m:'+(x.path||[x.group]).join('/'),x.title||x.group,b=>walk(x.items,b),p,holds(x.items))}};
  walk(tree,side);
  grp('build','Build',b=>{if(can('build')){item('Changes',b);item('Contract',b);item('Tests',b);if(hasAutos)item('Automations',b)}item('Assets',b);item('Connect',b);if(can('owner'))item('Audit',b,null,'Audit log')},null,['Changes','Contract','Tests','Automations','Assets','Connect','Audit'].includes(cur));
- grp('acct','Account',b=>{item('Settings',b);if(can('build'))item('Backups',b);if(can('owner')||(can('build')&&connectorEntities().length))item('Connectors',b);if(can('owner'))item('Remote',b,null,'Remote access');if(installEvt)item('Install app',b,async()=>{installEvt.prompt();try{await installEvt.userChoice}catch(e){}installEvt=null;nav()});
+ grp('acct','Account',b=>{item('Settings',b);if(can('build'))item('Backups',b);if(can('owner')||(can('build')&&connectorEntities().length))item('Connectors',b);if(can('owner'))item('Remote',b,null,'Remote access');if(!installed())item('Install app',b,installApp);
   item('Sign out',b,async()=>{if(!await leaveOk())return;dirty=false;
    // this device stops getting this person's notifications: the next person here must not see them
    try{const r='serviceWorker' in navigator&&await navigator.serviceWorker.getRegistration(),s=r&&r.pushManager&&await r.pushManager.getSubscription();if(s){await api('DELETE','/push/subscriptions',{endpoint:s.endpoint});await s.unsubscribe()}}catch(e){}
@@ -2314,6 +2314,27 @@ document.addEventListener('keydown',e=>{if(!meta||overlays.some(d=>d.el.id==='si
 });
 mq.addEventListener('change',()=>{if(meta&&cur&&!dirty&&!PAGES[cur]){overlays.find(d=>d.el.id==='dl')?.close();route()}});
 let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;if(meta)nav()});
+addEventListener("appinstalled",()=>{installEvt=null;if(meta)nav()});
+function installed(){return matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: window-controls-overlay)').matches||navigator.standalone===true}
+function installSteps(ua=navigator.userAgent,secure=window.isSecureContext){
+ if(!secure)return['Apps can only be installed from the https address of this app (or localhost on the server itself). Open that address and choose Install app again.'];
+ const ios=/iP(hone|ad|od)/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1),android=/Android/.test(ua);
+ const edge=/Edg\//.test(ua),firefox=/Firefox\/|FxiOS/.test(ua),samsung=/SamsungBrowser/.test(ua),chrome=/Chrome\/|CriOS/.test(ua)&&!edge&&!samsung,safari=/Safari\//.test(ua)&&!chrome&&!edge&&!firefox&&!samsung;
+ if(ios)return['Tap the Share button (the square with an arrow).','Choose Add to Home Screen, then Add.','Open the app from its icon on the Home Screen.'];
+ if(android&&samsung)return['Open the menu (three lines at the bottom).','Tap Add page to, then Home screen.'];
+ if(android&&firefox)return['Open the menu (three dots).','Tap Add app to Home screen (or Install).'];
+ if(android)return['Open the browser menu (three dots).','Tap Add to Home screen or Install app, then Install.'];
+ if(edge)return['Click the app icon at the right end of the address bar, or open the menu (…).','Choose Apps, then Install this site as an app.'];
+ if(chrome)return['Click the install icon at the right end of the address bar (a screen with a down arrow), or open the menu (three dots).','Choose Cast, save, and share, then Install page as app (older versions: Install app).','If neither shows, the app may already be installed: look for it in your apps, or under chrome://apps.'];
+ if(safari)return['In the menu bar choose File, then Add to Dock (Safari 17 or later).','Open the app from the Dock or Launchpad.'];
+ if(firefox)return['Firefox on a computer cannot install this app. Open this address in Chrome, Edge or Safari and choose Install app there.'];
+ return['Open the browser menu and look for Install app, Add to Home Screen or Add to Dock.'];
+}
+async function installApp(){
+ if(installEvt){const e=installEvt;installEvt=null;e.prompt();try{await e.userChoice}catch(err){console.warn(err)}nav();return}
+ const list=ui.el('ol','');for(const t of installSteps())list.append(ui.el('li','',t));
+ const ok=ui.button({label:'Done',kind:'primary',onClick:()=>d.close()}),d=ui.dialog({title:'Install app',body:[ui.el('p','field-hint','Installing puts this app on your home screen or desktop and opens it in its own window.'),list],actions:[ok],size:'sm',initialFocus:ok});
+}
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
 start();
 </script></body></html>

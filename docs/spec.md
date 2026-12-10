@@ -276,6 +276,7 @@ rollups:
 - `from: Child.ref_field` names the child entity and its `ref` back to this entity. `agg` ∈ `count/sum/min/max` (avg derived). `where` must be in the SQL-translatable subset and may only reference child fields.
 - The kernel recomputes affected parent rollups inside the same transaction whenever a child is created, updated (relevant fields or the ref) or deleted.
 - Adding a rollup is `additive` with a backfill step. Rollups are usable in expressions, filters and sorts like normal fields.
+- Implemented so far: rollups are worked out from the children on every read. `store: true` (on `sum` of a stored number/money field, or `count`, with a `where` over the child's own stored fields only) keeps the total in `_rollup_values`, changed by the difference each child write makes inside its transaction; `min` adds a floor checked in the same `INSERT ... ON CONFLICT DO UPDATE ... WHERE value + delta >= min` statement (race-free across processes). Values are integers scaled by 10^6. Built once per definition when the contract loads (`_rollup_defs`) and after an import. Design: `docs/plans/stored-rollups.md`.
 
 ### 4.6 Invariants
 
@@ -320,6 +321,18 @@ people only, never readable by a guard, because an OAuth client chooses its own 
 record values. `current_owner` follows the account behind a session or OAuth token
 and the creator of an API key. The move is refused if the account is absent. API keys from
 before this change and CLI-created keys have a null `created_by`.
+
+A transition's `creates: [{ entity, data, for_each? }]` makes records in the move's
+transaction, after the record is stored in its new state. Each `data` value is an
+expression on that record (`id` is its id) or, with `for_each: { entity, via, where }`,
+on each record of `entity` whose ref `via` points to it and for which `where` holds
+(at most 200). Each record goes through the normal create pipeline as the caller, so
+access, defaults, numbering, invariants of it and its `part_of` parents, and automations
+apply; any refusal refuses the whole move with the created record's error, prefixed with
+the move name. Locks of the moving record do not apply to records it makes; all other
+locks do. An expression reading a value hidden from the caller returns `403`. A create
+with a status, or a server whose writes are not transactional (Cloudflare Worker), returns
+`409 creates_unavailable`. See [Moves that make records](plans/move-creates.md).
 
 #### 4.7.1 Connectors
 

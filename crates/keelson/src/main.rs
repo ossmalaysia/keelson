@@ -44,7 +44,11 @@ mod layout_tests;
 #[cfg(test)]
 mod barcode_tests;
 #[cfg(test)]
+mod default_now_tests;
+#[cfg(test)]
 mod rollup_tests;
+#[cfg(test)]
+mod stored_rollup_tests;
 #[cfg(test)]
 mod numbering_tests;
 #[cfg(test)]
@@ -55,6 +59,10 @@ mod unique_tests;
 mod oauth_tests;
 #[cfg(test)]
 mod locked_tests;
+#[cfg(test)]
+mod move_creates_tests;
+#[cfg(test)]
+mod wms_template_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
@@ -89,6 +97,8 @@ mod kept_import_tests;
 mod for_each_tests;
 #[cfg(test)]
 mod find_tests;
+#[cfg(test)]
+mod first_tests;
 #[cfg(test)]
 mod cases_tests;
 #[cfg(test)]

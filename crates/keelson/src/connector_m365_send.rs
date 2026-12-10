@@ -140,12 +140,14 @@ impl Sender for MailPuller {
         let token = match self.token(entity, &settings) {
             Ok(token) => token,
             Err(GErr::Reconnect(_) | GErr::NotConnected) => return refused(RECONNECT.into()),
+            // nothing was sent yet: no answer from the sign-in service is tried again (1, 5, 30 min)
+            Err(e) if e.unreachable() => return not_reached(e.words()),
             Err(e) => return refused(e.words()),
         };
         // A refresh can return fewer scopes than the saved sign-in had.
         let current = self.signed_in(entity).ok().flatten().unwrap_or_default();
         if !scope_allows_send(&current) { return refused(RECONNECT.into()); }
-        let response = self.agent.post(&format!("{}/sendMail", settings.user_path(&message.from)))
+        let response = self.poster.post(&format!("{}/sendMail", settings.user_path(&message.from)))
             .set("Authorization", &format!("Bearer {}", token))
             .set("Content-Type", content_type)
             .send_bytes(body.as_bytes());
@@ -161,9 +163,13 @@ impl Sender for MailPuller {
                 send_failure(status, r, &message.from, &secrets)
             }
             Err(ureq::Error::Transport(e)) => match e.kind() {
-                ureq::ErrorKind::Dns | ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
-                | ureq::ErrorKind::InvalidProxyUrl | ureq::ErrorKind::ProxyConnect | ureq::ErrorKind::ProxyUnauthorized => {
-                    refused("Microsoft 365 could not be reached to send the email".into())
+                // the request never left this machine: a name or proxy fault may pass, so it is tried again
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ProxyConnect => {
+                    not_reached(format!("Microsoft 365 could not be reached to send the email ({})", e.kind()))
+                }
+                // a setting that cannot heal by waiting
+                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme | ureq::ErrorKind::InvalidProxyUrl | ureq::ErrorKind::ProxyUnauthorized => {
+                    refused(format!("Microsoft 365 could not be reached to send the email ({})", e.kind()))
                 }
                 _ => unknown("Microsoft 365 did not answer the send"),
             },
@@ -193,6 +199,12 @@ impl Sender for MailPuller {
         }
         incomplete
     }
+}
+
+/// A failure before anything reached Microsoft: the queue tries again (an
+/// empty `retry_after` marks it retryable without a code).
+fn not_reached(error: String) -> SendOutcome {
+    SendOutcome::Failed { error, code: None, retry_after: Some(Duration::ZERO) }
 }
 
 fn unknown(error: &str) -> SendOutcome {

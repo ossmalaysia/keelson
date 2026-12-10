@@ -224,7 +224,17 @@ fn a_refused_refresh_stops_the_sync_and_asks_to_sign_in_again() {
     assert!(st["reason"].as_str().unwrap().starts_with("reconnect: sign in again"), "{}", st);
     clean(&st.to_string());
     assert_eq!(f.m.run("Mail").unwrap_err().1, "not_ready", "no more tries until someone signs in");
-    // signing in again clears it
+    // the admins are told at once (it cannot come back by itself), once, with what to do
+    let told = notices(&f);
+    assert_eq!(told.len(), 1, "{:?}", told);
+    assert_eq!(told[0].0, "Mail sync stopped: sign in to Microsoft again");
+    assert!(told[0].1.contains(MAILBOX) && told[0].1.contains("the password was changed or reset")
+        && told[0].1.contains("Settings > Connectors > Mail") && told[0].1.contains("Connect again"), "{}", told[0].1);
+    clean(&told[0].1);
+    f.m.tick();
+    f.m.tick();
+    assert_eq!(notices(&f).len(), 1, "the loop does not repeat it");
+    // signing in again clears it, and the admins hear it works again
     me(&s);
     s.w().refresh_reject = None;
     s.w().device.push_back("ok".into());
@@ -232,6 +242,38 @@ fn a_refused_refresh_stops_the_sync_and_asks_to_sign_in_again() {
     assert_eq!(f.settled()["state"], "connected");
     assert_eq!(f.status()["reconnect_needed"], false);
     f.m.run("Mail").unwrap();
+    let told = notices(&f);
+    assert_eq!(told.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Mail sync stopped: sign in to Microsoft again", "Mail sync is working again"]);
+    assert!(told[1].1.contains(MAILBOX), "{}", told[1].1);
+}
+
+#[test]
+fn a_sync_already_stopped_for_a_sign_in_tells_the_admins_once_from_the_loop() {
+    // a status saved before this alert existed: stopped, nobody told
+    let s = stub();
+    crate::connector_m365_tests::mailbox(&s);
+    let f = fixture();
+    f.write(&s, json!({"auth": "signin", "mailboxes": [{"address": MAILBOX, "kind": "user"}], "start_date": "2026-11-01", "enabled": true}));
+    m365::write_token(&f.tmp.0, "Mail", &json!({"refresh_token": "rt-1", "scopes": m365::BASE_SCOPES})).unwrap();
+    let status = f.tmp.0.join("connectors").join("Mail.status.json");
+    fs::write(&status, json!({"reconnect_needed": true, "failing_alerted": false, "last_error": "reconnect: sign in again (a multi-factor sign-in is required again)", "failing_since": 1796000000000u64}).to_string()).unwrap();
+    f.m.tick();
+    let told = notices(&f);
+    assert_eq!(told.len(), 1, "{:?}", told);
+    assert_eq!(told[0].0, "Mail sync stopped: sign in to Microsoft again");
+    assert!(told[0].1.contains("a multi-factor sign-in is required again") && told[0].1.contains("2026-11-30 08:53 (UTC+08:00)"), "{}", told[0].1);
+    f.m.tick();
+    assert_eq!(notices(&f).len(), 1);
+    assert_eq!(s.w().refresh_seen.len(), 0, "still no sync until someone signs in");
+}
+
+/// The admin's notifications: title and body, oldest first.
+fn notices(f: &Fixture) -> Vec<(String, String)> {
+    let db = crate::backends::open(&f.db_path()).unwrap();
+    let _ = keelson_core::push::ensure(&db);
+    db.prepare("SELECT title, body FROM _notifications WHERE \"user\" = 'admin' ORDER BY created_at, title").unwrap()
+        .query_map(keelson_core::params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
+        .unwrap().filter_map(|x| x.ok()).collect()
 }
 
 fn mails_in(f: &Fixture) -> i64 {

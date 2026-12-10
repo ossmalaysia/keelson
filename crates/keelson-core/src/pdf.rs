@@ -28,7 +28,7 @@
 //! - Images: PNG (decoded, with transparency) and JPEG (embedded as they
 //!   are). WebP is not drawn in a PDF and is reported.
 //! - The output is deterministic: the same document gives the same bytes.
-use crate::blocks::{Align, Block, BoxDef, Cell, Column, Doc, Img, Line, Run, Width, DRAFT_TEXT, MM};
+use crate::blocks::{Align, Block, BoxDef, Cell, Column, Doc, Img, Line, Run, TotalRow, Width, DRAFT_TEXT, MM};
 use pdf_writer::types::{CidFontType, FontFlags, Predictor, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use std::cell::RefCell;
@@ -69,7 +69,6 @@ const MUTED: Rgb = [0x55, 0x55, 0x55];
 const WHITE: Rgb = [0xff, 0xff, 0xff];
 const SHADE: Rgb = [0xf3, 0xf5, 0xf8];
 /// Line height, as CSS `line-height: 1.4`.
-const LH: f32 = 1.4;
 const HAIR: f32 = 0.75;
 
 // ---- fonts
@@ -194,7 +193,9 @@ struct Atom {
 
 enum Item {
     Atom(Atom),
-    /// Space between blocks; none at the top of a page.
+    /// Space between layout blocks, set by the current pagination attempt.
+    BlockGap,
+    /// Fixed space, such as below an in-flow draft banner.
     Gap(f32),
     Break,
 }
@@ -600,12 +601,12 @@ impl<'a> Lay<'a> {
     }
 
     fn line_h(&self, size: f32) -> f32 {
-        size * LH
+        size * self.d.leading
     }
 
     /// The baseline of a line of `size`, from the top of its line box.
     fn baseline(&self, size: f32) -> f32 {
-        (size * LH - size * (self.f.asc + self.f.desc)) / 2.0 + size * self.f.asc
+        (size * self.d.leading - size * (self.f.asc + self.f.desc)) / 2.0 + size * self.f.asc
     }
 
     /// Draws one laid-out line at `(x, top)` in a box `width` wide.
@@ -705,7 +706,7 @@ impl<'a> Lay<'a> {
                     }
                 }
             }
-            Block::Header { logo, title, lines } => {
+            Block::Header { logo, title, bold, lines, rule } => {
                 let mut a = Atom::default();
                 let (mut lw, mut lh) = (0.0, 0.0);
                 let mut logo_idx = None;
@@ -719,8 +720,9 @@ impl<'a> Lay<'a> {
                 let rw = self.w - rx;
                 let mut y = if stacked { lh + 3.0 * MM } else { 0.0 };
                 if !title.is_empty() {
-                    let st = Style { size: 22.0, color: self.d.color, spacing: 2.25, bold: true };
-                    y += self.para(&mut a.ops, &[vec![Run { text: title.clone(), bold: true }]], rx, y, rw, Align::Right, st) + 2.0 * MM;
+                    let (size, spacing) = if *bold { (22.0, 2.25) } else { (24.0, 0.0) };
+                    let st = Style { size, color: self.d.color, spacing, bold: *bold };
+                    y += self.para(&mut a.ops, &[vec![Run { text: title.clone(), bold: *bold }]], rx, y, rw, Align::Right, st) + 2.0 * MM;
                 }
                 y += self.para(&mut a.ops, lines, rx, y, rw, Align::Right, Style { size: 8.5, ..self.base() });
                 // beside the text the logo sits in the middle of the header's height; above it (stacked), at the top
@@ -729,9 +731,14 @@ impl<'a> Lay<'a> {
                     a.ops.push(Op::Image { idx, x: 0.0, y: ly, w: lw, h: lh });
                 }
                 a.h = y.max(lh);
+                if *rule {
+                    a.h += 3.0 * MM;
+                    a.ops.push(Op::Rule { x1: 0.0, y1: a.h, x2: self.w, y2: a.h, color: [0x80, 0x80, 0x80], width: HAIR });
+                    a.h += HAIR;
+                }
                 items.push(Item::Atom(a));
             }
-            Block::Boxes(boxes) => items.push(Item::Atom(self.boxes(boxes))),
+            Block::Boxes(boxes) => items.push(Item::Atom(self.boxes(boxes, 2.0 * MM))),
             Block::Terms { title, rows } => {
                 if let Some(t) = title {
                     let mut a = Atom { keep_next: true, ..Default::default() };
@@ -768,42 +775,121 @@ impl<'a> Lay<'a> {
         }
     }
 
-    fn boxes(&self, boxes: &[BoxDef]) -> Atom {
+    /// A title bar's fill and text style: `color` with white text, or the
+    /// light `style.fill` with dark text.
+    fn bar(&self) -> (Rgb, Style) {
+        match self.d.fill {
+            Some(f) => (f, Style { size: 8.0, color: INK, spacing: 0.5, bold: true }),
+            None => (self.d.color, Style { size: 8.0, color: WHITE, spacing: 0.75, bold: true }),
+        }
+    }
+
+    /// The colour of box and grid borders: dark on a light fill or a grid, else `color`.
+    fn frame(&self) -> Rgb {
+        if self.d.fill.is_some() || self.d.grid {
+            INK
+        } else {
+            self.d.color
+        }
+    }
+
+    fn bottom_blocks(&mut self, headers: &mut Vec<Atom>, padding: f32) -> Vec<Item> {
+        let mut items = vec![];
+        for (i, b) in self.d.bottom.iter().enumerate() {
+            if i > 0 {
+                items.push(Item::BlockGap);
+            }
+            match b {
+                Block::Boxes(boxes) => items.push(Item::Atom(self.boxes(boxes, padding))),
+                _ => self.block(b, &mut items, headers),
+            }
+        }
+        items
+    }
+
+    fn boxes(&self, boxes: &[BoxDef], py: f32) -> Atom {
         let gap = 5.0 * MM;
-        let n = boxes.len().max(1) as f32;
+        // a box and the boxes joined to it make one group: no gap between them, one height
+        let groups = boxes.iter().filter(|b| !b.joined).count().max(1) as f32;
         let shares: f32 = boxes.iter().map(|b| b.share.max(0.01)).sum();
-        let free = self.w - gap * (n - 1.0);
-        let (px, py) = (2.0 * MM, 2.0 * MM);
-        let bar = Style { size: 8.0, color: WHITE, spacing: 0.75, bold: true };
+        let free = self.w - gap * (groups - 1.0);
+        let px = 2.0 * MM;
+        let (bar_fill, bar) = self.bar();
         let bar_h = self.line_h(8.0) + 3.0 * MM;
+        let stroke = self.frame();
         let mut a = Atom::default();
         let mut x = 0.0;
         let mut frames = vec![];
-        for b in boxes {
+        for (i, b) in boxes.iter().enumerate() {
+            if i > 0 && !b.joined {
+                x += gap;
+            }
             let bw = free * b.share.max(0.01) / shares;
             let mut y = 0.0;
+            if b.panel {
+                y += 1.0 * MM;
+            }
             for s in &b.sections {
                 if let Some(t) = &s.title {
                     let mut text = vec![];
-                    let th = self.para(&mut text, &[vec![Run { text: t.clone(), bold: true }]], x + px, y + 1.5 * MM, bw - 2.0 * px, Align::Left, bar);
+                    if b.panel {
+                        // the title as coloured text; the section's lines follow below it
+                        let st = Style { size: 8.5, color: self.d.color, spacing: 0.5, bold: true };
+                        y += self.para(&mut text, &[vec![Run { text: t.clone(), bold: true }]], x + px, y + py, bw - 2.0 * px, b.align, st);
+                        a.ops.extend(text);
+                        y += self.para(&mut a.ops, &s.lines, x + px, y + py, bw - 2.0 * px, b.align, self.base()) + 2.0 * py;
+                        continue;
+                    }
+                    let th = self.para(&mut text, &[vec![Run { text: t.clone(), bold: true }]], x + px, y + 1.5 * MM, bw - 2.0 * px, b.align, bar);
                     let h = bar_h.max(th + 3.0 * MM);
-                    a.ops.push(Op::Rect { x, y, w: bw, h, fill: Some(self.d.color), stroke: None, dash: false });
+                    a.ops.push(Op::Rect { x, y, w: bw, h, fill: Some(bar_fill), stroke: None, dash: false });
+                    if self.d.fill.is_some() {
+                        a.ops.push(Op::Rule { x1: x, y1: y + h, x2: x + bw, y2: y + h, color: stroke, width: HAIR });
+                    }
                     a.ops.extend(text);
                     y += h;
                 }
-                y += self.para(&mut a.ops, &s.lines, x + px, y + py, bw - 2.0 * px, Align::Left, self.base()) + 2.0 * py;
+                y += self.para(&mut a.ops, &s.lines, x + px, y + py, bw - 2.0 * px, b.align, self.base()) + 2.0 * py;
             }
-            frames.push((x, bw));
-            a.h = a.h.max(y);
-            x += bw + gap;
+            frames.push((x, bw, y));
+            x += bw;
         }
-        for (x, bw) in frames {
-            a.ops.push(Op::Rect { x, y: 0.0, w: bw, h: a.h, fill: None, stroke: Some((self.d.color, HAIR)), dash: false });
+        // every box as tall as the tallest; on a grid, as tall as the tallest of its group
+        let all = frames.iter().map(|f| f.2).fold(0.0, f32::max);
+        a.h = all;
+        let mut under = vec![];
+        let mut offset = 0;
+        for group in boxes.chunk_by(|_, next| next.joined) {
+            let frames = &frames[offset..offset + group.len()];
+            offset += group.len();
+            let h = if self.d.grid { frames.iter().map(|f| f.2).fold(0.0, f32::max) } else { all };
+            for (b, &(x, bw, _)) in group.iter().zip(frames) {
+                if b.panel {
+                    let fill = self.d.fill.unwrap_or(SHADE);
+                    under.push(Op::Rect { x, y: 0.0, w: bw, h, fill: Some(fill), stroke: None, dash: false });
+                    under.push(Op::Rule { x1: x, y1: 0.5, x2: x + bw, y2: 0.5, color: self.d.color, width: 1.0 });
+                } else {
+                    a.ops.push(Op::Rect { x, y: 0.0, w: bw, h, fill: None, stroke: Some((stroke, HAIR)), dash: false });
+                }
+            }
+            let x = frames[0].0;
+            let w = frames.iter().map(|f| f.1).sum();
+            let mut y = h;
+            for b in group.iter().filter(|b| !b.note.is_empty()) {
+                y += 1.5 * MM;
+                y += self.para(&mut a.ops, &b.note, x, y, w, Align::Left, self.base());
+            }
+            a.h = a.h.max(y);
+        }
+        // a panel's tint goes under its text
+        if !under.is_empty() {
+            under.append(&mut a.ops);
+            a.ops = under;
         }
         a
     }
 
-    fn col_widths(&self, columns: &[Column], rows: &[Vec<Cell>], totals: &[(String, Vec<Option<String>>)]) -> Vec<f32> {
+    fn col_widths(&self, columns: &[Column], rows: &[Vec<Cell>], totals: &[TotalRow]) -> Vec<f32> {
         let px = 2.0 * MM;
         let head = Style { size: 8.0, color: WHITE, spacing: 0.0, bold: true };
         let mut ws: Vec<f32> = vec![0.0; columns.len()];
@@ -819,14 +905,16 @@ impl<'a> Lay<'a> {
                     fixed += ws[i];
                 }
                 Width::Auto => {
-                    let mut m = self.text_w(&c.title, head);
+                    let mut m = c.title.split('\n').map(|line| self.text_w(line, head)).fold(0.0, f32::max);
                     for r in rows {
                         for l in &r[i].lines {
                             m = m.max(l.iter().map(|run| self.f.width(&run.text, run.bold, self.d.size, 0.0)).sum());
                         }
                     }
-                    for v in totals.iter().filter_map(|t| t.1.get(i)).flatten() {
-                        m = m.max(self.f.width(v, true, self.d.size, 0.0));
+                    for t in totals {
+                        if let Some(v) = t.cells.get(i).and_then(Option::as_ref) {
+                            m = m.max(self.f.width(v, t.bold, self.d.size, 0.0));
+                        }
                     }
                     ws[i] = m + 2.0 * px + 0.5;
                     auto += ws[i];
@@ -860,7 +948,7 @@ impl<'a> Lay<'a> {
         ws
     }
 
-    fn table(&mut self, columns: &[Column], rows: &[Vec<Cell>], totals: &[(String, Vec<Option<String>>)], items: &mut Vec<Item>, headers: &mut Vec<Atom>) {
+    fn table(&mut self, columns: &[Column], rows: &[Vec<Cell>], totals: &[TotalRow], items: &mut Vec<Item>, headers: &mut Vec<Atom>) {
         if columns.is_empty() {
             return;
         }
@@ -872,34 +960,53 @@ impl<'a> Lay<'a> {
         }).collect();
         let px = 2.0 * MM;
         // the header, drawn again on every page the table continues on
-        let head = Style { size: 8.0, color: WHITE, spacing: 0.0, bold: true };
+        let (head_fill, bar) = self.bar();
+        let head = Style { spacing: 0.0, ..bar };
+        let grid = self.d.grid;
+        let frame = self.frame();
+        // a grid: every cell bordered
+        let cells = |ops: &mut Vec<Op>, h: f32| {
+            for (x, w) in xs.iter().zip(&ws) {
+                ops.push(Op::Rect { x: *x, y: 0.0, w: *w, h, fill: None, stroke: Some((frame, HAIR)), dash: false });
+            }
+        };
         let mut h = Atom { keep_next: true, ..Default::default() };
         let mut text = vec![];
         let mut th: f32 = self.line_h(8.0);
         for (i, c) in columns.iter().enumerate() {
-            th = th.max(self.para(&mut text, &[vec![Run { text: c.title.clone(), bold: true }]], xs[i] + px, 1.5 * MM, ws[i] - 2.0 * px, c.align, head));
+            let align = if grid { Align::Center } else { c.align };
+            let lines: Vec<Line> = c.title.split('\n').map(|line| vec![Run { text: line.into(), bold: true }]).collect();
+            th = th.max(self.para(&mut text, &lines, xs[i] + px, 1.5 * MM, ws[i] - 2.0 * px, align, head));
         }
         h.h = th + 3.0 * MM;
-        h.ops.push(Op::Rect { x: 0.0, y: 0.0, w: self.w, h: h.h, fill: Some(self.d.color), stroke: None, dash: false });
+        h.ops.push(Op::Rect { x: 0.0, y: 0.0, w: self.w, h: h.h, fill: Some(head_fill), stroke: None, dash: false });
+        if grid {
+            cells(&mut h.ops, h.h);
+        }
         h.ops.extend(text);
         headers.push(h.clone());
         let hi = headers.len() - 1;
         items.push(Item::Atom(h));
         let base = self.base();
+        // Give fixed-width figures more room on the left while keeping their right edge.
+        let left_pads: Vec<f32> = columns.iter().map(|c| {
+            if c.align == Align::Right && matches!(c.width, Width::Fixed(_)) { 1.5 * MM } else { px }
+        }).collect();
         for r in rows {
             let mut a = Atom { header: Some(hi), ..Default::default() };
             let mut bottom: f32 = 0.0;
             for (i, (c, cell)) in columns.iter().zip(r).enumerate() {
-                let cw = ws[i] - 2.0 * px;
-                let mut y = px + self.para(&mut a.ops, &cell.lines, xs[i] + px, px, cw, c.align, base);
+                let left = left_pads[i];
+                let cw = ws[i] - left - px;
+                let mut y = px + self.para(&mut a.ops, &cell.lines, xs[i] + left, px, cw, c.align, base);
                 if !cell.bullets.is_empty() {
                     y += 1.0 * MM;
                     let indent = 4.0 * MM;
                     for b in &cell.bullets {
                         let vs = self.wrap(&vec![Run { text: b.clone(), bold: false }], base, cw - indent);
-                        a.ops.push(Op::Text { x: xs[i] + px + indent - 3.0 * MM, y: y + self.baseline(base.size), size: base.size, bold: false, color: INK, spacing: 0.0, text: "•".into() });
+                        a.ops.push(Op::Text { x: xs[i] + left + indent - 3.0 * MM, y: y + self.baseline(base.size), size: base.size, bold: false, color: INK, spacing: 0.0, text: "•".into() });
                         for v in vs {
-                            self.draw_line(&mut a.ops, &v, xs[i] + px + indent, y, cw - indent, Align::Left, base);
+                            self.draw_line(&mut a.ops, &v, xs[i] + left + indent, y, cw - indent, Align::Left, base);
                             y += self.line_h(base.size);
                         }
                     }
@@ -907,28 +1014,54 @@ impl<'a> Lay<'a> {
                 bottom = bottom.max(y + px);
             }
             a.h = bottom.max(self.line_h(base.size) + 2.0 * px);
-            a.ops.push(Op::Rule { x1: 0.0, y1: a.h - HAIR / 2.0, x2: self.w, y2: a.h - HAIR / 2.0, color: RULE, width: HAIR });
+            if grid {
+                cells(&mut a.ops, a.h);
+            } else {
+                a.ops.push(Op::Rule { x1: 0.0, y1: a.h - HAIR / 2.0, x2: self.w, y2: a.h - HAIR / 2.0, color: RULE, width: HAIR });
+            }
             items.push(Item::Atom(a));
         }
-        for (n, (label, cells)) in totals.iter().enumerate() {
-            let bold = Style { bold: true, ..base };
+        for (n, TotalRow { label, cells, bold }) in totals.iter().enumerate() {
+            let style = Style { bold: *bold, ..base };
             let first = cells.iter().position(|c| c.is_some()).unwrap_or(cells.len());
             let mut a = Atom { header: Some(hi), h: self.line_h(base.size) + 2.0 * px, ..Default::default() };
             // the rule above the first total row only; the rows after it follow on
-            if n == 0 {
+            if n == 0 && !grid {
                 a.ops.push(Op::Rule { x1: 0.0, y1: 0.75, x2: self.w, y2: 0.75, color: self.d.color, width: 1.5 });
             }
-            let lw: f32 = if first > 0 { ws[..first].iter().sum() } else { self.w };
+            // on a grid the label sits right-aligned beside its sums, the first column left empty
+            let (lx, align) = if grid && first >= 2 { (ws[0], Align::Right) } else { (0.0, Align::Left) };
+            let lw: f32 = if first > 0 { ws[..first].iter().sum::<f32>() - lx } else { self.w };
             let mut y = px;
             if first > 0 || cells.iter().all(|c| c.is_none()) {
-                y += self.para(&mut a.ops, &[vec![Run { text: label.clone(), bold: true }]], px, px, lw - 2.0 * px, Align::Left, bold);
+                y += self.para(&mut a.ops, &[vec![Run { text: label.clone(), bold: *bold }]], lx + px, px, lw - 2.0 * px, align, style);
             }
             for (i, v) in cells.iter().enumerate().skip(first) {
                 if let Some(v) = v {
-                    self.para(&mut a.ops, &[vec![Run { text: v.clone(), bold: true }]], xs[i] + px, px, ws[i] - 2.0 * px, columns[i].align, bold);
+                    let left = left_pads[i];
+                    let height = self.para(&mut a.ops, &[vec![Run { text: v.clone(), bold: *bold }]], xs[i] + left, px, ws[i] - left - px, columns[i].align, style);
+                    y = y.max(px + height);
                 }
             }
             a.h = a.h.max(y + px);
+            if grid {
+                // the empty first cell, the label's cell, then one cell per column from the first sum
+                let mut spans: Vec<(f32, f32)> = vec![];
+                if first >= cells.len() {
+                    spans.push((0.0, self.w));
+                } else {
+                    if lx > 0.0 {
+                        spans.push((0.0, lx));
+                    }
+                    if first > 0 {
+                        spans.push((lx, lw));
+                    }
+                    spans.extend(xs.iter().zip(&ws).skip(first).map(|(x, w)| (*x, *w)));
+                }
+                for (sx, sw) in spans {
+                    a.ops.push(Op::Rect { x: sx, y: 0.0, w: sw, h: a.h, fill: None, stroke: Some((frame, HAIR)), dash: false });
+                }
+            }
             items.push(Item::Atom(a));
         }
     }
@@ -1065,12 +1198,14 @@ fn chars(d: &Doc) -> usize {
     let block = |b: &Block| -> usize {
         match b {
             Block::Header { title, lines: ls, .. } => title.len() + lines(ls),
-            Block::Boxes(bs) => bs.iter().flat_map(|b| &b.sections).map(|s| s.title.as_ref().map(|t| t.len()).unwrap_or(0) + lines(&s.lines)).sum(),
+            Block::Boxes(bs) => bs.iter().map(|b| {
+                lines(&b.note) + b.sections.iter().map(|s| s.title.as_ref().map(|t| t.len()).unwrap_or(0) + lines(&s.lines)).sum::<usize>()
+            }).sum(),
             Block::Text { lines: ls, .. } => lines(ls),
             Block::Table { columns, rows, totals } => {
                 columns.iter().map(|c| c.title.len()).sum::<usize>()
                     + rows.iter().flatten().map(|c| lines(&c.lines) + c.bullets.iter().map(|b| b.len()).sum::<usize>()).sum::<usize>()
-                    + totals.iter().map(|(l, cs)| l.len() + cs.iter().flatten().map(|c| c.len()).sum::<usize>()).sum::<usize>()
+                    + totals.iter().map(|t| t.label.len() + t.cells.iter().flatten().map(|c| c.len()).sum::<usize>()).sum::<usize>()
             }
             Block::Terms { title, rows } => title.as_ref().map(|t| t.len()).unwrap_or(0) + rows.iter().map(|(l, v)| l.len() + lines(v)).sum::<usize>(),
             Block::Image { .. } | Block::Spacer(_) | Block::PageBreak => 0,
@@ -1079,15 +1214,48 @@ fn chars(d: &Doc) -> usize {
     d.blocks.iter().chain(&d.bottom).map(block).sum::<usize>() + d.footer.as_ref().map(|f| f.len()).unwrap_or(0)
 }
 
-fn sum_h(items: &[Item]) -> f32 {
+fn sum_h(items: &[Item], gap: f32) -> f32 {
     items
         .iter()
         .map(|i| match i {
             Item::Atom(a) => a.h,
+            Item::BlockGap => gap,
             Item::Gap(g) => *g,
             Item::Break => 0.0,
         })
         .sum()
+}
+
+fn paginate(d: &Doc, width: f32, items: &[Item], bottom_items: &[Item], headers: &[Atom], gap: f32) -> Result<(Pager, bool), String> {
+    let [mt, _, mb, ml] = d.margin;
+    let roll = d.page.1 <= 0.0;
+    // A receipt roll is as long as its content, up to the longest page there is.
+    let mut pager = Pager { pages: vec![], y: mt, top: mt, bottom: if roll { MAX_PAGE_H - mb } else { d.page.1 - mb }, left: ml, width, fresh: true, ops: 0 };
+    pager.new_page()?;
+    place_all(&mut pager, items, headers, gap)?;
+    if bottom_items.is_empty() {
+        return Ok((pager, false));
+    }
+    let flow_page = pager.pages.len() - 1;
+    let flow_ops = pager.pages[flow_page].len();
+    let h = sum_h(bottom_items, gap);
+    if !roll {
+        if !pager.fresh && pager.y + gap + h > pager.bottom {
+            pager.new_page()?;
+        }
+        // Pinned to the foot of the page, when it fits on one.
+        if h <= pager.bottom - pager.top {
+            pager.y = pager.bottom - h;
+            pager.fresh = false;
+        }
+    } else if !pager.fresh {
+        pager.y += gap;
+    }
+    place_all(&mut pager, bottom_items, headers, gap)?;
+    // A spacer can leave a page with no drawing, even when it is no longer fresh.
+    let orphaned = (flow_page > 0 && flow_ops == 0)
+        || (pager.pages.len() > flow_page + 1 && pager.pages[flow_page].len() == flow_ops);
+    Ok((pager, orphaned))
 }
 
 /// Draws a document as a PDF.
@@ -1101,59 +1269,104 @@ pub fn render(d: &Doc) -> Result<Output, String> {
     let (pw, ph) = d.page;
     let [mt, mr, mb, ml] = d.margin;
     let width = (pw - ml - mr).max(20.0);
+    let normal_gap = d.gap.unwrap_or(5.0 * MM);
     let mut lay = Lay { f: &fonts, d, w: width, pics: vec![], pic_of: HashMap::new(), pixels: 0, warnings: vec![] };
     let mut items: Vec<Item> = vec![];
     let mut headers: Vec<Atom> = vec![];
+    let mut margin_banner = None;
     if d.draft {
-        let st = Style { size: 10.5, color: [0x5c, 0x44, 0x00], spacing: 0.0, bold: true };
-        let mut a = Atom::default();
-        let th = lay.para(&mut a.ops, &[vec![Run { text: DRAFT_TEXT.into(), bold: true }]], 9.0, 6.0, width - 18.0, Align::Center, st);
-        a.h = th + 12.0;
-        a.ops.insert(0, Op::Rect { x: 0.75, y: 0.75, w: width - 1.5, h: a.h - 1.5, fill: Some([0xff, 0xf4, 0xce]), stroke: Some(([0xb3, 0x86, 0x00], 1.5)), dash: true });
-        items.push(Item::Atom(a));
-        items.push(Item::Gap(4.0 * MM));
+        const BANNER_TOP: f32 = 8.0;
+        let text = vec![Run { text: DRAFT_TEXT.into(), bold: true }];
+        let red = [0xb4, 0x23, 0x18];
+        let st = Style { size: 9.0, color: red, spacing: 0.0, bold: true };
+        let lines = lay.wrap(&text, st, width - 18.0);
+        let text_h = lines.len() as f32 * lay.line_h(st.size);
+        let h = (text_h + 4.0).max(20.0);
+        if mt >= BANNER_TOP + h + 3.0 {
+            let mut ops = vec![Op::Rect { x: ml, y: BANNER_TOP, w: width, h, fill: Some([0xf8, 0xe9, 0xe8]), stroke: Some((red, HAIR)), dash: false }];
+            for (i, line) in lines.iter().enumerate() {
+                let top = BANNER_TOP + (h - text_h) / 2.0 + i as f32 * lay.line_h(st.size);
+                lay.draw_line(&mut ops, line, ml + 9.0, top, width - 18.0, Align::Center, st);
+            }
+            margin_banner = Some(ops);
+        } else {
+            let st = Style { size: 10.5, color: [0x5c, 0x44, 0x00], spacing: 0.0, bold: true };
+            let mut a = Atom::default();
+            let th = lay.para(&mut a.ops, &[text], 9.0, 6.0, width - 18.0, Align::Center, st);
+            a.h = th + 12.0;
+            a.ops.insert(0, Op::Rect { x: 0.75, y: 0.75, w: width - 1.5, h: a.h - 1.5, fill: Some([0xff, 0xf4, 0xce]), stroke: Some(([0xb3, 0x86, 0x00], 1.5)), dash: true });
+            items.push(Item::Atom(a));
+            items.push(Item::Gap(4.0 * MM));
+        }
     }
+    let mut last_block = None;
     for b in &d.blocks {
+        let start = items.len();
         lay.block(b, &mut items, &mut headers);
-        if !matches!(b, Block::PageBreak) {
-            items.push(Item::Gap(5.0 * MM));
+        if matches!(b, Block::PageBreak) {
+            // Only pull content from after the last explicit page break.
+            last_block = None;
+        } else {
+            if items[start..].iter().any(|i| matches!(i, Item::Atom(a) if !a.ops.is_empty())) {
+                last_block = Some(start);
+            }
+            items.push(Item::BlockGap);
         }
     }
-    let mut bottom_items = vec![];
-    for (i, b) in d.bottom.iter().enumerate() {
-        if i > 0 {
-            bottom_items.push(Item::Gap(5.0 * MM));
-        }
-        lay.block(b, &mut bottom_items, &mut headers);
+    // The bottom blocks keep one gap from the last block in the flow.
+    if !d.bottom.is_empty() && matches!(items.last(), Some(Item::BlockGap | Item::Gap(_))) {
+        items.pop();
     }
+    let mut bottom_items = lay.bottom_blocks(&mut headers, 2.0 * MM);
     let laid: usize = items.iter().chain(&bottom_items).map(|i| if let Item::Atom(a) = i { a.ops.len() } else { 0 }).sum();
     if laid > MAX_OPS {
         return Err(too_much(format!("more than {} drawing commands (lines of text, rules, boxes)", MAX_OPS)));
     }
-    let roll = ph <= 0.0;
-    // a receipt roll is as long as its content, up to the longest page there is
-    let mut pager = Pager { pages: vec![], y: mt, top: mt, bottom: if roll { MAX_PAGE_H - mb } else { ph - mb }, left: ml, width, fresh: true, ops: 0 };
-    pager.new_page()?;
-    place_all(&mut pager, &items, &headers)?;
-    if !bottom_items.is_empty() {
-        let h = sum_h(&bottom_items);
-        if !roll {
-            if !pager.fresh && pager.y + 5.0 * MM + h > pager.bottom {
-                pager.new_page()?;
+    let mut gap = normal_gap;
+    let (mut pager, mut orphaned) = paginate(d, width, &items, &bottom_items, &headers, gap)?;
+    if pager.pages.len() > 1 {
+        // Reuse the measured blocks. Only the tightest attempt changes box padding.
+        for (factor, padding) in [(0.6, None), (0.3, Some(1.5 * MM))] {
+            let tighter_bottom = padding.map(|py| lay.bottom_blocks(&mut headers, py));
+            let tighter_gap = normal_gap * factor;
+            let bottom = tighter_bottom.as_deref().unwrap_or(&bottom_items);
+            if let Ok((candidate, candidate_orphaned)) = paginate(d, width, &items, bottom, &headers, tighter_gap) {
+                if candidate.pages.len() < pager.pages.len() {
+                    (pager, orphaned, gap) = (candidate, candidate_orphaned, tighter_gap);
+                    if let Some(bottom) = tighter_bottom {
+                        bottom_items = bottom;
+                    }
+                    break;
+                }
             }
-            // pinned to the foot of the page, when it fits on one
-            if h <= pager.bottom - pager.top {
-                pager.y = pager.bottom - h;
-                pager.fresh = false;
-            }
-        } else if !pager.fresh {
-            pager.y += 5.0 * MM;
         }
-        place_all(&mut pager, &bottom_items, &headers)?;
     }
+    if let Some(start) = last_block.filter(|_| orphaned) {
+        let together = sum_h(&items[start..], gap) + gap + sum_h(&bottom_items, gap);
+        if together <= pager.bottom - pager.top {
+            items.insert(start, Item::Break);
+            if let Ok((joined, false)) = paginate(d, width, &items, &bottom_items, &headers, gap) {
+                pager = joined;
+            }
+        }
+    }
+
+    let roll = ph <= 0.0;
     let n = pager.pages.len();
     // every page of a roll is full length but its last
     let heights: Vec<f32> = (0..n).map(|i| if !roll { ph } else if i + 1 < n { MAX_PAGE_H } else { (pager.y + mb).clamp(pw, MAX_PAGE_H) }).collect();
+    if d.draft {
+        pager.count(n * (1 + margin_banner.as_ref().map_or(0, Vec::len)))?;
+        let mark = "DRAFT";
+        let size = 120.0 * (width / fonts.width(mark, true, 120.0, 0.0)).min(1.0);
+        let x = ml + (width - fonts.width(mark, true, size, 0.0)) / 2.0;
+        for (page, &h) in pager.pages.iter_mut().zip(&heights) {
+            page.insert(0, Op::Text { x, y: h / 2.0 + size / 3.0, size, bold: true, color: [0xf6, 0xe5, 0xe3], spacing: 0.0, text: mark.into() });
+            if let Some(ops) = &margin_banner {
+                page.extend(ops.iter().cloned());
+            }
+        }
+    }
     // footers, now that the page count is known
     if let Some(f) = &d.footer {
         let st = Style { size: 8.0, color: MUTED, spacing: 0.0, bold: false };
@@ -1181,7 +1394,7 @@ pub fn render(d: &Doc) -> Result<Output, String> {
     Ok(Output { bytes, pages: n, warnings })
 }
 
-fn place_all(pager: &mut Pager, items: &[Item], headers: &[Atom]) -> Result<(), String> {
+fn place_all(pager: &mut Pager, items: &[Item], headers: &[Atom], gap: f32) -> Result<(), String> {
     for (i, it) in items.iter().enumerate() {
         match it {
             Item::Break => {
@@ -1189,9 +1402,9 @@ fn place_all(pager: &mut Pager, items: &[Item], headers: &[Atom]) -> Result<(), 
                     pager.new_page()?;
                 }
             }
-            Item::Gap(g) => {
+            Item::BlockGap | Item::Gap(_) => {
                 if !pager.fresh {
-                    pager.y += g;
+                    pager.y += if let Item::Gap(g) = it { *g } else { gap };
                 }
             }
             Item::Atom(a) => {
@@ -1200,7 +1413,7 @@ fn place_all(pager: &mut Pager, items: &[Item], headers: &[Atom]) -> Result<(), 
                     let next = items[i + 1..].iter().find_map(|x| match x {
                         Item::Atom(n) => Some(n.h),
                         Item::Break => Some(0.0),
-                        Item::Gap(_) => None,
+                        Item::BlockGap | Item::Gap(_) => None,
                     });
                     if let Some(nh) = next {
                         if pager.y + a.h + nh > pager.bottom && a.h + nh <= pager.bottom - pager.top {
@@ -1492,7 +1705,7 @@ mod tests {
     use crate::blocks::{page_size, Section};
 
     fn doc(blocks: Vec<Block>) -> Doc {
-        Doc { title: "T".into(), page: page_size("A4"), margin: [40.0; 4], footer: Some("Page {page} of {pages}".into()), color: [0x1d, 0x35, 0x57], size: 9.5, font: None, blocks, bottom: vec![], draft: false }
+        Doc { title: "T".into(), page: page_size("A4"), margin: [40.0; 4], footer: Some("Page {page} of {pages}".into()), color: [0x1d, 0x35, 0x57], fill: None, grid: false, leading: 1.4, gap: None, size: 9.5, font: None, blocks, bottom: vec![], draft: false }
     }
 
     fn text(s: &str) -> Block {
@@ -1501,7 +1714,7 @@ mod tests {
 
     #[test]
     fn a_short_document_is_one_valid_page() {
-        let out = render(&doc(vec![text("Hello Q-2026-0001"), Block::Boxes(vec![BoxDef { share: 1.0, sections: vec![Section { title: Some("ADDRESS".into()), lines: vec![] }] }])])).unwrap();
+        let out = render(&doc(vec![text("Hello Q-2026-0001"), Block::Boxes(vec![BoxDef { share: 1.0, sections: vec![Section { title: Some("ADDRESS".into()), lines: vec![] }], align: Align::Left, joined: false, panel: false, note: vec![] }])])).unwrap();
         assert!(out.bytes.starts_with(b"%PDF-1.7") && out.bytes.ends_with(b"%%EOF\n") || out.bytes.ends_with(b"%%EOF"));
         assert_eq!(out.pages, 1);
         assert!(out.warnings.is_empty());
@@ -1550,7 +1763,7 @@ mod tests {
 
     fn lines_box(n: usize) -> Block {
         let lines = (0..n).map(|i| vec![Run { text: format!("w{}", i), bold: false }]).collect();
-        Block::Boxes(vec![BoxDef { share: 1.0, sections: vec![Section { title: Some("NOTES".into()), lines }] }])
+        Block::Boxes(vec![BoxDef { share: 1.0, sections: vec![Section { title: Some("NOTES".into()), lines }], align: Align::Left, joined: false, panel: false, note: vec![] }])
     }
 
     #[test]
@@ -1568,7 +1781,7 @@ mod tests {
         lay.block(&lines_box(120), &mut items, &mut headers);
         let mut pager = Pager { pages: vec![], y: 40.0, top: 40.0, bottom: 800.0, left: 40.0, width: 500.0, fresh: true, ops: 0 };
         pager.new_page().unwrap();
-        place_all(&mut pager, &items, &headers).unwrap();
+        place_all(&mut pager, &items, &headers, 5.0 * MM).unwrap();
         assert_eq!(pager.pages.len(), 3);
         let mut texts = 0;
         for page in &pager.pages {

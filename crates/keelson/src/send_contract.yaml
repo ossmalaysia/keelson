@@ -20,7 +20,7 @@ entities:
       signature: { type: text, to: signature_html }
       copy: { type: email }
       extra_to: { type: email }
-      files: { type: file, multiple: true, to: attachments }
+      files: { type: file, multiple: true, reuse: true, to: attachments }
       document: { type: ref, entity: Issued, to: attach_document }
       reply: { type: ref, entity: IncomingMail, to: reply_to }
       owner: { type: user }
@@ -79,6 +79,11 @@ entities:
       notice:
         template: "<p>{{ record.detail }}</p>"
         freeze_on: issue
+  Paper:
+    fields:
+      scan: { type: file }
+    access:
+      - { roles: [clerk], allow: [all] }
   Owned:
     fields:
       stage: { type: enum, default: Draft, values: [Draft, Saved] }

@@ -122,21 +122,25 @@ fn kind_of(v: &Value) -> &'static str {
 }
 
 pub fn check_invariants(entity_def: &Value, record: &Value) -> Vec<Violation> {
-    let mut out = vec![];
+    invariant_failures(entity_def, record).map(|(_, v)| v).collect()
+}
+
+/// Each failed invariant alongside its definition, in contract order.
+pub fn invariant_failures<'a>(entity_def: &'a Value, record: &Value) -> impl Iterator<Item = (&'a Value, Violation)> + 'a {
     let b = bindings(entity_def, record);
-    for inv in arr(entity_def, "invariants") {
+    arr(entity_def, "invariants").iter().filter_map(move |inv| {
         let id = inv.get("id").and_then(|m| m.as_str()).unwrap_or("rule");
         let msg = inv.get("message").and_then(|m| m.as_str()).unwrap_or(id);
         let result = inv.get("expr").and_then(|e| e.as_str()).ok_or_else(|| "has no expression".to_string()).and_then(|src| parse(src).and_then(|e| eval(&e, &b)).map_err(|e| e.0));
-        match result {
-            Ok(Value::Bool(true)) | Ok(Value::Null) => {}
-            Ok(Value::Bool(false)) => out.push(viol("invariant_failed", None, msg.to_string())),
+        let failure = match result {
+            Ok(Value::Bool(true)) | Ok(Value::Null) => return None,
+            Ok(Value::Bool(false)) => viol("invariant_failed", None, msg.to_string()),
             // name the kind of value, never the value: it may come from a field the reader cannot see
-            Ok(other) => out.push(viol("rule_error", None, format!("rule `{}` must give true or false, but gave {}", id, kind_of(&other)))),
-            Err(e) => out.push(viol("rule_error", None, format!("rule `{}` could not be checked ({}), so the change is refused", id, e))),
-        }
-    }
-    out
+            Ok(other) => viol("rule_error", None, format!("rule `{}` must give true or false, but gave {}", id, kind_of(&other))),
+            Err(e) => viol("rule_error", None, format!("rule `{}` could not be checked ({}), so the change is refused", id, e)),
+        };
+        Some((inv, failure))
+    })
 }
 
 pub fn check_transition(entity_def: &Value, old: Option<&Value>, new: &Value) -> Vec<Violation> {

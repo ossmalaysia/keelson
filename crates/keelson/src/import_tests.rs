@@ -370,3 +370,94 @@ fn replacing_with_the_same_files_stores_nothing_twice() {
     assert_eq!(w.count("SELECT COUNT(*) FROM _files"), rows + 1);
     assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 1);
 }
+
+#[test]
+fn a_merge_line_sets_only_the_fields_it_gives() {
+    let w = workspace();
+    write_sources(&w);
+    w.import(&sample(), Options::default()).unwrap();
+    // worked on since the import: a field the merge line does not name
+    w.call("PATCH", &format!("Customer/{}", ACME), json!({"email": "buyer@acme.example"})).unwrap();
+    let before = w.call("GET", &format!("Customer/{}", ACME), json!(null)).unwrap();
+    keelson_core::set_ctx("topup", "cli");
+    let r = w
+        .import(&[json!({"entity": "Customer", "id": ACME, "merge": true, "data": {"name": "Acme Sdn Bhd"}}), json!({"entity": "Quotation", "id": Q2, "merge": true, "data": {"status": "ACCEPTED"}})], Options::default())
+        .unwrap_or_else(|e| panic!("{:?}", e));
+    keelson_core::set_ctx("local", "cli");
+    assert_eq!((r.merged["Customer"], r.merged["Quotation"], r.created.len(), r.replaced.len()), (1, 1, 0, 0));
+    let c = w.call("GET", &format!("Customer/{}", ACME), json!(null)).unwrap();
+    assert_eq!((c["name"].as_str(), c["email"].as_str(), c["code"].as_str()), (Some("Acme Sdn Bhd"), Some("buyer@acme.example"), Some("ACME")));
+    assert_eq!(c["version"].as_i64(), before["version"].as_i64().map(|v| v + 1));
+    assert_eq!(c["created_at"], before["created_at"], "created_at is kept");
+    let q2 = w.call("GET", &format!("Quotation/{}", Q2), json!(null)).unwrap();
+    assert_eq!((q2["status"].as_str(), q2["number"].as_str(), q2["attachments"].as_array().map(|a| a.len())), (Some("ACCEPTED"), Some("ACME-2026-Q0007"), Some(2)), "{}", q2);
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 0, "files of fields not given are kept");
+    let (action, actor): (String, String) =
+        w.app.db.query_row("SELECT action, actor FROM _audit WHERE record_id = ?1 ORDER BY rowid DESC LIMIT 1", params![ACME], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((action.as_str(), actor.as_str()), ("import merge: name", "topup"));
+}
+
+#[test]
+fn a_merge_line_swaps_the_files_of_a_field_it_gives() {
+    let w = workspace();
+    write_sources(&w);
+    w.import(&sample(), Options::default()).unwrap();
+    let before = w.call("GET", &format!("Quotation/{}", Q1), json!(null)).unwrap();
+    std::fs::write(w.dir.join("source/q/q1-v2.pdf"), b"%PDF-1.4 revised").unwrap();
+    w.import(&[json!({"entity": "Quotation", "id": Q1, "merge": true, "data": {"pdf": {"file": "q/q1-v2.pdf", "name": "Q0041-v2.pdf"}}})], Options::default()).unwrap();
+    let after = w.call("GET", &format!("Quotation/{}", Q1), json!(null)).unwrap();
+    assert_eq!(after["pdf"]["name"].as_str(), Some("Q0041-v2.pdf"));
+    assert_ne!(after["pdf"]["id"], before["pdf"]["id"]);
+    assert!(files::download(&w.app, &root(), after["pdf"]["id"].as_str().unwrap()).is_ok());
+    // only the pdf's old file is let go: the attachments of Q2 and anything else stay
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 1);
+    assert_eq!(w.count(&format!("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL AND id = '{}'", before["pdf"]["id"].as_str().unwrap())), 1);
+    // null empties a file field and lets its files go
+    w.import(&[json!({"entity": "Quotation", "id": Q2, "merge": true, "data": {"attachments": null}})], Options::default()).unwrap();
+    let q2 = w.call("GET", &format!("Quotation/{}", Q2), json!(null)).unwrap();
+    assert!(q2["attachments"].is_null() || q2["attachments"].as_array().map(|a| a.is_empty()).unwrap_or(false), "{}", q2);
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NOT NULL"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) FROM _files WHERE detached_at IS NULL"), 1, "only Q1's new pdf is still attached");
+}
+
+#[test]
+fn a_merge_line_is_refused_for_a_missing_record_a_bad_shape_or_a_taken_number() {
+    let w = workspace();
+    write_sources(&w);
+    w.import(&sample(), Options::default()).unwrap();
+    let e = w
+        .import(
+            &[
+                json!({"entity": "Customer", "id": "nobody", "merge": true, "data": {"name": "X"}}),
+                json!({"entity": "Customer", "id": ACME, "merge": "yes", "data": {}}),
+                json!({"entity": "Customer", "merge": true, "data": {"name": "X"}}),
+                json!({"entity": "Customer", "id": ACME, "merge": true, "version": 9, "created_at": "2025-01-01T00:00:00Z", "data": {}}),
+            ],
+            Options::default(),
+        )
+        .unwrap_err();
+    for want in ["line 2: `merge` must be true or false", "line 3: a merge line names the record it changes", "line 4: a merge line keeps the record's `created_at`", "line 4: a merge line keeps the record's `version`"] {
+        assert!(e.iter().any(|m| m.contains(want)), "{} in {:?}", want, e);
+    }
+    let e = w.import(&[json!({"entity": "Customer", "id": "nobody", "merge": true, "data": {"name": "X"}})], Options::default()).unwrap_err();
+    assert!(e.iter().any(|m| m.contains("merge: there is no Customer `nobody` to change")), "{:?}", e);
+    // a number another record holds is refused, and nothing is written
+    let e = w.import(&[json!({"entity": "Quotation", "id": Q3, "merge": true, "data": {"number": "ACME-2026-Q0007"}}), json!({"entity": "Customer", "id": ACME, "merge": true, "data": {"name": "Changed"}})], Options::default()).unwrap_err();
+    assert!(e.iter().any(|m| m.contains("must be unique")), "{:?}", e);
+    let c = w.call("GET", &format!("Customer/{}", ACME), json!(null)).unwrap();
+    assert_eq!(c["name"].as_str(), Some("Acme"));
+    // a dry run reports the change and writes nothing
+    let r = w.import(&[json!({"entity": "Customer", "id": ACME, "merge": true, "data": {"name": "Dry"}})], Options { dry_run: true, ..Default::default() }).unwrap();
+    assert_eq!(r.merged["Customer"], 1);
+    assert_eq!(w.call("GET", &format!("Customer/{}", ACME), json!(null)).unwrap()["name"].as_str(), Some("Acme"));
+}
+
+#[test]
+fn a_merge_line_raises_the_series_of_a_number_it_sets() {
+    let w = workspace();
+    write_sources(&w);
+    w.import(&sample(), Options::default()).unwrap();
+    let r = w.import(&[json!({"entity": "Quotation", "id": Q3, "merge": true, "data": {"number": "ACME-2026-Q0012"}})], Options::default()).unwrap();
+    assert!(r.sequences.iter().any(|(_, _, s, n)| s == "ACME-2026-Q{seq}" && *n == 12), "{:?}", r.sequences);
+    assert_eq!(w.count("SELECT last FROM _sequences WHERE series = 'ACME-2026-Q{seq}'"), 12);
+}

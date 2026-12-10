@@ -88,8 +88,44 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="v0.0.10">
+      <h2><a href="#v0.0.10">0.0.10</a> <span class="meta">10 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">Merge duplicate records, start one record from another, a Files page and PDF viewer, email and background jobs that recover on their own, and smaller, faster contract changes.</p>
+      <ul>
+        <li><b>Merge duplicates</b>: a <code>merge:</code> section on an entity lets the roles you name merge one record into another. Everything that links to the duplicate moves to the record you keep, after a preview that shows what will happen, and it is all or nothing. An API key may preview a merge, but only a signed-in person can confirm it. Also on REST and MCP (<code>preview_merge</code>, <code>merge_records</code>). Not yet on the Cloudflare Worker.</li>
+        <li><b>Start a record from another</b>: <code>create_from:</code> puts a button on a record's page, such as <b>Record payment</b> on an invoice, that opens the new record already filled in. Nothing is saved until the person saves it. AI agents use <code>start_from</code>.</li>
+        <li><b>Short codes</b>: <code>code: { from: name, length: 3 }</code> on a unique text field fills an empty code with the first free one made from the name.</li>
+        <li><b>Files page</b>: every file and issued document you may read in one list, with search and filters by type. Each opens the record it belongs to. Also <code>GET /api/v1/files</code> and MCP <code>list_files</code>.</li>
+        <li>A file field with <code>reuse: true</code> can take a file already attached to another record, without storing a second copy.</li>
+        <li><b>PDFs open in the screen</b>, the same on phones and desktops, with zoom, print and download.</li>
+        <li>AI agents can send a file through a one-time link (<code>create_upload_link</code>) instead of writing it out as base64, and fetch a quotation or invoice as a PDF with <code>get_document</code>.</li>
+        <li><b>Document layouts</b> have more options: light heading colours, bordered tables, notes inside a table, joined and shaded boxes, line height and spacing, and text split or bolded by its labels. All are off unless a layout uses them.</li>
+        <li>While a record is being revised, its document opens as the new draft instead of the last issued version.</li>
+        <li><b>Email that could not reach Microsoft 365 is tried again</b> after 1, 5 and 30 minutes when nothing had been sent. The notification names the email and says what went wrong, and admins are told at once when a mailbox sign-in is refused or sending stops.</li>
+        <li>An email's page shows the whole message, every attachment with a link to open it, and the approve button right under it. The <b>Approvals</b> inbox shows the entity's list columns, such as customer and contact, on each outgoing email.</li>
+        <li>Replies quote the earlier thread without tracking links, image placeholders and long gaps.</li>
+        <li><b>Background sync and sending recover after a crash.</b> If they stall, admins get a notification and a waiting email says so. <b>Settings → Connectors</b> shows the state of each job and a restart button; also REST and MCP <code>connector_restart_jobs</code>.</li>
+        <li><b>Smaller contract changes</b>: <code>propose_change</code> and <code>validate_change</code> accept <code>edits</code>, so an AI agent sends only the lines that change, and <code>get_contract</code> can return an outline or one part. A change written against an older version of the contract is refused instead of undoing a newer one.</li>
+        <li>Checking a large contract is faster: a large sales contract went from 13.6 s to 0.5 s (measured with <code>keelson validate</code>).</li>
+        <li>The impact report on a proposed change shows what the change itself brings in and folds what was already true. Owners get a notification when a change is waiting for them.</li>
+        <li><b>Build → Changes</b> loads 25 at a time and reads a report only when you open it. MCP <code>list_changes</code> takes <code>limit</code> and <code>offset</code>, and <code>get_change</code> reads one change.</li>
+        <li><b>Lists start with the newest record</b> when neither you nor the contract chose an order; before, they started with the oldest. Sorting by a link column goes by the name it shows.</li>
+        <li><b>Notifications</b>: unread first, repeats grouped, with dismiss and <b>Clear read</b>. They are removed after 30 days. A button sends a test notification to your own devices, and the small icon on Android is no longer a blank square.</li>
+        <li>An open screen offers <b>Refresh</b> when a newer version of Keelson or of your app is live.</li>
+        <li>Phone layouts for files, summaries and contract tests use one compact row per item, and <code>card:</code> takes a <code>meta</code> line. A related record opens in place to show its own sections.</li>
+        <li><code>format: html</code> on a text field shows the value rendered, safely boxed in, with its source a click away.</li>
+        <li>In automations, <code>find()</code> and <code>count()</code> can match a number field.</li>
+        <li><b>Backups to Cloudflare R2 can use the server's own Cloudflare login</b> (Wrangler), with no keys to paste. The Backups page shows the last list at once and refreshes it in the background.</li>
+        <li><b>Settings → Remote access</b> shows whether a sign-in gate such as Cloudflare Access is in front, and the guide explains how to set one up.</li>
+        <li><code>keelson import</code> lines with <code>&quot;merge&quot;: true</code> change only the fields they give on a record that already exists, and <code>--actor</code> names who made the import in the audit log.</li>
+        <li>The audit log page shows its entries again; it stayed on the loading screen.</li>
+        <li>A formula nested more than 32 levels deep is refused instead of crashing the server.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.10">Downloads and checksums</a></p>
+    </section>
+
     <section class="release" id="v0.0.9">
-      <h2><a href="#v0.0.9">0.0.9</a> <span class="meta">6 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.9">0.0.9</a> <span class="meta">6 Dec 2026</span></h2>
       <p class="summary">Quotations end to end, automations on dates and schedules, a Microsoft 365 mailbox synced into the app and email sent after a person approves it, backups, contract tests, summaries, related records, and moving an existing app onto Keelson.</p>
       <ul>
         <li><b>Values through a link</b>: rules and computed fields can read a linked record, such as <code>quantity * product.price</code> or <code>amount &lt;= customer.credit_limit</code>, up to three links deep. A value read through a link is hidden from anyone who may not read it.</li>

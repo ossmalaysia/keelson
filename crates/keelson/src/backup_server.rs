@@ -2,7 +2,10 @@
 use crate::{backup::{self, Provider}, backup_s3::{Credentials, S3}, remote_access};
 use keelson_core::{backups::Host, remote_access::Refusal};
 use serde_json::{json, Value};
-use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
+use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, thread, time::{Duration, Instant}};
+
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const LIST_ERROR: &str = "Cannot list backups. Check the provider connection.";
 
 fn error(message: &'static str) -> io::Error { io::Error::other(message) }
 fn refusal(err: io::Error) -> Refusal {
@@ -87,13 +90,11 @@ impl Settings {
     }
     fn value(&self) -> Value { json!({"provider": self.provider, "path": self.path, "endpoint": self.endpoint, "region": self.region, "bucket": self.bucket, "account": self.account, "access_key": self.access_key, "secret_key": self.secret_key, "token": self.token, "auth": self.auth, "time": self.time, "recovery_key": self.recovery_key, "path_style": self.path_style, "enabled": self.enabled, "keep": self.keep, "enabled_at": self.enabled_at}) }
 
-    /// `root` is the private backups folder, where a Cloudflare sign-in is kept;
-    /// `wrangler` the program that holds this server's own Cloudflare login.
-    pub(crate) fn provider(&self, root: &Path, wrangler: &str) -> io::Result<Box<dyn Provider>> {
+    fn provider(&self, manager: &Manager) -> io::Result<Box<dyn Provider + Send>> {
         match self.provider.as_str() {
             "folder" if !self.path.is_empty() => Ok(Box::new(backup::Folder(self.path.clone().into()))),
-            "r2" if self.auth == "signin" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), signed_in_token(root.to_path_buf()))?)),
-            "r2" if self.auth == "wrangler" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), wrangler_token(wrangler.into()))?)),
+            "r2" if self.auth == "signin" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), signed_in_token(manager.root.clone()))?)),
+            "r2" if self.auth == "wrangler" => Ok(Box::new(crate::backup_r2::Rest::new(self.account.clone(), self.bucket.clone(), cached_wrangler_token(manager.wrangler.clone(), manager.wrangler_cache.clone()))?)),
             "s3" | "r2" => Ok(Box::new(S3::new(self.endpoint.clone(), self.region.clone(), self.bucket.clone(), Credentials { access: self.access_key.clone(), secret: self.secret_key.clone() }, self.path_style)?)),
             _ => Err(error("choose a backup provider")),
         }
@@ -148,12 +149,98 @@ fn next(s: &Settings, status: &Status, now: u64, off_ms: i64) -> Option<u64> {
         && !status.success_ms.is_some_and(|last| last >= yesterday);
     Some(if missed { now } else { (today + time).max(now) })
 }
+#[derive(Default)]
+struct WranglerToken { generation: u64, value: Option<(String, Instant)> }
+type WranglerCache = Arc<Mutex<WranglerToken>>;
+type Archives = Arc<[(String, u64)]>;
+type ArchiveKey = (Value, Vec<Value>);
+#[derive(Clone)]
+struct ArchiveListing { at: Instant, listed_at: String, items: Archives, failed: bool }
+#[derive(Default)]
+struct ArchiveCache {
+    generation: u64, key: Option<ArchiveKey>, entry: Option<ArchiveListing>, listing: bool,
+    #[cfg(test)]
+    completed: usize,
+    #[cfg(test)]
+    started: usize,
+}
+impl ArchiveCache {
+    fn clear(&mut self) {
+        self.generation += 1;
+        self.key = None;
+        self.entry = None;
+        self.listing = false;
+    }
+}
+#[derive(Default)]
+struct ArchiveLists { cache: Mutex<ArchiveCache>, ready: Condvar }
+impl ArchiveLists {
+    fn select(&self, cache: &mut ArchiveCache, key: Option<ArchiveKey>) {
+        if cache.key != key {
+            cache.clear();
+            cache.key = key;
+            self.ready.notify_all();
+        }
+    }
+    fn begin(self: &Arc<Self>, cache: &mut ArchiveCache) -> ArchiveFetch {
+        cache.listing = true;
+        #[cfg(test)]
+        { cache.started += 1; }
+        ArchiveFetch { lists: self.clone(), generation: Some(cache.generation) }
+    }
+}
+struct ArchiveFetch { lists: Arc<ArchiveLists>, generation: Option<u64> }
+impl ArchiveFetch {
+    fn list(mut self, provider: io::Result<Box<dyn Provider + Send>>, wrangler: &WranglerCache) -> Option<io::Result<ArchiveListing>> {
+        let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.and_then(|p| p.list())))
+            .unwrap_or_else(|_| Err(error("backup listing panicked")));
+        let result = items.map(|items| ArchiveListing {
+            at: Instant::now(), listed_at: keelson_core::now(), items: items.into(), failed: false,
+        }).inspect_err(|_| forget_wrangler_token(wrangler));
+        self.finish(Some(&result)).then_some(result)
+    }
+    fn finish(&mut self, result: Option<&io::Result<ArchiveListing>>) -> bool {
+        let Some(generation) = self.generation.take() else { return false; };
+        let mut cache = self.lists.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        // A clear or key change can let a new listing start before this one finishes.
+        let current = cache.generation == generation;
+        if current {
+            cache.listing = false;
+            match result {
+                Some(Ok(entry)) => cache.entry = Some(entry.clone()),
+                Some(Err(_)) => { if let Some(entry) = &mut cache.entry { entry.failed = true; } }
+                None => {}
+            }
+        }
+        #[cfg(test)]
+        { cache.completed += 1; }
+        self.lists.ready.notify_all();
+        current
+    }
+}
+impl Drop for ArchiveFetch { fn drop(&mut self) { self.finish(None); } }
+
+fn spawn_backup_thread(f: impl FnOnce() + Send + 'static) -> io::Result<thread::JoinHandle<()>> {
+    #[cfg(test)]
+    let f = crate::backup_s3::Http::inherit_stub(f);
+    thread::Builder::new().spawn(f)
+}
+fn forget_wrangler_token(cache: &WranglerCache) {
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.generation += 1;
+    cache.value = None;
+}
+
 /// `wrangler` is the Wrangler program for the server's own Cloudflare login.
-pub struct Manager { root: PathBuf, db: String, contract: String, signins: crate::signin::Signins, wrangler: String }
+pub struct Manager {
+    root: PathBuf, db: String, contract: String, signins: crate::signin::Signins, wrangler: String,
+    wrangler_cache: WranglerCache, archives: Arc<ArchiveLists>,
+}
 impl Manager {
     pub fn new(contract: &str, db: &str) -> Arc<Self> { Self::with_wrangler(contract, db, crate::wrangler::command()) }
     pub(crate) fn with_wrangler(contract: &str, db: &str, wrangler: String) -> Arc<Self> {
-        Arc::new(Self { root: remote_access::Paths::for_server(contract, db).dir.join("backups"), db: db.into(), contract: contract.into(), signins: Default::default(), wrangler })
+        Arc::new(Self { root: remote_access::Paths::for_server(contract, db).dir.join("backups"), db: db.into(), contract: contract.into(),
+            signins: Default::default(), wrangler, wrangler_cache: Default::default(), archives: Default::default() })
     }
     fn prepare(&self) -> io::Result<()> {
         let parent = self.root.parent().unwrap_or(Path::new("."));
@@ -177,7 +264,42 @@ impl Manager {
     fn write_status(&self, state: &Status) -> io::Result<()> { save(&self.root.join("status.json"), &state.value()) }
     pub(crate) fn saved_provider(&self) -> io::Result<Box<dyn Provider>> {
         self.prepare()?;
-        self.settings()?.ok_or_else(|| error("set up backups first"))?.provider(&self.root, &self.wrangler)
+        Ok(self.settings()?.ok_or_else(|| error("set up backups first"))?.provider(self)?)
+    }
+    fn clear_wrangler_token(&self) { forget_wrangler_token(&self.wrangler_cache); }
+    fn clear_archives(&self) {
+        self.archives.cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.archives.ready.notify_all();
+    }
+    fn warm_archives(&self) -> io::Result<()> {
+        self.prepare()?;
+        let mut cache = self.archives.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(settings) = self.settings()? else { return Ok(()); };
+        self.archives.select(&mut cache, Some((settings.public(), self.state()?.runs)));
+        if cache.entry.is_some() || cache.listing { return Ok(()); }
+        let fetch = self.archives.begin(&mut cache);
+        drop(cache);
+        let provider = settings.provider(self);
+        drop(settings);
+        let _ = fetch.list(provider, &self.wrangler_cache);
+        Ok(())
+    }
+    pub(crate) fn warm_at_start(self: &Arc<Self>) {
+        if crate::backends::is_postgres_url(&self.db) || !self.root.join("settings.json").exists() { return; }
+        let manager = self.clone();
+        let _ = spawn_backup_thread(move || { let _ = manager.warm_archives(); });
+    }
+    #[cfg(test)]
+    pub(crate) fn age_archive_list(&self) {
+        let mut cache = self.archives.cache.lock().unwrap();
+        cache.entry.as_mut().unwrap().at = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+    }
+    #[cfg(test)]
+    pub(crate) fn wait_for_archive_listings(&self, completed: usize) -> usize {
+        let cache = self.archives.cache.lock().unwrap();
+        let (cache, _) = self.archives.ready.wait_timeout_while(cache, Duration::from_secs(5), |cache| cache.completed < completed).unwrap();
+        assert!(cache.completed >= completed, "timed out waiting for archive listings");
+        cache.started
     }
     /// The app's time zone (`app.timezone`, a fixed offset) in milliseconds from UTC; UTC when unreadable.
     fn offset_ms(&self) -> i64 {
@@ -231,13 +353,15 @@ impl Manager {
         if s.provider == "r2" {
             s.endpoint = format!("https://{}.r2.cloudflarestorage.com", s.account); s.region = "auto".into(); s.path_style = true;
         }
-        s.provider(&self.root, &self.wrangler)?;
+        s.provider(self)?;
         let generated = old.is_none() || body["rotate_key"] == true;
         if generated { s.recovery_key = backup::key_text(&backup::random()?); }
         let mut status = self.state()?;
         status.next_run = next(&s, &status, keelson_core::unix_millis(), self.offset_ms()).map(keelson_core::iso);
         self.write_status(&status)?;
         save(&self.root.join("settings.json"), &s.value())?;
+        self.clear_wrangler_token();
+        self.clear_archives();
         let mut out = json!({"settings": s.public()});
         if generated { out["recovery_key"] = json!(s.recovery_key); }
         Ok(out)
@@ -259,6 +383,10 @@ impl Manager {
         self.write_status(state)
     }
     pub(crate) fn run(&self, scheduled: bool) -> io::Result<Value> {
+        self.run_once(scheduled)?.unwrap_or_else(|| Ok(json!({"skipped": true})))
+    }
+    // Once an attempt starts, even a failed run may leave a new archive to list.
+    fn run_once(&self, scheduled: bool) -> io::Result<Option<io::Result<Value>>> {
         self.prepare()?;
         let _lock = self.run_lock()?;
         let s = self.settings()?.ok_or_else(|| error("set up backups first"))?;
@@ -272,14 +400,15 @@ impl Manager {
         }
         self.notify(&mut status)?;
         let now = keelson_core::unix_millis();
-        if scheduled && !next(&s, &status, now, self.offset_ms()).is_some_and(|t| t <= now) { return Ok(json!({"skipped": true})); }
+        if scheduled && !next(&s, &status, now, self.offset_ms()).is_some_and(|t| t <= now) { return Ok(None); }
+        self.clear_wrangler_token();
         let failed_before = status.last_error.is_some();
         status.last_attempt = Some(keelson_core::iso(now));
         status.last_error = Some(INTERRUPTED.into());
         self.write_status(&status)?;
         let started = Instant::now();
         let result = (|| {
-            let provider = s.provider(&self.root, &self.wrangler)?;
+            let provider = s.provider(self)?;
             let result = crate::backup_cli::publish(&self.db, &self.contract, provider.as_ref(), &backup::parse_key(&s.recovery_key)?)?;
             backup::retain(provider.as_ref(), &result.2, s.keep)?;
             Ok::<_, io::Error>(result)
@@ -298,46 +427,90 @@ impl Manager {
         status.runs.insert(0, json!({"created_at": status.last_attempt, "size": result.as_ref().ok().map(|r| r.1), "duration_ms": status.duration_ms, "error": status.last_error}));
         status.runs.truncate(s.keep);
         status.next_run = next(&s, &status, now, self.offset_ms()).map(keelson_core::iso);
-        self.write_status(&status)?;
-        self.notify(&mut status)?;
-        result.map(|(name, size, _)| json!({"name": name, "size": size})).map_err(|_| error("backup failed; see backup status"))
+        let written = self.write_status(&status);
+        self.clear_archives();
+        Ok(Some((|| {
+            written?;
+            self.notify(&mut status)?;
+            result.map(|(name, size, _)| json!({"name": name, "size": size})).map_err(|_| error("backup failed; see backup status"))
+        })()))
     }
     pub fn start(self: &Arc<Self>) {
         if crate::backends::is_postgres_url(&self.db) { return; }
+        self.warm_at_start();
         let manager = self.clone();
-        std::thread::spawn(move || loop {
-            if manager.root.join("settings.json").exists() && manager.run(true).is_err() {
-                eprintln!("keelson: backups: scheduled run failed; check Settings > Backups and private state files");
+        let _ = spawn_backup_thread(move || loop {
+            if manager.root.join("settings.json").exists() {
+                let result = manager.run_once(true);
+                if matches!(&result, Err(_) | Ok(Some(Err(_)))) {
+                    eprintln!("keelson: backups: scheduled run failed; check Settings > Backups and private state files");
+                }
+                if matches!(result, Ok(Some(_))) { let _ = manager.warm_archives(); }
             }
-            std::thread::sleep(Duration::from_secs(60));
-        });
+            thread::sleep(Duration::from_secs(60));
+        }).expect("cannot start backup scheduler");
     }
     fn status(&self) -> io::Result<Value> {
         self.prepare()?;
-        let settings = self.settings()?;
-        let state = self.state()?;
+        loop {
+            // Read the key and select the listing together so requests cannot install snapshots out of order.
+            let mut cache = self.archives.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let settings = self.settings()?;
+            let state = self.state()?;
+            let key = settings.as_ref().map(|s| (s.public(), state.runs.clone()));
+            self.archives.select(&mut cache, key);
+            let entry = cache.entry.clone();
+            if entry.is_none() && cache.listing {
+                drop(self.archives.ready.wait(cache).unwrap_or_else(PoisonError::into_inner));
+                continue;
+            }
+            let fetch = (settings.is_some() && !cache.listing && entry.as_ref().is_none_or(|entry| entry.at.elapsed() > CACHE_TTL || entry.failed))
+                .then(|| self.archives.begin(&mut cache));
+            drop(cache);
+
+            let mut out = self.status_value(settings.as_ref(), &state);
+            let Some(s) = settings else { return Ok(out); };
+            out["settings"] = s.public();
+            let Ok(app) = self.app() else { out["list_error"] = json!(LIST_ERROR); return Ok(out); };
+            let listed = if let Some(fetch) = fetch {
+                let provider = s.provider(self);
+                drop(s);
+                if let Some(entry) = entry {
+                    let wrangler = self.wrangler_cache.clone();
+                    let _ = spawn_backup_thread(move || { let _ = fetch.list(provider, &wrangler); });
+                    Ok(entry)
+                } else {
+                    let Some(listed) = fetch.list(provider, &self.wrangler_cache) else { continue; };
+                    listed
+                }
+            } else {
+                Ok(entry.expect("an archive listing was found or requested"))
+            };
+            match listed {
+                Ok(entry) => {
+                    out["listed_at"] = json!(entry.listed_at);
+                    if entry.failed { out["list_error"] = json!(LIST_ERROR); }
+                    out["backups"] = json!(entry.items.iter().filter(|(n, _)| backup::matches_app(n, &app)).map(|(name, size)| {
+                        let stamp = &name[name.len()-20..name.len()-5];
+                        let date = format!("{}-{}-{}T{}:{}:{}Z", &stamp[..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13], &stamp[13..15]);
+                        json!({"name": name, "size": size, "created_at": date})
+                    }).collect::<Vec<_>>());
+                }
+                Err(_) => out["list_error"] = json!(LIST_ERROR),
+            }
+            return Ok(out);
+        }
+    }
+    fn status_value(&self, settings: Option<&Settings>, state: &Status) -> Value {
         let running = self.run_lock().is_err();
-        let mut out = json!({"available": true, "configured": settings.is_some(), "running": running, "status": {
+        json!({"available": true, "configured": settings.is_some(), "running": running, "status": {
             "last_attempt": state.last_attempt, "last_success": state.last_success, "last_error": if running && state.last_error.as_deref() == Some(INTERRUPTED) { None } else { state.last_error.as_ref() },
             "size": state.size, "duration_ms": state.duration_ms, "runs": state.runs,
-            "next_run": settings.as_ref().and_then(|s| next(s, &state, keelson_core::unix_millis(), self.offset_ms())).map(keelson_core::iso)
+            "next_run": settings.and_then(|s| next(s, state, keelson_core::unix_millis(), self.offset_ms())).map(keelson_core::iso)
         }, "token_url": crate::backup_r2::token_url(), "backups": [],
             "cloudflare_signin": {"available": crate::signin::cloudflare().is_some(), "connected": read(&self.root.join(SIGNIN_FILE)).ok().flatten().is_some(),
                 "callback_path": crate::signin::CALLBACK},
-            "wrangler": {"available": crate::wrangler::available(&self.wrangler)}});
-        if let Some(s) = settings {
-            out["settings"] = s.public();
-            let listed = (|| {
-                let app = self.app()?;
-                Ok::<_, io::Error>(s.provider(&self.root, &self.wrangler)?.list()?.into_iter().filter(|(n, _)| backup::matches_app(n, &app)).map(|(name, size)| {
-                    let stamp = &name[name.len()-20..name.len()-5];
-                    let date = format!("{}-{}-{}T{}:{}:{}Z", &stamp[..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13], &stamp[13..15]);
-                    json!({"name": name, "size": size, "created_at": date})
-                }).collect::<Vec<_>>())
-            })();
-            match listed { Ok(items) => out["backups"] = json!(items), Err(_) => out["list_error"] = json!("Cannot list backups. Check the provider connection.") }
-        }
-        Ok(out)
+            "wrangler": {"available": crate::wrangler::available(&self.wrangler)}})
     }
 }
 impl Host for Manager {
@@ -350,7 +523,13 @@ impl Host for Manager {
             "status" => self.status(),
             "settings" => self.update(body),
             "run" => self.run(false),
-            "check" => { self.saved_provider()?.check()?; Ok(json!({"ok": true})) }
+            "check" => {
+                self.clear_wrangler_token();
+                let checked = self.saved_provider().and_then(|p| p.check());
+                self.clear_archives();
+                checked?;
+                Ok(json!({"ok": true}))
+            }
             "cloudflare-start" => {
                 let client = crate::signin::cloudflare().ok_or_else(|| error("Cloudflare sign-in is not set up on this server"))?;
                 let redirect = crate::signin::redirect_for(body["origin"].as_str().unwrap_or(""))?;
@@ -361,6 +540,7 @@ impl Host for Manager {
                 let now = keelson_core::unix_millis();
                 let (client, grant) = self.signins.finish(&crate::backup_s3::Http::new(), body["state"].as_str().unwrap_or(""), body["code"].as_str().unwrap_or(""), now)?;
                 save_signin(&self.root, &client.id, &grant)?;
+                self.clear_archives();
                 let accounts = crate::backup_r2::Cloudflare::signed_in(grant.access).accounts()?;
                 Ok(json!({"accounts": accounts.into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>()}))
             }
@@ -371,6 +551,7 @@ impl Host for Manager {
                     if let Ok(grant) = crate::signin::Grant::parse(&v) { crate::signin::revoke(&crate::backup_s3::Http::new(), &client, &grant); }
                 }
                 match fs::remove_file(&path) { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(error("cannot save backup state")), _ => {} }
+                self.clear_archives();
                 Ok(json!({"ok": true}))
             }
             "verify" | "buckets" | "create-bucket" => {
@@ -422,13 +603,22 @@ fn signed_in_token(root: PathBuf) -> crate::backup_r2::Token {
 
 /// A token from the server's Wrangler login, asked for again after five minutes
 /// (Wrangler's own tokens last about an hour and it renews them itself).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wrangler_token(program: String) -> crate::backup_r2::Token {
-    let cached = std::sync::Mutex::new(None::<(String, std::time::Instant)>);
+    cached_wrangler_token(program, Default::default())
+}
+fn cached_wrangler_token(program: String, cached: WranglerCache) -> crate::backup_r2::Token {
     Box::new(move || {
-        let mut cached = cached.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((token, at)) = cached.as_ref() { if at.elapsed() < std::time::Duration::from_secs(300) { return Ok(token.clone()); } }
+        let generation = {
+            let mut cached = cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((token, at)) = &cached.value { if at.elapsed() < CACHE_TTL { return Ok(token.clone()); } }
+            cached.value = None;
+            cached.generation
+        };
+        // Wrangler may renew its login over the network. Let a run proceed independently of warming.
         let token = crate::wrangler::token(&program)?;
-        *cached = Some((token.clone(), std::time::Instant::now()));
+        let mut cached = cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if cached.generation == generation { cached.value = Some((token.clone(), Instant::now())); }
         Ok(token)
     })
 }

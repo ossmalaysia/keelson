@@ -1,0 +1,82 @@
+app: {timezone: "+08:00"}
+roles:
+  boss: {title: Boss}
+  clerk: {title: Clerk}
+  viewer: {title: Viewer}
+  payer: {title: Pays but does not allocate}
+entities:
+  Customer:
+    label: name
+    fields:
+      name: {type: text}
+      owner: {type: text}
+    access:
+      - {roles: [boss, viewer, payer], allow: [read]}
+      - {roles: [clerk], allow: [read], where: "owner == user.name"}
+  Invoice:
+    label: number
+    fields:
+      number: {type: text}
+      customer: {type: ref, entity: Customer, required: true}
+      currency: {type: enum, values: [MYR, SGD], default: MYR}
+      total: {type: money}
+      status: {type: enum, values: [DRAFT, ISSUED, PAID], default: DRAFT}
+      margin: {type: money, read: [boss]}
+    computed:
+      paid: {type: money, rollup: {entity: Allocation, via: document, op: sum, field: amount, where: "payment.status == 'CONFIRMED'"}}
+      waiting: {type: money, rollup: {entity: Allocation, via: document, op: sum, field: amount, where: "payment.status == 'WAITING'"}}
+      outstanding: {type: money, expr: "round(total - coalesce(paid, 0) - coalesce(waiting, 0), 2)"}
+    access:
+      - {roles: [boss, viewer, payer], allow: [read]}
+      - {roles: [clerk], allow: [read], where: "customer.owner == user.name"}
+    create_from:
+      record_payment:
+        title: Record payment
+        when: "status == 'ISSUED' && outstanding > 0"
+        create: Payment
+        fill: {customer: customer, currency: currency, amount: outstanding, date: today(), notes: "'For ' + number"}
+        line:
+          entity: Allocation
+          fill: {document: id}
+          copy: {amount: amount}
+      bonus:
+        title: Pay the margin
+        create: Payment
+        fill: {customer: customer, amount: margin}
+      plain:
+        create: Payment
+        fill: {customer: customer}
+  Payment:
+    fields:
+      customer: {type: ref, entity: Customer, required: true}
+      currency: {type: enum, values: [MYR, SGD], default: MYR}
+      amount: {type: money, required: true}
+      date: {type: date}
+      notes: {type: text}
+      status: {type: enum, values: [WAITING, CONFIRMED], default: WAITING}
+    computed:
+      allocated: {type: money, rollup: {entity: Allocation, via: payment, op: sum, field: amount}}
+    invariants:
+      - {id: within, expr: "coalesce(allocated, 0) <= amount", message: "The allocations add up to more than the payment"}
+    lifecycle:
+      field: status
+      initial: WAITING
+      states: [WAITING, CONFIRMED]
+      transitions:
+        - {name: confirm, from: [WAITING], to: CONFIRMED, roles: [boss]}
+    access:
+      - {roles: [boss, viewer], allow: [read]}
+      - {roles: [boss, payer], allow: [create, update]}
+      - {roles: [clerk], allow: [read, create, update], where: "customer.owner == user.name"}
+  Allocation:
+    fields:
+      payment: {type: ref, entity: Payment, required: true, part_of: true}
+      document: {type: ref, entity: Invoice, required: true}
+      amount: {type: money, required: true}
+    invariants:
+      - {id: same_customer, expr: "document.customer == payment.customer", message: "A payment pays its own customer's invoices"}
+      - {id: issued, expr: "document.status == 'ISSUED'", message: "Only an issued invoice is paid"}
+    access:
+      - {roles: [boss, viewer], allow: [read]}
+      - {roles: [boss], allow: [create, update, delete]}
+      - {roles: [clerk], allow: [read, create, update, delete], where: "document.customer.owner == user.name"}

@@ -890,6 +890,32 @@ pub fn freezes(edef: &Value, mv: Option<&Value>) -> bool {
     !due(&defs(edef), mv).is_empty()
 }
 
+/// Is the record in a non-terminal state it could reach without issuing?
+fn before_freeze(edef: &Value, ddef: &Value, rec: &Value) -> bool {
+    let Some(freeze_on) = ddef["freeze_on"].as_str() else { return false };
+    let lc = &edef["lifecycle"];
+    let Some(initial) = lc["initial"].as_str() else { return false };
+    let Some(state) = lc["field"].as_str().and_then(|f| rec.get(f)).and_then(Value::as_str) else { return false };
+    if lc["terminal"].as_array().into_iter().flatten().any(|s| s.as_str() == Some(state)) {
+        return false;
+    }
+    let mut reached = BTreeSet::from([initial]);
+    let mut todo = vec![initial];
+    while let Some(from) = todo.pop() {
+        if from == state {
+            return true;
+        }
+        for t in lc["transitions"].as_array().into_iter().flatten().filter(|t| t["name"].as_str() != Some(freeze_on)) {
+            if t["from"].as_array().into_iter().flatten().any(|s| s.as_str() == Some(from)) {
+                if let Some(to) = t["to"].as_str().filter(|to| reached.insert(*to)) {
+                    todo.push(to);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A customer or supplier document is kept with the rights of whoever makes
 /// the move. If they may not read something the audience would be shown (a
 /// field, a total or lookup worked out from records they cannot read, a
@@ -1357,7 +1383,9 @@ fn frozen(db: &Connection, ent: &str, id: &str, doc: &str, version: Option<i64>)
 }
 
 /// The newest kept version of a declared document, preferring its PDF.
-pub(crate) fn newest_kept(app: &crate::App, ent: &str, id: &str, reader: Option<&Actor>) -> Result<(String, &'static str, Vec<u8>), String> {
+/// The newest kept version of a record's document: its file name, type, bytes and the
+/// address that opens that version (the one the Files page lists).
+pub(crate) fn newest_kept(app: &crate::App, ent: &str, id: &str, reader: Option<&Actor>) -> Result<(String, &'static str, Vec<u8>, String), String> {
     let edef = &app.contract["entities"][ent];
     let refused = || format!("You cannot read the {} attached by this email", ent);
     if let Some(reader) = reader {
@@ -1383,7 +1411,8 @@ pub(crate) fn newest_kept(app: &crate::App, ent: &str, id: &str, reader: Option<
     } else {
         ("html", "text/html", read(f.file_id.as_deref().ok_or_else(missing)?)?)
     };
-    Ok((with_ext(&f.filename, ext), mime, bytes))
+    let url = format!("/api/v1/documents/{}/{}/{}?version={}&format={}", ent, id, doc, version, ext);
+    Ok((with_ext(&f.filename, ext), mime, bytes, url))
 }
 
 
@@ -1437,15 +1466,53 @@ fn may_open(db: &Connection, contract: &Value, ent: &str, edef: &Value, ddef: &V
     true
 }
 
+/// Every kept version this person may open, for the Files page: the record's
+/// readable and `may_open` passes, the same as opening it from the record.
+/// Each is `{entity, record_id, doc, title, version, name, mime, size, at, url}`.
+pub(crate) fn kept_files(db: &Connection, contract: &Value, actor: &Actor) -> Vec<Value> {
+    let mut keys: Vec<(String, String, String)> = vec![];
+    if let Ok(mut st) = db.prepare("SELECT DISTINCT entity, record_id, doc FROM _documents") {
+        if let Ok(rows) = st.query_map(params![], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+            keys.extend(rows.flatten());
+        }
+    }
+    let mut out = vec![];
+    for (ent, id, doc) in keys {
+        let Some(edef) = contract.get("entities").and_then(|e| e.get(&ent)) else { continue };
+        let defs = defs(edef);
+        let Some(ddef) = defs.get(&doc) else { continue };
+        if readable(contract, db, actor, &ent, &id).is_err() {
+            continue;
+        }
+        let title = ddef.get("title").and_then(|t| t.as_str()).unwrap_or(&doc).to_string();
+        for f in frozen(db, &ent, &id, &doc, None) {
+            if !may_open(db, contract, &ent, edef, ddef, actor, &f) {
+                continue;
+            }
+            let (ext, mime, size) = if f.has_pdf() { ("pdf", "application/pdf", f.pdf_size.unwrap_or(f.size)) } else { ("html", "text/html", f.size) };
+            out.push(json!({"entity": ent, "record_id": id, "doc": doc, "title": title, "version": f.version,
+                "name": with_ext(&f.filename, ext), "mime": mime, "size": size, "at": f.rendered_at,
+                "url": format!("/api/v1/documents/{}/{}/{}?version={}&format={}", ent, id, doc, f.version, ext)}));
+        }
+    }
+    out
+}
+
 /// `GET /api/v1/documents/{Entity}/{id}`: the documents of a record and their kept versions.
 pub fn list(db: &Connection, contract: &Value, actor: &Actor, ent: &str, id: &str) -> Result<Value, ApiErr> {
-    let (edef, _) = readable(contract, db, actor, ent, id)?;
+    let (edef, rec) = readable(contract, db, actor, ent, id)?;
     let items: Vec<Value> = defs(edef)
         .iter()
         .map(|(name, ddef)| {
-            json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
+            let versions: Vec<_> = frozen(db, ent, id, name, None).iter().map(|f| f.json(may_open(db, contract, ent, edef, ddef, actor, f))).collect();
+            let draft_current = !versions.is_empty() && before_freeze(edef, ddef, &rec);
+            let mut item = json!({"name": name, "title": ddef.get("title").and_then(|t| t.as_str()).unwrap_or(name), "audience": audience(ddef),
                 "freeze_on": ddef.get("freeze_on"), "url": format!("/api/v1/documents/{}/{}/{}", ent, id, name), "pdf": is_layout(ddef),
-                "versions": frozen(db, ent, id, name, None).iter().map(|f| f.json(may_open(db, contract, ent, edef, ddef, actor, f))).collect::<Vec<_>>()})
+                "versions": versions});
+            if draft_current {
+                item["draft_current"] = json!(true);
+            }
+            item
         })
         .collect();
     Ok(json!({"items": items}))
@@ -1474,9 +1541,9 @@ pub fn is_html(path: &str, query: &str) -> bool {
 }
 
 /// `GET /api/v1/documents/{Entity}/{id}/{doc}`: the latest kept version, a
-/// given `?version=N`, or (none kept yet, or `?preview=1`) a draft rendered
-/// now. `?format=json` gives the data object instead of HTML, and
-/// `?format=pdf` a layout's PDF.
+/// given `?version=N`, or a draft rendered now (none kept yet, back before
+/// issue, or `?preview=1`). `?format=json` gives the data object instead of
+/// HTML, and `?format=pdf` a layout's PDF.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, actor: &Actor, ent: &str, id: &str, doc: &str, query: &str, json_only: bool) -> Result<Served, ApiErr> {
     let (edef, rec) = readable(contract, db, actor, ent, id)?;
@@ -1493,7 +1560,7 @@ pub fn serve(db: &Connection, contract: &Value, files: Option<&dyn FileStore>, a
         None => None,
     };
     let preview = q.get("preview").map(|p| p == "1" || p == "true").unwrap_or(false);
-    let kept = if preview && version.is_none() { None } else { frozen(db, ent, id, doc, version).pop() };
+    let kept = if version.is_none() && (preview || before_freeze(edef, ddef, &rec)) { None } else { frozen(db, ent, id, doc, version).pop() };
     if version.is_some() && kept.is_none() {
         return Err(not_found(format!("{} `{}` has no version {} of `{}`", ent, id, version.unwrap_or(0), doc)));
     }

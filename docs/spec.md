@@ -237,6 +237,9 @@ Field flags: `required`, `unique`, `immutable`, `searchable`, `indexed`, `pii`, 
 
 - **`pii`** = personal data about an individual (PDPA): masked for roles without explicit access, never stored in audit values, masked in AI context, subject to retention and data-subject export/delete.
 - **`sensitive`** = business-confidential, not personal (cost, margin): hidden from roles without access and excluded from AI context at `masked_sample` level, but not subject to PDPA workflows.
+- **`file_kind`** (entity option): the name of an `enum` or `text` field of the entity whose value is the "document type" of each file the record holds, on the Files page and in `GET /api/v1/files` (`file_kind: kind` on a Document). Without it a record's files use the entity's title. The check refuses any other field type or an unknown field.
+- **`code`** (text field with `unique: true`): `code: { from: name, length: 3, drop: [SDN, BHD] }`. On create, an empty value is filled with the first free code made from the `from` text field: its initials, then more letters of its words, exactly `length` characters (2–20), the trailing words in `drop` left off (a legal form), `X` for anything still missing; a taken code gets 2, 3, ... with the letters cut short to keep the length (`SK2`, `S10`). A value typed in is kept as typed; when it is taken, the `not_unique` refusal names the next free code for the record's name. When every code tried for the name is taken, the create is refused (`no_free_code`) and a code must be typed. A code field is never left empty (it counts as filled for numbering patterns), and the length is the contract's: the core fixes none.
+- **`format: html`** (text field, stored or computed): the value is HTML, such as an email signature. Only the screen changes: the read view shows it rendered in a sandboxed frame (no scripts, no forms, no same-origin access; links open in a new tab), with a Source button for the markup as written; the form edits the markup in a text box with a live preview under it; a list cell shows its text without tags. The value is stored, checked, computed and served on REST and MCP exactly as written, so the AI agent reads and writes the markup itself. Any other `format`, or `html` on another type, is refused when the contract loads.
 - `unique` on a soft-delete entity compiles to a partial unique index (`WHERE deleted_at IS NULL`) on Postgres and SQLite.
 
 System columns added by the compiler (not declared): `id uuid v7`, `created_at`, `created_by`, `updated_at`, `updated_by`, `row_version bigint` (optimistic concurrency), `deleted_at` (soft delete, when entity `soft_delete: true`, default true).
@@ -335,11 +338,54 @@ The `unknown` state also needs explicit moves to the `sent` and `failed` states 
 `connector`, so the worker can record the outcome of a later lookup. The lifecycle holds
 status, and result moves still obey guards and locks.
 
+`GET /api/v1/connectors` and MCP `connector_status` include `jobs` for admins.
+`GET /api/v1/connectors/jobs` returns that same block on its own.
+
+| `jobs` field | Value |
+|---|---|
+| `state` | `running`, `stalled`, or `not_started` |
+| `last_tick` | When the worker last finished a tick, in Unix milliseconds, or `null` |
+| `interval_seconds` | Normal time between ticks, `30` |
+| `stalled_since` | The last finished tick's time, or the worker's start time if no tick finished, in Unix milliseconds. `null` while healthy |
+| `last_error` | `{message, at}` from the latest tick error or panic. `at` is Unix milliseconds. `null` until an error has been recorded |
+| `restarts` | Number of replacements for an exited worker since the server started |
+| `disk_free_bytes` | Space available to the server on the data directory's filesystem, when measurable |
+| `queue` | `{waiting, oldest_at}` for send attempts in `queued` state only. `oldest_at` is an ISO timestamp or `null`. A `null` count means the queue could not be read |
+| `rows` | One `{kind, entity, last_run, next_run, status}` per `send` or `sync` job. Dates are ISO timestamps or `null`. Status is `ok`, `overdue`, `stalled` or `waiting`. Send rows give a `waiting` count. Sync rows with `enabled: false` have no run scheduled |
+
+Every 30 seconds a watchdog checks whether the next tick is more than
+120 seconds overdue or the active tick has been running for more than 10 minutes.
+If no next tick is scheduled and none is active, the watchdog uses 30 seconds
+after the last finished tick or, before the first tick, after the worker starts.
+Panics, contract read errors, and send worker errors, including failure to open
+its database, back off from 30 seconds to at most 5 minutes. A tick without
+those failures resets the delay. Connector sync errors are recorded as
+`last_error` and follow the connector's own retry schedule.
+The watchdog replaces an exited worker and queues one admin notification per
+stall or recovery. Failed notification writes are retried.
+
+Admin-only `POST /api/v1/connectors/jobs/restart` and MCP `connector_restart_jobs`
+return `{requested, respawned}`. An existing worker wakes early or runs the
+requested tick after the active one. An exited worker is replaced. Without a
+native worker on `keelson serve`, the action returns 409. The restart needs
+owner scope, as with `connector_sync_now`. An admin's Build-scoped OAuth grant
+can read `jobs`, and an owner-scoped key can also restart over the server's MCP
+connection. Diagnostic values are computed by the server.
+
+`GET /api/v1/records/{Entity}/{id}` and MCP `get_record` return `$sending` with
+`stalled_since` (Unix milliseconds) and the record's own approval timestamp
+`queued_at` (ISO) while its latest send attempt is queued and
+the worker is stalled. The caller must be allowed to read the record and its
+lifecycle field. These fields carry no worker error, disk size, or queue count.
+
 `GET /api/v1/meta` marks each sending entity with `sends: true`.
 `GET /api/v1/records/{Entity}/{id}/email` and MCP `preview_email({entity, id})`
 need use scope or higher. They return `from`, `from_name`, `to`, `cc`, `subject`,
-`text`, `html`, `attachments: [{name, mime, size}]`, `reply`, `problems`, `stage`,
-`error` and `sent_at`. Size is in bytes. The preview uses the worker's message
+`text`, `html`, `attachments: [{name, mime, size, url, from}]`, `reply`, `problems`, `stage`,
+`error` and `sent_at`. Size is in bytes. `url` is where the caller opens that file
+(`/api/v1/files/{id}`, or the kept version under `/api/v1/documents/...`), given only
+after the file was read as the caller; `from` is the label of the field it comes from.
+The screen lists every attachment this way, and a PDF opens in its viewer. The preview uses the worker's message
 builder and the caller's read access, including for files, kept documents and
 quoted mail. It returns 404 for a non-sending entity or an unreadable record.
 Build problems leave the readable parts in the response. Previewing has no write
@@ -464,7 +510,7 @@ automations:
 - **`if`**: checked when the run starts, against the record as it is then; not true → `skipped`.
 - **Actions** (`do`, in order): `update: { set }` on the record, `update: { record: <part_of ref>, set }` on its parent, `move: <name>` (optional sibling `record: <part_of ref>`), `create: { entity, data }`. Every value is an expression (§5) worked out on the record that fired, lookups included. Each action sees the record as the actions before it left it.
 - **A step's own `if`** (a sibling of the action, not inside a `for_each`): worked out on the record as the earlier steps left it; not true → the step is passed over (it still counts as made) and the run goes on.
-- **Finding records by a value** (only in an automation's `if`, a step's `if` and `update`/`create` values; not in a schedule's `for.where`, a `for_each`, or an automation that sends notifications): `find(Entity, field, value)` is the id of the one record whose `field` equals `value` (text, or a list of text: any of them), null when none or several match; `find(Entity, field, value).other` is the one value of `other` among the matching records that have one, null when none or they differ; `count(Entity, field, value)` is how many match. An `email` field is compared ignoring case and surrounding spaces; other text exactly. They read as the automation's role: a record or field it may not read is not found. The field must be indexed (`index: true`, `unique`, `searchable`, a `ref`, or an indexed computed field, §4.5); one lookup reads at most 200 records and matches at most 50 values (past either, null), and one run makes at most 20 lookups (past that, the run fails). A value found and stored in a field (or deciding an `if`) must be readable, entity and field, by every role that can read where it lands (`access::find_leak`; a `where` limiting which records they read is not required).
+- **Finding records by a value** (only in an automation's `if`, a step's `if` and `update`/`create` values; not in a schedule's `for.where`, a `for_each`, or an automation that sends notifications): `find(Entity, field, value)` is the id of the one record whose `field` equals `value`, null when none or several match; `find(Entity, field, value).other` is the one value of `other` among the matching records that have one, null when none or they differ; `count(Entity, field, value)` is how many match. Use numbers for `number` and `money` fields, and text for other fields. A list matches any of its values. Text is ignored on number and money fields. An `email` field is compared ignoring case and surrounding spaces; other text exactly. They read as the automation's role: a record or field it may not read is not found. The field must be indexed (`index: true`, `unique`, `searchable`, a `ref`, or an indexed computed field, §4.5); one lookup reads at most 200 records and matches at most 50 values (past either, null), and one run makes at most 20 lookups (past that, the run fails). A value found and stored in a field (or deciding an `if`) must be readable, entity and field, by every role that can read where it lands (`access::find_leak`; a `where` limiting which records they read is not required).
 - **Named values**: `let: { name: expression }` on an automation, worked out once per run (start of the run, in order, later names may use earlier ones), readable in `if`, step `if`s and step values; names may not hide a field of the triggering entity, an `as:` name or a built-in; lookups in a `let` count once; for leak checks a name counts as the fields it reads.
 - **A name for a made record**: `create: { entity, as: <name>, data }`; later steps read `<name>.id` and `<name>.<field>` (as the role may read it). A create step passed over by its `if` (or not reached yet) leaves the name a record with no values (`lead.id` is null). The name is kept with the run (`_automation_runs.named`), so "Run again" after a later step failed still knows the record. Not inside a `for_each`; not in the automation's own `if`.
 - **`unique_code(name, Entity.field, max)`** (automations only): a code of capital letters and digits from `name` (initials first, then more of the first word to reach 2; `XX` when the name has fewer Latin letters or digits), at most `max` (2 to 20) characters, with 2, 3, ... after it while taken (among all records, whatever the role reads; at most 50 tries, one lookup). The field must be `unique: true`. On one server, writes (and so runs) are made one at a time, so the code is checked and taken in one step and never repeats; a create refused by `unique` (a record added in between by another process) fails the run, and "Run again" makes the next free code. Like every `unique` field, it is a check before the insert, not a database constraint: two processes writing to one PostgreSQL database at the same instant could both keep one code.
@@ -696,6 +742,89 @@ page only) and `next_cursor`. Change review lists sections added, changed and re
 per role, whether it sees each added or changed one, or a timeline without
 some sources.
 
+#### 4.12.1a Starting a record from another (`create_from`)
+
+`create_from:` on an entity declares buttons that start a new record of another
+entity from one of its records, with values worked out from it, and optionally
+one line of the new record (an entity with a `part_of` link to it). Nothing is
+written by the button: it answers the filled-in values and a batch that saves
+them, which the caller may change and sends to `POST /api/v1/batch` as
+themselves, through every ordinary check (access, field write policy,
+invariants, locks). It saves typing; it grants nothing.
+
+| Key | Meaning |
+|---|---|
+| `title` | button label (default: its name, `[a-z][a-z0-9_]*`) |
+| `when` | expression on the record; the button applies only when exactly true |
+| `create` | entity of the new record (required) |
+| `fill` | `{field: expression}` on the record; stored fields only, not the lifecycle field or a numbered field |
+| `line.entity` | entity of the one line; it must have exactly one `part_of: true` link to `create`, which is set to the new record by itself |
+| `line.fill` | `{field: expression}` on the record, as `fill` |
+| `line.copy` | `{line field: field of the new record}`: the value the new record is saved with (`$new.<field>` in the batch) |
+
+**Access.** The record must be readable by the caller (else 404). A button is
+withheld (absent from `/api/v1/meta` and the answers, 404 by name) unless the
+caller may ever create the new record and its line, may write every field the
+button gives, and may read every value its `when` and `fill` expressions read
+(`lookup_hidden` on each path). Expressions bind the record with its computed
+values and `user`.
+
+**Surfaces.** `GET /api/v1/records/{entity}/{id}/create_from` (every usable
+button whose `when` holds, each worked out), `GET
+/api/v1/records/{entity}/{id}/create_from/{name}` (one; 409 `not_available`
+when `when` does not hold), MCP `start_from {entity, id, name?}`. Each answer:
+`{name, title, from: {entity, id}, entity, values, line?: {entity, link,
+values, copy}, batch: {operations}}`; the first operation creates the record
+(`ref: new`), the second the line. The built-in screen shows the buttons on the
+record's page and opens the new record's form filled in, saving the batch.
+Change review lists buttons added, changed and removed and, per role, whether
+it gets each added or changed one.
+
+#### 4.12.2 Merge
+
+`merge:` on an entity lets a person with one of its `roles` merge a duplicate
+record (`drop`) into another (`keep`). Keys: `roles` (required, contract
+roles), `refuse: [{when, message}]`, `collapse: [{entity, via, key}]`,
+`keep: {set}`, `drop: delete | {set}` (required). Expressions bind `keep`,
+`drop` (worked-out records) and `user`; lookups (`find`, `count`,
+`unique_code`) are rejected at validation, as are `set` on `file` fields,
+`delete` on a connector entity, and a `collapse` entity without its own
+`merge`, a `via` that is not a ref to this entity, or a `key` that is not a
+field or stored computed value.
+
+The plan (computed for the preview and again inside the confirming
+transaction): refusal checks (`refuse` only on the top-level merge), then
+collapsed children (matched by `key`, merged first by their own section),
+then `moves`: every `ref` field of every entity pointing at `drop`, ids
+ordered by `created_at, id`; then `fill`: the kept record's empty fields
+from `drop`, except the lifecycle field, `unique`, numbered, `from` and
+`user` fields, links mapped through the collapse; then `keep.set` and the
+drop action. The merge writer changes links in records locked by
+`lock_states` or a final stage (the link only, audited) and recomputes
+stored computed values of every record it writes; it refuses (`409
+merge_busy`) while a linked record of a sending entity is in a locked stage,
+and (`409 record_locked`) when `drop` is locked, or `keep` is locked and
+would be filled or set. File fields filled from `drop` are re-owned. After
+writing, every changed record's invariants and `unique` fields are checked;
+any failure rolls the transaction back (`422 merge_refused`).
+
+Surface: `POST /api/v1/records/{Entity}/{keep}/merge {drop}` previews (read
+of both records, update on both, and one of the merge `roles` or an
+all-data person not using a key) and returns a `confirm_token` (10 minutes, single use,
+stored as its SHA-256 in `_merge_tokens`, bound to the actor, the key,
+entity, both ids and the plan's digest). `{drop, confirm_token}` confirms:
+spent first, the plan recomputed, `409 stale_preview` when its digest
+differs; keys get `403 person_required`. Each merge is logged in `_merges
+(id, entity, keep_id, drop_id, at, actor, surface, plan)`. Not on hosts
+without transactions (`501 merge_not_supported`). Meta: `can.merge`.
+Contract cases: `when: {merge: {entity, id, drop, as?}}`.
+
+The preview and result use read access before the merge, count unreadable moves
+as `hidden` per link, and count omitted collapses in `hidden_collapses` by child
+entity if either record is unreadable. They omit matching `value`s when the key
+or a field it uses is hidden and use `null` for hidden labels.
+Hidden link fields leave `field` out of moves, count every id as `hidden`, and put omitted collapses in `hidden_collapses`.
+
 ### 4.13 Tests
 
 ```yaml
@@ -791,7 +920,7 @@ For `where` in views, policies' row filters, filterable computed fields and DB `
 
 ### 5.5 Limits
 
-Max expression length 4 KB; evaluation cost budget per expression; no recursion (CEL has none). `decide()` depth 1 (decisions cannot call decisions in v1).
+Max expression length 4 KB; nesting (brackets, lists, calls, `!` and `-`) at most 32 levels deep, so a deeply nested formula is refused instead of overflowing the stack; evaluation cost budget per expression; no recursion (CEL has none). `decide()` depth 1 (decisions cannot call decisions in v1).
 
 ## 6. Runtime semantics
 
@@ -950,6 +1079,7 @@ Column-level PII encryption with a blind index for exact-match lookup is deferre
 
 ### 8.2 Authentication
 
+- **Sign-in gate in front** (Cloudflare Access or another identity-aware proxy): never trusted for identity. The server only notes, in memory, when a signed-in request through the tunnel last carried the gate's header (`Cf-Access-Jwt-Assertion`, presence only, value never kept) and when a request to `/mcp`, `/oauth/token` or `/oauth/register` last came through without it; admins read it as `gate` in `GET /api/v1/remote-access` and MCP `remote_access_status` (docs/remote-access.md).
 - **Local profile:** single owner principal; token printed on first run; stdio MCP is trusted as the local owner (process-level trust).
 - **Cloud profile:** engine is an OAuth 2.1 **resource server**. Tokens are issued by an external IdP (Keycloak, Zitadel, Entra ID, Google, Auth0, Supabase Auth). Engine validates JWT (issuer, audience, expiry, JWKS rotation) and maps claims to principals.
 - **MCP over HTTP:** follows the MCP authorization spec: serves Protected Resource Metadata (RFC 9728) pointing at the IdP; clients use resource indicators (RFC 8707) so tokens are audience-bound to this server. `rmcp` auth support is client-side only, so Keelson builds the resource-server pieces as axum/tower middleware: the RFC 9728 metadata endpoint, JWT validation with audience check, and `WWW-Authenticate` challenges. **[VERIFY]** which IdPs support Client ID Metadata Documents (preferred; Dynamic Client Registration is deprecated in MCP) as needed by Claude and ChatGPT connectors; publish a tested matrix.
@@ -1062,13 +1192,17 @@ Base: `/api/v1`. One deployment serves one environment (environment is bound by 
 | `GET /views/{view}` | run view (params) |
 | `GET /explain/value/{entity}/{id}/{field}` | trace for a computed value |
 | `POST /explain/access` | why allowed/denied |
+| `POST /uploads`, `PUT`/`POST /uploads/{token}` | one-time upload link: `{name, mime?}` → `{url, expires_at, name, max_mb, how}`; the raw bytes sent to `url` (no sign-in, one file, 10 minutes, token kept as SHA-256) become a pending file of the asker, as `POST /files`; `not_found`, `link_used` (409), `link_expired` (410), `empty_file`, `too_large`, `too_many_links` (429, 20 unused) |
+| `GET /files` | the Files page: every live attachment and kept document version the caller may read (`q`, `type`, `kind`, `entity`, `sort`, `limit` ≤ 200, `offset`; answers `items`, `total`, `next_offset`, `types`, `kinds`; any other parameter is 400 `bad_request`) |
 | `GET /meta/contract` | effective contract (filtered by principal) |
 | `GET /meta/ui` | UI metadata for renderer |
 | `GET /openapi.json` | OpenAPI 3.1, regenerated per version |
-| `/changes/*` | CR endpoints (build scopes) |
+| `/changes/*` | Change requests (build scope to read or propose, owner to decide). `GET /changes` returns `{items, total, limit, offset, next_offset?}` with proposed changes first, each group newest first with id as the tie-breaker. `limit` defaults to 25 (1–200), `offset` to 0. Light items include the applied version, change class and test counts when known. `report=1` includes full reports with viewer redaction. `GET /changes/{id}` includes the report, proposed contract and test cases. Use `contract=0` to read just the change and its report. |
 | `/approvals/*` | pending operations + CR approvals |
 
 Filtering syntax: `?filter=` with the SQL-translatable CEL subset (validated, parameterised; never string-concatenated). Pagination: opaque cursor on `(sort keys, id)`. Response header `Keelson-Contract-Hash`.
+
+Documents are served with `Cache-Control: no-transform`, which tells proxies such as Cloudflare to skip rewrites such as email obfuscation and minification.
 
 **Compatibility over time (REST + MCP).** `/v1` is the engine's API shape, not the contract's; contract changes never create `/v2`. Instead, breaking CRs MUST use **deprecation aliases**:
 
@@ -1091,11 +1225,13 @@ commands:
 
 - **Transports:** stdio (local) and streamable HTTP (cloud).
 - **Capabilities:** `tools`, `resources` (contract docs, glossary). Prompts deferred.
+- **Change requests** (build scope): `list_changes {limit?, offset?}` returns a light page when either argument is given. Give `limit` to keep the answer small and pass `next_offset` to read the next page. With no arguments it returns up to 200 changes with their reports. `get_change {id, contract?}` returns one change and its report, with the proposed contract and its test cases included when `contract` is true. Reports are redacted for the viewer.
 - **Tool generation (use level):** one tool per command (`close_deal`), per view (`view_pipeline_by_stage`), plus generic `search_<entity>`, `get_<entity>`, `explain_value`, `explain_access`, `describe_entity`. Input schemas are JSON Schema from the contract; descriptions come from `description`/`why`.
 - **Tool list varies by authorisation, never by connection:** the list is computed from (token scopes ∩ user policies ∩ client allowlist keyed on the token's `client_id`) and the active bundle. `cacheScope` is per-principal; `ttlMs` short (default 60 s) so swaps propagate even to clients not listening.
 - **Tool annotations:** reads `readOnlyHint: true`; delete or `confirm: true` commands `destructiveHint: true`; `idempotent: true` → `idempotentHint: true`; all `openWorldHint: false`. Annotations are hints for clients; the server never relies on them for safety.
 - **Tool budget:** v1 uses the per-client tool allowlist (§8.7) and MUST keep generic tools available so clients with tool limits still work; selectable toolsets in v1.1. **[VERIFY]** practical tool-count limits in major clients.
-- **Files** (use scope, the caller's own rights): `upload_file {name, mime, content_base64}` is `POST /api/v1/files` from base64 (same checks, same pending file only its uploader can see or attach, same storage and answer `{id, name, mime, size, sha256}`); the file is attached by setting a `file` field to its id with `create_record`/`update_record`, where the field's `accept` and `max_mb` are checked. The decoded file must be within `KEELSON_MAX_UPLOAD_MB` (`too_large`); the whole request stays within the same request-body limit, so over HTTP a file can be about 3/4 of it (the limit is not raised for `/mcp`: the body is read before sign-in). Refusals: `invalid_base64`, `empty_file`, `required`, `files_not_configured`. `read_file {id}` passes exactly the check of `GET /api/v1/files/{id}` (record and field readable, or the caller's own pending file), refusing anything else as `not_found` like a missing id; it returns the description as text, then an `image` block for PNG/JPEG/GIF/WebP (sniffed from the bytes), a text resource for text, JSON, XML and CSV, else a `blob` resource; over 5 MB, only the description and a note to use REST. On a host that fetches bytes asynchronously (R2) it refuses with `fetch_needed` and the host runs it again.
+- **Files** (use scope, the caller's own rights): `upload_file {name, mime, content_base64}` is `POST /api/v1/files` from base64 (same checks, same pending file only its uploader can see or attach, same storage and answer `{id, name, mime, size, sha256}`); the file is attached by setting a `file` field to its id with `create_record`/`update_record`, where the field's `accept` and `max_mb` are checked. A field with `reuse: true` also takes the id of a file attached to another record that the caller may read now (record and field): it is linked in `_file_links`, never copied or moved; removing it from the field, clearing the field or deleting the record removes only the link; the file is readable through any live link by whoever may read that record field; links already in the field pass later writes unchecked (one whose owner let go of the file reads as missing). Any other borrowed id is `invalid_file`, identical to an unknown id. `create_upload_link {name, mime?}` is `POST /api/v1/uploads`: a one-time url the caller's own code tool sends the raw bytes to, so a file need not pass through the model as base64. `list_files {q?, type?, kind?, entity?, sort?, limit?, offset?}` is `GET /api/v1/files` (same answer, same checks; an unknown argument is refused): a listed `file_id` can go into a `reuse` field; a kept document version (`source: document`) is attached through its `attach_document` ref. `reuse` must be true or false and is refused on a connector field (`from`). The decoded file must be within `KEELSON_MAX_UPLOAD_MB` (`too_large`); the whole request stays within the same request-body limit, so over HTTP a file can be about 3/4 of it (the limit is not raised for `/mcp`: the body is read before sign-in). Refusals: `invalid_base64`, `empty_file`, `required`, `files_not_configured`. `read_file {id}` passes exactly the check of `GET /api/v1/files/{id}` (record and field readable, or the caller's own pending file), refusing anything else as `not_found` like a missing id; it returns the description as text, then an `image` block for PNG/JPEG/GIF/WebP (sniffed from the bytes), a text resource for text, JSON, XML and CSV, else a `blob` resource; over 5 MB, only the description and a note to use REST. On a host that fetches bytes asynchronously (R2) it refuses with `fetch_needed` and the host runs it again. `get_document {entity, id, document, version?, preview?}` is `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf` (same checks and refusals: record readable, `may_open` for a kept version, `pdf_not_available` for a template): the description as text (`name`, `size`, `version`, `draft`, `warnings`), then the PDF as a `blob` resource; over 5 MB, only the description and the REST address; `fetch_needed` on an asynchronous host as for `read_file`.
+- **Merge** (use scope): `preview_merge {entity, keep, drop}` (read-only) and `merge_records {entity, keep, drop, confirm_token}` (destructive) are the two steps of §4.12.2; a key may preview but not confirm.
 - **Build tools** (only with build scopes): `explain_contract`, `propose_change`, `propose_ui_change`, `validate_change`, `simulate_impact`, `preview_change`, `generate_tests`, `generate_sample_data`, `check_policy`, `get_change_request`, `list_change_requests`. There is **no** `apply_change` tool.
 - **Approval is never completed over MCP (C5).** Elicitation responses are produced by the client and can be automated, so they don't prove a human. `request_approval(cr_id)` returns an `input_required` result in **URL mode** pointing to the Keelson UI approval page for that CR; the human approves there (authenticated session, typed confirmation where required), and the server verifies the approval record. The MCP client only learns the outcome.
 - **Swaps:** on bundle swap the server emits `notifications/tools/list_changed` on open `subscriptions/listen` streams. Each tool call is pinned to the bundle active when it starts. A call to a tool removed by a swap returns a retryable error telling the client to refresh the tool list (deprecated aliases avoid this for renames, §9.1).
@@ -1134,6 +1270,8 @@ ui:
 ```
 
 An entity may declare `sections: [{ title: Details, fields: [name, amount], folded: true }]` in the contract to group its read view and edit form. Each section needs a unique, non-blank title and a non-empty list of declared fields or computed values; a field may appear only once. Unsectioned fields come first, followed by sections in order. Read sections start open unless `folded: true`; unreadable fields and empty sections are omitted.
+
+An entity may declare `card: { title, subtitle, amount, badge, meta }` for how a record shows as a card in a list on a phone. Each names a declared field or computed value: `subtitle` and `meta` take one or two, `amount` must be money or a number, and no part may be a file. `meta` is a small line under the subtitle with each value after its label; empty values are dropped. `/api/v1/meta` gives the card with only the names the caller may read (`null` without one). Without `card`, a front-end derives the card from `label` and `list` and shows no meta line. MCP `list_records` called without `fields` or `all_fields: true` on an entity with a `card` returns only the card's readable fields, the `label` fields and `currency` beside a money amount, and names them under `summary`; REST lists are unchanged.
 
 Rules:
 - Field visibility always follows policies (a field the user can't read never renders, whatever `ui.yaml` says).
@@ -1322,6 +1460,7 @@ Environments: `local`, `preview/*`, `staging`, `production`.
 - staging → production = a CR on production whose diff is the extension-layer diff between the two environments.
 - **local → cloud (first deploy, I-03):** `keelson propose --env production --from local` creates a CR against the target. If the target is empty, the CR is a full `additive` create. Local dev history is not carried over (dev mode has no CRs); the cloud environment's history starts at this CR.
 - **Data** is not promoted by default. `keelson export --data` / `keelson import --data` move records through the kernel's typed import (so SQLite TEXT decimals and ISO dates are parsed into proper Postgres types and validated).
+- **Import merge lines:** an import line with `"merge": true` changes an existing record: only the fields it gives are set, the version goes up by one, `created_at` is kept, and a file field it gives swaps only that field's files. It fails when the id does not exist and refuses `created_at`/`version`. Types, `unique` and numbering are checked on the merged record and series are raised; no rules run (as for any import line). Audit action `import merge: <fields>`; `keelson import --actor <name>` sets the audit actor of an import (CLI only, a label). Used to top up records imported earlier with later changes from the old system (docs/import.md).
 
 ### 15.2 Packaging
 

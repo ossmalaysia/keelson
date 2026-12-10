@@ -233,7 +233,7 @@ entities:
 
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - `money` option `currency`: the field holding the money's currency (`amount: { type: money, currency: currency }`, an enum or text field of the same entity), or a fixed code when every value is in one currency (`currency: MYR`). Views never add up money of different currencies.
-- Field options: `required`, `default`, `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on), `code: { from: name, length: 3, drop: [SDN, BHD] }` (a `unique: true` text field left empty on create gets the first free code of exactly `length` characters made from the `from` field: initials, then more letters, the trailing `drop` words left off; a taken one gets 2, 3 ... as `SK2`; a taken code typed in is refused with the next free one named; when every code tried is taken the create is refused with `no_free_code`; such a field is never empty and need not be `required`), `format: html` (text fields, stored or computed: the screen shows the value rendered in a sandboxed frame with a Source button, and edits it as markup with a live preview; REST and MCP read and write the markup as written). A `file` field also takes `accept`, `max_mb`, `multiple` and `reuse` (see Files).
+- Field options: `required`, `default` (`default: now` on a `datetime` field and `default: today` on a `date` field stamp the moment a record is made, in `app.timezone`, also when it is sent empty; a value given is kept, and an update never re-stamps), `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on), `code: { from: name, length: 3, drop: [SDN, BHD] }` (a `unique: true` text field left empty on create gets the first free code of exactly `length` characters made from the `from` field: initials, then more letters, the trailing `drop` words left off; a taken one gets 2, 3 ... as `SK2`; a taken code typed in is refused with the next free one named; when every code tried is taken the create is refused with `no_free_code`; such a field is never empty and need not be `required`), `format: html` (text fields, stored or computed: the screen shows the value rendered in a sandboxed frame with a Source button, and edits it as markup with a live preview; REST and MCP read and write the markup as written). A `file` field also takes `accept`, `max_mb`, `multiple` and `reuse` (see Files).
 - **Names people see** (optional): `title: Quotation line` on an entity
   is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
   gives every entity a `title` (its own, or its name in words:
@@ -376,7 +376,7 @@ use them, so any other front-end can show records the same way.
 - `form: [customer, contact, notes]`: the fields a form shows, in that
   order. Every required field without a default must be on it.
 - `page_size: 25`: records per page (1 to 200).
-- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. Without it, the newest record made comes first (`-created_at`), on the screen, REST and MCP alike. A sort on a field the caller may not read is dropped and the starting order used.
+- `sort: -at`: the order a list starts in when the person has chosen none. A field name, with `-` in front for the largest or newest first. It may be a computed value, such as a code read through a link (`sort: bin_code` with `bin_code: { expr: "bin.code" }` lists picks in walking order); the list then works out that value for every record before paging, so prefer a stored field on very large lists. Without it, the newest record made comes first (`-created_at`), on the screen, REST and MCP alike. A sort on a field the caller may not read is dropped and the starting order used.
 - `sections`: groups of fields on the record view and the form, after the
   fields in no section:
 
@@ -515,6 +515,29 @@ a `ref` to its parent, then:
   leave balances, amount paid, open jobs per technician, stock in and out.
 - Rollups are worked out before other computed fields, guards and invariants,
   so all of those can use them. They are always current when a record is read.
+- **Kept totals (`store: true`)**: a rollup is worked out from every child on
+  each read, so a parent with thousands of children (a stock ledger, an
+  account's postings) gets slower with every one. Add `store: true` and the
+  total is kept as a running balance, changed by each child write in the
+  same transaction: reading it costs one row however many children there
+  are. Add `min` (and `message`) for a floor no write may cross, checked in
+  the same statement that changes the total, so two writes at once (even two
+  servers on one PostgreSQL database) cannot both pass:
+
+  ```yaml
+  BinStock:
+    computed:
+      on_hand: { type: number, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty, store: true, min: 0, message: "Not enough stock in this bin" } }
+  ```
+
+  Only `op: sum` (of a stored `number` or `money` field of the child) and
+  `op: count`, with a `where` that reads only the child's own stored fields
+  and no `today()`/`now()`: then what each child adds is known from the child
+  alone. The floor is checked at every write, also inside a batch: put the
+  write that adds before the one that takes away. Kept totals are built from
+  the children when the contract loads (once per definition) and after
+  `keelson import`. Use it for balances (stock on hand, amount paid, leave
+  days taken); keep an ordinary rollup for small groups of lines.
 - A parent's invariants are checked when the parent is saved, and when a
   child changes only if the child's link is `part_of: true` (next section).
 - **`lock_terminal: true`** makes a record read-only once it reaches a
@@ -1374,6 +1397,16 @@ tool:
   - `find(Contact, email, sender).customer`: the one `customer` of the
     matching Contacts (those with none say nothing); null when none match
     or they differ. One field only (`.customer.name` is refused).
+  - `first(Lot, product, product, expiry, 'available > 0')`: the id of
+    the matching record that comes first by `expiry` (smallest first;
+    `-expiry` for largest first; empty values last, ties by id), among
+    those the condition in quotes holds for. Computed values are worked out
+    for the comparison and the condition, so `first(...).available` reads
+    one field, computed or stored. Null when none match. Use it to choose:
+    the lot to pick from (FEFO, FIFO), the technician with the fewest open
+    jobs (`first(Tech, team, team, open_jobs)`), the cheapest supplier price.
+    It reads `by` and the condition's fields as `run_as`; if the role may
+    not read one, nothing is found.
   - `count(Contact, email, sender)`: how many match. For "none", write
     `count(...) == 0`: `find(...) == null` also holds when several match.
   - Use numbers for `number` and `money` fields, and text for other fields.

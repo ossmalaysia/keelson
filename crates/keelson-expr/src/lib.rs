@@ -148,6 +148,30 @@ impl<'a> P<'a> {
     /// are names, kept as text so nothing takes them for fields of the record;
     /// `find(...).other` reads one field of what it finds, kept as a fourth name.
     fn lookup(&mut self, id: String, mut args: Vec<Expr>, s: usize) -> Result<Expr, ExprError> {
+        if id == "first" {
+            if !(4..=5).contains(&args.len()) {
+                return err("first() takes 4 or 5 arguments: first(Entity, field, value, by) or first(Entity, field, value, by, 'where')");
+            }
+            // `by` (or `-by`, largest first) is a name of the found records, kept as text
+            let by = match &args[3].kind {
+                Kind::Path(p) if p.len() == 1 => p[0].clone(),
+                Kind::Neg(x) => match &x.kind {
+                    Kind::Path(p) if p.len() == 1 => format!("-{}", p[0]),
+                    _ => return err("first(): argument 4 must name a field of the records found, e.g. pick_date or -stock"),
+                },
+                _ => return err("first(): argument 4 must name a field of the records found, e.g. pick_date or -stock"),
+            };
+            args[3] = Expr { kind: Kind::Lit(Value::String(by)), text: args[3].text.clone() };
+            match args.get(4).map(|a| &a.kind) {
+                None => args.push(Expr { kind: Kind::Lit(Value::String(String::new())), text: "''".into() }),
+                Some(Kind::Lit(Value::String(w))) => {
+                    if let Err(e) = parse(w) {
+                        return err(format!("first(): the condition `{}` does not parse: {}", w, e.0));
+                    }
+                }
+                Some(_) => return err("first(): argument 5 must be a condition on the records found, in quotes, e.g. 'available > 0'"),
+            }
+        }
         for (i, what) in [(0, "entity"), (1, "field")] {
             let name = match &args[i].kind {
                 Kind::Path(p) if p.len() == 1 => p[0].clone(),
@@ -157,7 +181,7 @@ impl<'a> P<'a> {
             args[i] = Expr { kind: Kind::Lit(Value::String(name)), text: args[i].text.clone() };
         }
         if self.peek_op(".") {
-            if id != "find" {
+            if id == "count" {
                 return err(format!("{id}() gives a number; it has no fields"));
             }
             self.i += 1;
@@ -167,7 +191,7 @@ impl<'a> P<'a> {
             };
             self.i += 1;
             if self.peek_op(".") {
-                return err("find(...).field reads one field of what it finds; to go further, find again by that value");
+                return err(format!("{id}(...).field reads one field of what it finds; to go further, find again by that value"));
             }
             args.push(Expr { kind: Kind::Lit(Value::String(field.clone())), text: field });
         }
@@ -334,7 +358,7 @@ pub const FUNCTIONS: [&str; 24] = [
 /// field, guard, invariant or access rule that uses one is refused.
 /// `unique_code(name, Entity.field, max)` also reads other records: which
 /// codes are taken.
-pub const LOOKUPS: [&str; 3] = ["find", "count", "unique_code"];
+pub const LOOKUPS: [&str; 4] = ["find", "count", "first", "unique_code"];
 
 /// How many codes `unique_code` tries: the code itself, then with 2, 3, ... after it.
 pub const CODE_TRIES: usize = 50;
@@ -418,6 +442,11 @@ pub struct Find<'a> {
     /// `find(...).pick`: the one value of `pick` among the records found
     /// (those that have one), instead of the one record's id.
     pub pick: Option<&'a str>,
+    /// `first(...)`: order the records found by this field (`-field`: largest
+    /// first) and give the first one, instead of the one record.
+    pub by: Option<&'a str>,
+    /// `first(..., 'where')`: only the records found this condition holds for.
+    pub filter: Option<&'a str>,
 }
 
 /// The host that answers `find` and `count` (an automation run reads the
@@ -516,6 +545,8 @@ pub fn finds(e: &Expr) -> Vec<(String, String, String, Option<String>)> {
                     let t = text(1).unwrap_or_default();
                     let (e, f) = t.split_once('.').unwrap_or(("", ""));
                     out.push((name.clone(), e.to_string(), f.to_string(), None));
+                } else if name == "first" {
+                    out.push((name.clone(), text(0).unwrap_or_default(), text(1).unwrap_or_default(), text(5)));
                 } else {
                     out.push((name.clone(), text(0).unwrap_or_default(), text(1).unwrap_or_default(), text(3)));
                 }
@@ -523,6 +554,36 @@ pub fn finds(e: &Expr) -> Vec<(String, String, String, Option<String>)> {
             }
             Kind::Lit(_) | Kind::Path(_) => {}
             Kind::List(items) | Kind::Call(_, items) => items.iter().for_each(|i| walk(i, out)),
+            Kind::Not(x) | Kind::Neg(x) => walk(x, out),
+            Kind::Bin(_, l, r) | Kind::In(l, r) => {
+                walk(l, out);
+                walk(r, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(e, &mut out);
+    out
+}
+
+/// Each `first` an expression makes, as (entity, `by` without its `-`, the
+/// condition or ""), for the contract checks: what it reads on the records
+/// it finds besides the field it matches on.
+pub fn firsts(e: &Expr) -> Vec<(String, String, String)> {
+    fn walk(e: &Expr, out: &mut Vec<(String, String, String)>) {
+        match &e.kind {
+            Kind::Call(name, args) => {
+                if name == "first" {
+                    let text = |i: usize| match args.get(i).map(|a| &a.kind) {
+                        Some(Kind::Lit(Value::String(s))) => s.clone(),
+                        _ => String::new(),
+                    };
+                    out.push((text(0), text(3).trim_start_matches('-').to_string(), text(4)));
+                }
+                args.iter().for_each(|a| walk(a, out));
+            }
+            Kind::Lit(_) | Kind::Path(_) => {}
+            Kind::List(items) => items.iter().for_each(|i| walk(i, out)),
             Kind::Not(x) | Kind::Neg(x) => walk(x, out),
             Kind::Bin(_, l, r) | Kind::In(l, r) => {
                 walk(l, out);
@@ -777,10 +838,13 @@ fn ev_inner(e: &Expr, b: &Value, tr: &mut Cx) -> Result<Value, ExprError> {
                 _ => err(format!("{name}(): give the entity and the field by name, e.g. {name}(Contact, email, sender)")),
             };
             let (entity, field) = (name_at(0)?, name_at(1)?);
-            let pick = if args.len() == 4 { Some(name_at(3)?) } else { None };
+            let first = name == "first";
+            let pick_at = if first { 5 } else { 3 };
+            let pick = if args.len() > pick_at { Some(name_at(pick_at)?) } else { None };
+            let (by, filter) = if first { (Some(name_at(3)?), Some(name_at(4)?).filter(|w| !w.is_empty())) } else { (None, None) };
             let value = ev(args.get(2).ok_or_else(|| ExprError(format!("{name}() takes 3 arguments")))?, b, tr)?;
             let Some(finder) = tr.finder else { return err(format!("{name}() reads other records, so it can be used only in an automation")) };
-            finder.find(&Find { count: name == "count", entity, field, value: &value, pick })
+            finder.find(&Find { count: name == "count", entity, field, value: &value, pick, by, filter })
         }
         Kind::Call(name, args) => {
             let a: Vec<Value> = args.iter().map(|x| ev(x, b, tr)).collect::<Result<_, _>>()?;

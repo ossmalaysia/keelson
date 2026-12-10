@@ -210,6 +210,8 @@ pub struct Loader<'a> {
     /// data, or `None` for a delete). Used to check a parent's rules against
     /// a change to one of its parts before that change is stored.
     pub pending: Option<(String, String, Option<Value>)>,
+    /// Kept totals (`store: true` rollups) read so far, by entity, id and name, as stored.
+    kept: RefCell<HashMap<(String, String, String), i64>>,
 }
 
 impl<'a> Loader<'a> {
@@ -223,6 +225,7 @@ impl<'a> Loader<'a> {
             needed: RefCell::new(HashMap::new()),
             worked: RefCell::new(HashMap::new()),
             pending: None,
+            kept: RefCell::new(HashMap::new()),
         }
     }
 
@@ -263,10 +266,17 @@ impl<'a> Loader<'a> {
         }
     }
 
-    pub fn prefetch_rollups(&self, _ent: &str, edef: &Value, ids: &[String], only: Option<&BTreeSet<String>>, depth: usize) {
+    pub fn prefetch_rollups(&self, ent: &str, edef: &Value, ids: &[String], only: Option<&BTreeSet<String>>, depth: usize) {
         let mut groups = BTreeSet::new();
         for (name, c) in edef.get("computed").and_then(Value::as_object).into_iter().flatten() {
             if only.is_some_and(|s| !s.contains(name)) { continue; }
+            // a kept total is one row per record, read for the whole page at once; its children are not needed
+            if crate::stored_rollups::is_stored(c) {
+                let found = crate::stored_rollups::read_many(self.db, ent, name, ids);
+                let mut kept = self.kept.borrow_mut();
+                for id in ids { kept.insert((ent.to_string(), id.clone(), name.clone()), found.get(id).copied().unwrap_or(0)); }
+                continue;
+            }
             if let (Some(child), Some(via)) = (c.pointer("/rollup/entity").and_then(Value::as_str), c.pointer("/rollup/via").and_then(Value::as_str)) { groups.insert((child, via)); }
         }
         for (child, via) in groups {
@@ -440,6 +450,29 @@ impl<'a> Loader<'a> {
         v
     }
 
+    /// The value of the kept total `name` of record `id` of `ent` (a rollup
+    /// with `store: true`): one row, read once, plus what the pending write
+    /// (if it is one of the rollup's children) would change. A record not
+    /// stored yet (`id` is `None`) has nothing counted towards it.
+    pub fn kept_rollup(&self, ent: &str, name: &str, id: Option<&str>) -> Value {
+        let Some(d) = crate::stored_rollups::def(self.contract, ent, name) else { return Value::Null };
+        let Some(id) = id else { return d.shown(0) };
+        let key = (ent.to_string(), id.to_string(), name.to_string());
+        let cached = self.kept.borrow().get(&key).copied();
+        let mut v = cached.unwrap_or_else(|| {
+            let v = crate::stored_rollups::read(self.db, ent, id, name);
+            self.kept.borrow_mut().insert(key, v);
+            v
+        });
+        if let Some((pent, pid, pdata)) = &self.pending {
+            if pent == d.child {
+                let old = self.stored(pent, pid);
+                v += d.deltas(old.as_ref(), pdata.as_ref()).get(id).copied().unwrap_or(0);
+            }
+        }
+        d.shown(v)
+    }
+
     /// Record `id` of `ent` as stored, read once.
     fn stored(&self, ent: &str, id: &str) -> Option<Value> {
         let key = (ent.to_string(), id.to_string());
@@ -534,10 +567,52 @@ pub struct Finding<'a> {
     pub used: &'a std::cell::Cell<usize>,
 }
 
+impl Finding<'_> {
+    /// `first(...)`: the records found with their computed values worked out,
+    /// those the condition holds for, ordered by `by` (empty values last, then
+    /// by id): the first one's id, or its `pick`.
+    fn first(&self, q: &keelson_expr::Find, edef: &Value, by: &str, found: Vec<Value>) -> Value {
+        let (field, desc) = match by.strip_prefix('-') {
+            Some(f) => (f, true),
+            None => (by, false),
+        };
+        let filter = q.filter.and_then(|w| keelson_expr::parse(w).ok());
+        let loader = Loader::new(self.db, self.contract);
+        let mut rows: Vec<Value> = found
+            .into_iter()
+            .map(|r| crate::fresh_with(&loader, q.entity, edef, r))
+            .filter(|r| match &filter {
+                Some(w) => keelson_expr::eval(w, &bound(edef, r.clone())).ok() == Some(Value::Bool(true)),
+                None => true,
+            })
+            .collect();
+        let key = |r: &Value| r.get(field).cloned().filter(|v| !v.is_null() && v.as_str() != Some(""));
+        rows.sort_by(|a, b| {
+            let o = match (key(a), key(b)) {
+                (Some(x), Some(y)) => {
+                    let o = match (x.as_f64(), y.as_f64()) {
+                        (Some(m), Some(n)) => m.partial_cmp(&n).unwrap_or(std::cmp::Ordering::Equal),
+                        _ => x.to_string().cmp(&y.to_string()),
+                    };
+                    if desc { o.reverse() } else { o }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            o.then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+        let out = rows.first().map(|r| r.get(q.pick.unwrap_or("id")).cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null);
+        crate::automations::run::trace(serde_json::json!({"kind": "lookup", "function": "first", "entity": q.entity, "field": q.field, "value": q.value, "by": by, "where": q.filter, "pick": q.pick,
+            "matched": rows.iter().filter_map(|r| r.get("id").cloned()).collect::<Vec<_>>(), "found": out}));
+        out
+    }
+}
+
 impl keelson_expr::Finder for Finding<'_> {
     fn find(&self, q: &keelson_expr::Find) -> Result<Value, keelson_expr::ExprError> {
         let fail = |m: String| Err(keelson_expr::ExprError(m));
-        let what = if q.count { "count" } else { "find" };
+        let what = if q.count { "count" } else if q.by.is_some() { "first" } else { "find" };
         // past a bound there is no single answer: nothing, never part of one
         let nothing = Value::Null;
         self.used.set(self.used.get() + 1);
@@ -584,7 +659,17 @@ impl keelson_expr::Finder for Finding<'_> {
         // as the role: a record, or a field, it may not read is not found
         let a = crate::access::hidden(self.contract, edef, self.actor);
         let hidden = |f: &str| f != "id" && a.contains(f);
-        if !crate::access::may_ever(self.contract, edef, self.actor, "read") || hidden(q.field) || q.pick.is_some_and(hidden) {
+        let first_reads: Vec<String> = match q.by {
+            Some(by) => {
+                let mut v = vec![by.trim_start_matches('-').to_string()];
+                if let Some(w) = q.filter.and_then(|w| keelson_expr::parse(w).ok()) {
+                    v.extend(keelson_expr::references(&w).0);
+                }
+                v
+            }
+            None => vec![],
+        };
+        if !crate::access::may_ever(self.contract, edef, self.actor, "read") || hidden(q.field) || q.pick.is_some_and(hidden) || first_reads.iter().any(|f| hidden(f)) {
             return Ok(if q.count { Value::from(0) } else { Value::Null });
         }
         let col = if numeric { self.db.sort_key(q.field, crate::db::SortKind::Number) } else { match_sql(self.db, edef, q.field) };
@@ -617,6 +702,9 @@ impl keelson_expr::Finder for Finding<'_> {
             crate::automations::run::trace(serde_json::json!({"kind": "lookup", "function": what, "entity": q.entity, "field": q.field, "value": q.value,
                 "matched": found.iter().filter_map(|r| r.get("id").cloned()).collect::<Vec<_>>(), "found": found.len()}));
             return Ok(Value::from(found.len()));
+        }
+        if let Some(by) = q.by {
+            return Ok(self.first(q, edef, by, found));
         }
         let mut answers: Vec<Value> = vec![];
         for r in &found {

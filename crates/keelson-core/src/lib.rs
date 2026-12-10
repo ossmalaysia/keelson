@@ -40,6 +40,7 @@ pub mod create_from;
 pub mod remote_access;
 pub mod backups;
 pub mod search;
+pub mod stored_rollups;
 pub mod uploadlink;
 pub mod users;
 
@@ -205,12 +206,13 @@ pub fn template_text(id: &str) -> Option<String> {
     std::fs::read_to_string(format!("templates/{}/contract.yaml", id)).ok().or_else(|| match id {
         "crm" => Some(include_str!("../../../templates/crm/contract.yaml").to_string()),
         "empty" => Some(include_str!("../../../templates/empty/contract.yaml").to_string()),
+        "wms" => Some(include_str!("../../../templates/wms/contract.yaml").to_string()),
         _ => None,
     })
 }
 
 pub fn template_ids() -> Vec<String> {
-    let mut ids = vec!["crm".to_string(), "empty".to_string()];
+    let mut ids = vec!["crm".to_string(), "empty".to_string(), "wms".to_string()];
     if let Ok(rd) = std::fs::read_dir("templates") {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
@@ -263,6 +265,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     ddl.push_str(documents::DDL);
     ddl.push_str(automations::DDL);
     ddl.push_str(push::DDL);
+    ddl.push_str(stored_rollups::DDL);
     ddl.push_str(merge::DDL);
     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
         for name in ents.keys() {
@@ -286,6 +289,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     automations::clock::sync(db, contract);
     ensure_indexes(db, contract);
     refresh_stored(db, contract);
+    stored_rollups::refresh(db, contract);
     Ok(())
 }
 
@@ -734,6 +738,15 @@ pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String,
     Ok(())
 }
 
+/// `now` for a `default: now` date-time field, `today` for a `default: today` date field.
+pub fn clock_default(fdef: &Value) -> Option<&'static str> {
+    match (fdef.get("type").and_then(Value::as_str), fdef.get("default").and_then(Value::as_str)) {
+        (Some("datetime"), Some("now")) => Some("now"),
+        (Some("date"), Some("today")) => Some("today"),
+        _ => None,
+    }
+}
+
 pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, Value>>) -> Result<Map<String, Value>, ApiErr> {
     let empty = Map::new();
     let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -749,6 +762,16 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
         out.insert(k.clone(), v.clone());
     }
     for (k, fdef) in fields {
+        // `default: now` / `today` on a date-time / date field: the moment of creation, also when sent empty
+        if creating {
+            if let Some(kw) = clock_default(fdef) {
+                if out.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+                    if let Some(v) = approvals::clock_value(kw, &now()) {
+                        out.insert(k.clone(), v);
+                    }
+                }
+            }
+        }
         if creating && !out.contains_key(k) {
             // `current_user` is a keyword, filled in (or left empty) by whoever creates the record
             if let Some(d) = fdef.get("default").filter(|d| d.as_str() != Some("current_user")) {
@@ -921,6 +944,14 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
     for (name, cdef) in computed {
         if only.is_some_and(|s| !s.contains(name)) { continue; }
         let Some(r) = cdef.get("rollup") else { continue };
+        // a kept total (`store: true`): one stored row, not a walk over every child
+        if stored_rollups::is_stored(cdef) {
+            let v = loader.kept_rollup(ent, name, id);
+            if let Some(o) = rec.as_object_mut() {
+                o.insert(name.clone(), v);
+            }
+            continue;
+        }
         let child = r.get("entity").and_then(|e| e.as_str()).unwrap_or("");
         let via = r.get("via").and_then(|e| e.as_str()).unwrap_or("");
         let op = r.get("op").and_then(|e| e.as_str()).unwrap_or("count");
@@ -983,7 +1014,8 @@ fn rollups_at(loader: &lookups::Loader, ent: &str, edef: &Value, id: Option<&str
         let out = match op {
             "latest" | "earliest" => pick.map(|p| p.2).unwrap_or(Value::Null),
             "count" => json!(count),
-            "sum" => json!(values.iter().sum::<f64>()),
+            // `Sum` for f64 starts at -0.0, so a total of nothing would show as "-0"
+            "sum" => json!(values.iter().fold(0.0, |a, b| a + b)),
             "min" => values.iter().cloned().reduce(f64::min).map(|v| json!(v)).unwrap_or(Value::Null),
             "max" => values.iter().cloned().reduce(f64::max).map(|v| json!(v)).unwrap_or(Value::Null),
             "avg" if !values.is_empty() => json!(values.iter().sum::<f64>() / values.len() as f64),
@@ -1559,6 +1591,8 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
+        // kept totals (`store: true` rollups) this write changes, and their floors
+        stored_rollups::on_write(db, contract, ent, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
         if numbered {
             numbering::assign(db, contract, ent, edef, creating, mv.as_ref(), &mut data)?;
             check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
@@ -1849,6 +1883,7 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                             }
                         }
                     }
+                    stored_rollups::on_write(db, contract, ent, Some(&cur), None)?;
                     db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
                     audit(db, ent, id, "delete");
                     automations::clock::on_delete(db, ent, id);
@@ -2303,6 +2338,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/badge.png" => Some(("image/png", include_bytes!("../../../ui/assets/badge.png"))),
         "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
+        "/assets/template-wms.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-wms.jpg"))),
         // pdf.js (vendor/pdfjs), loaded by the screen's PDF viewer only when a PDF is opened;
         // the version is in the path, so a new one is fetched at once
         "/assets/pdfjs-5.7.284/pdf.min.mjs" => Some(("text/javascript", include_bytes!("../../../vendor/pdfjs/pdf.min.mjs"))),

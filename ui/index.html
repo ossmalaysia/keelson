@@ -2125,10 +2125,13 @@ async function cameraScan(i){const v=$('video',{className:'scan-video',muted:tru
  const er=$('div'),error=ui.formError(er);let stream=null,live=true;
  const d=ui.dialog({title:'Scan a code',body:[ui.el('div','scan-body',[v,ui.el('p','field-hint','Point the camera at the barcode or QR code.'),er])],actions:[ui.button({label:'Cancel',kind:'ghost',onClick:()=>d.close(null)})],layer:'scan'});
  try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});v.srcObject=stream;await v.play();const det=new BarcodeDetector();
-  (async()=>{while(live){try{const found=await det.detect(v);if(found.length){d.close(found[0].rawValue);return}}catch(_){}await new Promise(r=>setTimeout(r,200))}})()}
- catch(_){error.set('The camera could not be opened. Allow camera access, or type or scan the code into the field.')}
+  // look for a code five times a second until one is found or the dialog closes
+  const look=()=>{if(!live)return;det.detect(v).then(found=>{if(found.length)d.close(found[0].rawValue);else setTimeout(look,200)},()=>setTimeout(look,200))};look()}
+ catch(e){console.warn('camera scan',e);error.set('The camera could not be opened. Allow camera access, or type or scan the code into the field.')}
  const code=await d.result;live=false;stream?.getTracks().forEach(t=>t.stop());
- if(code!=null){i.value=code;i.dispatchEvent(new Event('input',{bubbles:true}));if(!nextField(i))i.form?.requestSubmit()}else i.focus()}
+ if(code==null){i.focus();return}
+ i.value=code;i.dispatchEvent(new Event('input',{bubbles:true}));
+ if(!nextField(i))i.form?.requestSubmit()}
 // Moves to the next empty field of the form after `from`; false when there is none (the form is ready to send).
 function nextField(from){const fm=from.closest('form');if(!fm)return false;const all=[...fm.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=file]):not([disabled]),select:not([disabled]),textarea:not([disabled])')].filter(e=>e.offsetParent!==null||e===from);
  const next=all.slice(all.indexOf(from)+1).find(e=>e.value==='');if(next){next.focus();return true}return false}

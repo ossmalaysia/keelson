@@ -473,6 +473,9 @@ impl<'a> Case<'a> {
             }
         }
         crate::refresh_stored(&self.app.db, contract);
+        // kept totals over the records `given` loaded around the rules
+        let ents: Vec<&str> = contract.get("entities").and_then(|e| e.as_object()).map(|e| e.keys().map(String::as_str).collect()).unwrap_or_default();
+        crate::stored_rollups::rebuild_over(&self.app.db, contract, &ents).map_err(|e| format!("kept totals: {}", e.message))?;
         Ok(())
     }
 

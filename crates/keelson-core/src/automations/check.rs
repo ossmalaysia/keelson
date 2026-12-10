@@ -734,12 +734,24 @@ fn leaked_one(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) ->
 /// shows it (`access::find_leak`).
 fn found_leaks(src: &Source, tdef: &Value, f: &str, expr: &str) -> Vec<(String, String)> {
     let mut out = vec![];
-    let all: Vec<_> = src.expanded(expr).iter().filter_map(|e| keelson_expr::parse(e).ok()).flat_map(|a| keelson_expr::finds(&a)).collect();
+    let asts: Vec<_> = src.expanded(expr).iter().filter_map(|e| keelson_expr::parse(e).ok()).collect();
+    let all: Vec<_> = asts.iter().flat_map(keelson_expr::finds).collect();
+    // what `first` orders by and tests: which record it gives tells how they compare
+    let firsts: Vec<_> = asts.iter().flat_map(keelson_expr::firsts).collect();
     for (func, ent, field, pick) in all {
         let Some(fdef) = entity(src.c, &ent) else { continue };
         // what it matched on, and what it gives: a field, or (the one record's id) only that it exists
         let mut read = vec![field.clone()];
         read.extend(pick.filter(|p| p != "id" && p != &field));
+        for (_, by, cond) in firsts.iter().filter(|(e, _, _)| func == "first" && *e == ent) {
+            read.push(by.clone());
+            if let Ok(w) = keelson_expr::parse(cond) {
+                read.extend(keelson_expr::references(&w).0);
+            }
+        }
+        read.sort();
+        read.dedup();
+        read.retain(|f| f != "id");
         for p in read {
             if let Some(role) = crate::access::find_leak(src.c, tdef, f, fdef, std::slice::from_ref(&p)) {
                 let what = format!("`{}.{}` (through {}())", ent, p, func);

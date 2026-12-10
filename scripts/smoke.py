@@ -106,7 +106,8 @@ check("login gives a session", st == 200 and "keelson_session=" in hd.get("set-c
 
 # --- setup mode: gallery, start from EMPTY workspace
 c, r = http("GET", "/api/v1/meta"); check("setup mode", c == 200 and r.get("setup") is True)
-c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty"})
+c, r = http("GET", "/api/v1/templates"); check("templates listed", {t["id"] for t in r["items"]} >= {"crm", "empty", "wms"})
+check("the warehouse template is offered", any(t["id"] == "wms" and t["title"] == "Warehouse" and len(t["entities"]) == 17 for t in r["items"]), str(r))
 c, r = http("GET", "/assets/icon.png"); check("icon served", c == 200 and r[1:4] == b"PNG")
 c, r = http("POST", "/api/v1/workspace", {"template": "empty"}); check("empty workspace created", c == 201)
 c, r = http("POST", "/api/v1/workspace", {"template": "crm"}); check("workspace not overwritten", c == 409)
@@ -467,6 +468,30 @@ c2, l = dj("GET", "/api/v1/records/Quotation?number=Q-003")
 check("batch: one failure saves nothing", c == 422 and r["error"]["operation"] == 1 and l["total"] == 0, f"{r} {l}")
 bad = os.path.join(dev_dir, "bad-rollup.yaml"); open(bad, "w").write(QUOTE.replace("via: quotation, op: sum", "via: description, op: sum"))
 r = cli("validate", bad); check("rollup through a non-ref field is rejected", r.returncode == 1 and "must be a ref field" in r.stderr, r.stderr)
+# --- kept totals: a rollup with store: true is a running balance with a floor
+KEPT = """keelson: 1
+app: { name: stock, title: Stock }
+entities:
+  Bin:
+    fields:
+      code: { type: text, required: true }
+    computed:
+      on_hand: { type: number, rollup: { entity: Move, via: bin, op: sum, field: qty, store: true, min: 0, message: "Not enough stock in this bin" } }
+      moves: { type: number, rollup: { entity: Move, via: bin, op: count, store: true } }
+  Move:
+    fields:
+      bin: { type: ref, entity: Bin, required: true, part_of: true }
+      qty: { type: number, required: true }
+"""
+open(DEVC, "w").write(KEPT)
+c, kb = dj("POST", "/api/v1/records/Bin", {"code": "A-01"}); KB = f"/api/v1/records/Bin/{kb['id']}"
+check("kept total: a new record has nothing counted", c == 201 and kb["on_hand"] == 0 and kb["moves"] == 0, str(kb))
+c, m1 = dj("POST", "/api/v1/records/Move", {"bin": kb["id"], "qty": 5})
+c, r = dj("POST", "/api/v1/records/Move", {"bin": kb["id"], "qty": -6}); check("kept total: the floor refuses a write that would cross it", c == 422 and r["error"]["message"] == "Not enough stock in this bin", str(r))
+c, r = dj("PATCH", f"/api/v1/records/Move/{m1['id']}", {"qty": 8}); c, r = dj("GET", KB); check("kept total: follows a changed child", r["on_hand"] == 8 and r["moves"] == 1, str(r))
+c, r = dj("DELETE", f"/api/v1/records/Move/{m1['id']}"); c, r = dj("GET", KB); check("kept total: follows a deleted child", r["on_hand"] == 0 and r["moves"] == 0, str(r))
+bad = os.path.join(dev_dir, "bad-kept.yaml"); open(bad, "w").write(KEPT.replace("op: count, store: true", "op: max, field: qty, store: true"))
+r = cli("validate", bad); check("kept total: only sum and count can be kept", r.returncode == 1 and "can be kept" in r.stderr, r.stderr)
 # --- locked stages: an issued record takes its moves and nothing else
 LOCKS = """keelson: 1
 app: { name: billing, title: Billing }
@@ -567,6 +592,49 @@ for _ in range(50):
     if r.get("items"): break
     time.sleep(0.1)
 check("for_each lines: a new count gets one line per stocked bin in its zone", [(x["count"], x["expected"]) for x in r.get("items", [])] == [(cnt["id"], 4)], str(r))
+# --- a move that makes records: a pick confirmed by one save posts its stock movement
+MOVES = """keelson: 1
+app: { name: stock, title: Stock }
+entities:
+  Bin:
+    fields:
+      code: { type: text, required: true }
+    computed:
+      on_hand: { type: number, rollup: { entity: Movement, via: bin, op: sum, field: qty } }
+    invariants:
+      - { id: no_negative, expr: "on_hand >= 0", message: "Not enough stock in this bin" }
+  Movement:
+    fields:
+      bin: { type: ref, entity: Bin, required: true, part_of: true }
+      qty: { type: number, required: true }
+      pick: { type: ref, entity: Pick, part_of: true }
+  Pick:
+    fields:
+      bin: { type: ref, entity: Bin, required: true }
+      picked_qty: { type: number }
+      status: { type: enum, values: [OPEN, PICKED], default: OPEN }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, PICKED]
+      terminal: [PICKED]
+      lock_terminal: true
+      transitions:
+        - name: confirm
+          from: [OPEN]
+          to: PICKED
+          inputs: [picked_qty]
+          creates:
+            - { entity: Movement, data: { bin: "bin", qty: "-picked_qty", pick: "id" } }
+"""
+open(DEVC, "w").write(MOVES)
+c, b = dj("POST", "/api/v1/records/Bin", {"code": "A-01"})
+dj("POST", "/api/v1/records/Movement", {"bin": b["id"], "qty": 5})
+c, pk = dj("POST", "/api/v1/records/Pick", {"bin": b["id"]}); PP = f"/api/v1/records/Pick/{pk['id']}"
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 9}); check("creates: a movement that breaks a rule refuses the move", c == 422 and "Not enough stock" in r["error"]["message"], str(r))
+c, r = dj("GET", PP); check("creates: the refused move is not kept", r["status"] == "OPEN", str(r))
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 3}); check("creates: one save makes the move and its movement", c == 200 and r["status"] == "PICKED", str(r))
+c, r = dj("GET", f"/api/v1/records/Bin/{b['id']}"); check("creates: the movement counts in the bin's total", r["on_hand"] == 2, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }
@@ -584,6 +652,9 @@ entities:
       number: { type: text, numbering: { pattern: "{customer.code}-Q{seq:3}" } }
       customer: { type: ref, entity: Customer, required: true }
       amount: { type: money, required: true }
+    computed:
+      customer_code: { type: text, expr: "customer.code" }
+    sort: customer_code
     invariants:
       - { id: within_limit, expr: "amount <= customer.credit_limit", message: "Over the customer's credit limit" }
   OrderLine:
@@ -602,9 +673,12 @@ entities:
         - { name: price, from: [Open], to: Priced, set: { unit_price: product.price } }
 """
 open(DEVC, "w").write(LOOK)
+ORDERS = "/api/v1/records/Order"
 c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
-c, o = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
-c, r = dj("POST", "/api/v1/records/Order", {"customer": cu["id"], "amount": 1400}); check("lookup: invariant reads the linked customer", c == 422 and r["error"]["code"] == "invariant_failed", str(r))
+c, o = dj("POST", ORDERS, {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
+c, cu2 = dj("POST", "/api/v1/records/Customer", {"name": "Alpha", "code": "ALP", "credit_limit": 1000}); dj("POST", ORDERS, {"customer": cu2["id"], "amount": 10})
+c, r = dj("GET", ORDERS); check("sort: a list starts in the order of a value read through a link", [x["customer_code"] for x in r["items"]] == ["ALP", "SMA"], str(r))
+c, r = dj("POST", ORDERS, {"customer": cu["id"], "amount": 1400}); check("lookup: invariant reads the linked customer", c == 422 and r["error"]["code"] == "invariant_failed", str(r))
 c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})
 c, ln = dj("POST", "/api/v1/records/OrderLine", {"product": pr["id"], "quantity": 2}); dj("PATCH", f"/api/v1/records/OrderLine/{ln['id']}", {"status": "Priced"})
 dj("PATCH", f"/api/v1/records/Product/{pr['id']}", {"price": 300}); c, ln = dj("GET", f"/api/v1/records/OrderLine/{ln['id']}")

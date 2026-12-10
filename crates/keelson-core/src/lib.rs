@@ -733,6 +733,15 @@ pub fn check_unique(db: &Connection, ent: &str, edef: &Value, data: &Map<String,
     Ok(())
 }
 
+/// `now` for a `default: now` date-time field, `today` for a `default: today` date field.
+pub fn clock_default(fdef: &Value) -> Option<&'static str> {
+    match (fdef.get("type").and_then(Value::as_str), fdef.get("default").and_then(Value::as_str)) {
+        (Some("datetime"), Some("now")) => Some("now"),
+        (Some("date"), Some("today")) => Some("today"),
+        _ => None,
+    }
+}
+
 pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, Value>>) -> Result<Map<String, Value>, ApiErr> {
     let empty = Map::new();
     let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
@@ -748,6 +757,16 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
         out.insert(k.clone(), v.clone());
     }
     for (k, fdef) in fields {
+        // `default: now` / `today` on a date-time / date field: the moment of creation, also when sent empty
+        if creating {
+            if let Some(kw) = clock_default(fdef) {
+                if out.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+                    if let Some(v) = approvals::clock_value(kw, &now()) {
+                        out.insert(k.clone(), v);
+                    }
+                }
+            }
+        }
         if creating && !out.contains_key(k) {
             // `current_user` is a keyword, filled in (or left empty) by whoever creates the record
             if let Some(d) = fdef.get("default").filter(|d| d.as_str() != Some("current_user")) {

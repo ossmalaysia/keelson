@@ -424,11 +424,13 @@ fn the_contract_checks_for_each() {
     refused(&one("{ entity: Task, via: quotation, do: [{ update: { set: { title: \"'x'\" } } }] }"), "for_each.via: `quotation` must be a ref field of Task that points at Deal");
     refused(&one("{ entity: Quotation, via: deal, where: \"status ==\", do: [{ move: withdraw }] }"), "for_each.where");
     refused(&one("{ entity: Quotation, via: deal, where: \"stage == 'x'\", do: [{ move: withdraw }] }"), "for_each.where");
-    refused(&one("{ entity: Quotation, via: deal, do: [] }"), "for_each.do: list at least one action (update, move or notify) for each Quotation");
+    refused(&one("{ entity: Quotation, via: deal, do: [] }"), "for_each.do: list at least one action (update, move, create or notify) for each Quotation");
     refused(&one("{ entity: Quotation, via: deal, do: [{ move: finish }] }"), "for_each.do[0].move: `finish` is not a move of Quotation");
     refused(&one("{ entity: Quotation, via: deal, do: [{ update: { set: { nope: \"1\" } } }] }"), "`nope` is not a field of Quotation");
-    refused(&one("{ entity: Quotation, via: deal, do: [{ create: { entity: Task, data: { title: \"'x'\" } } }] }"), "for_each.do[0]: each action of a for_each is exactly one of update, move or notify");
-    refused(&one("{ entity: Quotation, via: deal, do: [{ move: withdraw, record: deal }] }"), "for_each.do[0]: each action of a for_each is exactly one of update, move or notify");
+    // a line for each linked record: `link` must point back at the record that fired
+    assert!(check(&one("{ entity: Quotation, via: deal, do: [{ create: { entity: Task, data: { title: \"'x'\", quotation: \"id\" } } }] }")).is_empty());
+    refused(&one("{ entity: Quotation, via: deal, do: [{ create: { entity: Task, link: quotation, data: { title: \"'x'\" } } }] }"), "link: `quotation` must be a ref field of Task that points at Deal");
+    refused(&one("{ entity: Quotation, via: deal, do: [{ move: withdraw, record: deal }] }"), "for_each.do[0]: each action of a for_each is exactly one of update, move, create or notify");
     refused(&one("{ entity: Quotation, via: deal, do: [{ update: { record: deal, set: { name: \"'x'\" } } }] }"), "an action in a for_each changes the Quotation itself");
     refused(&one("{ entity: Quotation, via: deal, do: [{ for_each: { entity: Task, via: quotation, do: [{ update: { set: { title: \"'x'\" } } }] } }] }"), "a for_each cannot hold another for_each");
     refused(&one("{ entity: Quotation, via: deal, do: [{ notify: { to: nobody, title: x } }] }"), "for_each.do[0].notify.to");

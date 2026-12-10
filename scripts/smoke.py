@@ -534,6 +534,64 @@ c, r = dj("POST", "/api/v1/batch", {"operations": [
     {"method": "POST", "path": "/api/v1/records/InvoiceLine", "body": {"invoice": "$i.id", "amount": 70}},
     {"method": "PATCH", "path": "/api/v1/records/Invoice/$i.id", "body": {"status": "Issued"}}]})
 check("batch: lines whose rule reads their draft header, then the header issued, in one step", c == 200 and r["results"][2]["body"]["issued_total"] == 70, str(r))
+# --- an automation that adds lines: a new count lists every stocked bin in its zone
+LINES = """keelson: 1
+app: { name: counts, title: Counts }
+roles:
+  ops_bot: { title: Automations }
+entities:
+  Zone:
+    fields:
+      code: { type: text, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  Bin:
+    fields:
+      code: { type: text, required: true }
+      zone: { type: ref, entity: Zone, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  BinStock:
+    fields:
+      bin: { type: ref, entity: Bin, required: true }
+      qty: { type: number, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  Count:
+    fields:
+      zone: { type: ref, entity: Zone, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  CountLine:
+    fields:
+      count: { type: ref, entity: Count, required: true, part_of: true }
+      bin_stock: { type: ref, entity: BinStock, required: true }
+      expected: { type: number }
+    access:
+      - { roles: [ops_bot], allow: [read, create] }
+automations:
+  count_lines:
+    run_as: ops_bot
+    when: { entity: Count, created: true }
+    do:
+      - for_each:
+          entity: BinStock
+          from: zone
+          via: bin.zone
+          where: "qty > 0"
+          do:
+            - create: { entity: CountLine, link: count, data: { bin_stock: "id", expected: "qty" } }
+"""
+open(DEVC, "w").write(LINES)
+c, za = dj("POST", "/api/v1/records/Zone", {"code": "A"}); c, zb = dj("POST", "/api/v1/records/Zone", {"code": "B"})
+for code, z, q in [("A-01", za, 4), ("A-02", za, 0), ("B-01", zb, 7)]:
+    c, bn = dj("POST", "/api/v1/records/Bin", {"code": code, "zone": z["id"]}); dj("POST", "/api/v1/records/BinStock", {"bin": bn["id"], "qty": q})
+c, cnt = dj("POST", "/api/v1/records/Count", {"zone": za["id"]})
+for _ in range(50):
+    c, r = dj("GET", "/api/v1/records/CountLine")
+    if r.get("items"): break
+    time.sleep(0.1)
+check("for_each lines: a new count gets one line per stocked bin in its zone", [(x["count"], x["expected"]) for x in r.get("items", [])] == [(cnt["id"], 4)], str(r))
 # --- a move that makes records: a pick confirmed by one save posts its stock movement
 MOVES = """keelson: 1
 app: { name: stock, title: Stock }

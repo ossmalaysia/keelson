@@ -568,6 +568,30 @@ fn linked(app: &App, ent: &str, via: &str, id: &str) -> Result<Vec<Value>, ApiEr
     Ok(rows.flatten().collect())
 }
 
+/// The records a `for_each` reaches from `rec` (the record that fired), oldest
+/// first: those of `ent` whose `via` points at it, or at the record its `from`
+/// link points at; a `via` through another record (`bin.zone`) walks that link
+/// first. `None` when `from` is empty: nothing to reach.
+fn reached(app: &App, ent: &str, edef: &Value, fe: &Value, rec: &Value) -> Result<Vec<Value>, ApiErr> {
+    let start = match fe.get("from").and_then(Value::as_str) {
+        None => rec.get("id").and_then(Value::as_str),
+        Some(f) => rec.get(f).and_then(Value::as_str),
+    };
+    let Some(start) = start.filter(|s| !s.is_empty()) else { return Ok(vec![]) };
+    let via = fe.get("via").and_then(Value::as_str).unwrap_or("");
+    let Some((first, rest)) = via.split_once('.') else { return linked(app, ent, via, start) };
+    // `bin.zone`: the bins in the zone, then the records of each bin
+    let Some(mid) = crate::lookups::ref_target(edef, first) else { return Ok(vec![]) };
+    let mut out: Vec<Value> = vec![];
+    for m in linked(app, mid, rest, start)? {
+        if let Some(mid_id) = m.get("id").and_then(Value::as_str) {
+            out.extend(linked(app, ent, first, mid_id)?);
+        }
+    }
+    out.sort_by(|a, b| (a["created_at"].as_str(), a["id"].as_str()).cmp(&(b["created_at"].as_str(), b["id"].as_str())));
+    Ok(out)
+}
+
 /// The conditions that decide whether a linked record's notification is
 /// sent, as expressions on that record: the `for_each`'s `where`, and the
 /// automation's own (`if`, a date, a schedule's `where`) read through the
@@ -615,7 +639,7 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
         let rows: Vec<(String, String, i64)> = st.query_map(params![run.id, step], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|r| r.flatten().collect()).unwrap_or_default();
         rows.into_iter().map(|(i, s, w)| (i, (s, w))).collect()
     };
-    let all = match linked(app, ent, via, id) {
+    let all = match reached(app, ent, cdef, fe, rec) {
         Ok(a) => a,
         Err(e) => return Err(fail(app, run, e)),
     };
@@ -671,7 +695,11 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
                 if a.get("notify").is_some() {
                     crate::push::notify_deciding(app, &run.automation, &deciding, ent, cdef, &c, a)?;
                 } else {
-                    let req = request(app, ent, cdef, &c, a).map_err(|m| (422, "rule_error", m, None))?;
+                    let mut req = request(app, ent, cdef, &c, a).map_err(|m| (422, "rule_error", m, None))?;
+                    // a line of the record that fired: `link` points the new record at it
+                    if let (Some(link), Value::Object(b)) = (a.pointer("/create/link").and_then(Value::as_str), &mut req.body) {
+                        b.insert(link.to_string(), json!(id));
+                    }
                     handle(&app.db, &app.contract, who, req.method, &req.path, &req.body.to_string())?;
                 }
                 // with the action, as the run's step is: where a write cannot be undone (the

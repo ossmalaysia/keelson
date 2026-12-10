@@ -58,6 +58,22 @@ fn an_entitys_sort_is_the_lists_starting_order() {
     assert_eq!(bad("-title"), "");
 }
 
+// An entity's `sort` may name a computed value, such as a code read through a link:
+// a pick list starts in bin order (the walking path), with no order asked for.
+#[test]
+fn an_entitys_sort_may_be_a_value_read_through_a_link() {
+    let yaml = "app: { name: T }\nentities:\n  Bin:\n    fields:\n      code: { type: text }\n  Pick:\n    sort: bin_code\n    fields:\n      bin: { type: ref, entity: Bin }\n    computed:\n      bin_code: { type: text, expr: \"bin.code\" }\n";
+    let (db, c) = open(yaml);
+    for (id, code) in [("x", "C-03"), ("y", "A-01"), ("z", "B-02")] {
+        db.execute("INSERT INTO \"Bin\" (id, version, created_at, updated_at, data) VALUES (?1, 1, 'x', 'x', ?2)", params![id, json!({"code": code}).to_string()]).unwrap();
+        db.execute("INSERT INTO \"Pick\" (id, version, created_at, updated_at, data) VALUES (?1, 1, 'x', 'x', ?2)", params![format!("p{id}"), json!({"bin": id}).to_string()]).unwrap();
+    }
+    let codes = |q: &str| listing::list(&db, &c, &root(), "Pick", &c["entities"]["Pick"], q).unwrap()["items"].as_array().unwrap().iter().map(|r| r["bin_code"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(codes(""), ["A-01", "B-02", "C-03"]);
+    assert_eq!(codes("limit=2"), ["A-01", "B-02"], "paged in that order");
+    assert_eq!(codes("sort=-bin_code"), ["C-03", "B-02", "A-01"], "an order asked for wins");
+}
+
 // T35: malformed metadata stays absent from both items and count.
 #[test]
 fn rows_without_timestamps_stay_skipped() {

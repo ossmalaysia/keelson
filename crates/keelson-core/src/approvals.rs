@@ -58,6 +58,22 @@ pub fn set_value(keyword: &str, actor: &Actor, now: &str) -> Option<Value> {
         "current_user" => Some(json!(actor.name)),
         "current_owner" => actor.owner.as_deref().map(Value::from),
         "current_client" => Some(json!(actor.client)),
+        "today" | "now" => clock_value(keyword, now),
+        _ => None,
+    }
+}
+
+/// `today` or `now` at `now` (an ISO 8601 UTC timestamp), in the workspace
+/// time zone when the request's clock is set: what `set` and a field's
+/// `default` put in a date or date-time field.
+pub fn clock_value(keyword: &str, now: &str) -> Option<Value> {
+    let from_clock = |f: &str| {
+        let clock = keelson_engine::clock()?;
+        let mut b = json!({});
+        clock.bind(&mut b);
+        keelson_expr::parse(f).and_then(|e| keelson_expr::eval(&e, &b)).ok()
+    };
+    match keyword {
         "today" => from_clock("today()").or_else(|| Some(json!(now.get(..10).unwrap_or(now)))),
         "now" => from_clock("now()").or_else(|| keelson_expr::normalize_datetime(now).map(Value::from)),
         _ => None,

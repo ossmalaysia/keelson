@@ -2409,7 +2409,7 @@ function relatedSections(E,id,secs,nested){const path='/records/'+E+'/'+encodeUR
    const j=await api('GET',path+'/'+name+'?'+new URLSearchParams({limit:String(s.limit||10),cursor}));
    merge(j);cursor=j.next_cursor||null;const first=add(j.items||[]);pager();return first}}));
   add(sec.items||[]);pager();return[ul,more]};
- const load=()=>api('GET',path).then(j=>{if(!el.isConnected)return false;merge(j);
+ const load=()=>api('GET',path).then(j=>{if(!el.isConnected)return false;for(const sec of j.sections||[])merge(sec);
   const got=new Map((j.sections||[]).map(x=>[x.name,x]));
   for(const[name,{s,body,card}]of Object.entries(parts)){const sec=got.get(name);if(!sec){card.remove();continue}
    body.replaceChildren(...(sec.error?[ui.banner({tone:'danger',title:'This part could not be loaded',text:sec.error.message||''})]:sec.kind==='timeline'?timeline(name,s,sec):list(s,sec)))}
@@ -2627,6 +2627,14 @@ async function checkLive(){if(Date.now()-checked<55000)return;checked=Date.now()
   const w=await api('GET','/whoami');
   if((w.build&&BUILD&&!BUILD.startsWith('__')&&w.build!==BUILD)||(me.contract_version!=null&&w.contract_version!==me.contract_version))ui.appBanner('update-bar',updateBanner())}catch(e){}}
 if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='update-available')ui.appBanner('update-bar',updateBanner());if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
+// A link opened in the installed app arrives here. Before sign-in, set the hash for startup to read.
+if('launchQueue' in window){
+ window.launchQueue.setConsumer(async({targetURL})=>{if(!targetURL)return;
+  const target=new URL(targetURL);if(target.origin!==location.origin)return;
+  if(target.href===location.href)return;
+  if(target.pathname==='/'){if(target.hash.startsWith('#/')){if(meta)await openUrl(target.hash);else location.hash=target.hash}return}
+  if(await leaveOk()){dirty=false;location.assign(target.href)}
+ })}
 const keyBytes=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');const b=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(b,c=>c.charCodeAt(0))};
 async function pushBox(){const p=ui.el('p','field-hint',[],{tabindex:-1}),acts=ui.toolbar({}),errors=$('div'),er=ui.formError(errors),d=ui.card({title:'On this device',body:[p,errors,acts]});
  const ios=/iP(hone|ad|od)/.test(navigator.userAgent),standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;

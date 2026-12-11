@@ -1,5 +1,11 @@
 {
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
+  "next": {
+    "summary": "Merged and tested; included in the next release.",
+    "changes": [
+      "**Warehouse template**: confirming a transfer or a pick now posts its stock movements itself, in one step on the built-in screen too, and nobody can post them by hand. Before, someone could post only one side of a transfer and leave or cancel it, so stock appeared or disappeared. Stock can be received only after **Start receiving**. An app already made from the template keeps its own contract: propose the same changes there."
+    ]
+  },
   "releases": [
     {
       "version": "0.0.12",

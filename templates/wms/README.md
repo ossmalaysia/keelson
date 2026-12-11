@@ -20,8 +20,6 @@ Taken on this template with sample data (receiver, picker, supervisor and manage
 | ![Summaries](screenshots/13-summaries.png) Summaries: stock by product, movements by day | |
 | ![Stock by lot, FEFO](screenshots/14-product-lots-fefo.png) A FEFO product: stock by lot and expiry, the next lot to pick | ![Pick list with lots](screenshots/15-pick-list-lots.png) The pick list shows each pick's lot and expiry |
 
-Two things in them change once the engine changes below merge: the location name drops its trailing number (labels through a link), and empty totals show `0`, not `-0`.
-
 ## What is in it
 
 | Area | Entities |
@@ -37,18 +35,26 @@ Roles: `receiver`, `picker`, `supervisor`, `manager`, and `ops_bot` for automati
 
 ### How stock works
 
-- **The ledger is the truth.** Floor roles can read movements and post
-  receipts, transfers and picks. `BinStock.on_hand` is the sum of its
-  movements, `reserved` the open picks, `available` the difference.
-- **Stock cannot go negative or be over-allocated**: invariants on BinStock,
-  re-checked on every movement.
-- **Postings are a single step.** Clients batch receipt, transfer and pick
-  movements with their document move. The ledger checks the source document,
-  product, bin and quantity that apply to each movement. A supervisor approves
-  counts and adjustments with one move from the record or approval inbox.
-  The move posts the adjustment or one movement per count line with a
-  variance. Clients cannot post either kind directly. Once the document is
-  final, its movements are locked.
+- **The ledger is the truth.** Floor roles can read movements. `BinStock.on_hand`
+  is the kept sum of its movements, `reserved` counts units on open picks,
+  and `available` is the difference. The kept balance has a floor of zero,
+  and BinStock checks that enough stock remains for open picks.
+- **Transfers and picks post on confirmation.** Confirm a transfer with a
+  single status change to `DONE` and the destination scan. That save posts
+  both legs together. Confirm a pick with a single status change to `PICKED`,
+  the scans, the picked quantity and a reason if short. That save posts the
+  actual picked quantity and releases the reservation. The built-in screen
+  and REST use the same moves. Only confirmation can post these movements.
+- **Receiving is line by line.** Add the expected lines, then select **Start
+  receiving**. While the receipt is `RECEIVING`, post a positive `RECEIPT`
+  movement for each quantity received against its line. The line allows up
+  to 10% over the expected quantity. Select **Complete receipt** once done
+  and give a reason for any shortage. Only an untouched expected receipt can
+  be cancelled.
+- **Approval moves post counts and adjustments.** A supervisor approves
+  with one move from the record or approval inbox. The move posts the
+  adjustment or one movement per count line with a variance. Movements are
+  locked when their source document is final.
 - **Scans are guards.** A pick needs the scanned bin and barcode to match; a
   putaway needs the destination bin. A scanner that types into the field works.
 - **Pick rules by lot.** Each product has a *pick rule*. `ANY` (the default)
@@ -67,39 +73,39 @@ Roles: `receiver`, `picker`, `supervisor`, `manager`, and `ops_bot` for automati
   draft or pending adjustments are visible to that worker and supervisors.
 - An approved count stamps the zone's `last_counted` (automation).
 
-## Known limits and the engine changes that lift them
+## Known limits and available engine features
 
-Building this template surfaced these gaps in the engine. Each has its own PR;
-the template works today without them.
+These limits apply to the template as shipped. The engine features in the last
+column are available for further customization.
 
-| Gap | Effect today | Engine change |
+| Limit | Effect | Engine feature |
 |---|---|---|
-| Totals are worked out from every movement on each read | A bin with ~12k movements takes ~0.8 s to read | Kept totals: `store: true` on a rollup (PR 78) |
-| The built-in screen and inbox make a move as one save | Pick and transfer confirmation still needs a client that sends a batch | `creates:` on a transition (PR 80) |
-| An empty sum showed `-0` | Cosmetic | PR 79 |
-| Move dialog spacing | Cosmetic | PR 77 |
-| A label or sort can't use a link's value | BinStock's label is a number pattern; a pick list can't sort by bin code | Sort by a computed value (PR 82), `{link.field}` in labels (PR 83) |
-| An automation `for_each` can't create lines | Count lines are added by hand or by an agent | Lines from a `for_each` (PR 84) |
-| Scanning on the built-in screen | A scanner's Enter sends the dialog early | `input: barcode` fields (PR 85) |
-| Documents can't print codes | Bin labels and pick lists show codes as text | Barcode and QR blocks (PR 86) |
-| A date-time field can't default to now | `StockMovement.posted_at` is empty unless the client sends it | `default: now` (PR 87) |
-| An automation can't choose which bin to pick from | A supervisor or an agent creates each pick; the FEFO/FIFO rule checks it | `first()` in automations (PR 88) |
+| Receipt-line totals are calculated on read | Reading a line sums its receipt movements | `store: true` on a rollup (PR 78) |
+| Confirmation and approval require a native server | These moves need a database transaction to save the document and its movements together | `creates:` on a transition (PR 80) |
+| BinStock uses a numbered label and picks sort by number | The bin code appears separately | Sort by a computed value (PR 82), `{link.field}` in labels (PR 83) |
+| Count lines are added by hand or by an agent | Planning a count creates its header | Lines from a `for_each` (PR 84) |
+| Scan fields use ordinary text inputs | A scanner configured to send Enter can submit a dialog early | `input: barcode` fields (PR 85) |
+| Documents show codes as text | Bin labels and pick lists need a layout change to print scannable codes | Barcode and QR blocks (PR 86) |
+| Receipt movement timestamps are client-supplied | `posted_at` is empty if the receiving client omits it | `default: now` (PR 87) |
+| Picks are allocated by a supervisor or an agent | The FEFO/FIFO rule checks the chosen lot | `first()` in automations (PR 88) |
 
-### Upgrading once they merge
+### Upgrading an existing WMS workspace
 
-- On `BinStock.on_hand` and `ReceiptLine.received_qty`, add `store: true`.
-- To make `StockTransfer.confirm` or `PickTask.confirm` post from the built-in
-  screen, use `creates:` as the two approval moves already do, and move the
-  posting check to the created records. For example, a pick can post with
+- Replace client batches that hand-post transfer or pick movements with the
+  confirmation status change and its inputs. The server creates the movements.
+- Review open transfers and picks with existing movements before upgrading.
+  With this contract, both confirmation and cancellation refuse those records.
+  A previously posted expected receipt can move to `RECEIVING` and complete
+  through the usual workflow.
+- The kept `BinStock.on_hand` balance is initialized from the existing ledger
+  when the contract is loaded. Existing final documents and ledger entries
+  retain their history.
 
-  ```yaml
-  creates:
-    - entity: StockMovement
-      data: { bin_stock: "bin_stock", qty: "-picked_qty", kind: "'PICK'", pick_task: "id", posted_at: "now()" }
-  ```
+### Optional customizations
 
-- On `StockMovement.posted_at`, add `default: now` (and drop `posted_at` from
-  the `creates:` data above).
+- On `ReceiptLine.received_qty`, add `store: true` to keep the line total.
+- On `StockMovement.posted_at`, add `default: now` to timestamp receipt
+  movements when the client omits it.
 - To allocate picks when an order is released, give `BinStock.product` nothing
   new (a `ref` is indexed) and add an automation, e.g. one pick per line from
   the lot to pick first:

@@ -146,7 +146,7 @@ entities:
       expiry: { type: date, label: Expiry }
       received_on: { type: date, label: Lot received on }
     computed:
-      on_hand: { type: number, label: On hand, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty } }
+      on_hand: { type: number, label: On hand, rollup: { entity: StockMovement, via: bin_stock, op: sum, field: qty, store: true, min: 0, message: "Not enough stock in this bin" } }
       reserved: { type: number, label: Reserved for picks, rollup: { entity: PickTask, via: bin_stock, op: sum, field: qty, where: "status == 'OPEN'" } }
       available: { type: number, expr: "coalesce(on_hand, 0) - coalesce(reserved, 0)" }
       last_movement: { type: datetime, rollup: { entity: StockMovement, via: bin_stock, op: max, field: posted_at } }
@@ -214,12 +214,13 @@ entities:
         message: "Receive the line's product into a bin in the receipt's warehouse"
       - id: transfer_matches
         expr: >-
-          transfer == null || (kind == if(transfer.kind == 'PUTAWAY', 'PUTAWAY', 'TRANSFER')
+          transfer == null || (transfer.status == 'DONE'
+          && kind == if(transfer.kind == 'PUTAWAY', 'PUTAWAY', 'TRANSFER')
           && ((qty == -transfer.qty && bin_stock == transfer.from_stock) || (qty == transfer.qty && bin_stock == transfer.to_stock)))
-        message: "Post the transfer quantity out of its source bin or into its destination bin, with the matching movement kind"
+        message: "Transfer movements are posted only by confirmation, using the transfer's bins, quantity and kind"
       - id: pick_matches
-        expr: "kind != 'PICK' || (qty < 0 && -qty <= pick_task.qty && bin_stock == pick_task.bin_stock)"
-        message: "Pick from the task's bin stock, up to the task quantity"
+        expr: "pick_task == null || (pick_task.status == 'PICKED' && qty == -pick_task.picked_qty && bin_stock == pick_task.bin_stock)"
+        message: "Pick movements are posted only by confirmation, using the task's bin and picked quantity"
       # These documents are locked when a posting can be made. Only their
       # own approval moves can write parts at that point.
       - id: count_posted
@@ -275,14 +276,20 @@ entities:
           from: [OPEN]
           to: DONE
           inputs: [scanned_bin]
-          guard: "scanned_bin == to_bin && coalesce(moved_out, 0) == -qty && coalesce(moved_in, 0) == qty"
-          message: "Scan the destination bin, and post the stock out of the source and into the destination in the same step"
+          guard: "scanned_bin == to_bin && coalesce(moved_out, 0) == 0 && coalesce(moved_in, 0) == 0"
+          message: "Scan the destination bin. The transfer must have no existing postings."
           set: { done_by: current_owner, done_at: now }
-        - { name: cancel, from: [OPEN], to: CANCELLED, guard: "coalesce(moved_out, 0) == 0", message: "Stock was already moved for this transfer" }
+          creates:
+            - entity: StockMovement
+              data: { bin_stock: "from_stock", qty: "-qty", kind: "if(kind == 'PUTAWAY', 'PUTAWAY', 'TRANSFER')", transfer: "id", posted_at: "now()" }
+            - entity: StockMovement
+              data: { bin_stock: "to_stock", qty: "qty", kind: "if(kind == 'PUTAWAY', 'PUTAWAY', 'TRANSFER')", transfer: "id", posted_at: "now()" }
+        - { name: cancel, from: [OPEN], to: CANCELLED, guard: "coalesce(moved_out, 0) == 0 && coalesce(moved_in, 0) == 0", message: "Stock was already moved for this transfer" }
     list: [number, kind, sku, from_bin, to_bin, qty, assigned_to, status]
     card: { title: sku, subtitle: [from_bin, to_bin], amount: qty, badge: status }
     access:
       - { roles: [receiver], allow: [read, create, update] }
+      - { roles: [picker, ops_bot], allow: [read], where: "status == 'DONE'" }
       - { roles: [manager], allow: [all] }
 
   # ---------------------------------------------------------------- inbound
@@ -308,6 +315,8 @@ entities:
       short_lines: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: count, where: "coalesce(received_qty, 0) < expected_qty" } }
       supplier_name: { type: text, expr: "supplier.name" }
       warehouse_name: { type: text, expr: "warehouse.name" }
+    invariants:
+      - { id: stock_requires_receiving, expr: "status in ['RECEIVING', 'RECEIVED'] || coalesce(received_units, 0) == 0", message: "Start receiving before posting stock. A cancelled receipt cannot have received stock." }
     lifecycle:
       field: status
       initial: EXPECTED
@@ -539,7 +548,7 @@ entities:
       - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
       - { id: order_matches_line, expr: "order == order_line.order" }
       - { id: product_matches_line, expr: "bin_stock.product == order_line.product", message: "The bin holds a different product from the order line" }
-      - { id: posting_limit, expr: "posted >= -qty", message: "This pick already has all its stock posted" }
+      - { id: posting_limit, expr: "posted >= -if(status == 'PICKED', picked_qty, qty)", message: "This pick already has all its stock posted" }
       - { id: pick_oldest_first, expr: "status != 'OPEN' || oldest_first || trim(coalesce(skip_reason, '')) != ''", message: "An older lot of this product is free in another bin (earliest expiry first for FEFO, oldest received first for FIFO): pick from it, or give a reason to skip it" }
     lifecycle:
       field: status
@@ -554,18 +563,23 @@ entities:
           to: PICKED
           inputs: [scanned_bin, scanned_item, picked_qty, short_reason]
           guard: >-
-            scanned_bin == bin_code && (scanned_item == barcode || scanned_item == sku)
+            scanned_bin == bin_code && trim(coalesce(scanned_item, '')) != ''
+            && (scanned_item == barcode || scanned_item == sku)
             && picked_qty > 0 && picked_qty <= qty
             && (picked_qty == qty || trim(short_reason) != '')
-            && coalesce(posted, 0) == -picked_qty
-          message: "Scan the bin and the item, give the quantity picked (with a reason if short), and post the pick movement in the same step"
+            && coalesce(posted, 0) == 0
+          message: "Scan the bin and item and give the quantity picked (with a reason if short). The pick must have no existing postings."
           set: { picked_by: current_owner, picked_at: now }
+          creates:
+            - entity: StockMovement
+              data: { bin_stock: "bin_stock", qty: "-picked_qty", kind: "'PICK'", pick_task: "id", posted_at: "now()" }
         - { name: cancel, from: [OPEN], to: CANCELLED, roles: [supervisor], guard: "coalesce(posted, 0) == 0", message: "Stock was already posted for this pick" }
     list: [number, order, bin_code, sku, lot, expiry, qty, picked_qty, assigned_to, status]
     card: { title: bin_code, subtitle: [sku, product_name], amount: qty, badge: status }
     sort: number
     access:
       - { roles: [picker], allow: [read, update], where: "assigned_to == null || assigned_to == user.name" }
+      - { roles: [receiver, picker, ops_bot], allow: [read], where: "status == 'PICKED'" }
       - { roles: [supervisor], allow: [all] }
 
   # ---------------------------------------------------------------- control

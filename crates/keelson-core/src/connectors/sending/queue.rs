@@ -406,7 +406,7 @@ fn notify(app: &App, row: &Attempt, state: &str, error: Option<&str>) -> Result<
     let error = error.map(|e| e.trim().trim_end_matches('.')).filter(|e| !e.is_empty());
     let body = match (&rec, error) {
         (Some(rec), Some(error)) => {
-            let name = crate::labels::template_for(&app.contract, edef, &user).and_then(|t| crate::labels::of(&t, rec));
+            let name = crate::labels::template_for(&app.contract, edef, &user).and_then(|t| crate::labels::name(&app.db, edef, &t, rec));
             let name = name.map(|n| format!("“{}”: ", n.chars().take(120).collect::<String>())).unwrap_or_default();
             format!("{}{}. {}", name, error, next)
         }
@@ -448,7 +448,7 @@ pub(crate) fn list(app: &App, actor: &Actor, entity: &str, query: &str) -> Resul
         if !actor.all_data && !record.as_ref().is_some_and(|r| crate::access::can(&app.db, &app.contract, def, actor, "read", r)) {
             return None;
         }
-        item["label"] = json!(template.as_deref().zip(record.as_ref()).and_then(|(t, r)| crate::labels::of(t, r)));
+        item["label"] = json!(template.as_deref().zip(record.as_ref()).and_then(|(t, r)| crate::labels::name(&app.db, def, t, r)));
         Some(item)
     }).collect();
     Ok(json!({"items": items, "next_offset": next}))

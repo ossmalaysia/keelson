@@ -417,20 +417,62 @@ fn check_action(src: &Source, at: &str, a: &Value) -> Vec<String> {
 fn for_each_source<'a>(src: &Source<'a>, at: &str, fe: &'a Value) -> Result<Source<'a>, String> {
     let ename = fe.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let Some(edef) = entity(src.c, ename) else { return Err(format!("{}.entity: `{}` is not an entity", at, ename)) };
+    // where the walk starts: the record that fired, or (`from`) the record one of its links points at
+    let start = match fe.get("from") {
+        None => src.ename,
+        Some(f) => {
+            let f = f.as_str().unwrap_or("");
+            match crate::lookups::ref_target(src.edef, f) {
+                Some(t) => t,
+                None => return Err(format!("{}.from: `{}` must be a ref field of {} (the for_each starts at the record it points at)", at, f, src.ename)),
+            }
+        }
+    };
     let via = fe.get("via").and_then(|v| v.as_str()).unwrap_or("");
-    let vdef = edef.pointer(&format!("/fields/{}", via));
-    let links = vdef.map(|d| d.get("type").and_then(|t| t.as_str()) == Some("ref") && d.get("entity").and_then(|e| e.as_str()) == Some(src.ename)).unwrap_or(false);
-    if !links {
-        return Err(format!("{}.via: `{}` must be a ref field of {} that points at {} (the record the automation runs on)", at, via, ename, src.ename));
+    let path: Vec<&str> = via.split('.').collect();
+    if path.len() > MAX_VIA_LINKS {
+        return Err(format!("{}.via: `{}` goes through {} links; a for_each follows at most {}", at, via, path.len(), MAX_VIA_LINKS));
+    }
+    // each step a ref field, the last one pointing at where the walk starts
+    let mut def = edef;
+    let mut on = ename;
+    for (i, step) in path.iter().enumerate() {
+        let target = crate::lookups::ref_target(def, step);
+        let last = i + 1 == path.len();
+        match (target, last) {
+            (Some(t), true) if t == start => {}
+            (Some(t), false) => match entity(src.c, t) {
+                Some(d) => {
+                    def = d;
+                    on = t;
+                }
+                None => return Err(format!("{}.via: `{}` points at `{}`, which is not an entity", at, step, t)),
+            },
+            _ => {
+                let what = if fe.get("from").is_some() { format!("{} (the record `from` points at)", start) } else { format!("{} (the record the automation runs on)", start) };
+                return Err(format!("{}.via: `{}` must be a ref field of {} that points at {}", at, step, on, what));
+            }
+        }
     }
     Ok(Source { c: src.c, ename, edef, finds: false, names: vec![], shares: vec![], lets: vec![] })
+}
+
+/// The most links a `for_each`'s `via` follows (`bin.zone`: a stock record's bin's zone).
+const MAX_VIA_LINKS: usize = 2;
+
+/// Does a `for_each` reach its records other than by a ref straight back to the
+/// record that fired (`from`, or a `via` through another record)? Then nothing on
+/// those records links back to it.
+pub(super) fn reaches_indirectly(fe: &Value) -> bool {
+    fe.get("from").is_some() || fe.get("via").and_then(Value::as_str).is_some_and(|v| v.contains('.'))
 }
 
 /// `for_each: { entity, via, where, do }`: the linked records, and actions
 /// (update, move, notify) that change or tell about each of them.
 fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
     let Some(o) = fe.as_object() else { return vec![format!("{}: give entity, via and do, e.g. {{ entity: Quotation, via: deal, where: \"status == 'DRAFT'\", do: [{{ move: withdraw }}] }}", at)] };
-    let mut errs: Vec<String> = o.keys().filter(|k| !["entity", "via", "where", "do"].contains(&k.as_str())).map(|k| format!("{}: `{}` is not part of a for_each (use entity, via, where and do)", at, k)).collect();
+    let mut errs: Vec<String> = o.keys().filter(|k| !["entity", "via", "from", "where", "do"].contains(&k.as_str())).map(|k| format!("{}: `{}` is not part of a for_each (use entity, via, from, where and do)", at, k)).collect();
+    let indirect = reaches_indirectly(fe);
     let child = match for_each_source(src, at, fe) {
         Ok(s) => s,
         Err(e) => {
@@ -446,7 +488,7 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
     let actions = match o.get("do") {
         Some(Value::Array(a)) if !a.is_empty() => a,
         _ => {
-            errs.push(format!("{}.do: list at least one action (update, move or notify) for each {}", at, child.ename));
+            errs.push(format!("{}.do: list at least one action (update, move, create or notify) for each {}", at, child.ename));
             return errs;
         }
     };
@@ -458,6 +500,7 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
         }
         let kinds: Vec<&str> = a.as_object().map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
         match kinds.as_slice() {
+            ["notify"] if indirect => errs.push(format!("{}: a for_each that starts `from` a link, or follows `via` through another record, cannot notify (who may be told is worked out through the link back to the record that fired)", aat)),
             ["update"] | ["move"] | ["notify"] => {
                 if a.pointer("/update/record").is_some() {
                     errs.push(format!("{}.update.record: an action in a for_each changes the {} itself", aat, child.ename));
@@ -465,8 +508,9 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
                 }
                 errs.extend(check_action(&child, &aat, a));
             }
+            ["create"] => errs.extend(check_line_create(src, &child, &format!("{}.create", aat), &a["create"])),
             ["for_each"] => errs.push(format!("{}: a for_each cannot hold another for_each", aat)),
-            _ => errs.push(format!("{}: each action of a for_each is exactly one of update, move or notify (on the {})", aat, child.ename)),
+            _ => errs.push(format!("{}: each action of a for_each is exactly one of update, move, create or notify (on the {})", aat, child.ename)),
         }
     }
     // `where` decides which records the actions reach: what they write tells its readers what it read
@@ -511,6 +555,30 @@ fn check_update(src: &Source, at: &str, u: &Value) -> Vec<String> {
         }
         None => vec![format!("{}.set: a map of field: value", at)],
     }
+}
+
+/// A `create` inside a `for_each`: one new record for each record reached, its
+/// values worked out on that record (`child`), and `link` (optional) a ref field
+/// of the new record set to the record that fired (`src`): a line of it.
+fn check_line_create(src: &Source, child: &Source, at: &str, cr: &Value) -> Vec<String> {
+    let Some(o) = cr.as_object() else { return vec![format!("{}: give entity, link and data", at)] };
+    if o.contains_key("as") {
+        return vec![format!("{}.as: a record made inside a for_each cannot be named; each record reached makes its own", at)];
+    }
+    let tname = o.get("entity").and_then(|e| e.as_str()).unwrap_or("");
+    let mut errs = vec![];
+    if let (Some(link), Some(tdef)) = (o.get("link"), entity(src.c, tname)) {
+        let l = link.as_str().unwrap_or("");
+        if crate::lookups::ref_target(tdef, l) != Some(src.ename) {
+            errs.push(format!("{}.link: `{}` must be a ref field of {} that points at {} (it is set to the record the automation runs on)", at, l, tname, src.ename));
+        } else if o.get("data").and_then(|d| d.get(l)).is_some() {
+            errs.push(format!("{}.data.{}: `link` sets it; leave it out of data", at, l));
+        }
+    }
+    let mut rest = o.clone();
+    rest.remove("link");
+    errs.extend(check_create(child, at, &Value::Object(rest)));
+    errs
 }
 
 fn check_create(src: &Source, at: &str, cr: &Value) -> Vec<String> {
@@ -705,7 +773,7 @@ fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, Strin
         let Ok(child) = for_each_source(src, "", fe) else { return vec![] };
         return fe.get("do").and_then(|d| d.as_array()).into_iter().flatten().flat_map(|x| written(&child, x)).map(|(t, d, f, rel)| {
             let rel = match rel {
-                Relation::Same => Relation::Destination(fe.get("via").and_then(Value::as_str).unwrap_or("").to_string()),
+                Relation::Same if !reaches_indirectly(fe) => Relation::Destination(fe.get("via").and_then(Value::as_str).unwrap_or("").to_string()),
                 _ => Relation::Unrelated,
             };
             (t, d, f, rel)

@@ -145,7 +145,7 @@ pub fn all(db: &Connection, contract: &Value, actor: &Actor) -> Result<Vec<Value
         out.push(json!({"key": format!("file:{}", fid), "source": "file", "file_id": fid, "field": field,
             "name": name, "mime": mime, "type": file_type(&mime, &name), "size": size, "at": at, "kind": kind,
             "entity": ent, "entity_title": entity_title(edef, &ent), "record_id": rid,
-            "record_label": label.as_deref().and_then(|t| labels::of(t, &rec)), "url": format!("/api/v1/files/{}", fid)}));
+            "record_label": label.as_deref().and_then(|t| labels::name(db, edef, t, &rec)), "url": format!("/api/v1/files/{}", fid)}));
     }
     // kept versions of documents
     for k in crate::documents::kept_files(db, contract, actor) {
@@ -159,7 +159,7 @@ pub fn all(db: &Connection, contract: &Value, actor: &Actor) -> Result<Vec<Value
         out.push(json!({"key": format!("doc:{}/{}/{}/{}", ent, rid, k["doc"].as_str().unwrap_or_default(), k["version"]), "source": "document",
             "doc": k["doc"], "version": k["version"], "name": name, "mime": mime, "type": file_type(&mime, &name), "size": k["size"],
             "at": k["at"], "kind": k["title"], "entity": ent, "entity_title": entity_title(edef, &ent), "record_id": rid,
-            "record_label": rec.as_ref().and_then(|r| label.as_deref().and_then(|t| labels::of(t, r))), "url": k["url"]}));
+            "record_label": rec.as_ref().and_then(|r| label.as_deref().and_then(|t| labels::name(db, edef, t, r))), "url": k["url"]}));
     }
     out.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
     Ok(out)

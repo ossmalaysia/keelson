@@ -235,6 +235,7 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
                 }
                 if let Some(ts) = lc.get("transitions").and_then(|x| x.as_array()) {
                     for t in ts {
+                        errs.extend(crate::move_creates::check(&c, &format!("{}.lifecycle.{}", name, t.get("name").and_then(|x| x.as_str()).unwrap_or("?")), name, def, t));
                         if let Some(g) = t.get("guard").and_then(|g| g.as_str()) {
                             let n = t.get("name").and_then(|x| x.as_str()).unwrap_or("?");
                             exprs.push((format!("{}.lifecycle.{}.guard", name, n), g.to_string()));

@@ -296,14 +296,19 @@ entities:
 - **Record names** (`label` on the entity): what a record is called where
   another points at it (lists, pickers, AI clients). One field
   (`label: company_name`) or a text with `{field}` placeholders and the
-  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only the
-  entity's own stored fields and `id`: not a `ref`, a `file` or a computed
-  value (the check refuses them). Without `label`: the first required `text`
+  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only
+  stored fields and `id`: not a `ref`, a `file` or a computed value (the
+  check refuses them). A placeholder may read one step through a link: a
+  stored field of the record a `ref` points at, so a record is named by its
+  parents (`label: "{bin.code} / {product.sku}"` names a stock location
+  "A-01 / WID-100"; `"{customer.code} {number}"` a quote). It always shows
+  the linked record's current value. Without `label`: the first required `text`
   field, else a field called `title` or `name`, else a numbered field; with
   none of these a record is shown by its id. `/api/v1/meta` (MCP `describe_app`) gives each
   entity's `label` (`null` when there is none, or the person may not read a
   field it is made from). A person gets a record's name only if they may
-  read that record and every field of its label.
+  read that record and every field of its label (through a link: the link,
+  every record it could point at, and the field there).
 - **Scanned fields** (`input: barcode` on a `text` field): a field a person
   fills in by scanning, such as a bin label or an item barcode (`scanned_bin:
   { type: text, input: barcode }`). A hardware scanner types into it as
@@ -575,6 +580,23 @@ a `ref` to its parent, then:
   `record_locked`); the lifecycle field and numbered fields cannot be inputs.
   `/api/v1/meta` lists each move's `inputs`: a form shows those fields when the
   person picks the move.
+- **`creates: [{ entity, data }]`** on a transition makes records in the same
+  save as the move: a confirmed pick posts its stock movement, an approved
+  count posts one movement per line. Use it whenever a move must leave a
+  record behind, so the built-in screen, the approval inbox and an agent all
+  make it with one PATCH (no batch needed). E.g.
+  `creates: [{ entity: StockMovement, data: { bin_stock: "bin_stock", qty: "-picked_qty", kind: "'PICK'", pick_task: "id" } }]`.
+  Each `data` value is an expression on the record as the move leaves it
+  (its `inputs` and `set` included; `id` is its own id); quote text
+  literals (`"'PICK'"`). `for_each: { entity, via, where }` makes one per
+  line (`via` points back to the moving record; at most 200), its values
+  worked out on each line. Each record is an ordinary create as the person
+  making the move, after the move is stored: access, defaults, numbering and
+  every rule apply, and one that is refused refuses the move (nothing kept).
+  The moving record's own lock does not stop them, so they can be `part_of`
+  it and stay locked once it is final. A value the person may not read is
+  never copied (`403`). Moves from an existing record only; not on the
+  Cloudflare Worker (`409 creates_unavailable`: use a batch there).
 
 ### Views (summaries)
 
@@ -1495,7 +1517,30 @@ tool:
   `for_each` (more: the run fails before changing any); each record's
   actions count toward the 100 writes, and the writes fire other
   automations in the same chain (5 deep). One `for_each` cannot hold
-  another, nor `create` or `record:`. Contract checks: `entity` exists,
+  another, nor `record:`.
+- **Lines from a `for_each`**: its `do` may `create` one record per record
+  reached, values worked out on that record, with `link: <ref field>` set to
+  the record that fired (a line of it; leave that field out of `data`).
+  `from: <ref field>` starts at the record that link points at, and `via`
+  may go through one other record (`via: bin.zone`: stock records whose
+  bin is in the zone). Together: a new cycle count lists every stocked bin
+  in its zone,
+  ```yaml
+  when: { entity: CycleCount, created: true }
+  do:
+    - for_each:
+        entity: BinStock
+        from: zone
+        via: bin.zone
+        where: "on_hand > 0"
+        do:
+          - create: { entity: CountLine, link: count, data: { bin_stock: "id", expected_qty: "on_hand" } }
+  ```
+  A checklist from a template, a timesheet line per assignment, an
+  inspection item per asset at a site work the same way. A record reached
+  is made into a line once, however often the run is retried. A `create`
+  there cannot be named (`as`), and a `for_each` with `from` or a `via`
+  through another record cannot `notify`. Contract checks: `entity` exists,
   `via` is a ref of it to the entity that fired, `where` parses on it, its
   actions are valid for it, and neither `where` nor the automation's `if`
   reads a value the people who can read what it writes could not.
@@ -1891,8 +1936,21 @@ print only.
 | `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a line field of newline-separated items), align, money: true, width (2, "30%" or 25mm), when }]`, `notes: [{ text, bullets, when }]`, `total: { label, sums: { <column value>: <record field> or sum }, bold, when }` or a list of total rows (see below) |
 | `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
 | `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
+| `barcode` | the value to encode (`- barcode: "{code}"`, Code 128), or `{ value, kind: code128 \| ean13 \| qr, width, height, align, text: false }` (see Barcodes below) |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
+
+**Barcodes**: a `barcode` block draws its value as a Code 128 barcode
+(any printable ASCII; the default), an EAN-13 (12 digits, or 13 with a
+correct check digit) or a QR code (any text). Codes are drawn as shapes,
+not pictures, so they stay sharp on label printers. A 1D code is 0.33 mm
+a module and 15 mm tall, with its value printed under it (`text: false`
+to leave it out); a QR code is 25 mm square, `width` or `height` sets its
+side. An empty value draws nothing; a value the kind cannot encode
+prints the value and the reason instead. In a table, add `barcode: <kind>`
+to a column to draw each line's value as a code above it (centred unless
+`align` says otherwise), e.g. `{ title: SKU, value: sku, barcode: code128 }`
+on a pick list.
 
 Use `style.gap: 3mm` to set the spacing between blocks and above blocks
 anchored at the foot of a PDF page.

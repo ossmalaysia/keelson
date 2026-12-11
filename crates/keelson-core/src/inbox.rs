@@ -307,7 +307,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, query: &str) -> Res
             let summary: Map<String, Value> = cols.iter().filter(|c| !hide.contains(*c) && c.as_str() != field && !in_label.contains(*c)).filter_map(|c| r.get(c).map(|v| (c.clone(), v.clone()))).collect();
             let mut item = json!({
                 "entity": ent, "id": r["id"], "version": r["version"],
-                "label": label.as_deref().and_then(|t| labels::of(t, &r)),
+                "label": label.as_deref().and_then(|t| labels::name(db, edef, t, &r)),
                 "state": r.get(field), "waiting_since": r["updated_at"],
                 "summary": summary, "decisions": ds,
             });

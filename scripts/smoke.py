@@ -534,6 +534,107 @@ c, r = dj("POST", "/api/v1/batch", {"operations": [
     {"method": "POST", "path": "/api/v1/records/InvoiceLine", "body": {"invoice": "$i.id", "amount": 70}},
     {"method": "PATCH", "path": "/api/v1/records/Invoice/$i.id", "body": {"status": "Issued"}}]})
 check("batch: lines whose rule reads their draft header, then the header issued, in one step", c == 200 and r["results"][2]["body"]["issued_total"] == 70, str(r))
+# --- an automation that adds lines: a new count lists every stocked bin in its zone
+LINES = """keelson: 1
+app: { name: counts, title: Counts }
+roles:
+  ops_bot: { title: Automations }
+entities:
+  Zone:
+    fields:
+      code: { type: text, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  Bin:
+    fields:
+      code: { type: text, required: true }
+      zone: { type: ref, entity: Zone, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  BinStock:
+    fields:
+      bin: { type: ref, entity: Bin, required: true }
+      qty: { type: number, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  Count:
+    fields:
+      zone: { type: ref, entity: Zone, required: true }
+    access:
+      - { roles: [ops_bot], allow: [read] }
+  CountLine:
+    fields:
+      count: { type: ref, entity: Count, required: true, part_of: true }
+      bin_stock: { type: ref, entity: BinStock, required: true }
+      expected: { type: number }
+    access:
+      - { roles: [ops_bot], allow: [read, create] }
+automations:
+  count_lines:
+    run_as: ops_bot
+    when: { entity: Count, created: true }
+    do:
+      - for_each:
+          entity: BinStock
+          from: zone
+          via: bin.zone
+          where: "qty > 0"
+          do:
+            - create: { entity: CountLine, link: count, data: { bin_stock: "id", expected: "qty" } }
+"""
+open(DEVC, "w").write(LINES)
+c, za = dj("POST", "/api/v1/records/Zone", {"code": "A"}); c, zb = dj("POST", "/api/v1/records/Zone", {"code": "B"})
+for code, z, q in [("A-01", za, 4), ("A-02", za, 0), ("B-01", zb, 7)]:
+    c, bn = dj("POST", "/api/v1/records/Bin", {"code": code, "zone": z["id"]}); dj("POST", "/api/v1/records/BinStock", {"bin": bn["id"], "qty": q})
+c, cnt = dj("POST", "/api/v1/records/Count", {"zone": za["id"]})
+for _ in range(50):
+    c, r = dj("GET", "/api/v1/records/CountLine")
+    if r.get("items"): break
+    time.sleep(0.1)
+check("for_each lines: a new count gets one line per stocked bin in its zone", [(x["count"], x["expected"]) for x in r.get("items", [])] == [(cnt["id"], 4)], str(r))
+# --- a move that makes records: a pick confirmed by one save posts its stock movement
+MOVES = """keelson: 1
+app: { name: stock, title: Stock }
+entities:
+  Bin:
+    fields:
+      code: { type: text, required: true }
+    computed:
+      on_hand: { type: number, rollup: { entity: Movement, via: bin, op: sum, field: qty } }
+    invariants:
+      - { id: no_negative, expr: "on_hand >= 0", message: "Not enough stock in this bin" }
+  Movement:
+    fields:
+      bin: { type: ref, entity: Bin, required: true, part_of: true }
+      qty: { type: number, required: true }
+      pick: { type: ref, entity: Pick, part_of: true }
+  Pick:
+    fields:
+      bin: { type: ref, entity: Bin, required: true }
+      picked_qty: { type: number }
+      status: { type: enum, values: [OPEN, PICKED], default: OPEN }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, PICKED]
+      terminal: [PICKED]
+      lock_terminal: true
+      transitions:
+        - name: confirm
+          from: [OPEN]
+          to: PICKED
+          inputs: [picked_qty]
+          creates:
+            - { entity: Movement, data: { bin: "bin", qty: "-picked_qty", pick: "id" } }
+"""
+open(DEVC, "w").write(MOVES)
+c, b = dj("POST", "/api/v1/records/Bin", {"code": "A-01"})
+dj("POST", "/api/v1/records/Movement", {"bin": b["id"], "qty": 5})
+c, pk = dj("POST", "/api/v1/records/Pick", {"bin": b["id"]}); PP = f"/api/v1/records/Pick/{pk['id']}"
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 9}); check("creates: a movement that breaks a rule refuses the move", c == 422 and "Not enough stock" in r["error"]["message"], str(r))
+c, r = dj("GET", PP); check("creates: the refused move is not kept", r["status"] == "OPEN", str(r))
+c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 3}); check("creates: one save makes the move and its movement", c == 200 and r["status"] == "PICKED", str(r))
+c, r = dj("GET", f"/api/v1/records/Bin/{b['id']}"); check("creates: the movement counts in the bin's total", r["on_hand"] == 2, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }
@@ -547,6 +648,7 @@ entities:
     fields:
       price: { type: money, required: true }
   Order:
+    label: "{customer.code} {amount}"
     fields:
       number: { type: text, numbering: { pattern: "{customer.code}-Q{seq:3}" } }
       customer: { type: ref, entity: Customer, required: true }
@@ -583,6 +685,7 @@ c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})
 c, ln = dj("POST", "/api/v1/records/OrderLine", {"product": pr["id"], "quantity": 2}); dj("PATCH", f"/api/v1/records/OrderLine/{ln['id']}", {"status": "Priced"})
 dj("PATCH", f"/api/v1/records/Product/{pr['id']}", {"price": 300}); c, ln = dj("GET", f"/api/v1/records/OrderLine/{ln['id']}")
 check("lookup: computed follows the product, a copied price stays", ln["line_total"] == 600 and ln["unit_price"] == 250, str(ln))
+c, r = dj("GET", "/api/v1/records/Order?labels=1"); check("label: an order is named through its customer link", any(v.startswith("SMA ") for v in r.get("_labels", {}).get("Order", {}).values()), str(r.get("_labels")))
 bad = os.path.join(dev_dir, "bad-lookup.yaml"); open(bad, "w").write(LOOK.replace("customer.credit_limit", "customer.credt_limit"))
 r = cli("validate", bad); check("lookup to a field that does not exist is rejected", r.returncode == 1 and "`credt_limit` is not a field of Customer" in r.stderr, r.stderr)
 # --- patterns in rules
@@ -845,6 +948,7 @@ OFFER = """    documents:
         layout:
           - header: { logo: logo, title: OFFER, text: ["**{title}**"] }
           - text: "Amount: RM {amount|money}"
+          - barcode: { value: "{title}", kind: qr, width: 18mm }
 """
 DOCS = "assets:\n  logo: { kind: image, title: Company logo }\n  font: { kind: font, title: Document font }\n" + FILES.replace("    access:\n      - { roles: [sales]", OFFER + "    access:\n      - { roles: [sales]", 1)
 check("fixture edited (documents)", "documents:" in DOCS and DOCS.startswith("assets:"))
@@ -872,6 +976,9 @@ GROUPS = DOCS.replace('          - text: "Amount: RM {amount|money}"\n', '      
 c, r = http("POST", "/api/v1/changes/validate", {"contract": GROUPS}); check("a grouped total row is checked (lines needed, sums are its own)", c == 422 and "the document has no `lines`" in r["error"]["message"] and "write `sum`" in r["error"]["message"], str(r))
 st, hd, text = raw("GET", f"/api/v1/documents/Deal/{d['id']}/sheet", None, {"Cookie": mei})
 check("layout: a draft served as HTML", st == 200 and "OFFER" in text and "DRAFT" in text and "Amount: RM" in text, f"{st} {text[:300]}")
+check("layout: a QR code block drawn as inline SVG", text.count("<svg") == 1 and "crispEdges" in text, text[:300])
+c, r = http("POST", "/api/v1/changes/validate", {"contract": DOCS.replace("kind: qr, width: 18mm", "kind: aztec")})
+check("a barcode block names a kind Keelson draws", c == 422 and "must be one of code128, ean13, qr" in r["error"]["message"], str(r))
 req = urllib.request.Request(f"{BASE}/api/v1/documents/Deal/{d['id']}/sheet?format=pdf", headers={"Cookie": mei})
 with urllib.request.urlopen(req, timeout=30) as resp:
     pdf, ph = resp.read(), {k.lower(): v for k, v in resp.headers.items()}

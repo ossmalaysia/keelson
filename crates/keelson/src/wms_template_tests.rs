@@ -21,6 +21,12 @@ fn batch(db: &Db, c: &Value, a: &Actor, ops: Value) -> Result<(u16, Value), (u16
 fn on_hand(db: &Db, c: &Value, a: &Actor, id: &str) -> f64 {
     call(db, c, a, "GET", &format!("records/BinStock/{}", id), json!({})).unwrap()["on_hand"].as_f64().unwrap_or(0.0)
 }
+fn mcp_tool(app: &mut keelson_core::App, actor: &Actor, name: &str, arguments: Value) -> Value {
+    keelson_core::mcp::handle(app, actor, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}
+    })).unwrap()
+}
 
 #[test]
 fn the_warehouse_template_is_offered_and_its_ledger_holds() {
@@ -185,6 +191,10 @@ fn warehouse_approval_is_the_only_way_to_post_an_adjustment_or_count() {
     let receiver = who("nemi", &["receiver"]);
     let picker = who("tavi", &["picker"]);
     let supervisor = who("vesa", &["supervisor"]);
+    let manager = who("luro", &["manager"]);
+    let admin = Actor { name: "sovin".into(), owner: Some("sovin".into()), ..test_support::root() };
+    users::create(&app.db, &manager.name, "a long password 1", Scope::Use).unwrap();
+    users::create(&app.db, &admin.name, "a long password 1", Scope::Owner).unwrap();
     let make = |app: &keelson_core::App, a: &Actor, ent: &str, body| post(&app.db, &app.contract, a, ent, body);
     let read = |app: &keelson_core::App, a: &Actor, path: &str| call(&app.db, &app.contract, a, "GET", path, Value::Null);
     let change = |app: &keelson_core::App, a: &Actor, path: &str, body| call(&app.db, &app.contract, a, "PATCH", path, body);
@@ -221,10 +231,7 @@ fn warehouse_approval_is_the_only_way_to_post_an_adjustment_or_count() {
             {"method": "POST", "path": "/api/v1/records/StockMovement", "body": body}
         ])).unwrap();
         assert_eq!(status, 409, "{refused}");
-        let refused = keelson_core::mcp::handle(&mut app, &picker, &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "create_record", "arguments": {"entity": "StockMovement", "data": body}}
-        })).unwrap();
+        let refused = mcp_tool(&mut app, &picker, "create_record", json!({"entity": "StockMovement", "data": body}));
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert!(refused.to_string().contains("posted only by"), "{refused}");
     }
@@ -242,6 +249,62 @@ fn warehouse_approval_is_the_only_way_to_post_an_adjustment_or_count() {
     assert_eq!(moves.iter().filter(|m| m["kind"] == "ADJUSTMENT").count(), 1);
     assert_eq!(moves.iter().filter(|m| m["kind"] == "COUNT").count(), 1);
 
+    let zero_variance_post = json!({"bin_stock": other, "qty": 1, "kind": "COUNT", "count": count, "count_line": matched});
+    let mut refused_write = |actor: &Actor, method: &str, id: Option<&str>, body: &Value, parent: &str, via: &str| {
+        let path = match id {
+            Some(id) => format!("/api/v1/records/StockMovement/{id}"),
+            None => "/api/v1/records/StockMovement".into(),
+        };
+        let (tool, args) = match method {
+            "POST" => ("create_record", json!({"entity": "StockMovement", "data": body})),
+            "PATCH" => ("update_record", json!({"entity": "StockMovement", "id": id, "data": body})),
+            "DELETE" => ("delete_record", json!({"entity": "StockMovement", "id": id, "confirm": true})),
+            _ => unreachable!(),
+        };
+        let (status, code, field) = if method == "POST" || actor.all_data {
+            (409, "record_locked", Some(via))
+        } else {
+            (403, "not_allowed", None)
+        };
+        let context = format!("{} {method} with {parent} via {via}", actor.name);
+        let check_stock = |app: &keelson_core::App, surface: &str| {
+            assert_eq!(on_hand(&app.db, &app.contract, &receiver, &bin), 25.0, "{context} {surface}");
+            assert_eq!(on_hand(&app.db, &app.contract, &receiver, &other), 0.0, "{context} {surface}");
+        };
+
+        let rest = keelson_core::route(&mut app, actor, method, &path, &body.to_string());
+        let (actual_status, actual_code, message, actual_field) = rest.expect_err(&format!("{context} REST"));
+        assert_eq!((actual_status, actual_code, actual_field.as_deref()), (status, code, field), "{context} REST: {message}");
+        if code == "record_locked" {
+            assert!(message.contains(&format!("{parent} is POSTED")), "{context} REST: {message}");
+        }
+        check_stock(&app, "REST");
+
+        let operations = json!({"operations": [{"method": method, "path": path, "body": body}]});
+        let (batch_status, response) = keelson_core::route(&mut app, actor, "POST", "/api/v1/batch", &operations.to_string()).unwrap();
+        assert_eq!(batch_status, status, "{context} batch: {response}");
+        assert_eq!(response["error"], json!({"code": code, "message": message, "field": field, "operation": 0}), "{context} batch");
+        check_stock(&app, "batch");
+
+        let response = mcp_tool(&mut app, actor, tool, args);
+        assert_eq!(response["result"]["isError"], true, "{context} MCP: {response}");
+        let error: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error, json!({"code": code, "message": message, "field": field}), "{context} MCP");
+        check_stock(&app, "MCP");
+    };
+    for actor in [&receiver, &picker, &supervisor, &manager, &admin] {
+        refused_write(actor, "POST", None, &zero_variance_post, "CycleCount", "count_line");
+        for (kind, body, parent, via) in [
+            ("COUNT", &count_post, "CycleCount", "count_line"),
+            ("ADJUSTMENT", &adj_post, "Adjustment", "adjustment"),
+        ] {
+            refused_write(actor, "POST", None, body, parent, via);
+            let id = moves.iter().find(|m| m["kind"] == kind).unwrap()["id"].as_str().unwrap();
+            refused_write(actor, "PATCH", Some(id), &json!({"qty": 1}), parent, via);
+            refused_write(actor, "DELETE", Some(id), &Value::Null, parent, via);
+        }
+    }
+
     let own = make(&app, &supervisor, "Adjustment", draft());
     let own = format!("records/Adjustment/{own}");
     assert_eq!(change(&app, &supervisor, &own, json!({"status": "SUBMITTED", "requested_by": "nemi"})).unwrap()["requested_by"], "vesa");
@@ -256,6 +319,47 @@ fn warehouse_approval_is_the_only_way_to_post_an_adjustment_or_count() {
         change(&app, &supervisor, &own_count, json!({"status": status})).unwrap();
     }
     assert_eq!(change(&app, &key, &own_count, json!({"status": "POSTED"})).unwrap_err().1, "guard_failed");
+}
+
+#[test]
+fn warehouse_adjustment_value_follows_product_cost_visibility() {
+    let (mut app, _, bin, _, _) = approval_stock();
+    let receiver = who("nemi", &["receiver"]);
+    let picker = who("tavi", &["picker"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let manager = who("vesa", &["manager"]);
+    let ops_bot = who("kelvo", &["ops_bot"]);
+    let product = call(&app.db, &app.contract, &manager, "GET", &format!("records/BinStock/{bin}"), Value::Null).unwrap();
+    let product_path = format!("records/Product/{}", product["product"].as_str().unwrap());
+
+    for requester in [&receiver, &picker] {
+        let id = post(&app.db, &app.contract, requester, "Adjustment", json!({"bin_stock": bin, "qty": 2, "reason": "FOUND"}));
+        let path = format!("records/Adjustment/{id}");
+        let draft = call(&app.db, &app.contract, requester, "GET", &path, Value::Null).unwrap();
+        assert_eq!(draft["status"], "DRAFT");
+        assert!(draft.get("value").is_none(), "{} can read draft value", requester.name);
+        for (actor, status) in [(requester, "SUBMITTED"), (&supervisor, "POSTED")] {
+            call(&app.db, &app.contract, actor, "PATCH", &path, json!({"status": status})).unwrap();
+        }
+
+        for (actor, can_read_cost) in [(&receiver, false), (&picker, false), (&supervisor, false), (&ops_bot, false), (&manager, true)] {
+            let product = call(&app.db, &app.contract, actor, "GET", &product_path, Value::Null).unwrap();
+            let adjustment = call(&app.db, &app.contract, actor, "GET", &path, Value::Null).unwrap();
+            assert_eq!(adjustment["status"], "POSTED");
+            if can_read_cost {
+                assert_eq!(product["unit_cost"].as_f64(), Some(5.0));
+                assert_eq!(adjustment["value"].as_f64(), Some(10.0));
+            } else {
+                assert!(product.get("unit_cost").is_none(), "{:?} can read unit cost", actor.roles);
+                assert!(adjustment.get("value").is_none(), "{:?} can read posted value", actor.roles);
+                let response = mcp_tool(&mut app, actor, "get_record", json!({"entity": "Adjustment", "id": id}));
+                assert_eq!(response["result"]["isError"], false, "{response}");
+                let adjustment: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(adjustment["id"], id);
+                assert!(adjustment.get("value").is_none(), "{:?} can read posted value over MCP", actor.roles);
+            }
+        }
+    }
 }
 
 #[test]

@@ -156,7 +156,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, query: &str) -> Res
         let mut found: Vec<(bool, Value)> = vec![];
         for r in access::readable(&access::Links::new(db, contract), edef, actor, rows) {
             let Some((field, value)) = fields.iter().find_map(|f| r.get(f).and_then(text_of).filter(|s| s.to_lowercase().contains(&needle)).map(|s| (f.clone(), s))) else { continue };
-            let name = label.as_deref().and_then(|t| labels::of(t, &r));
+            let name = label.as_deref().and_then(|t| labels::name(db, edef, t, &r));
             let starts = name.as_deref().unwrap_or(&value).to_lowercase().starts_with(&needle);
             let value: String = if value.chars().count() > 120 { value.chars().take(120).collect::<String>() + "…" } else { value };
             found.push((starts, json!({"entity": ent, "id": r["id"], "label": name, "match": {"field": field, "value": value}})));

@@ -642,12 +642,13 @@ entities:
   Customer:
     fields:
       name: { type: text, required: true }
-      code: { type: text, required: true }
+      code: { type: text, required: true, input: barcode }
       credit_limit: { type: money }
   Product:
     fields:
       price: { type: money, required: true }
   Order:
+    label: "{customer.code} {amount}"
     fields:
       number: { type: text, numbering: { pattern: "{customer.code}-Q{seq:3}" } }
       customer: { type: ref, entity: Customer, required: true }
@@ -675,6 +676,7 @@ entities:
 open(DEVC, "w").write(LOOK)
 ORDERS = "/api/v1/records/Order"
 c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
+c, m = dj("GET", "/api/v1/meta"); check("input: barcode is on the field in /meta, for scanning front ends", m["entities"]["Customer"]["fields"]["code"].get("input") == "barcode", str(m["entities"]["Customer"]["fields"]["code"]))
 c, o = dj("POST", ORDERS, {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
 c, cu2 = dj("POST", "/api/v1/records/Customer", {"name": "Alpha", "code": "ALP", "credit_limit": 1000}); dj("POST", ORDERS, {"customer": cu2["id"], "amount": 10})
 c, r = dj("GET", ORDERS); check("sort: a list starts in the order of a value read through a link", [x["customer_code"] for x in r["items"]] == ["ALP", "SMA"], str(r))
@@ -683,6 +685,7 @@ c, pr = dj("POST", "/api/v1/records/Product", {"price": 250})
 c, ln = dj("POST", "/api/v1/records/OrderLine", {"product": pr["id"], "quantity": 2}); dj("PATCH", f"/api/v1/records/OrderLine/{ln['id']}", {"status": "Priced"})
 dj("PATCH", f"/api/v1/records/Product/{pr['id']}", {"price": 300}); c, ln = dj("GET", f"/api/v1/records/OrderLine/{ln['id']}")
 check("lookup: computed follows the product, a copied price stays", ln["line_total"] == 600 and ln["unit_price"] == 250, str(ln))
+c, r = dj("GET", "/api/v1/records/Order?labels=1"); check("label: an order is named through its customer link", any(v.startswith("SMA ") for v in r.get("_labels", {}).get("Order", {}).values()), str(r.get("_labels")))
 bad = os.path.join(dev_dir, "bad-lookup.yaml"); open(bad, "w").write(LOOK.replace("customer.credit_limit", "customer.credt_limit"))
 r = cli("validate", bad); check("lookup to a field that does not exist is rejected", r.returncode == 1 and "`credt_limit` is not a field of Customer" in r.stderr, r.stderr)
 # --- patterns in rules

@@ -573,6 +573,30 @@ fn send_resend_keeps_the_approval_and_owner_and_tells_each_owner_once() {
 }
 
 #[test]
+fn send_failure_and_resend_notices_name_the_email_through_a_link() {
+    let contract = CONTRACT
+        .replace("label: \"{stage} email\"", "label: \"{subject}: {topic.name}\"")
+        .replace("      owner: { type: user }\n      approved_by:", "      topic: { type: ref, entity: Topic }\n      owner: { type: user }\n      approved_by:")
+        .replace("  Recipient:\n", "  Topic:\n    fields:\n      name: { type: text }\n  Recipient:\n");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let topic_name = format!("Observatory {}", "é".repeat(125));
+    let topic = f.create("Topic", json!({"name": topic_name}));
+    let mail = f.queue(json!({"topic": topic}));
+    refuse_signin(&f);
+    let label: String = format!("Invoice: {topic_name}").chars().take(120).collect();
+    let notices = admin_told(&f, "Email send failed");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with(&format!("“{label}”: {SIGNIN}")), "{notices:?}");
+
+    keelson_core::set_time(Some(AT + MINUTE));
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&mail)["stage"], "Sending");
+    let notices = admin_told(&f, "Sending 1 email again");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].lines().last(), Some(format!("• {label}").as_str()));
+}
+
+#[test]
 fn send_resend_updates_stored_values_and_keeps_the_approval_records() {
     let contract = CONTRACT
         .replace("      owner: { type: user }\n      approved_by:", "      box: { type: ref, entity: Outbox }\n      owner: { type: user }\n      approved_by:")

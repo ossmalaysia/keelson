@@ -511,6 +511,75 @@ fn calendar_link_access_and_fallback() {
 }
 
 #[test]
+fn calendar_batches_lane_and_event_labels_through_links() {
+    let _reset = Reset;
+    let (db, mut c) = open(CONTRACT);
+    keelson_core::set_time(Some(CLOCK));
+    c["entities"]["Job"]["label"] = json!("{title} / {parent.title}");
+    c["views"]["schedule"]["calendar"]["label"] = json!(["project", "resource", "kind"]);
+    for i in 0..105 {
+        let parent = format!("parent,{i:03}");
+        let lane = format!("lane,{i:03}");
+        let project = format!("project,{i:03}");
+        put(&db, "Job", &parent, json!({"title": format!("Group {i:03}")}));
+        put(&db, "Job", &lane, json!({"title": "Lane", "parent": parent}));
+        put(&db, "Job", &project, json!({"title": "Project", "parent": parent, "state": "HELD"}));
+        entry(&db, &format!("entry{i:03}"), json!({"resource": lane, "project": project}));
+    }
+    entry(&db, "lane-only", json!({"resource": "lane,000"}));
+
+    let before = db.reads().queries;
+    let out = run(&db, &c, &who("a", &["manager"]), json!({}));
+    let queries = db.reads().queries - before;
+    assert!(queries < 30, "calendar used {queries} queries");
+    assert_eq!(out["records"], 106);
+    for row in out["rows"].as_array().unwrap() {
+        if row["id"] == "lane-only" {
+            assert_eq!(row["label"], "Lane / Group 000");
+            assert_eq!(row["label_field"], "resource");
+            continue;
+        }
+        let i = row["id"].as_str().unwrap().strip_prefix("entry").unwrap();
+        assert_eq!(row["lane_label"], format!("Lane / Group {i}"));
+        assert_eq!(row["label"], format!("Project / Group {i}"));
+        assert_eq!(row["label_field"], "project");
+        assert_eq!(row["colour"], "HELD");
+    }
+}
+
+#[test]
+fn calendar_falls_back_when_any_linked_label_part_is_unreadable() {
+    let _reset = Reset;
+    let (db, mut c) = open(CONTRACT);
+    keelson_core::set_time(Some(CLOCK));
+    c["entities"]["Job"]["label"] = json!("{title} / {parent.title}");
+    c["views"]["schedule"]["calendar"]["label"] = json!(["project", "resource", "kind"]);
+    put(&db, "Job", "group", json!({"title": "Closed group", "owner": "b"}));
+    put(&db, "Job", "job", json!({"title": "Visible job", "owner": "a", "parent": "group"}));
+    entry(&db, "e1", json!({"project": "job", "resource": "job"}));
+
+    let fallback = |c: &Value, actor: &Actor| {
+        let out = run(&db, c, actor, json!({}));
+        assert_eq!(out["calendar"]["label"], json!(["kind"]));
+        assert_eq!(out["rows"][0]["lane"], "job");
+        assert_eq!(out["rows"][0]["lane_label"], Value::Null);
+        assert_eq!(out["rows"][0]["label"], "CALL");
+        assert_eq!(out["rows"][0]["label_field"], "kind");
+    };
+    // Staff may read the job, but the group record belongs to someone else.
+    fallback(&c, &who("a", &["staff"]));
+
+    let manager = who("a", &["manager"]);
+    c["entities"]["Job"]["fields"]["parent"]["read"] = json!(["viewer"]);
+    fallback(&c, &manager);
+
+    c["entities"]["Job"]["fields"]["parent"].as_object_mut().unwrap().remove("read");
+    c["entities"]["Job"]["label"] = json!("{title} / {parent.private_state}");
+    c["entities"]["Job"]["fields"]["private_state"]["read"] = json!(["viewer"]);
+    fallback(&c, &manager);
+}
+
+#[test]
 fn calendar_redacts_discovery_meta_and_run_and_withholds_hidden_sources() {
     let _reset = Reset;
     let (db, mut c) = open(CONTRACT);

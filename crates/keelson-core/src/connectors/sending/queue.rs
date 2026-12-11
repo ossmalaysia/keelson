@@ -591,7 +591,7 @@ fn resend_one(app: &App, entity: &str, edef: &Value, connector: &str, on: &Value
 }
 
 fn mail_label(app: &App, edef: &Value, user: &Actor, rec: &Value) -> Option<String> {
-    crate::labels::template_for(&app.contract, edef, user).and_then(|t| crate::labels::of(&t, rec))
+    crate::labels::template_for(&app.contract, edef, user).and_then(|t| crate::labels::name(&app.db, edef, &t, rec))
         .map(|n| n.chars().take(120).collect())
 }
 
@@ -652,7 +652,7 @@ pub(crate) fn list(app: &App, actor: &Actor, entity: &str, query: &str) -> Resul
         if !actor.all_data && !record.as_ref().is_some_and(|r| crate::access::can(&app.db, &app.contract, def, actor, "read", r)) {
             return None;
         }
-        item["label"] = json!(template.as_deref().zip(record.as_ref()).and_then(|(t, r)| crate::labels::of(t, r)));
+        item["label"] = json!(template.as_deref().zip(record.as_ref()).and_then(|(t, r)| crate::labels::name(&app.db, def, t, r)));
         Some(item)
     }).collect();
     Ok(json!({"items": items, "next_offset": next}))

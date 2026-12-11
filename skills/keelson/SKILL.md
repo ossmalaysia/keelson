@@ -124,6 +124,23 @@ keelson user list
 
 2. **Edit `contract.yaml`** to add what the app needs (format below).
 
+   **Look before you add.** Before you add an entity or a field, or propose
+   any contract change:
+   1. List what is there: the entities, and the fields of every entity near
+      the subject (`get_contract` without arguments for the outline, then
+      `part` for each one, or `describe_app`). Search by meaning, not only by
+      name: titles, labels and descriptions too.
+   2. Extend what exists. A new field, value or view on an existing entity
+      comes before a new entity, and an existing field before a new one. Add
+      a new one only when nothing there can hold it, and say why.
+   3. Name any overlap you find, also one that was there before, such as an
+      `Exchange rate` and a `Currency rate` that both hold rates. Say which
+      one the app should keep and ask the owner. Never remove or merge one
+      unasked.
+   4. Explain the plan in plain words before you propose: what you found,
+      what you will extend, what is new and why, and what happens to the
+      records already there.
+
 3. **Check it loaded.** After every edit:
 
    ```bash
@@ -173,6 +190,7 @@ keelson user list
 
    **Proposing over MCP, without a shell** (no `keelson propose`): do not
    re-type the whole contract, which for a large app takes minutes per call.
+   First do "Look before you add" above.
    1. `get_contract` with no arguments: its `version` and the outline (each
       top-level section and each entity, with its lines).
    2. `get_contract` with `part` (an entity such as `Quotation`, or a section
@@ -310,14 +328,29 @@ entities:
 - **Record names** (`label` on the entity): what a record is called where
   another points at it (lists, pickers, AI clients). One field
   (`label: company_name`) or a text with `{field}` placeholders and the
-  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only the
-  entity's own stored fields and `id`: not a `ref`, a `file` or a computed
-  value (the check refuses them). Without `label`: the first required `text`
+  document formats (`label: "{code} {name}"`, `{date|DD/MM/YYYY}`). Only
+  stored fields and `id`: not a `ref`, a `file` or a computed value (the
+  check refuses them). A placeholder may read one step through a link: a
+  stored field of the record a `ref` points at, so a record is named by its
+  parents (`label: "{bin.code} / {product.sku}"` names a stock location
+  "A-01 / WID-100"; `"{customer.code} {number}"` a quote). It always shows
+  the linked record's current value. Without `label`: the first required `text`
   field, else a field called `title` or `name`, else a numbered field; with
   none of these a record is shown by its id. `/api/v1/meta` (MCP `describe_app`) gives each
   entity's `label` (`null` when there is none, or the person may not read a
   field it is made from). A person gets a record's name only if they may
-  read that record and every field of its label.
+  read that record and every field of its label (through a link: the link,
+  every record it could point at, and the field there).
+- **Scanned fields** (`input: barcode` on a `text` field): a field a person
+  fills in by scanning, such as a bin label or an item barcode (`scanned_bin:
+  { type: text, input: barcode }`). A hardware scanner types into it as
+  usual; on a phone whose browser reads barcodes, a button beside it scans
+  with the camera. In a move's dialog the first scanned field has the focus,
+  and Enter (which scanners send after the code) goes to the next empty
+  field, sending only from the last one. The value is plain text, so
+  `unique`, search, filters and guards (`scanned_item == barcode`) work as
+  on any text field; check a format such as EAN-13 with an invariant.
+  `/api/v1/meta` carries `input` on the field for other front ends and agents.
 - **File kind** (`file_kind` on the entity, optional): an `enum` or `text`
   field of the entity whose value names the kind of each file the record
   holds on the Files page (`file_kind: kind` on a Document with kinds RFP,

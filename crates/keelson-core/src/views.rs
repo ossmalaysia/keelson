@@ -1,4 +1,4 @@
-//! Named, access-checked summaries and calendars. All record reads go through listing.
+//! Named, access-checked summaries and calendars.
 use crate::*;
 use keelson_expr::{Expr, Kind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -692,46 +692,42 @@ fn calendar_link_rows<'a>(
     actor: &Actor,
     target: &str,
     mut fields: BTreeSet<String>,
+    template: Option<&str>,
     ids: impl Iterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, Value>, ApiErr> {
     let t = &c["entities"][target];
-    let mut found = BTreeMap::new();
     if !access::may_ever(c, t, actor, "read") {
-        return Ok(found);
+        return Ok(BTreeMap::new());
+    }
+    if let Some(template) = template {
+        fields.extend(labels::fields_of(template).into_iter().map(|path| {
+            path.split_once('.').map_or(path.as_str(), |(link, _)| link).to_string()
+        }));
     }
     let hidden = access::hidden(c, t, actor);
     fields.retain(|f| !hidden.contains(f));
     if fields.is_empty() {
-        return Ok(found);
+        return Ok(BTreeMap::new());
     }
-    let (single, batch): (Vec<_>, Vec<_>) = ids
+    let ids: Vec<_> = ids
         .filter(|id| !id.trim().is_empty())
-        .collect::<BTreeSet<_>>()
+        .map(String::from)
+        .collect::<BTreeSet<String>>()
         .into_iter()
-        .partition(|id| id.contains(','));
-    let fields = fields.into_iter().collect::<Vec<_>>().join(",");
-    let mut read = |key, ids: &str| -> Result<(), ApiErr> {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair(key, ids)
-            .append_pair("fields", &fields)
-            .append_pair("sort", "id")
-            .finish();
-        let mut data = listing::list(db, c, actor, target, t, &query)?;
-        if let Value::Array(items) = data["items"].take() {
-            for row in items {
-                found.insert(row["id"].as_str().unwrap().to_string(), row);
-            }
-        }
-        Ok(())
-    };
-    for chunk in batch.chunks(50) {
-        read("id.in", &chunk.join(","))?;
+        .collect();
+    let access_links = access::Links::new(db, c);
+    let mut found = Vec::new();
+    for chunk in ids.chunks(100) {
+        let rows = access::read_ids(db, target, chunk).map_err(dberr)?;
+        found.extend(access::readable(&access_links, t, actor, rows));
     }
-    // Imported ids can contain commas, which are separators in id.in.
-    for id in single {
-        read("id", id)?;
+    for row in &mut found {
+        row.as_object_mut().unwrap().retain(|field, _| field == "id" || fields.contains(field));
     }
-    Ok(found)
+    if let Some(template) = template {
+        labels::attach(db, t, template, &mut found);
+    }
+    Ok(found.into_iter().filter_map(|row| Some((row["id"].as_str()?.to_string(), row))).collect())
 }
 
 fn nonempty(value: &Value) -> bool {
@@ -831,7 +827,7 @@ fn run_calendar(
         if let Some((lane, target)) = lane.zip(lane_target) {
             if let Some(t) = labels::template_for(c, &c["entities"][target], actor) {
                 let ids = items.iter().filter_map(|r| r[lane].as_str());
-                let linked = calendar_link_rows(db, c, actor, target, labels::fields_of(&t), ids)?;
+                let linked = calendar_link_rows(db, c, actor, target, BTreeSet::new(), Some(&t), ids)?;
                 lane_labels.extend(linked.into_iter().filter_map(|(id, r)| Some((id, labels::of(&t, &r)?))));
             }
         }
@@ -869,13 +865,12 @@ fn run_calendar(
             let template = if Some(link) != lane && labels_by.contains(&link) {
                 labels::template_for(c, &c["entities"][target], actor)
             } else { None };
-            let mut fields = template.as_deref().map(labels::fields_of).unwrap_or_default();
-            fields.extend(paths().filter_map(|p| {
+            let fields = paths().filter_map(|p| {
                 let (r, f) = p.split_once('.')?;
                 (r == link).then(|| f.to_string())
-            }));
+            }).collect();
             let ids = rows.iter().filter_map(|(r, _)| r[link].as_str());
-            let values = calendar_link_rows(db, c, actor, target, fields, ids)?;
+            let values = calendar_link_rows(db, c, actor, target, fields, template.as_deref(), ids)?;
             linked.insert(link, (template, values));
         }
         let rows: Vec<_> = rows.into_iter().map(|(r, mut out)| {

@@ -642,7 +642,7 @@ entities:
   Customer:
     fields:
       name: { type: text, required: true }
-      code: { type: text, required: true }
+      code: { type: text, required: true, input: barcode }
       credit_limit: { type: money }
   Product:
     fields:
@@ -676,6 +676,7 @@ entities:
 open(DEVC, "w").write(LOOK)
 ORDERS = "/api/v1/records/Order"
 c, cu = dj("POST", "/api/v1/records/Customer", {"name": "Sinar Maju", "code": "SMA", "credit_limit": 1000})
+c, m = dj("GET", "/api/v1/meta"); check("input: barcode is on the field in /meta, for scanning front ends", m["entities"]["Customer"]["fields"]["code"].get("input") == "barcode", str(m["entities"]["Customer"]["fields"]["code"]))
 c, o = dj("POST", ORDERS, {"customer": cu["id"], "amount": 400}); check("lookup: number through a link", c == 201 and o["number"] == "SMA-Q001", str(o))
 c, cu2 = dj("POST", "/api/v1/records/Customer", {"name": "Alpha", "code": "ALP", "credit_limit": 1000}); dj("POST", ORDERS, {"customer": cu2["id"], "amount": 10})
 c, r = dj("GET", ORDERS); check("sort: a list starts in the order of a value read through a link", [x["customer_code"] for x in r["items"]] == ["ALP", "SMA"], str(r))

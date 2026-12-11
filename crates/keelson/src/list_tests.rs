@@ -719,3 +719,12 @@ fn mcp_lists_a_card_entity_as_a_compact_summary() {
     let out = call(&mut app, &boss, json!({"entity": "Deal", "fields": ["note"]}));
     assert!(out.get("summary").is_none() && out["items"][0]["note"].is_string() && out["items"][0].get("title").is_none(), "{out}");
 }
+
+// `input: barcode` marks a text field filled in by a scanner: /meta carries it for forms and agents.
+#[test]
+fn a_barcode_input_is_only_for_text_fields() {
+    let check = |f: Value| keelson_core::display::check(&json!({"entities": {"Pick": {"fields": {"scanned": f}}}})).join("\n");
+    assert_eq!(check(json!({"type": "text", "input": "barcode"})), "");
+    assert!(check(json!({"type": "number", "input": "barcode"})).contains("Pick.fields.scanned.input: `barcode` is for a text field"));
+    assert!(check(json!({"type": "text", "input": "camera"})).contains("Pick.fields.scanned.input: must be `barcode`"));
+}

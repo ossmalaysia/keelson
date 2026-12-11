@@ -48,12 +48,6 @@ pub const SET_VALUES: [(&str, &str); 5] = [
 /// the request's clock (and so the workspace time zone) when one is set, the
 /// same values `today()` and `now()` give in rules.
 pub fn set_value(keyword: &str, actor: &Actor, now: &str) -> Option<Value> {
-    let from_clock = |f: &str| {
-        let clock = keelson_engine::clock()?;
-        let mut b = json!({});
-        clock.bind(&mut b);
-        keelson_expr::parse(f).and_then(|e| keelson_expr::eval(&e, &b)).ok()
-    };
     match keyword {
         "current_user" => Some(json!(actor.name)),
         "current_owner" => actor.owner.as_deref().map(Value::from),

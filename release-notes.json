@@ -2,6 +2,21 @@
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
   "releases": [
     {
+      "version": "0.0.12",
+      "date": "2026-12-11",
+      "summary": "Security and correctness fixes for what 0.0.11 added: moves that make records, running totals, barcodes and the warehouse template. Update if you use any of them.",
+      "changes": [
+        "**Moves that make records** (`creates:`) now check every linked line they use. If the person making the move may not read one of them, or `where` uses a value hidden from them, the whole move is refused.",
+        "The contract check refuses a `creates:` that would copy a value into a field more people can read, or whose `where` would give one away. Automations already had this check. **Before updating, check a contract that uses `creates:` on a move** with `npx @ossmalaysia/keelson@0.0.12 validate contract.yaml`: one that did this ran on 0.0.11, but the server will not start with it on 0.0.12. The error names the field that needs a `read` list.",
+        "**Merging records keeps running totals right**: totals with `store: true` are counted again for every record the merge touched, and a merge that would take one below its `min` is refused, already in the preview. Before, the totals could stay wrong after a merge.",
+        "**Barcodes and QR codes count towards a document's size limit**, so a document with far too many is refused before it is drawn.",
+        "**Warehouse template**: approving a stock count or an adjustment now posts its stock movements itself, and nobody can post them by hand. The person who submits an adjustment is recorded by the app, so nobody can approve their own. Receipts, transfers and picks must match the document they come from.",
+        "An app you already made from the warehouse template keeps its own contract, so updating Keelson does not change it. Compare it with the new template and propose the same changes.",
+        "A field that a move fills with `set` can also have `default: current_user`: it starts with the person who makes the record, and only the move can change it.",
+        "**Notifications**: the Notifications page has a **Turn on** button when pop-ups are not on for the device you are using. If a test notification does not show, the result lists what to check."
+      ]
+    },
+    {
       "version": "0.0.11",
       "date": "2026-12-11",
       "summary": "A calendar view, readable Markdown fields, barcodes on documents, a warehouse template, moves and automations that make records, and contract proposals that keep up with each other.",

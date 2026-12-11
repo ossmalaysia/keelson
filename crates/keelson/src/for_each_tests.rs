@@ -377,6 +377,37 @@ fn a_linked_record_s_notification_is_held_back_when_the_if_reads_what_its_owner_
 }
 
 #[test]
+fn for_each_automation_refuses_notifications_decided_by_hidden_trigger_values() {
+    for (selection, linked) in [("entity: Quotation, via: deal", true), ("entity: Deal, same: [name]", false)] {
+        for (event, step) in [("changed: [stage]", "if: 'margin > 10'\n        "), ("changed: [margin]", "")] {
+            let autos = format!(r#"
+  tell_readers:
+    run_as: ops_bot
+    when: {{ entity: Deal, {event} }}
+    do:
+      - {step}for_each: {{ {selection}, do: [{{ notify: {{ to: sales, title: Review needed }} }}] }}
+"#);
+            let app = app(&autos);
+            for (name, role) in [("example-reader", "sales"), ("example-manager", "manager")] {
+                users::create(&app.db, name, "a long password 1", Scope::Use).unwrap();
+                users::set_roles(&app.db, name, &[role.into()]).unwrap();
+            }
+            let source = post(&app, "Deal", json!({"name": "Works"}));
+            if linked {
+                post(&app, "Quotation", json!({"title": "Linked", "deal": source}));
+            } else {
+                post(&app, "Deal", json!({"name": "Works"}));
+            }
+            patch(&app, "Deal", &source, json!({"stage": "LOST", "margin": 20}));
+            run(&app);
+            let mut st = app.db.prepare("SELECT \"user\" FROM _notifications").unwrap();
+            let told: Vec<String> = st.query_map(params![], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(told, ["example-manager"], "{selection}, {event}");
+        }
+    }
+}
+
+#[test]
 fn for_each_on_postgres() {
     let Some(pg) = crate::migrate_tests::PgDb::new("foreach") else { return crate::migrate_tests::skip_note("for_each_on_postgres") };
     let db = crate::backends::open(&pg.url).unwrap();

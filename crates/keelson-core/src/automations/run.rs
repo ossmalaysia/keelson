@@ -297,8 +297,8 @@ fn run_steps(app: &App, mut run: Run) -> End {
             trace(json!({"kind": "step", "step": i, "action": kind, "ran": true, "why": "it has no `if`"}));
         }
         // the linked records, each on its own
-        if let Some(fe) = action.get("for_each") {
-            match for_each(app, &run, &who, i as i64, def, &rec, fe) {
+        if action.get("for_each").is_some() {
+            match for_each(app, &run, &who, i as i64, def, &rec, action) {
                 Ok(()) => {
                     run.step = i as i64 + 1;
                     continue;
@@ -560,10 +560,14 @@ fn writes(app: &App, root: &str) -> i64 {
 
 /// The records of `ent` whose ref `via` points at `id`, oldest first.
 fn linked(app: &App, ent: &str, via: &str, id: &str) -> Result<Vec<Value>, ApiErr> {
-    let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} = ?1 ORDER BY created_at, id", ent, app.db.data_field(via));
+    reached_rows(app, ent, &format!("{} = ?1", app.db.data_field(via)), params![id], "")
+}
+
+fn reached_rows(app: &App, ent: &str, filter: &str, args: Vec<crate::db::Param>, lock: &str) -> Result<Vec<Value>, ApiErr> {
+    let sql = format!("SELECT id, version, created_at, updated_at, data FROM \"{}\" WHERE {} ORDER BY created_at, id{}", ent, filter, lock);
     let mut st = app.db.prepare(&sql).map_err(crate::dberr)?;
     let rows = st
-        .query_map(params![id], |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?)))
+        .query_map(args, |r| Ok(crate::record(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?)))
         .map_err(crate::dberr)?;
     Ok(rows.flatten().collect())
 }
@@ -573,6 +577,17 @@ fn linked(app: &App, ent: &str, via: &str, id: &str) -> Result<Vec<Value>, ApiEr
 /// link points at; a `via` through another record (`bin.zone`) walks that link
 /// first. `None` when `from` is empty: nothing to reach.
 fn reached(app: &App, ent: &str, edef: &Value, fe: &Value, rec: &Value) -> Result<Vec<Value>, ApiErr> {
+    if let Some(same) = fe.get("same").and_then(Value::as_array) {
+        let mut args = params![rec["id"].as_str().unwrap_or("")];
+        let mut filter = String::from("id <> ?1");
+        for field in same.iter().filter_map(Value::as_str) {
+            let Some(value) = rec.get(field).filter(|v| !v.is_null()) else { return Ok(vec![]) };
+            args.extend(params![app.db.json_key(field), value.to_string()]);
+            filter.push_str(" AND ");
+            filter.push_str(&app.db.json_equals("data", args.len() - 1, args.len()));
+        }
+        return reached_rows(app, ent, &filter, args, "");
+    }
     let start = match fe.get("from").and_then(Value::as_str) {
         None => rec.get("id").and_then(Value::as_str),
         Some(f) => rec.get(f).and_then(Value::as_str),
@@ -592,15 +607,29 @@ fn reached(app: &App, ent: &str, edef: &Value, fe: &Value, rec: &Value) -> Resul
     Ok(out)
 }
 
+fn same_fields(peer: &Value, trigger: &Value, fields: &[Value]) -> bool {
+    fields.iter().filter_map(Value::as_str).all(|f| {
+        !peer[f].is_null() && !trigger[f].is_null() && crate::same_value(&peer[f], &trigger[f])
+    })
+}
+
+fn child_matches(app: &App, ent: &str, edef: &Value, mut child: Value, cond: Option<&str>, trigger: Option<&Value>) -> bool {
+    let Some(cond) = cond else { return true };
+    if let (Some(fields), Some(trigger)) = (edef.get("fields").and_then(Value::as_object), trigger) {
+        child["trigger"] = Value::Object(fields.keys().map(|name| (name.clone(), trigger[name].clone())).collect());
+    }
+    matches(app, ent, edef, child, cond)
+}
+
 /// The conditions that decide whether a linked record's notification is
 /// sent, as expressions on that record: the `for_each`'s `where`, and the
-/// automation's own (`if`, a date, a schedule's `where`) read through the
-/// link back (`deal.amount` for `amount`).
-fn child_conditions(def: &Value, via: &str, cond: Option<&str>) -> Vec<String> {
+/// conditions on the firing record read through the link back (`deal.amount`
+/// for `amount`).
+fn child_conditions(source_conditions: &[String], via: &str, cond: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = cond.map(String::from).into_iter().collect();
-    for src in crate::push::conditions(def) {
-        let Ok(ast) = keelson_expr::parse(&src) else {
-            out.push(src);
+    for src in source_conditions {
+        let Ok(ast) = keelson_expr::parse(src) else {
+            out.push(src.clone());
             continue;
         };
         for p in keelson_expr::paths(&ast).iter().filter(|p| !matches!(p[0].as_str(), "null" | "true" | "false")) {
@@ -621,10 +650,12 @@ fn child_conditions(def: &Value, via: &str, cond: Option<&str>) -> Vec<String> {
 /// stops the run for a retry as any action's does. Where a write cannot be
 /// undone (the Cloudflare Worker), the row counts each action as it is made,
 /// so a retry finishes that record from the next one.
-fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Value, fe: &Value) -> Result<(), End> {
+fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Value, action: &Value) -> Result<(), End> {
+    let fe = &action["for_each"];
     let ent = fe.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let via = fe.get("via").and_then(|e| e.as_str()).unwrap_or("");
     let cond = fe.get("where").and_then(|w| w.as_str());
+    let same = fe.get("same").and_then(Value::as_array);
     let actions = fe.get("do").and_then(|d| d.as_array()).cloned().unwrap_or_default();
     let Some(cdef) = app.contract.pointer(&format!("/entities/{}", ent)) else {
         return Err(fail(app, run, (422, "rule_error", format!("`{}` is not an entity", ent), None)));
@@ -656,13 +687,13 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
             }
             _ => {}
         }
-        if !crate::access::can(&app.db, &app.contract, cdef, who, "read", &c) {
+        if same.is_some_and(|fields| !same_fields(&c, rec, fields))
+            || !crate::access::can(&app.db, &app.contract, cdef, who, "read", &c)
+        {
             continue;
         }
-        if let Some(src) = cond {
-            if !matches(app, ent, cdef, c.clone(), src) {
-                continue;
-            }
+        if !child_matches(app, ent, cdef, c, cond, same.map(|_| rec)) {
+            continue;
         }
         todo.push((cid, 0));
     }
@@ -679,8 +710,12 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
             );
         }
     }
-    let deciding = child_conditions(def, via, cond);
+    let mut source_conditions = crate::push::conditions(def);
+    source_conditions.extend(action["if"].as_str().map(String::from));
+    let deciding = if same.is_some() { cond.map(String::from).into_iter().collect() } else { child_conditions(&source_conditions, via, cond) };
     let mut refused: Vec<String> = vec![];
+    let mut template_error = false;
+    let mut hidden_templates = false;
     for (cid, made) in &todo {
         if writes(app, &run.root) + actions.len() as i64 - made > MAX_WRITES {
             let msg = format!("stopped: the automations started by one change may make at most {} writes", MAX_WRITES);
@@ -689,11 +724,32 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
         set_chain(Some(Chain { root: run.root.clone(), depth: run.depth, fired_by: run.fired_by.clone() }));
         crate::set_ctx(&who.name, &format!("automation run {}", run.id));
         let done = app.db.transaction(|| -> Result<(), ApiErr> {
+            crate::documents::lock_template_writes(&app.db, &app.contract)?;
+            let _access = crate::documents::scope_template_write_access(&crate::lookups::Loader::new(&app.db, &app.contract), who)?;
+            if let Some(fields) = same {
+                // A peer may have been edited or moved since selection. Keep it
+                // stable during the check and write; SQLite serializes writers
+                // and the Worker runs this synchronously in its Durable Object.
+                let lock = if app.db.is_postgres() { " FOR UPDATE" } else { "" };
+                let current = reached_rows(app, ent, "id = ?1", params![cid], lock)?.pop();
+                if *made == 0 && !current.is_some_and(|c| {
+                    same_fields(&c, rec, fields) && crate::access::can(&app.db, &app.contract, cdef, who, "read", &c)
+                        && child_matches(app, ent, cdef, c, cond, Some(rec))
+                }) {
+                    app.db.execute(
+                        "INSERT INTO _automation_children (run_id, step, entity, record_id, root, status, error, writes, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'skipped', ?6, 0, ?7) \
+                         ON CONFLICT (run_id, step, entity, record_id) DO UPDATE SET status = 'skipped', error = ?6, updated_at = ?7 \
+                         WHERE _automation_children.status <> 'done' AND _automation_children.writes = 0",
+                        params![run.id, step, ent, cid, run.root, "no longer reached: deleted, not readable, or no longer matches", crate::now()],
+                    ).map_err(crate::dberr)?;
+                    return Ok(());
+                }
+            }
             for (k, a) in actions.iter().enumerate().skip(*made as usize) {
                 // each action sees the record as the ones before it left it
                 let Some(c) = load(app, ent, cdef, cid) else { return Err((404, "not_found", "the record no longer exists".into(), None)) };
                 if a.get("notify").is_some() {
-                    crate::push::notify_deciding(app, &run.automation, &deciding, ent, cdef, &c, a)?;
+                    crate::push::notify_from(app, &run.automation, &deciding, ent, cdef, &c, a, same.map(|s| (rec, s.as_slice(), source_conditions.as_slice())))?;
                 } else {
                     let mut req = request(app, ent, cdef, &c, a).map_err(|m| (422, "rule_error", m, None))?;
                     // a line of the record that fired: `link` points the new record at it
@@ -732,7 +788,8 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
             Err(e) if transient(&e) => return Err(fail(app, run, e)),
             Err(e) => {
                 // refused by the rules: this record's actions are undone; recorded, never forced
-                let msg = format!("{} ({})", e.2, e.1);
+                template_error |= e.1 == crate::documents::TEMPLATE_ERROR_CODE;
+                let msg = run_error(&e);
                 let n = app.db.execute(
                     "INSERT INTO _automation_children (run_id, step, entity, record_id, root, status, error, writes, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'failed', ?6, 0, ?7) \
                      ON CONFLICT (run_id, step, entity, record_id) DO UPDATE SET status = 'failed', error = ?6, updated_at = ?7 WHERE _automation_children.status <> 'done'",
@@ -741,7 +798,19 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
                 match n {
                     // another runner finished this record meanwhile: it carries on with the run
                     Ok(0) => return Err(End::Finished),
-                    Ok(_) => refused.push(format!("{} `{}`: {}", ent, cid, msg)),
+                    Ok(_) => {
+                        let mut detail = Vec::new();
+                        for line in msg.lines() {
+                            if line == crate::documents::WRITE_ERROR {
+                                hidden_templates = true;
+                            } else {
+                                detail.push(line);
+                            }
+                        }
+                        if !detail.is_empty() {
+                            refused.push(format!("{} `{}`: {}", ent, cid, detail.join("\n")));
+                        }
+                    }
                     Err(e) => return Err(fail(app, run, crate::dberr(e))),
                 }
             }
@@ -750,8 +819,16 @@ fn for_each(app: &App, run: &Run, who: &Actor, step: i64, def: &Value, rec: &Val
     if !refused.is_empty() {
         let shown: Vec<&str> = refused.iter().take(5).map(|s| s.as_str()).collect();
         let more = if refused.len() > 5 { format!("; and {} more", refused.len() - 5) } else { String::new() };
-        let msg = format!("for_each: {} of {} {} records were refused: {}{}", refused.len(), todo.len(), ent, shown.join("; "), more);
-        return Err(fail(app, run, (422, "records_refused", msg, None)));
+        let mut msg = format!("for_each: {} of {} {} records were refused: {}{}", refused.len(), todo.len(), ent, shown.join("; "), more);
+        if hidden_templates {
+            msg.push('\n');
+            msg.push_str(crate::documents::WRITE_ERROR);
+        }
+        let code = if template_error { crate::documents::TEMPLATE_ERROR_CODE } else { "records_refused" };
+        return Err(fail(app, run, (422, code, msg, None)));
+    }
+    if hidden_templates {
+        return Err(fail(app, run, (422, crate::documents::TEMPLATE_ERROR_CODE, crate::documents::WRITE_ERROR.into(), None)));
     }
     // all done: the run moves on past this action
     let n = app
@@ -776,7 +853,7 @@ fn end(app: &App, run: &Run, status: &str, note: Option<String>) -> End {
 /// A failed attempt: queued again later for a passing error while retries
 /// remain, otherwise `failed`. The same error again adds to the count.
 fn fail(app: &App, run: &Run, e: ApiErr) -> End {
-    let msg = format!("{} ({})", e.2, e.1);
+    let msg = run_error(&e);
     trace(json!({"kind": "end", "status": "failed", "note": msg}));
     let count = if run.error.as_deref() == Some(msg.as_str()) { run.error_count + 1 } else { 1 };
     let attempts = run.attempts + 1;
@@ -790,17 +867,24 @@ fn fail(app: &App, run: &Run, e: ApiErr) -> End {
         params![run.id, status, msg, count, attempts, due as i64, crate::now(), run.step],
     );
     if status == "failed" && matches!(ended, Ok(1)) {
-        alert_owners(app, run, &msg);
+        alert_owners(app, run, &msg, e.1);
     }
     End::Finished
+}
+
+fn run_error(e: &ApiErr) -> String {
+    if e.1 == crate::documents::TEMPLATE_ERROR_CODE {
+        e.2.clone()
+    } else {
+        format!("{} ({})", e.2, e.1)
+    }
 }
 
 /// A run ended as failed: each owner gets one notification, linking to Build >
 /// Automations, unless another run of the same automation is already failed
 /// (one alert per burst; it comes again once those are retried or settled).
-/// The error may quote stored values; owners may read all data, so it is
-/// included, cut short.
-fn alert_owners(app: &App, run: &Run, msg: &str) {
+/// Keep template diagnostics in the run, where access is checked at read time.
+fn alert_owners(app: &App, run: &Run, msg: &str, code: &str) {
     let others: i64 = app
         .db
         .query_row("SELECT COUNT(*) FROM _automation_runs WHERE automation = ?1 AND status = 'failed' AND id <> ?2", params![run.automation, run.id], |r| r.get(0))
@@ -812,7 +896,13 @@ fn alert_owners(app: &App, run: &Run, msg: &str) {
     let rule = get(&app.contract, &run.automation).and_then(|d| d.get("title")).and_then(|t| t.as_str()).filter(|t| !t.is_empty()).unwrap_or(&run.automation).to_string();
     let ent = app.contract.pointer(&format!("/entities/{}/title", run.entity)).and_then(|t| t.as_str()).filter(|t| !t.is_empty()).unwrap_or(&run.entity).to_string();
     let title = format!("{} failed on one {}", rule, ent);
-    let short: String = if msg.chars().count() > 200 { format!("{}...", msg.chars().take(200).collect::<String>()) } else { msg.to_string() };
+    let short: String = if code == crate::documents::TEMPLATE_ERROR_CODE {
+        crate::documents::WRITE_ERROR.into()
+    } else if msg.chars().count() > 200 {
+        format!("{}...", msg.chars().take(200).collect::<String>())
+    } else {
+        msg.to_string()
+    };
     let body = format!("Ask your AI client to check it, or open Build > Automations to see why. The error: {}", short);
     let owners: Vec<String> = app
         .db

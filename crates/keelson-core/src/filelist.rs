@@ -156,10 +156,14 @@ pub fn all(db: &Connection, contract: &Value, actor: &Actor) -> Result<Vec<Value
         let rec = record(&ent, &rid, edef);
         let name = k["name"].as_str().unwrap_or_default().to_string();
         let mime = k["mime"].as_str().unwrap_or_default().to_string();
-        out.push(json!({"key": format!("doc:{}/{}/{}/{}", ent, rid, k["doc"].as_str().unwrap_or_default(), k["version"]), "source": "document",
+        let mut item = json!({"key": format!("doc:{}/{}/{}/{}", ent, rid, k["doc"].as_str().unwrap_or_default(), k["version"]), "source": "document",
             "doc": k["doc"], "version": k["version"], "name": name, "mime": mime, "type": file_type(&mime, &name), "size": k["size"],
             "at": k["at"], "kind": k["title"], "entity": ent, "entity_title": entity_title(edef, &ent), "record_id": rid,
-            "record_label": rec.as_ref().and_then(|r| label.as_deref().and_then(|t| labels::name(db, edef, t, r))), "url": k["url"]}));
+            "record_label": rec.as_ref().and_then(|r| label.as_deref().and_then(|t| labels::name(db, edef, t, r))), "url": k["url"]});
+        if let Some(template) = k.get("template") {
+            item["template"] = template.clone();
+        }
+        out.push(item);
     }
     out.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
     Ok(out)

@@ -56,7 +56,7 @@ fn check_one(c: &Value, name: &str, def: &Value) -> Vec<String> {
     };
     let shares = check_shares(&at, ename, edef, def, &mut errs);
     // each step sees the records the steps before it made (`create: { as: <name> }`)
-    let mut src = Source { c, ename, edef, finds: true, names: vec![], shares, lets };
+    let mut src = Source { c, ename, edef, finds: true, names: vec![], shares, lets, peer_where: false };
     for (i, a) in actions.iter().enumerate() {
         errs.extend(check_action(&src, &format!("{}.do[{}]", at, i), a));
         if let Some(cond) = a.get("if") {
@@ -266,6 +266,8 @@ struct Source<'a> {
     shares: Vec<String>,
     /// The automation's named values (`let`), in order, with their expressions.
     lets: Vec<(String, String)>,
+    /// In a peer filter, `trigger.field` reads a different record.
+    peer_where: bool,
 }
 
 /// `let: { name: expression }`: names in lower case that hide nothing, each
@@ -337,7 +339,17 @@ fn check_shares(at: &str, ename: &str, edef: &Value, def: &Value, errs: &mut Vec
         errs.push(format!("{}.shares: a list of fields of {} this automation may share, e.g. [body]", at, ename));
         return vec![];
     };
-    let read = reads(def);
+    let mut read = reads(def);
+    for fe in def.get("do").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.get("for_each")) {
+        let Some(same) = fe.get("same").and_then(Value::as_array) else { continue };
+        read.extend(same.iter().filter_map(Value::as_str).map(String::from));
+        if let Some(ast) = fe.get("where").and_then(Value::as_str).and_then(|w| keelson_expr::parse(w).ok()) {
+            read.extend(keelson_expr::paths(&ast).into_iter().filter_map(|p| match p.as_slice() {
+                [trigger, field] if trigger == "trigger" => Some(field.clone()),
+                _ => None,
+            }));
+        }
+    }
     let mut out = vec![];
     for f in list.iter().filter_map(|f| f.as_str()) {
         if edef.pointer(&format!("/fields/{}", f)).is_none() && edef.pointer(&format!("/computed/{}", f)).is_none() {
@@ -417,6 +429,38 @@ fn check_action(src: &Source, at: &str, a: &Value) -> Vec<String> {
 fn for_each_source<'a>(src: &Source<'a>, at: &str, fe: &'a Value) -> Result<Source<'a>, String> {
     let ename = fe.get("entity").and_then(|e| e.as_str()).unwrap_or("");
     let Some(edef) = entity(src.c, ename) else { return Err(format!("{}.entity: `{}` is not an entity", at, ename)) };
+    let child = Source { c: src.c, ename, edef, finds: false, names: vec![], shares: vec![], lets: vec![], peer_where: false };
+    if let Some(same) = fe.get("same") {
+        if fe.get("via").is_some() || fe.get("from").is_some() {
+            return Err(format!("{}.same: use `same` or `via`/`from`, not both", at));
+        }
+        if ename != src.ename {
+            return Err(format!("{}.entity: `same` must use {} (the entity the automation runs on)", at, src.ename));
+        }
+        if edef.pointer("/fields/trigger").is_some() || edef.pointer("/computed/trigger").is_some()
+            || src.lets.iter().any(|(name, _)| name == "trigger")
+            || src.names.iter().any(|(name, _)| name == "trigger")
+        {
+            return Err(format!("{}.same: `trigger` is already a field, lookup or named value; peer `where` reserves this name", at));
+        }
+        let Some(fields) = same.as_array().filter(|a| !a.is_empty()) else {
+            return Err(format!("{}.same: give a non-empty list of stored fields", at));
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for field in fields {
+            let Some(name) = field.as_str() else { return Err(format!("{}.same: each entry must be a stored field name", at)) };
+            let kind = edef.get("fields").and_then(|f| f.get(name)).and_then(|f| f.get("type")).and_then(Value::as_str);
+            match kind {
+                None => return Err(format!("{}.same: `{}` is not a stored field of {}", at, name, ename)),
+                Some("file") => return Err(format!("{}.same: `{}` is a file field and cannot be compared", at, name)),
+                _ => {}
+            }
+            if !seen.insert(name) {
+                return Err(format!("{}.same: `{}` is listed more than once", at, name));
+            }
+        }
+        return Ok(child);
+    }
     // where the walk starts: the record that fired, or (`from`) the record one of its links points at
     let start = match fe.get("from") {
         None => src.ename,
@@ -454,7 +498,7 @@ fn for_each_source<'a>(src: &Source<'a>, at: &str, fe: &'a Value) -> Result<Sour
             }
         }
     }
-    Ok(Source { c: src.c, ename, edef, finds: false, names: vec![], shares: vec![], lets: vec![] })
+    Ok(child)
 }
 
 /// The most links a `for_each`'s `via` follows (`bin.zone`: a stock record's bin's zone).
@@ -463,17 +507,17 @@ const MAX_VIA_LINKS: usize = 2;
 /// Does a `for_each` reach its records other than by a ref straight back to the
 /// record that fired (`from`, or a `via` through another record)? Then nothing on
 /// those records links back to it.
-pub(super) fn reaches_indirectly(fe: &Value) -> bool {
+fn reaches_indirectly(fe: &Value) -> bool {
     fe.get("from").is_some() || fe.get("via").and_then(Value::as_str).is_some_and(|v| v.contains('.'))
 }
 
 /// `for_each: { entity, via, where, do }`: the linked records, and actions
 /// (update, move, notify) that change or tell about each of them.
 fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
-    let Some(o) = fe.as_object() else { return vec![format!("{}: give entity, via and do, e.g. {{ entity: Quotation, via: deal, where: \"status == 'DRAFT'\", do: [{{ move: withdraw }}] }}", at)] };
-    let mut errs: Vec<String> = o.keys().filter(|k| !["entity", "via", "from", "where", "do"].contains(&k.as_str())).map(|k| format!("{}: `{}` is not part of a for_each (use entity, via, from, where and do)", at, k)).collect();
+    let Some(o) = fe.as_object() else { return vec![format!("{}: give entity, via or same, and do", at)] };
+    let mut errs: Vec<String> = o.keys().filter(|k| !["entity", "via", "from", "same", "where", "do"].contains(&k.as_str())).map(|k| format!("{}: `{}` is not part of a for_each (use entity, via, from, same, where and do)", at, k)).collect();
     let indirect = reaches_indirectly(fe);
-    let child = match for_each_source(src, at, fe) {
+    let mut child = match for_each_source(src, at, fe) {
         Ok(s) => s,
         Err(e) => {
             errs.push(e);
@@ -482,7 +526,22 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
     };
     match o.get("where") {
         None => {}
-        Some(Value::String(w)) => errs.extend(expr_errors(src.c, &format!("{}.where", at), child.ename, child.edef, w, &META)),
+        Some(Value::String(w)) => {
+            let wat = format!("{}.where", at);
+            let peer = o.contains_key("same");
+            let mut also = META.to_vec();
+            if peer {
+                also.push("trigger");
+                if let Ok(ast) = keelson_expr::parse(w) {
+                    for p in keelson_expr::paths(&ast).iter().filter(|p| p[0] == "trigger") {
+                        if p.len() != 2 || child.edef.get("fields").and_then(|f| f.get(&p[1])).is_none() {
+                            errs.push(format!("{}: `{}` must be trigger.<stored field> of {}", wat, p.join("."), child.ename));
+                        }
+                    }
+                }
+            }
+            errs.extend(expr_errors(src.c, &wat, child.ename, child.edef, w, &also));
+        }
         Some(_) => errs.push(format!("{}.where: must be an expression in quotes, on the {}, e.g. \"status == 'DRAFT'\"", at, child.ename)),
     }
     let actions = match o.get("do") {
@@ -514,8 +573,19 @@ fn check_for_each(src: &Source, at: &str, fe: &Value) -> Vec<String> {
         }
     }
     // `where` decides which records the actions reach: what they write tells its readers what it read
+    child.peer_where = o.contains_key("same");
+    if child.peer_where {
+        child.shares.clone_from(&src.shares);
+    }
     if let (Some(cond), true) = (o.get("where").and_then(|w| w.as_str()), errs.is_empty()) {
         errs.extend(if_leaks(&child, &format!("{}.where", at), "where", cond, actions));
+    }
+    if let Some(same) = o.get("same").and_then(Value::as_array) {
+        let sat = format!("{}.same", at);
+        for f in same.iter().filter_map(Value::as_str) {
+            errs.extend(if_leaks(&child, &sat, "same", &format!("trigger.{}", f), actions));
+            errs.extend(if_leaks(&child, &sat, "same", f, actions));
+        }
     }
     errs
 }
@@ -709,13 +779,20 @@ fn leaked_one(src: &Source, tdef: &Value, f: &str, expr: &str, rel: Relation) ->
     // a record an earlier step made (`lead.id`): its values came from this automation's own expressions, checked where it was made
     // and a field the automation `shares`: the contract says it may show it
     // (the field itself only: not what is read through it, `customer.name`)
-    let named = |p: &Vec<String>| src.names.iter().any(|(n, _)| *n == p[0]) || (p.len() == 1 && src.shares.contains(&p[0])) || src.lets.iter().any(|(n, _)| *n == p[0]);
+    let named = |p: &Vec<String>| src.names.iter().any(|(n, _)| *n == p[0]) || (!src.peer_where && p.len() == 1 && src.shares.contains(&p[0])) || src.lets.iter().any(|(n, _)| *n == p[0]);
     for p in keelson_expr::paths(&ast).iter().filter(|p| !META.contains(&p[0].as_str()) && !matches!(p[0].as_str(), "null" | "true" | "false") && !named(p)) {
-        let who = match &rel {
-            Relation::Same => access::lookup_leak(src.c, tdef, f, p),
-            Relation::Source(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, true),
-            Relation::Destination(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, false),
-            Relation::Unrelated => access::copy_leak(src.c, tdef, f, src.edef, p),
+        let who = if src.peer_where && p[0] == "trigger" {
+            if p.len() == 2 && src.shares.contains(&p[1]) {
+                continue;
+            }
+            access::copy_leak(src.c, tdef, f, src.edef, &p[1..])
+        } else {
+            match &rel {
+                Relation::Same => access::lookup_leak(src.c, tdef, f, p),
+                Relation::Source(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, true),
+                Relation::Destination(link) => access::linked_copy_leak(src.c, tdef, f, src.edef, p, link, false),
+                Relation::Unrelated => access::copy_leak(src.c, tdef, f, src.edef, p),
+            }
         };
         if let Some(role) = who {
             out.push((p.join("."), role));
@@ -768,7 +845,7 @@ fn written<'a>(src: &Source<'a>, a: &'a Value) -> Vec<(&'a str, &'a Value, Strin
         let Ok(child) = for_each_source(src, "", fe) else { return vec![] };
         return fe.get("do").and_then(|d| d.as_array()).into_iter().flatten().flat_map(|x| written(&child, x)).map(|(t, d, f, rel)| {
             let rel = match rel {
-                Relation::Same if !reaches_indirectly(fe) => Relation::Destination(fe.get("via").and_then(Value::as_str).unwrap_or("").to_string()),
+                Relation::Same if fe.get("same").is_none() && !reaches_indirectly(fe) => Relation::Destination(fe.get("via").and_then(Value::as_str).unwrap_or("").to_string()),
                 _ => Relation::Unrelated,
             };
             (t, d, f, rel)

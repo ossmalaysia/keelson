@@ -61,8 +61,20 @@ pub fn build(contract: &Value, base: &str, version: i64) -> Value {
         let mut input = Map::new();
         let mut required = vec![];
         for (k, f) in fields {
-            input.insert(k.clone(), field_schema(f));
-            if f.get("required").and_then(|r| r.as_bool()).unwrap_or(false) && f.get("default").is_none() {
+            let mut schema = field_schema(f);
+            let mut fills = false;
+            if let Some(from) = f.get("fill_from") {
+                if let Ok((link, field, when)) = crate::fill_from::spec(from) {
+                    fills = true;
+                    let condition = when.map(|when| format!(" and `{when}` is true")).unwrap_or_default();
+                    let mut description = f["description"].as_str().map(|s| format!("{s} ")).unwrap_or_default();
+                    description.push_str(&format!("On create, a blank value can be filled from `{link}.{field}` if the link is set{condition}."));
+                    schema["description"] = json!(description);
+                    schema["x-fill-from"] = from.clone();
+                }
+            }
+            input.insert(k.clone(), schema);
+            if f.get("required").and_then(|r| r.as_bool()).unwrap_or(false) && f.get("default").is_none() && !fills {
                 required.push(json!(k));
             }
         }

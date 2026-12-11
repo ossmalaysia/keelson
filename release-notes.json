@@ -1,5 +1,13 @@
 {
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
+  "next": {
+    "summary": "Edit and preview document layouts on records, lay out multi-page documents, and automate text and work across related records.",
+    "changes": [
+      "**Record-backed layouts**: `layout_from` selects a saved layout with a contract fallback. Preview the saved layout on a record and compare it with the one in use. A document's `when` controls when a draft is available or a version is issued, while kept versions remain available to permitted readers.",
+      "**Document layout options** include running headers and footers, filtered and shaded table rows, accounting money, subtotals after a group, bullet lists, justified and italic text, and individually styled box entries.",
+      "**Create and automate**: `fill_from` fills blank text from a linked record on create, with an optional condition. Automation loops can reach peers that share a field value with the triggering record using `for_each.same`."
+    ]
+  },
   "releases": [
     {
       "version": "0.0.12",

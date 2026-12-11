@@ -383,9 +383,8 @@ pub fn assign(db: &Connection, contract: &Value, ent: &str, edef: &Value, creati
     fill(db, contract, ent, edef, creating, mv, data, true)
 }
 
-/// Fills each due numbered field with the number it would most likely get,
-/// without taking it: for a dry run of what a write will show (a document
-/// rendered before the number is taken, where a failed write cannot be undone).
+/// Fills each due numbered field with the next available number without
+/// taking it, for checks on a backend where a failed write cannot be undone.
 pub fn preview(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bool, mv: Option<&Value>, data: &mut Map<String, Value>) -> Result<(), ApiErr> {
     fill(db, contract, ent, edef, creating, mv, data, false)
 }
@@ -418,23 +417,26 @@ fn fill(db: &Connection, contract: &Value, ent: &str, edef: &Value, creating: bo
         let key = format!("{}{{seq}}{}", before, after);
         // a number some record already holds (another series' text can look the
         // same, or values carried over from before) is skipped, not reused
-        if !take {
+        let mut next = if take {
+            0
+        } else {
             let last: i64 = db
                 .query_row("SELECT last FROM _sequences WHERE entity = ?1 AND field = ?2 AND series = ?3", params![ent, fname, key], |r| r.get(0))
                 .unwrap_or(0);
-            data.insert(fname.clone(), json!(format!("{}{:0w$}{}", before, last + 1, after, w = width)));
-            continue;
-        }
+            last
+        };
         let mut tries = 0;
         let number = loop {
-            let n: i64 = db
-                .query_row(
+            next = if take {
+                db.query_row(
                     "INSERT INTO _sequences (entity, field, series, last) VALUES (?1, ?2, ?3, 1) ON CONFLICT (entity, field, series) DO UPDATE SET last = _sequences.last + 1 RETURNING last",
                     params![ent, fname, key],
                     |r| r.get(0),
-                )
-                .map_err(|e| (500, "db_error", e.to_string(), None))?;
-            let candidate = format!("{}{:0w$}{}", before, n, after, w = width);
+                ).map_err(|e| (500, "db_error", e.to_string(), None))?
+            } else {
+                next + 1
+            };
+            let candidate = format!("{}{:0w$}{}", before, next, after, w = width);
             let taken: i64 = db
                 .query_row(&format!("SELECT COUNT(*) FROM \"{}\" WHERE {} = ?1", ent, db.data_field(fname)), params![candidate], |r| r.get(0))
                 .unwrap_or(0);

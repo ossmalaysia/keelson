@@ -430,7 +430,21 @@ fn field_blocked(contract: &Value, fdef: &Value, actor: &Actor, key: &str) -> bo
 /// worked out from a hidden value is hidden too, or it would give the value away,
 /// and so is one that reads a value through a link they could not read there.
 pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
-    hidden_at(contract, edef, actor, 0, &mut Memo::new())
+    hidden_at(contract, edef, actor, 0, &mut Memo::default())
+}
+
+/// A copy into stored wording must never include `read: []`, even for an
+/// all-data caller, including through a computed field or rollup.
+pub(crate) fn fill_readable(contract: &Value, edef: &Value, actor: &Actor, field: &str) -> bool {
+    if let Some(def) = edef.get("fields").and_then(|f| f.get(field)) {
+        return !secret(def) && !field_blocked(contract, def, actor, "read");
+    }
+    let mut memo = Memo { include_secrets: true, ..Memo::default() };
+    !hidden_at(contract, edef, actor, 0, &mut memo).contains(field)
+}
+
+fn secret(def: &Value) -> bool {
+    def.get("read").and_then(Value::as_array).is_some_and(Vec::is_empty)
 }
 
 /// What `hidden_with_paths` found for an entity at a depth, for one person
@@ -441,13 +455,23 @@ pub fn hidden(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String>
 /// depends only on the entity, the depth and the person, so keeping it changes
 /// no result. Keyed by the entity definition's address: every definition is
 /// borrowed for the whole question, so an address names one definition.
-type Memo = HashMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)>;
+#[derive(Default)]
+struct Memo {
+    found: HashMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)>,
+    include_secrets: bool,
+}
+
+impl Memo {
+    fn field_hidden(&self, contract: &Value, def: &Value, actor: &Actor) -> bool {
+        (self.include_secrets && secret(def)) || field_blocked(contract, def, actor, "read")
+    }
+}
 
 /// `hidden`, plus every lookup path the entity's rules read (`customer.credit_limit`)
 /// whose value this person may not see. For `expr_reveals`: an invariant,
 /// guard or explanation that reads one is not shown to them.
 pub fn hidden_paths(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<String> {
-    hidden_with_paths(contract, edef, actor, 0, &mut Memo::new()).1
+    hidden_with_paths(contract, edef, actor, 0, &mut Memo::default()).1
 }
 
 /// Would reading `path` from a record of `edef` show this person something they
@@ -455,31 +479,31 @@ pub fn hidden_paths(contract: &Value, edef: &Value, actor: &Actor) -> BTreeSet<S
 /// record of each entity it passes through (as with a rollup, a `where` that
 /// limits which records they read is not enough), and the field it ends on.
 pub fn lookup_hidden(contract: &Value, edef: &Value, actor: &Actor, path: &[String]) -> bool {
-    lookup_hidden_at(contract, edef, actor, path, 0, &mut Memo::new())
+    lookup_hidden_at(contract, edef, actor, path, 0, &mut Memo::default())
 }
 
 fn lookup_hidden_at(contract: &Value, edef: &Value, actor: &Actor, path: &[String], depth: usize, memo: &mut Memo) -> bool {
-    if actor.all_data {
+    if actor.all_data && !memo.include_secrets {
         return false;
     }
     let mut def = edef;
     for (i, seg) in path.iter().enumerate() {
         if i == path.len() - 1 {
             if let Some(f) = def.get("fields").and_then(|f| f.get(seg)) {
-                return field_blocked(contract, f, actor, "read");
+                return memo.field_hidden(contract, f, actor);
             }
             if def.get("computed").and_then(|f| f.get(seg)).is_some() {
                 // past a sane depth (links that loop), assume the worst
                 return depth > 8 || hidden_at(contract, def, actor, depth + 1, memo).contains(seg);
             }
-            return true;
+            return !crate::META.contains(&seg.as_str());
         }
         let Some(link) = def.get("fields").and_then(|f| f.get(seg)) else { return true };
-        if field_blocked(contract, link, actor, "read") {
+        if memo.field_hidden(contract, link, actor) {
             return true;
         }
         let Some(next) = crate::lookups::ref_target(def, seg).and_then(|t| contract.get("entities").and_then(|e| e.get(t))) else { return true };
-        if !reaches(contract, def, seg, next, actor) {
+        if !actor.all_data && !reaches(contract, def, seg, next, actor) {
             return true;
         }
         def = next;
@@ -737,7 +761,7 @@ fn rollup_reveals(contract: &Value, parent: &Value, rollup: &Value, actor: &Acto
     let Some(cdef) = contract.get("entities").and_then(|e| e.get(child)) else { return false };
     let via = rollup.get("via").and_then(|v| v.as_str()).unwrap_or("");
     // rollups of rollups: past a sane depth, assume the worst
-    if depth > 8 || !reaches_children(contract, parent, via, cdef, actor) {
+    if depth > 8 || (!actor.all_data && !reaches_children(contract, parent, via, cdef, actor)) {
         return true;
     }
     let (hidden, blocked) = hidden_with_paths(contract, cdef, actor, depth + 1, memo);
@@ -792,20 +816,20 @@ pub fn with_shared_memo<T>(contract: &Value, f: impl FnOnce() -> T) -> T {
 /// The hidden fields, and those plus the hidden lookup paths.
 fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> (BTreeSet<String>, BTreeSet<String>) {
     let key = (edef as *const Value as usize, depth);
-    if let Some(found) = memo.get(&key) {
+    if let Some(found) = memo.found.get(&key) {
         return found.clone();
     }
     let cptr = contract as *const Value as usize;
     let shared_key = || (key.0, depth, actor.all_data, effective(contract, &actor.roles).into_iter().collect::<Vec<_>>());
-    let on = SHARED.with(|s| s.borrow().as_ref().is_some_and(|(c, _)| *c == cptr));
+    let on = !memo.include_secrets && SHARED.with(|s| s.borrow().as_ref().is_some_and(|(c, _)| *c == cptr));
     if on {
         if let Some(found) = SHARED.with(|s| s.borrow().as_ref().and_then(|(_, m)| m.get(&shared_key()).cloned())) {
-            memo.insert(key, found.clone());
+            memo.found.insert(key, found.clone());
             return found;
         }
     }
     let found = hidden_with_paths_uncached(contract, edef, actor, depth, memo);
-    memo.insert(key, found.clone());
+    memo.found.insert(key, found.clone());
     if on {
         SHARED.with(|s| {
             if let Some((c, m)) = s.borrow_mut().as_mut() {
@@ -820,12 +844,12 @@ fn hidden_with_paths(contract: &Value, edef: &Value, actor: &Actor, depth: usize
 
 fn hidden_with_paths_uncached(contract: &Value, edef: &Value, actor: &Actor, depth: usize, memo: &mut Memo) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut out = BTreeSet::new();
-    if actor.all_data {
+    if actor.all_data && !memo.include_secrets {
         return (out.clone(), out);
     }
     for part in ["fields", "computed"] {
         for (name, fdef) in edef.get(part).and_then(|f| f.as_object()).into_iter().flatten() {
-            if field_blocked(contract, fdef, actor, "read") {
+            if memo.field_hidden(contract, fdef, actor) {
                 out.insert(name.clone());
             }
         }

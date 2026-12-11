@@ -235,6 +235,44 @@ fields:
 
 Field flags: `required`, `unique`, `immutable`, `searchable`, `indexed`, `pii`, `sensitive`, `default` (literal or expression), `retain` (duration), `was` (rename source, §11.3), `deprecated_alias` (§9.1).
 
+| Field option | Applies to | Effect |
+|---|---|---|
+| `fill_from: wording.message` | Writable stored `text` | Fills empty text at creation using `message` on the record linked by `wording`. |
+| `fill_from: { from: wording.message, when: "use_wording == true" }` | Writable stored `text` | Fills only when the expression is true. An object with just `from` has the same effect as the short form. |
+
+`fill_from` follows exactly one `ref` to an existing stored `text` field. The
+destination cannot use `compute`, `computed`, `numbering` or `write: []`. The
+same copy-leak check as for other linked copies requires everyone who can
+see the filled field to be able to read the source text and values named by
+`when`. The checker validates the names in `when` and accepts only `from` and
+`when` as object keys.
+
+The create pipeline applies defaults, fills empty text, then checks required
+fields, invariants, access on the result and stored rollups. An omitted, null,
+empty or whitespace-only field can fill. A nonblank value takes precedence
+and is kept verbatim. With the source link set and the destination empty,
+`when` reads the new record after defaults and before any filling. Only
+boolean `true` fills. A field still empty after this step must satisfy its
+ordinary validation rules. Once stored, the text is ordinary editable record data.
+Updates and imports never fill it, and later changes to the wording have no
+effect on it. Ordinary creates, batch, automation and `create_from` saves
+share this pipeline, including when run in an automation trial or contract test.
+
+Blanks read the new record and its links, for example `{site.name|upper}`.
+They use the document text formats and doubled braces for literal braces
+(`{{example}}`). It is a single pass over the source wording. A blank cannot
+read a value produced by another fill in that pass. The caller must be able
+to set the destination and read the source record, the source field and
+everything the condition and blanks read. Before storing text, Keelson
+applies the same copy-leak rule to every blank's path from the new record
+as it does to the source text. A field with `read: []` cannot be used even by
+an all-data caller. A read refusal returns `403` naming only the destination
+field, with a message that omits the path and value.
+Missing paths, empty values and formats that leave a hole return `422` with
+every unresolved blank. A fallback format does not make an empty underlying
+value eligible for copying. `/meta` and MCP `describe_app` expose either form
+of `fill_from`. OpenAPI exposes it as `x-fill-from` on the field schema.
+
 - **`pii`** = personal data about an individual (PDPA): masked for roles without explicit access, never stored in audit values, masked in AI context, subject to retention and data-subject export/delete.
 - **`sensitive`** = business-confidential, not personal (cost, margin): hidden from roles without access and excluded from AI context at `masked_sample` level, but not subject to PDPA workflows.
 - **`file_kind`** (entity option): the name of an `enum` or `text` field of the entity whose value is the "document type" of each file the record holds, on the Files page and in `GET /api/v1/files` (`file_kind: kind` on a Document). Without it a record's files use the entity's title. The check refuses any other field type or an unknown field.
@@ -531,6 +569,23 @@ automations:
 - **`if`**: checked when the run starts, against the record as it is then; not true → `skipped`.
 - **Actions** (`do`, in order): `update: { set }` on the record, `update: { record: <part_of ref>, set }` on its parent, `move: <name>` (optional sibling `record: <part_of ref>`), `create: { entity, data }`. Every value is an expression (§5) worked out on the record that fired, lookups included. Each action sees the record as the actions before it left it.
 - **A step's own `if`** (a sibling of the action, not inside a `for_each`): worked out on the record as the earlier steps left it; not true → the step is passed over (it still counts as made) and the run goes on.
+- **`for_each`**: `{ entity, via, where, do }` reaches records by a ref back to
+  the firing record. `from` can start at a ref of the firing record, and
+  `via` can follow up to two refs. For peers, use `{ entity, same, where, do }`
+  with the same entity as the firing record and a non-empty list of distinct
+  stored fields in `same`. Each field must equal the corresponding non-null
+  stored value on the firing record. File fields are excluded, as is the
+  firing record itself. `same` cannot be combined with `via` or `from`.
+  In the optional peer `where` only, read the firing record's stored fields
+  as `trigger.<field>`. The name `trigger` is reserved in this scope.
+  Actions run on the reached record as `run_as`. The same limit of 50
+  readable records after `where` filtering, per-record transaction, chain limits,
+  refusal handling, retries and dry run apply to both forms. Workers continue
+  a partial record from the next action when they cannot undo its writes.
+  Contract checks cover what a write can reveal through `same` and `where`.
+  Peer and direct linked notifications require read access to both records
+  and the values that decided the notification, including the step's `if`
+  and every field named by the automation's `when.changed`.
 - **Finding records by a value** (only in an automation's `if`, a step's `if` and `update`/`create` values; not in a schedule's `for.where`, a `for_each`, or an automation that sends notifications): `find(Entity, field, value)` is the id of the one record whose `field` equals `value`, null when none or several match; `find(Entity, field, value).other` is the one value of `other` among the matching records that have one, null when none or they differ; `count(Entity, field, value)` is how many match. Use numbers for `number` and `money` fields, and text for other fields. A list matches any of its values. Text is ignored on number and money fields. An `email` field is compared ignoring case and surrounding spaces; other text exactly. They read as the automation's role: a record or field it may not read is not found. The field must be indexed (`index: true`, `unique`, `searchable`, a `ref`, or an indexed computed field, §4.5); one lookup reads at most 200 records and matches at most 50 values (past either, null), and one run makes at most 20 lookups (past that, the run fails). A value found and stored in a field (or deciding an `if`) must be readable, entity and field, by every role that can read where it lands (`access::find_leak`; a `where` limiting which records they read is not required).
 - **Named values**: `let: { name: expression }` on an automation, worked out once per run (start of the run, in order, later names may use earlier ones), readable in `if`, step `if`s and step values; names may not hide a field of the triggering entity, an `as:` name or a built-in; lookups in a `let` count once; for leak checks a name counts as the fields it reads.
 - **A name for a made record**: `create: { entity, as: <name>, data }`; later steps read `<name>.id` and `<name>.<field>` (as the role may read it). A create step passed over by its `if` (or not reached yet) leaves the name a record with no values (`lead.id` is null). The name is kept with the run (`_automation_runs.named`), so "Run again" after a later step failed still knows the record. Not inside a `for_each`; not in the automation's own `if`.
@@ -538,9 +593,11 @@ automations:
 - **Run once on existing records**: `POST /api/v1/automations/{name}/existing` (owner) with `{"after", "limit"}`, the MCP tool `run_automation_on_existing`, or `keelson automation run-existing <name>`: an automation with `when: { created: true }` gets an ordinary queued run per existing record, a page at a time by id, keyed (automation, definition fingerprint, record), so a page or the whole pass can be repeated without running anything twice; a changed automation can be run over them again. Runs show `trigger: existing record` and `fired_by` the person; each starts its own chain.
 - **Who acts.** `run_as` (required) names a declared role. The actor is `automation:<name>` holding only that role: no account, not an admin. Validation refuses an automation that writes a `type: user` field, makes a move whose `set` uses `current_user` or `current_owner`, or creates a record with a `default: current_user` field its `data` does not set (`"null"` leaves it empty, allowed on create even where the role may not write the field).
 - **`shares: [fields]`**: fields of the triggering entity the automation may copy into what it writes and branch on although some readers of what it writes cannot read them; only those are exempt from the copy checks, each must exist and be read by it, and change review reports it as an access change ("<name> now shares Mail.body with everyone who can read the Customer records it creates or changes").
+  In a peer loop, `shares` covers the firing record's fields read by `same` or directly as `trigger.<field>` in `where`.
+  The peer's own fields are still checked, including its value of a `same` field.
 - **Through the kernel.** Each action is an internal request through `route`/`handle`: defaults, blocked writes, read checks, field and entity access, guards, `roles:` on moves, invariants, `part_of`, numbering, document freezes and locks all apply. A refused action fails the run; it is never forced (C4).
 - **Checks when proposed**: unknown entity/field/move/state, expressions that do not parse, `run_as` not declared, `record:` not a `part_of` field, the `current_user` cases, and a value copied to a field some of whose readers could not read it at its source (`access::copy_leak`, the same rule as `lookup_leak`). Change review lists each automation added, changed or removed, and flags a new or changed `run_as` as an access change.
-- Runtime: §6.4 (queue), §6.5 (runner). Automations can make a send move under the ordinary move checks. Direct webhooks and calls to other systems are outside the automation runtime, as are `deleted` triggers, writing to a record other than the one that fired, its `part_of` parent or a new one.
+- Runtime: §6.4 (queue), §6.5 (runner). Automations can make a send move under the ordinary move checks. Writes can reach the firing record, its `part_of` parent, records selected by a `for_each` or a new record. The automation runtime does not provide direct webhooks, calls to other systems or `deleted` triggers.
 
 ### 4.12 Views
 
@@ -1336,6 +1393,330 @@ Barcode and QR rectangles in layout blocks and table cells count toward the
 1,000,000 drawing-command limit. Excess barcode work is refused before layout
 in both PDF and HTML with `422 render_failed` and the "too large to draw" message.
 
+#### Current and kept documents
+
+With no kept version, an unversioned request draws the current record as
+a draft. With a kept version, a non-terminal state reachable from the
+initial state without taking the `freeze_on` move normally shows a draft.
+If the state is also reachable from where that move ends without going
+through the initial state or any state where the move starts, it shows
+the latest kept version. All other states with a kept version show that
+version too. `?version=N` opens a specific kept version and `?preview=1`
+requests a draft. HTML, PDF, JSON and the corresponding MCP tools share
+this rule. Opening the selected kept version requires permission and
+otherwise returns `403 not_allowed`.
+
+The record document list includes `draft_current: true` when kept
+versions exist and an unversioned request opens a draft. The Files list
+shows each kept version the caller may open, with an explicit version URL.
+Email attachments mapped with `to: attach_document` select the newest
+kept document for the linked record and prefer its PDF. This also applies
+while the record's unversioned document is a draft.
+
+A document can opt in to a record expression with `documents.<name>.when`.
+It sees fresh values, including rollups, and sees the resulting record
+when evaluated during `freeze_on`. An absent condition offers the
+document as usual. An expression uses the layout truth rules and an
+evaluation error counts as false. The contract rejects a customer or
+supplier condition that depends on a field its audience cannot see.
+Before evaluation, the engine checks every dependency against the
+actor's access, including linked and computed values and paths in
+branches that could be skipped. A hidden dependency has the same
+visible effect as false and refuses the issue move with 403 regardless
+of its value. A readable false condition skips drawing and keeping the
+document on that move.
+
+When a document does not apply, the record list omits it unless it has
+kept versions, in which case it sets `preview_available: false`.
+Unversioned requests then open the latest kept version when there is one.
+Explicit draft and template previews return 404. REST formats and MCP
+share the same behavior. Kept versions, including those used as email
+attachments, are subject to the usual permissions. When a conditional paper is sent as an
+email attachment, the approver must be able to open the kept version.
+
+#### Filtering document table rows
+
+A layout table with `rows: lines` accepts an optional `where` expression, such
+as `table: { rows: lines, where: "category == 'service'", columns: [...] }`.
+Both contract checks and record-backed template layout checks validate the
+expression. It can name stored or computed line fields visible to the document's
+audience. Read linked data through a computed line field.
+
+Each table evaluates its expression on the document lines filtered for the viewer
+and audience. Row cells, `doc.first_line`, `sum` totals and grouped totals use
+only the matching lines, in document order. Notes, record-field totals and
+block-level `when` still use the document record. An empty match behaves like
+an empty table. Omit `where` to use every visible line.
+
+#### Document layout options
+
+These options are opt-in for PDF and HTML layout documents.
+
+- `text.numbered: true` prefixes the first line of a visible, non-empty text
+  block with its sequence number. Hidden and empty blocks do not advance
+  the shared counter, which starts at 1 in each document.
+- `header.title.size` sets the title size in points, from 5 to 48.
+  `header.title.letter_spacing` takes a length such as `0pt` for normal
+  spacing, independently of the title's weight.
+- `page.header: { logo, text, rule, skip_first }` reserves space above
+  the body. Formatted record text is right-aligned. The logo accepts an
+  asset name or `{ asset, field, height }`, with an 8 mm default height.
+  The file field takes precedence and can be a path through links.
+  `rule: true` adds a line below the header. `skip_first: true` leaves
+  the first page's header space available to the body.
+- A `page.footer` map `{ text, align, rule }` reserves room below the
+  body. Choose `left`, `center` or `right` (the default). The text accepts
+  formatted record fields and `{page}` and `{pages}` counters.
+  `rule: true` draws a line above it. The footer string remains supported.
+- Both bands accept `size` (5 to 48 points) and text `color`.
+  `page.header.bold_color` sets the colour of bold header text.
+  With `rule: true`, `rule_color` sets the line colour and `rule_gap`
+  sets the space between the line and the band's content. By default
+  each band adds space between its page margin and the body.
+  With `offset` set, place the top of the header that distance from the
+  top edge and the bottom of the footer that distance from the bottom
+  edge. The body respects the specified page margin and expands it
+  as needed to clear the band by 3 mm.
+- A table's `grid_color` sets borders or horizontal separators.
+  `padding_x` and `padding_y` set the horizontal and vertical cell insets,
+  including headers and totals. `header_align` sets visible header cells to `left`,
+  `center` or `right`, with a column's `header_align` taking precedence.
+  `header_size` sets the header font in points (5 to 48).
+  Table-level `valign: middle` centres content vertically in headers,
+  body cells and totals. `header: false` omits the header row.
+  `keep_together: true` moves the entire table to the next page if it fits
+  there and exceeds the remaining space. Taller tables paginate by row as usual.
+  Body columns accept `fill`, `alternate_fill` (even body rows),
+  text `color`, and `valign: middle`. Individual cell text lines accept
+  `{ text, when, size, color, space_after }`, with sizes from 5 to 48 points.
+  `space_after` adds a vertical gap below that line.
+- An inline table accepts `rows` as a list of cell lists. Each row has
+  one cell per declared column. A cell can be text, a list of text lines,
+  or `{ value: field, money }`, using fields of the document record.
+  A column hidden by `when` hides its corresponding cells.
+  `where` and `total` require `rows: lines`.
+- `placement: after_group` places a grouped total after the last
+  rendered line of its group, even with interleaved groups. A total can
+  set `fill` for its background, `color` for its text and `size` for its
+  font (5 to 48 points). `prefix` is formatted text placed before each
+  sum, inside the parentheses for a negative accounting value.
+  `keep_with_previous: true` keeps a total with the preceding table row
+  when both fit on a page.
+  `money: accounting` displays negatives as `(1,234.50)` in value cells
+  and their totals. A total can set its own `money` to override the
+  columns' number formatting.
+- A text block with `list: bullet` draws one bullet per non-empty line,
+  preserving the bold labels from `|labels`. `italic: true` retains bold
+  emphasis. `align: justify` also works on table body columns. It
+  justifies wrapped lines except the final line of each paragraph.
+  `keep_with_next: true` keeps a text heading with the next content
+  when page space permits. `keep_with_previous: true` keeps a text block
+  with the previous block's final content, such as a table total, when
+  both fit. Explicit page breaks take precedence.
+  Use `space_above` and `space_below` to set the gaps before and after
+  the block. The following block's `space_above` takes precedence if
+  both blocks specify the same gap. The PDF omits the gap at the top of
+  a page. `rule_color` adds a thin rule below the text. An optional
+  `rule_gap` adds space between the text and the rule.
+  For bullet lists, `bullet_indent` sets the text indent, `bullet_offset`
+  sets the marker's horizontal offset from the text block's left edge,
+  `bullet_gap` spaces items apart, and `keep_items: true` keeps each
+  item on one page if it fits.
+- A `terms` block supports `label_fill` and `label_color` for its bold
+  label cells. Use `padding_x`, `padding_y` and `valign: middle` for both columns.
+- A `box` or an item in `boxes` can set `fill` for its body background,
+  `color` for text, and `image` below the text. The image accepts an
+  asset name or `{ asset, field, height }`, with a 12 mm default height.
+  Use `border: false` to remove the ordinary frame and `padding` to set
+  the content inset. A box can use `entries` in place of `title`, `text`,
+  `then` and `image` to lay out content in order. Each entry can set
+  `text`, `image`, `when`, `size` (5 to 48 points), `color`,
+  `space_above`, `min_height` and `rule_above` (a line colour).
+  Use `rule_width` for the line thickness and `rule_gap` for the space
+  below it. `align_bottom: true` puts text at the bottom of its reserved
+  height. A height-only entry reserves blank space. An image in an entry
+  uses the same source and height options as a box image and is
+  centred vertically in any reserved space. Side-by-side boxes travel
+  together on a page when the group fits.
+
+Colours use the same `#rgb` or `#rrggbb` syntax as `style.color`.
+Running headers and footers repeat in PDF and browser print. The usual
+asset and visibility checks apply to all fields and images.
+
+#### Record-backed document layouts
+
+A document with `layout_from` needs a fallback `layout` and cannot use
+the free HTML `template` option. For example, under an entity's
+`documents`:
+
+```yaml
+certificate:
+  audience: customer
+  layout_from:
+    entity: Design
+    source: source
+    where: "kind == 'certificate' && status == 'Published'"
+    sort: -updated_at
+  layout: [{ text: "Certificate for {name}" }]
+```
+
+The selector names a template entity, a stored text field, an expression
+over that entity's own stored and computed fields, and a sort field
+(prefix `-` for descending). The engine selects the first match without
+applying the caller's read rules. The source is a YAML map whose only
+keys are `layout` (required), `page` and `style`. It supplies the whole
+layout, page and style, with defaults for omitted page and style settings.
+Audience, lines, file name and issue move come from the contract. The
+fallback is used when no record matches. A selected source or render
+error fails the document. The document data is filtered for the viewer
+and the audience before drawing, and issue permission is checked
+against the resolved layout.
+
+A write that leaves a template matching checks its source against every
+document it matches. Drafts that match no document may be incomplete.
+Drawing and write failures return 422. The acting person gets detailed
+diagnostics, including the source field on layout checks, only when they
+may read the template record and its source field. Otherwise drawing
+returns “this document's template is not valid; ask someone who manages
+templates” and a write returns “this change would put an invalid document
+template in use; ask someone who manages templates”. The response omits
+the source field and gives the generic message once alongside any
+readable diagnostics. Full diagnostics go to the server log.
+`GET /api/v1/assets` includes a use from a template record only if the
+caller may read the document entity, the template record and its source field.
+It skips uses from documents whose layout cannot be
+resolved and lists those documents in `unresolved` as `Entity.document`,
+without diagnostics.
+
+During validation and proposal, callers with `all_data` receive the
+complete check and its diagnostics. Other callers receive detailed refusals
+for breaking a template selected by the live contract if they can read its
+record and source field. An unreadable live layout does not affect the
+proposal response. The report tells the caller that the owner's approval
+checks templates in use. Rebase checks the live selection too. Its stale note
+shows details only to viewers with
+`all_data`. Notifications use the generic message. Approval, rollback
+and loading a changed contract from disk run the complete check.
+Template diagnostics from scratch contract tests also require `all_data`
+in proposal reports.
+
+Each kept version preserves its bytes and its template entity, id and
+version. The API shows provenance for a kept version only when the
+caller can open the document and read the template record. Draft
+document metadata uses the same record read check.
+
+`GET /api/v1/documents?entity={template-entity}&template={template-id}`
+and MCP `list_documents` with `entity` and `template` return `{items}`
+for a saved template record. Each item describes a document bound to that
+entity by `layout_from`: `entity`, `doc`, entity `title`, `document_title`,
+`in_use`, `valid`, `errors` (an array of messages), and `current` (`{id,
+version}` of the selected template if the caller can read it, or `null`
+when it is unreadable or the document uses its fallback). Documents are
+included only for entities the caller may read and bindings whose source
+field they may read. The list keeps bindings whose `where` is true for the template as saved or with its lifecycle field set to any declared state, and returns all readable bindings if none match.
+If a binding's `where` or `sort` reads a hidden template field, including
+through a computed field, the list returns every readable binding of that
+template entity. For each binding, `in_use`, `valid` and `current` are `null`
+and `errors` is empty.
+A missing or unreadable template record, or an entity
+with no readable source binding, returns 404. The request is read-only.
+
+`GET /api/v1/documents/{Entity}/{id}/{doc}?template={template-id}` and
+MCP `get_document` with `template` preview a record using a template
+of the entity named by `layout_from`. The caller must be able to read
+both records and the template's source field or receives 404. Combining
+`template` with `version` is refused. The preview is never kept and each rendered page carries a
+DRAFT banner. REST supports HTML, PDF and JSON. Assets marked
+`use: documents` are withheld unless the selected preview template is
+the one currently in use. A grey box with the asset title replaces
+the image, with a warning in the response. The 422 response includes
+all layout check messages.
+
+#### Worked example: a two-page proposal
+
+In a contract, bind a proposal to a published design and set a fallback.
+The example uses only fictional sample data.
+
+```yaml
+entities:
+  Design:
+    fields:
+      published: { type: bool, default: false }
+      source: { type: text }
+  Proposal:
+    fields:
+      reference: { type: text }
+      client: { type: text }
+      contact: { type: email }
+      show_proposal: { type: bool, default: true }
+      scope: { type: text }
+    documents:
+      proposal:
+        audience: customer
+        when: show_proposal
+        lines: { entity: ProposalLine, via: proposal, sort: position }
+        layout_from: { entity: Design, source: source, where: published, sort: -updated_at }
+        layout: [{ text: "Proposal {reference} for {client}" }]
+  ProposalLine:
+    fields:
+      proposal: { type: ref, entity: Proposal }
+      position: { type: number }
+      phase: { type: text }
+      description: { type: text }
+      amount: { type: money }
+      included: { type: bool, default: true }
+```
+
+Save the following YAML in a draft `Design.source`. The cover has no
+running header. The schedule starts on page two and the table can carry
+on to more pages, with repeated column headings in PDF.
+
+```yaml
+page:
+  size: A4
+  header: { text: ["**Example Studio**", "Proposal {reference}"], rule: true, skip_first: true }
+  footer: { text: "{reference} · Page {page} of {pages}", align: center, rule: true }
+style: { color: "#27465b", gap: 4mm }
+layout:
+  - header: { title: { text: "Proposal {reference}", size: 28, letter_spacing: 0pt } }
+  - text: "Prepared for {client} · {contact}"
+  - text: { text: "{scope}", list: bullet, keep_items: true }
+  - page_break
+  - text: { text: "**Schedule of work**", numbered: true, keep_with_next: true }
+  - table:
+      rows: lines
+      where: included
+      grid_color: "#b5c9d4"
+      columns:
+        - { title: Work item, value: description, align: justify, alternate_fill: "#eef5f7" }
+        - { title: Amount, value: amount, money: accounting, width: 32mm, color: "#27465b" }
+      total:
+        label: "{phase} subtotal"
+        group: phase
+        placement: after_group
+        sums: { amount: sum }
+        fill: "#e0edf2"
+        keep_with_previous: true
+  - text: { text: "Amounts shown in example currency units.", italic: true, keep_with_previous: true }
+  - box:
+      border: false
+      padding: 3mm
+      entries:
+        - { text: "**Approved by**" }
+        - { min_height: 14mm }
+        - { text: "{client}", rule_above: "#27465b", rule_gap: 2mm }
+```
+
+Create a proposal with reference `EX-0101`, client `Example Workshop`,
+contact `workshop@example.test` and two scope lines, “Prepare a sample
+inventory” and “Deliver a walkthrough”. Create two linked lines in the
+`Setup` phase, “Inventory draft” for 250 and “Sample credit” for -50,
+at positions 1 and 2. The second amount prints as `(50.00)` and the
+subtotal as `200.00`. Open the saved design, choose the proposal in
+**Preview**, and compare it with the current layout. Set the design's
+`published` field to true when ready to use it. Setting
+`show_proposal` to false hides the draft for that proposal.
+
 **Compatibility over time (REST + MCP).** `/v1` is the engine's API shape, not the contract's; contract changes never create `/v2`. Instead, breaking CRs MUST use **deprecation aliases**:
 
 ```yaml
@@ -1362,7 +1743,7 @@ commands:
 - **Tool list varies by authorisation, never by connection:** the list is computed from (token scopes ∩ user policies ∩ client allowlist keyed on the token's `client_id`) and the active bundle. `cacheScope` is per-principal; `ttlMs` short (default 60 s) so swaps propagate even to clients not listening.
 - **Tool annotations:** reads `readOnlyHint: true`; delete or `confirm: true` commands `destructiveHint: true`; `idempotent: true` → `idempotentHint: true`; all `openWorldHint: false`. Annotations are hints for clients; the server never relies on them for safety.
 - **Tool budget:** v1 uses the per-client tool allowlist (§8.7) and MUST keep generic tools available so clients with tool limits still work; selectable toolsets in v1.1. **[VERIFY]** practical tool-count limits in major clients.
-- **Files** (use scope, the caller's own rights): `upload_file {name, mime, content_base64}` is `POST /api/v1/files` from base64 (same checks, same pending file only its uploader can see or attach, same storage and answer `{id, name, mime, size, sha256}`); the file is attached by setting a `file` field to its id with `create_record`/`update_record`, where the field's `accept` and `max_mb` are checked. A field with `reuse: true` also takes the id of a file attached to another record that the caller may read now (record and field): it is linked in `_file_links`, never copied or moved; removing it from the field, clearing the field or deleting the record removes only the link; the file is readable through any live link by whoever may read that record field; links already in the field pass later writes unchecked (one whose owner let go of the file reads as missing). Any other borrowed id is `invalid_file`, identical to an unknown id. `create_upload_link {name, mime?}` is `POST /api/v1/uploads`: a one-time url the caller's own code tool sends the raw bytes to, so a file need not pass through the model as base64. `list_files {q?, type?, kind?, entity?, sort?, limit?, offset?}` is `GET /api/v1/files` (same answer, same checks; an unknown argument is refused): a listed `file_id` can go into a `reuse` field; a kept document version (`source: document`) is attached through its `attach_document` ref. `reuse` must be true or false and is refused on a connector field (`from`). The decoded file must be within `KEELSON_MAX_UPLOAD_MB` (`too_large`); the whole request stays within the same request-body limit, so over HTTP a file can be about 3/4 of it (the limit is not raised for `/mcp`: the body is read before sign-in). Refusals: `invalid_base64`, `empty_file`, `required`, `files_not_configured`. `read_file {id}` passes exactly the check of `GET /api/v1/files/{id}` (record and field readable, or the caller's own pending file), refusing anything else as `not_found` like a missing id; it returns the description as text, then an `image` block for PNG/JPEG/GIF/WebP (sniffed from the bytes), a text resource for text, JSON, XML and CSV, else a `blob` resource; over 5 MB, only the description and a note to use REST. On a host that fetches bytes asynchronously (R2) it refuses with `fetch_needed` and the host runs it again. `get_document {entity, id, document, version?, preview?}` is `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf` (same checks and refusals: record readable, `may_open` for a kept version, `pdf_not_available` for a template): the description as text (`name`, `size`, `version`, `draft`, `warnings`), then the PDF as a `blob` resource; over 5 MB, only the description and the REST address; `fetch_needed` on an asynchronous host as for `read_file`.
+- **Files** (use scope, the caller's own rights): `upload_file {name, mime, content_base64}` is `POST /api/v1/files` from base64 (same checks, same pending file only its uploader can see or attach, same storage and answer `{id, name, mime, size, sha256}`); the file is attached by setting a `file` field to its id with `create_record`/`update_record`, where the field's `accept` and `max_mb` are checked. A field with `reuse: true` also takes the id of a file attached to another record that the caller may read now (record and field): it is linked in `_file_links`, never copied or moved; removing it from the field, clearing the field or deleting the record removes only the link; the file is readable through any live link by whoever may read that record field; links already in the field pass later writes unchecked (one whose owner let go of the file reads as missing). Any other borrowed id is `invalid_file`, identical to an unknown id. `create_upload_link {name, mime?}` is `POST /api/v1/uploads`: a one-time url the caller's own code tool sends the raw bytes to, so a file need not pass through the model as base64. `list_files {q?, type?, kind?, entity?, sort?, limit?, offset?}` is `GET /api/v1/files` (same answer, same checks; an unknown argument is refused): a listed `file_id` can go into a `reuse` field; a kept document version (`source: document`) is attached through its `attach_document` ref. `reuse` must be true or false and is refused on a connector field (`from`). The decoded file must be within `KEELSON_MAX_UPLOAD_MB` (`too_large`); the whole request stays within the same request-body limit, so over HTTP a file can be about 3/4 of it (the limit is not raised for `/mcp`: the body is read before sign-in). Refusals: `invalid_base64`, `empty_file`, `required`, `files_not_configured`. `read_file {id}` passes exactly the check of `GET /api/v1/files/{id}` (record and field readable, or the caller's own pending file), refusing anything else as `not_found` like a missing id; it returns the description as text, then an `image` block for PNG/JPEG/GIF/WebP (sniffed from the bytes), a text resource for text, JSON, XML and CSV, else a `blob` resource; over 5 MB, only the description and a note to use REST. On a host that fetches bytes asynchronously (R2) it refuses with `fetch_needed` and the host runs it again. `get_document {entity, id, document, version?, preview?, template?}` is `GET /api/v1/documents/{Entity}/{id}/{doc}?format=pdf` (same checks and refusals: record readable, `may_open` for a kept version, `pdf_not_available` for a template): the description as text (`name`, `size`, `version`, `draft`, `warnings`), then the PDF as a `blob` resource; over 5 MB, only the description and the REST address; `fetch_needed` on an asynchronous host as for `read_file`.
 - **Merge** (use scope): `preview_merge {entity, keep, drop}` (read-only) and `merge_records {entity, keep, drop, confirm_token}` (destructive) are the two steps of §4.12.2; a key may preview but not confirm.
 - **Build tools** (only with build scopes): `explain_contract`, `propose_change`, `propose_ui_change`, `validate_change`, `simulate_impact`, `preview_change`, `generate_tests`, `generate_sample_data`, `check_policy`, `get_change_request`, `list_change_requests`. There is **no** `apply_change` tool.
 - **Approval is never completed over MCP (C5).** Elicitation responses are produced by the client and can be automated, so they don't prove a human. `request_approval(cr_id)` returns an `input_required` result in **URL mode** pointing to the Keelson UI approval page for that CR; the human approves there (authenticated session, typed confirmation where required), and the server verifies the approval record. The MCP client only learns the outcome.
@@ -1402,6 +1783,16 @@ ui:
 ```
 
 An entity may declare `sections: [{ title: Details, fields: [name, amount], folded: true }]` in the contract to group its read view and edit form. Each section needs a unique, non-blank title and a non-empty list of declared fields or computed values; a field may appear only once. Unsectioned fields come first, followed by sections in order. Read sections start open unless `folded: true`; unreadable fields and empty sections are omitted.
+
+On create, a field with `fill_from` shows its hint when the source link is
+set. For an unconditional fill, the form drops the required marker while
+the link is set. The server still checks whether the field can be filled.
+
+An open template record has a **Preview** card when the source field is
+visible. It shows layout errors and can render the saved source on a
+selected record. When the template is outside the current selection, the
+reader can compare it side by side with the current layout. Save edits to
+the source before previewing them.
 
 An entity may declare `card: { title, subtitle, amount, badge, meta }` for how a record shows as a card in a list on a phone. Each names a declared field or computed value: `subtitle` and `meta` take one or two, `amount` must be money or a number, and no part may be a file. `meta` is a small line under the subtitle with each value after its label; empty values are dropped. `/api/v1/meta` gives the card with only the names the caller may read (`null` without one). Without `card`, a front-end derives the card from `label` and `list` and shows no meta line. MCP `list_records` called without `fields` or `all_fields: true` on an entity with a `card` returns only the card's readable fields, the `label` fields and `currency` beside a money amount, and names them under `summary`; REST lists are unchanged.
 

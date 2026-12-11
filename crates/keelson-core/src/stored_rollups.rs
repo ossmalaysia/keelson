@@ -132,6 +132,23 @@ impl Def<'_> {
         json!({"entity": self.child, "via": self.via, "op": self.op, "field": self.field, "where": self.rollup.get("where")}).to_string()
     }
 
+    pub(crate) fn is_built(&self, db: &Connection) -> Result<bool, crate::db::DbErr> {
+        use crate::db::OptionalExtension;
+        let built: Option<String> = db.query_row("SELECT def FROM _rollup_defs WHERE entity = ?1 AND name = ?2", params![self.parent, self.name], |r| r.get(0)).optional()?;
+        Ok(built.as_deref() == Some(self.fingerprint().as_str()))
+    }
+
+    pub(crate) fn totals(&self, db: &Connection) -> Result<BTreeMap<String, i64>, crate::db::DbErr> {
+        let mut totals = BTreeMap::new();
+        let mut st = db.prepare(&format!("SELECT data FROM \"{}\"", self.child))?;
+        for data in st.query_map(params![], |r| r.get::<_, String>(0))? {
+            if let Some((parent, amount)) = serde_json::from_str::<Value>(&data?).ok().and_then(|child| self.contribution(&child)) {
+                *totals.entry(parent).or_default() += amount;
+            }
+        }
+        Ok(totals)
+    }
+
     /// A kept value as the rollup shows it: a count as a whole number.
     pub fn shown(&self, scaled: i64) -> Value {
         match self.op {
@@ -169,19 +186,25 @@ pub fn read_many(db: &Connection, parent: &str, name: &str, ids: &[String]) -> B
 /// in the statement that changes the total, which is what makes it hold
 /// against a write at the same instant.
 pub fn on_write(db: &Connection, contract: &Value, ent: &str, old: Option<&Value>, new: Option<&Value>) -> Result<(), ApiErr> {
-    let mut changes: Vec<(Def, String, i64)> = vec![];
-    for d in defs(contract).into_iter().filter(|d| d.child == ent) {
-        for (parent, delta) in d.deltas(old, new) {
-            changes.push((d.clone(), parent, delta));
-        }
-    }
-    for (d, parent, delta) in &changes {
-        if let Some(min) = d.min {
-            if *delta < 0 && read(db, d.parent, parent, d.name) + delta < (min * SCALE).round() as i64 {
-                return Err(below(d));
+    on_writes(db, contract, [(ent, old, new)])
+}
+
+/// Apply the net change from a set of record edits, as in a merge.
+pub(crate) fn on_writes<'a>(
+    db: &Connection, contract: &Value, writes: impl IntoIterator<Item = (&'a str, Option<&'a Value>, Option<&'a Value>)>,
+) -> Result<(), ApiErr> {
+    let defs = defs(contract);
+    let mut totals = BTreeMap::new();
+    for (ent, old, new) in writes {
+        for (idx, d) in defs.iter().enumerate().filter(|(_, d)| d.child == ent) {
+            for (parent, delta) in d.deltas(old, new) {
+                *totals.entry((idx, parent)).or_insert(0) += delta;
             }
         }
     }
+    let changes = totals.into_iter().filter(|(_, delta)| *delta != 0)
+        .map(|((idx, parent), delta)| (&defs[idx], parent, delta)).collect::<Vec<_>>();
+    check_floors(db, &changes)?;
     for (d, parent, delta) in &changes {
         let floor = d.min.filter(|_| *delta < 0).map(|m| (m * SCALE).round() as i64).unwrap_or(i64::MIN);
         let n = db
@@ -193,6 +216,26 @@ pub fn on_write(db: &Connection, contract: &Value, ent: &str, old: Option<&Value
             .map_err(crate::dberr)?;
         if n == 0 {
             return Err(below(d));
+        }
+    }
+    Ok(())
+}
+
+/// Check floors before taking a number on a backend without rollback.
+pub(crate) fn check_write(db: &Connection, contract: &Value, ent: &str, old: Option<&Value>, new: Option<&Value>) -> Result<(), ApiErr> {
+    let defs = defs(contract);
+    let changes = defs.iter().filter(|d| d.child == ent)
+        .flat_map(|d| d.deltas(old, new).into_iter().map(move |(parent, delta)| (d, parent, delta)))
+        .collect::<Vec<_>>();
+    check_floors(db, &changes)
+}
+
+fn check_floors(db: &Connection, changes: &[(&Def, String, i64)]) -> Result<(), ApiErr> {
+    for (d, parent, delta) in changes {
+        if let Some(min) = d.min {
+            if *delta < 0 && read(db, d.parent, parent, d.name) + delta < (min * SCALE).round() as i64 {
+                return Err(below(d));
+            }
         }
     }
     Ok(())
@@ -262,16 +305,21 @@ pub fn rebuild_over(db: &Connection, contract: &Value, children: &[&str]) -> Res
     Ok(())
 }
 
-fn rebuild(db: &Connection, d: &Def) -> Result<(), crate::db::DbErr> {
-    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
-    {
-        let mut st = db.prepare(&format!("SELECT data FROM \"{}\"", d.child))?;
-        for data in st.query_map(params![], |r| r.get::<_, String>(0))?.flatten() {
-            if let Some((p, a)) = serde_json::from_str::<Value>(&data).ok().and_then(|c| d.contribution(&c)) {
-                *totals.entry(p).or_default() += a;
-            }
+/// Rebuild all kept totals in a restored database, including older backups
+/// that have no rollup tables yet.
+pub fn rebuild_all(db: &Connection, contract: &Value) -> Result<(), crate::db::DbErr> {
+    let defs = defs(contract);
+    if !defs.is_empty() {
+        db.execute_batch(DDL)?;
+        for d in &defs {
+            rebuild(db, d)?;
         }
     }
+    Ok(())
+}
+
+fn rebuild(db: &Connection, d: &Def) -> Result<(), crate::db::DbErr> {
+    let totals = d.totals(db)?;
     db.execute("DELETE FROM _rollup_values WHERE entity = ?1 AND name = ?2", params![d.parent, d.name])?;
     for (p, v) in totals {
         db.execute("INSERT INTO _rollup_values (entity, id, name, value) VALUES (?1, ?2, ?3, ?4)", params![d.parent, p, d.name, v])?;

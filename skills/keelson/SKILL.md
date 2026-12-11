@@ -266,6 +266,18 @@ entities:
 - `money` option `currency`: the field holding the money's currency (`amount: { type: money, currency: currency }`, an enum or text field of the same entity), or a fixed code when every value is in one currency (`currency: MYR`). Views never add up money of different currencies.
 - Field options: `required`, `default` (`default: now` on a `datetime` field and `default: today` on a `date` field stamp the moment a record is made, in `app.timezone`, also when it is sent empty; a value given is kept, and an update never re-stamps), `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on), `code: { from: name, length: 3, drop: [SDN, BHD] }` (a `unique: true` text field left empty on create gets the first free code of exactly `length` characters made from the `from` field: initials, then more letters, the trailing `drop` words left off; a taken one gets 2, 3 ... as `SK2`; a taken code typed in is refused with the next free one named; when every code tried is taken the create is refused with `no_free_code`; such a field is never empty and need not be `required`), `format: html` (text fields, stored or computed: the screen shows the value rendered in a sandboxed frame with a Source button, and edits it as markup with a live preview; REST and MCP read and write the markup as written). A `file` field also takes `accept`, `max_mb`, `multiple` and `reuse` (see Files).
 - `format: markdown` applies to stored and computed text fields. The record opens on Preview, with a Preview / Source control above the text. The full-width editor opens on Edit and can Preview the current text. Lists and phone cards show plain text. The AI agent reads and writes the Markdown source through REST and MCP.
+- Field option `fill_from: wording.message` fills an empty stored text field on create from the text on a linked record. Use `fill_from: { from: wording.message, when: "use_wording == true" }` to fill only when an expression on the new record returns true. An object with just `from` also works. Defaults are applied before evaluating `when` and filling. Required fields and other rules are checked afterwards. Supply your own nonblank text to keep it verbatim. Updates and imports never fill it.
+
+  ```yaml
+  Notice:
+    fields:
+      wording: { type: ref, entity: Wording }
+      site: { type: ref, entity: Site }
+      use_wording: { type: bool, default: true }
+      message: { type: text, required: true, fill_from: { from: wording.message, when: "use_wording == true" } }
+  ```
+
+  If the linked wording contains `Road work at {site.name|upper}.`, creating a notice with the links and no message saves `Road work at SAMPLE LANE.` for Sample Lane. Set `use_wording` to false or null and the writer must provide the required message. Blanks use document text formats, and `{{braces}}` prints literal braces. Text inserted into a blank is copied once, including any braces it already contains. Unknown paths or empty values refuse the create and name every unresolved blank. The caller needs read access to the wording and every value the condition and blanks read, and write access to the destination. Fields with `read: []` never fill. The source, condition values and every blank's path must be readable by everyone who can read the filled field. A read refusal names only the destination field. Use a writable stored text field without numbering or computation. `/meta` and `describe_app` return the form used in the contract. OpenAPI shows it as `x-fill-from`.
 - **Names people see** (optional): `title: Quotation line` on an entity
   is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
   gives every entity a `title` (its own, or its name in words:
@@ -1483,6 +1495,7 @@ tool:
 | a follow-up task when a deal is won; a reorder task when stock falls | an automation (`create`) |
 | the header moved on when a line changes; a parent's counter bumped | an automation (`update` / `move` with `record:`) |
 | a lost deal withdraws its draft quotations; a closed project's open tasks cancelled | an automation with `for_each` |
+| a newly released guide archives earlier releases in the same collection | an automation with `for_each` and `same` |
 | a quotation expired after its date; a renewal task 30 days before; an overdue invoice flagged | an automation with a date trigger |
 | open jobs escalated every hour; a weekly reminder | an automation on a schedule (`every` + `for`) |
 
@@ -1625,11 +1638,25 @@ tool:
   only those (a record done is never done twice; one no longer reached,
   deleted or no longer matching `where`, is `skipped`). On the Cloudflare
   Worker, where a write cannot be undone, a record's actions before the
-  refusal stay made and "Run again" continues it from the next one. At most 50 records per
-  `for_each` (more: the run fails before changing any); each record's
+  refusal stay made and "Run again" continues it from the next one. Each
+  `for_each` counts at most 50 readable records after `where` filtering.
+  Above 50 matches the run fails before changing any. Each record's
   actions count toward the 100 writes, and the writes fire other
   automations in the same chain (5 deep). One `for_each` cannot hold
   another, nor `record:`.
+- **`for_each: { entity, same, where, do }`** uses the same runner to reach
+  peers. Set `entity` to the automation's entity and `same` to a non-empty
+  list of distinct stored fields, for example `same: [collection, language]`.
+  A peer must have the same non-null value in every listed field. The firing
+  record itself is excluded. File fields cannot be compared. Use either
+  `same` or `via` and its optional `from`.
+  The peer's fields are read directly in `where`. Use `trigger.<field>` there
+  for a stored field of the firing record, for example
+  `where: "phase == 'CURRENT' && released_at < trigger.released_at"`.
+  The name `trigger` is reserved in peer filters. The `do` expressions run
+  on each peer. A write cannot reveal a protected value through `same` or
+  `where`. A peer notification requires the recipient to be able to read
+  both records and the fields that decided it.
 - **Lines from a `for_each`**: its `do` may `create` one record per record
   reached, values worked out on that record, with `link: <ref field>` set to
   the record that fired (a line of it; leave that field out of `data`).
@@ -1653,7 +1680,8 @@ tool:
   is made into a line once, however often the run is retried. A `create`
   there cannot be named (`as`), and a `for_each` with `from` or a `via`
   through another record cannot `notify`. Contract checks: `entity` exists,
-  `via` is a ref of it to the entity that fired, `where` parses on it, its
+  a linked loop's `via` reaches the entity that fired or the entity named
+  by `from`, `where` parses on the record reached, its
   actions are valid for it, and neither `where` nor the automation's `if`
   reads a value the people who can read what it writes could not.
 - **`notify: { to, title, body, url }`** tells people: `to` is a `user`
@@ -1674,9 +1702,9 @@ tool:
   merged away and deleted, its notifications are cleared for everyone in the
   same step, so none leads to "not found") and, on each device where they turned
   notifications on, as a push. It is never sent about a record they cannot
-  read, nor when the title, body, link, the automation's `if`, a date
-  trigger's date or a schedule's `where` reads a value hidden from them (on
-  the record or through a link); the push carries only title, body and
+  read. Hidden values used by the title, body, link, automation or step
+  `if`, `when.changed`, a date trigger or a schedule's `where` also stop the
+  notification, including inside a peer or direct linked `for_each`. The push carries only title, body and
   link. It is a step of the run (off the request, in the queue, not
   repeated). Pushes are sent by the native program's automation runner, a
   slice of at most about 5 seconds per pass, each claimed first so two
@@ -1702,6 +1730,9 @@ tool:
   change review says it in words ("file_form_mail now shares Mail.body ...
   with everyone who can read the Customer and Contact records it creates or
   changes"): read it as an access change.
+  In a peer loop, `shares` covers the firing record's fields read by
+  `same` or directly as `trigger.<field>` in `where`.
+  The peer's own fields are still checked, including its value of a `same` field.
 - **The audit log** names the actor `automation:<name>` and the run; the
   run records who made the change that fired it.
 - **Limits**: a run's writes may fire other automations up to 5 deep and 100
@@ -2037,20 +2068,238 @@ print only.
               total: { label: TOTAL, sums: { amount: subtotal } }
 ```
 
+A document definition may include `when: "kind == 'DETAILED'"` to
+offer the paper only on records that satisfy a record expression. It uses
+fresh stored and computed fields, including permitted links and rollups.
+It uses the same truth rules as a layout condition. An evaluation error
+leaves the paper unavailable. Customer and supplier definitions cannot
+use a dependency those audiences cannot see. A reader must be able to
+read every dependency, including ones in branches the expression would
+skip. If any dependency is unreadable, the draft is unavailable without
+evaluating the condition, and an attempt to make its issue move is
+refused. A false condition the issuer can read simply skips the paper;
+the condition sees the record as the move writes it.
+
+When the condition does not apply, REST and MCP omit the document if it
+has no kept versions and return 404 for draft requests and template
+previews. A listed document with kept versions then has
+`preview_available: false`, and its unversioned address opens the latest
+kept version. Kept versions follow their usual read and email attachment
+rules. For a conditional paper, the email approver must be able to open
+the kept version.
+
+**Lay out a document from a record.** On a layout document, add
+`layout_from` beside its fallback layout. The template entity and its
+access and publishing moves belong to the contract.
+
+```yaml
+    documents:
+      certificate:
+        audience: customer
+        layout_from:
+          entity: Design
+          source: source
+          where: "kind == 'certificate' && status == 'Published'"
+          sort: -updated_at
+        layout: [{ text: "Certificate for {name}" }]
+```
+
+Here `Design.source` is a stored text field. Its YAML can be
+`layout: [{ text: "Certificate awarded to {name}" }]`. The only other
+source keys are optional `page` and `style`, which supply the whole page
+and style settings. Omitted settings use the layout defaults. Audience,
+lines, file name and issue move stay on the contract document. The
+selector sees the template's own stored and computed fields. The engine
+uses the first match in sort order regardless of who can read the
+template entity. With no match it draws the fallback. A matched template
+that fails to load or draw fails the document.
+
+Save an unfinished source while it is a draft. On a write that leaves the
+template matching, Keelson checks its layout against every document it
+matches. Drawing and write errors identify the template and give details
+only if the acting person may read the template record and its source
+field. Otherwise the response asks them to contact someone who manages
+templates. The asset list includes a template record's uses only for a caller
+who can read the document entity, the template record and its source field.
+It marks unresolvable layouts in `unresolved` and omits their asset uses.
+
+When a caller without `all_data` validates or proposes a contract change,
+Keelson reports a breaking change to a live template if the caller can read
+its record and source field. An unreadable live layout does not affect the
+proposal response. The report says the owner's approval checks templates
+in use. Callers with `all_data` get the complete validation
+and its diagnostics. Rebase checks the live selection and gives details
+in stale notes only to viewers with `all_data`. Approval and rollback
+run the complete check.
+
+Kept versions record the template entity, id and version. The API
+shows them only to people who may open that version and read the
+template record. Draft document metadata also requires template record
+read access to show provenance.
+
+To check a saved template across its documents, call MCP `list_documents`
+with `entity` and `template` (the template record id), or REST
+`GET /api/v1/documents?entity={template-entity}&template={template-id}`.
+Each row names a readable document and shows whether the template is in
+use, whether it passes the layout check, every error, and the selected
+template's id and version when readable. The selected template is `null`
+when it is unreadable or the document uses its fallback. You must be able
+to read the template record and its source field.
+The list keeps bindings whose `where` is true for the template as saved or with its lifecycle field set to any declared state, and returns all readable bindings if none match.
+If any readable binding's `where` or `sort` uses a hidden template field,
+all readable bindings are returned with `in_use`, `valid` and `current`
+set to `null` and an empty `errors` list.
+
+To try a saved source, open the template record's **Preview** card and choose
+a document record. The card can compare it with the current layout. Save
+any source edits first. Over REST, open
+`GET /api/v1/documents/{Entity}/{id}/{doc}?template={template-id}&format=pdf`
+or call MCP `get_document` with `template` set to the record id. The caller
+must be able to read both records and the template's source field. Omit
+`version`. HTML, PDF and JSON previews are drafts drawn now and are never
+kept. When previewing a template other
+than the one in use, images declared `use: documents` appear as grey
+boxes with their asset titles, with a warning. If the check fails, the
+422 response contains every message.
+
+The spec's [two-page proposal example](../../docs/spec.md#worked-example-a-two-page-proposal)
+shows a record-backed layout with running page bands, a filtered schedule,
+accounting subtotals and a signature box.
+
+**Editing a template as an AI agent.**
+
+1. Use `describe_app` to find the template entity and the draft action the
+   contract allows. When offered, call `start_from` on the template in use
+   and save the returned draft values with `create_record`.
+2. Edit the saved draft's layout source with `update_record` and record what
+   changed in the field the contract provides for that purpose, if any.
+3. Call `list_documents` with the draft's `entity` and `template` id. For
+   each applicable document, pick a representative readable record with
+   `list_records` and call `get_document` with the document's entity, record
+   id, document name and the saved draft id in `template`.
+4. Read all layout errors and preview warnings. Fix the source and preview
+   again, then give the person the draft link, the changes and any remaining
+   problems. An authorized person publishes from the record on screen.
+
 **Blocks** (each item is one block; any block may add `when:`):
 
 | Block | Options |
 |---|---|
-| `header` | `logo` (an image asset, or `{ field, asset }`, see Images below), `title` (text, or `{ text, bold: false }` for a regular 24pt title with normal letter spacing), `text` (lines), `rule: true` (a thin line under it) |
-| `boxes` | A list of `{ title, width, text, then: { title, text }, align, joined: true, note }` side by side. A width of 2 is twice as wide as 1. `joined: true` puts the box against the preceding box. `note` gives left-aligned, unboxed lines below the whole group. |
-| `box` | `{ title, text, at: bottom, align, panel: true, note }`. `at: bottom` keeps the box at the foot of the last page. `panel` adds shading and a coloured rule and title. `note` gives left-aligned, unboxed lines below the box. |
-| `text` | text, a list of lines, or `{ text, size, align, color }` |
-| `table` | `rows: lines`, `columns: [{ title, value (a line field) or text (lines), bullets (a line field of newline-separated items), align, money: true, width (2, "30%" or 25mm), when }]`, `notes: [{ text, bullets, when }]`, `total: { label, sums: { <column value>: <record field> or sum }, bold, when }` or a list of total rows (see below) |
-| `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears) |
+| `header` | `logo` (an image asset or `{ field, asset }`), `title` (text or `{ text, bold, size, letter_spacing }`), `text` (lines), `rule: true` (a thin line under it). Title `size` is 5–48pt. Set `letter_spacing: 0pt` for normal spacing at either weight. `bold: false` gives a regular 24pt title with normal spacing by default. |
+| `boxes` | A list of `{ title, width, text, then: { title, text }, align, joined: true, note, fill, color, image }` side by side. A width of 2 is twice as wide as 1. `joined: true` puts the box against the preceding box. `note` gives left-aligned, unboxed lines below the whole group. |
+| `box` | `{ title, text, at: bottom, align, panel: true, note, fill, color, image }`. `at: bottom` keeps the box at the foot of the last page. `panel` adds shading and a coloured rule and title. `note` gives left-aligned, unboxed lines below the box. |
+| `text` | Text, a list of lines, or `{ text, size, align, color, list: bullet, italic: true, keep_with_next: true }`. |
+| `table` | `rows: lines`, optional `where` over the line's fields, `columns: [{ title, value (a line field) or text (lines), bullets (a line field of newline-separated items), align, money: true, width (2, "30%" or 25mm), when }]`, `notes: [{ text, bullets, when }]`, `total: { label, sums: { <column value>: <record field> or sum }, bold, when }` or a list of total rows (see below) |
+| `terms` | `{ title, rows: [{ label, value, when }] }` (a row with an empty value disappears). Set `label_fill` and `label_color` for the bold label cells, and `padding_x`, `padding_y` and `valign: middle` for both columns. |
 | `image` | `{ asset }`, `{ field }` (a file field) or both (the field, else the asset), `width`, `height`, `align` |
 | `barcode` | the value to encode (`- barcode: "{code}"`, Code 128), or `{ value, kind: code128 \| ean13 \| qr, width, height, align, text: false }` (see Barcodes below) |
 | `spacer` | a height such as `6mm` |
 | `page_break` | `- page_break` |
+
+**Running page header and footer**
+
+```yaml
+page:
+  header:
+    logo: { field: organization.logo, asset: logo, height: 8mm }
+    text: ["**Example Studio**", "Reference {number}"]
+    rule: true
+    skip_first: true
+  footer: { text: "Page {page} of {pages}", align: center, rule: true }
+```
+
+`page.header` reserves room for the logo and right-aligned record text.
+Omit `skip_first` to show it from the first page. A `page.footer` map
+reserves room below the body. Use `left`, `center` or `right` for
+`align` (right by default). The footer also accepts formatted record
+fields. A plain footer string remains supported. `rule: true` draws a
+line under the header or above the footer. Both bands repeat in PDF and
+browser print.
+
+Give either band `size` (5–48pt) and text `color`. The running
+header also accepts `bold_color`. Set `rule_color` and `rule_gap`
+with `rule: true` to style the line and set its distance from the
+band content. Use `offset` to position the header top from the top
+edge or the footer bottom from the bottom edge. The body uses the
+specified page margin and increases it if the band needs more space
+to leave 3 mm between the band and the body. Without an offset the
+band adds space inside the page margin.
+
+Use `list: bullet` for one bullet per non-empty line. It works with
+`|labels`, and `italic: true` preserves bold emphasis. In a text block
+or table body column, `align: justify` spreads wrapped lines across
+the width and leaves each paragraph's last line left-aligned.
+Set `bullet_indent` for the text indent, `bullet_offset` for the marker's
+horizontal offset from the text block's left edge, and `bullet_gap` for
+spacing between items. Use `keep_items: true` to keep each item on one page
+when it fits.
+Set `keep_with_next: true` on a heading to keep it with the following
+content when page space permits. Set `keep_with_previous: true` on a note
+to keep it with the previous block's final content, such as a table total,
+when both fit on a page. Set `numbered: true` on section headings
+to prefix them with 1., 2., and so on in layout order. Hidden and empty
+blocks do not advance the shared counter. The PDF and HTML use the same
+numbers. Set `space_above` and `space_below` to give the text block
+its own gaps. The next block's `space_above` takes precedence over
+the previous block's `space_below`. The PDF drops spacing at page tops.
+Use `rule_color` to add a thin line below the text and `rule_gap` to
+add space between the text and the line.
+
+In a box, `fill` colours its body and `color` colours its text. Use
+`image: { field: signature, asset: signature, height: 12mm }` to add an
+image below the text. Both this image and a running logo accept a bare
+asset name, a file field or both. The file field takes precedence.
+The default heights are 12 mm and 8 mm respectively. Standard asset
+validation and field visibility rules apply.
+
+Use `border: false` to omit the ordinary box frame and `padding` to
+set the content inset. To compose a box with individually styled
+items, use `entries` in place of `title`, `text`, `then`, and `image`.
+Each entry accepts `text`, `image` (same options as a box image),
+`when`, `size` (5–48pt), `color`, `space_above`, `min_height`,
+and `rule_above` (a line colour). Use `rule_width` for the line thickness
+and `rule_gap` for the space below it. Use `align_bottom: true` to put
+text at the bottom of its reserved height. An entry with only `min_height`
+leaves a blank area. An entry with an image centres it vertically
+in that area. A row of boxes stays on one page when it fits.
+
+**Table appearance and inline record rows**
+
+```yaml
+- table:
+    header: false
+    grid_color: "#52768c"
+    padding_y: 2mm
+    columns:
+      - { fill: "#eef5f7", alternate_fill: "#e3eef2", color: "#244e63", valign: middle }
+      - { width: 2, align: justify }
+      - { fill: "#eef5f7" }
+      - { align: right }
+    rows:
+      - [Reference, "{number}", Balance, { value: balance, money: accounting }]
+      - [Date, [{ text: "{date|DD/MM/YYYY}", size: 8, color: "#244e63" }], Currency, MYR]
+```
+
+Inline `rows` contain one cell per declared column and read the record.
+A cell can be text, a list of text lines, or `{ value: field, money }`.
+A column hidden by `when` removes its cell from each row. Use `rows: lines`
+for `where` and `total`. `header_align` sets visible header cells to
+`left`, `center` or `right`, and a column can override it with its
+own `header_align`. `header_size` sets the header font (5–48pt).
+Table-level `valign: middle` centres the headers, body cells and
+totals vertically. `padding_x` and `padding_y` set the horizontal and
+vertical cell insets, including headers and totals. Use `grid_color` for borders and
+separators. Column fills, text colours and `valign: middle` apply to
+body cells. `alternate_fill` replaces `fill` on even body rows. Table
+text lines can set `size` (5–48pt), `color` and `space_after` alongside
+`text` and `when`. Set `keep_together: true` to move a table whole to
+the next page when it fits there and exceeds the remaining space. Taller
+tables paginate by row as usual. All colours accept `#rgb` and `#rrggbb`.
+
+A total can set its own `size` (5–48pt) and `prefix`, a formatted
+value such as `"{currency}"` placed before each sum. For negative
+accounting values, the prefix goes inside the parentheses.
+`keep_with_previous: true` keeps it with the previous row when both fit.
 
 **Barcodes**: a `barcode` block draws its value as a Code 128 barcode
 (any printable ASCII; the default), an EAN-13 (12 digits, or 13 with a
@@ -2102,6 +2351,13 @@ the preceding block moves with it when both fit on that page.
   other cells empty. Its `text`, newline-separated `bullets` field, and
   `when` read the document record. A note with no text or bullets disappears.
   Numeric columns fit their content by default.
+- **Table `where:`** selects rows from the lines already visible to the viewer
+  and audience, for example `where: "category == 'service'"`. It reads stored
+  and computed line fields available to the audience. Use a computed line
+  field to read through a link. The columns, `doc.first_line`, `sum` and grouped
+  totals use the matching rows in document order. A total that names a record
+  field still reads that field. Notes and the table's own `when` still read the
+  record. Use `when` to hide a table when its section is empty.
 - A newline (`\n` in a double-quoted YAML column `title`) starts a new line in the header cell in HTML and PDF.
 - **Total rows** use `total` for one row or a list of rows under the lines
   and notes. Use `bold: false` for regular weight.
@@ -2111,7 +2367,13 @@ the preceding block moves with it when both fit on that page.
   group's value and every other name is the record's. Rows come in the
   order the lines first show each value; a line with no value in the
   field is in no group; a group whose sum is 0 still shows (hide it with
-  `when`). Per-rate tax under the total:
+  `when`). Set `placement: after_group` on a grouped total to put it
+  after the last shown line of its group. Totals accept `fill` and
+  `color` for the background and text. Use `money: accounting` in a
+  value column or inline value cell to show negatives in brackets,
+  such as `(1,234.50)`. A total inherits that format from its column
+  and can override it with its own `money`. Per-rate tax under the total
+  can be written as follows.
 
   ```yaml
   total:
@@ -2171,8 +2433,14 @@ such a field (`{internal_note}`, `value: cost_amount`). They must be able
 to read the record (404 otherwise). The HTML, the PDF, `?format=json` and
 MCP `get_document_data` carry exactly the same data.
 
-- **Draft, then kept.** Until the record makes the `freeze_on` move, the
-  document is drawn from the record as it is now, with a DRAFT banner.
+- **Draft, then kept.** With no kept version, the current document is drawn
+  from the record as it is now, with a DRAFT banner. The draft also opens
+  in non-terminal states reachable from the initial state without taking
+  the `freeze_on` move, except when the state is reachable from where that
+  move ends without going through the initial state or any state where the
+  move starts. In that case, and in all other states, the latest kept
+  version opens when one exists. For example, a revised quotation waiting
+  for approval opens the revised draft.
   A layout PDF places it in the top margin on each page if it fits, or
   before the first block if it needs more room. The watermark sits behind
   the content.
@@ -2214,13 +2482,15 @@ MCP `get_document_data` carry exactly the same data.
   layout's HTML is served as `.html` and its PDF as `.pdf`, whatever the
   pattern ends with.
 - `GET /api/v1/documents/{Entity}/{id}` lists the record's documents
-  (`pdf: true` for a layout) and their kept versions; a version the caller
+  (`pdf: true` for a layout) and their kept versions. It shows
+  `draft_current: true` when a document has kept versions and its current
+  copy is a draft. A version the caller
   may not open shows only its number, date and issuer (`may_open: false`),
   not its file name, hash or size. `GET /api/v1/documents/{Entity}/{id}/{doc}`
-  gives the HTML: the latest kept version, `?version=N` an older one,
+  gives the current HTML, `?version=N` opens a specific kept version, and
   `?preview=1` a draft from the record as it is now; add `format=pdf` for
   the PDF (a layout only: a template answers `415 pdf_not_available`), or
-  `format=json` for the data the document sees, for a front-end or an AI.
+  `format=json` for the data the document sees, for a front-end or the AI agent.
   Documents are served with `Cache-Control: no-transform`, which tells proxies such as Cloudflare to skip rewrites such as email obfuscation and minification.
   MCP: `list_documents`, `get_document_data`, and `get_document` for the
   PDF itself (same arguments; the same checks as `format=pdf`; a draft is
@@ -2742,7 +3012,9 @@ Recipient:
 - Map `from`, `subject` and `text` with `to:`. Inputs may be stored or
   computed. Optional inputs are `from_name`, `signature_html`, `reply_to`,
   `attachments` and `attach_document`. A linked document needs a kept
-  version. The full types are in `docs/connectors.md`.
+  version. Email uses the newest kept document, preferring its PDF, even
+  if the current copy on the record is a draft. The full types are in
+  `docs/connectors.md`.
 - Give Sending a move to each result state and give Unknown explicit moves
   to Sent and Failed for the outcome of a later lookup. Each result move
   must allow `connector`. The lifecycle holds the result and the connector

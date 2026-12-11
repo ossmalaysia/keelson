@@ -78,7 +78,7 @@ pub const MAX_DEPTH: i64 = 5;
 /// The most writes all the runs started by one person's change may make.
 pub const MAX_WRITES: i64 = 100;
 
-/// The most linked records one `for_each` action goes through in a run.
+/// The most records one `for_each` action goes through in a run.
 pub const MAX_CHILDREN: usize = 50;
 
 /// Has this run begun: made an action, or a step of a `for_each` for some of

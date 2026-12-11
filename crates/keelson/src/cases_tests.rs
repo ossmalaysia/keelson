@@ -412,6 +412,39 @@ fn the_mcp_tools_follow_the_same_scopes() {
     assert!(r["error"]["message"].as_str().unwrap_or("").contains("unknown tool `save_test`"), "a build key does not have it: {}", r);
 }
 
+#[test]
+fn mcp_tool_input_schemas_are_compatible() {
+    let response = keelson_core::mcp::handle(&mut app_for_list(), &root(), &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+    })).unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "list_documents"));
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}: inputSchema must have type object");
+        for keyword in ["oneOf", "anyOf", "allOf", "enum", "not"] {
+            assert!(schema.get(keyword).is_none(), "{name}: top-level {keyword} in inputSchema");
+        }
+    }
+}
+
+#[test]
+fn mcp_list_documents_requires_exactly_one_selector() {
+    let mut app = app_for_list();
+    for (arguments, message) in [
+        (json!({"entity": "Deal"}), "provide either `id` or `template`"),
+        (json!({"entity": "Deal", "id": "record", "template": "layout"}), "provide only one of `id` or `template`"),
+    ] {
+        let response = keelson_core::mcp::handle(&mut app, &root(), &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_documents", "arguments": arguments},
+        })).unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(response["result"]["content"][0]["text"], message);
+    }
+}
+
 fn app_for_list() -> App {
     let (db, contract) = open(CONTRACT);
     App { db, contract, contract_path: String::new(), throttle: Default::default(), files: None }

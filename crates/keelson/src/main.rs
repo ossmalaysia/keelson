@@ -41,6 +41,10 @@ mod display_tests;
 #[cfg(test)]
 mod documents_tests;
 #[cfg(test)]
+mod template_tests;
+#[cfg(test)]
+mod fill_from_tests;
+#[cfg(test)]
 mod labels_tests;
 #[cfg(test)]
 mod layout_tests;
@@ -66,6 +70,8 @@ mod locked_tests;
 mod label_links_tests;
 #[cfg(test)]
 mod automation_lines_tests;
+#[cfg(test)]
+mod automation_peer_tests;
 #[cfg(test)]
 mod move_creates_tests;
 #[cfg(test)]
@@ -224,11 +230,12 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
         None
     };
     let contract = text.as_deref().map(changes::parse_and_check).transpose().map_err(|e| e.join("\n"))?.unwrap_or(Value::Null);
-    ensure_tables(&db, &contract)?;
-    if let Some(t) = text {
-        if !from_db {
-            changes::sync_from_disk(&db, &t)?;
-        }
+    if let Some(t) = text.as_deref().filter(|_| !from_db) {
+        changes::sync_from_disk(&db, t)?;
+    } else {
+        ensure_tables(&db, &contract)?;
+    }
+    if text.is_some() {
         // contract tests in files beside it join those kept with it (same name: the file's wins)
         match local_cases(contract_path, &[]) {
             Ok(cases) if !cases.is_empty() => changes::merge_cases(&db, &cases).map_err(|e| e.2)?,
@@ -416,7 +423,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             if now_text != dev_text {
                 dev_text = now_text.clone();
                 match now_text.as_deref().map(changes::parse_and_check) {
-                    Some(Ok(c)) => match ensure_tables(&core.app.db, &c).and_then(|_| changes::sync_from_disk(&core.app.db, now_text.as_deref().unwrap_or(""))) {
+                    Some(Ok(c)) => match changes::sync_from_disk(&core.app.db, now_text.as_deref().unwrap_or("")) {
                         Ok(()) => {
                             core.app.contract = c;
                             core.dev_errors.clear();

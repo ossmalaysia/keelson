@@ -581,6 +581,10 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         return Err((409, "bad_token", BAD_TOKEN.into(), None));
     }
     let done = db.transaction(|| -> Result<Value, ApiErr> {
+        crate::documents::lock_template_writes(db, contract)?;
+        let loader = crate::lookups::Loader::new(db, contract);
+        let _access = crate::documents::scope_template_write_access(&loader, actor)?;
+        let before = crate::documents::templates_before_write(&loader, Some(actor))?;
         let (p, vias) = plan()?;
         if digest(&p) != want {
             return Err((409, "stale_preview", STALE.into(), None));
@@ -590,6 +594,8 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         apply(&view, &p, &mut touched)?;
         recount_rollups(&view, &stored_rollups::defs(contract), &touched)?;
         check_end(&view, &out, &touched)?;
+        let loader = crate::lookups::Loader::new(db, contract);
+        crate::documents::check_template_write(&loader, &before, Some(actor), |ent, id| touched.contains_key(&(ent.into(), id.into())))?;
         let (who, surface) = crate::ctx();
         db.execute(
             "INSERT INTO _merges (id, entity, keep_id, drop_id, at, actor, surface, plan) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

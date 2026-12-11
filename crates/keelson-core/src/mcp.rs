@@ -72,14 +72,14 @@ fn tools(actor: &Actor, contract: &Value) -> Vec<Value> {
             json!({"id": {"type": "string", "description": "File id"}}), &["id"], true, false),
         tool("list_files", "Find a file anywhere in the app: every file in a record's file field (an uploaded document, a proposal version, a mail attachment) and every kept version of an issued document (a quotation's or invoice's PDF) you may open, newest first. Filter by q (text in the file name, the record's name or the document type), type (pdf, image, spreadsheet, document, presentation, text, archive, email, other), kind (the document type, e.g. Quotation or RFP; `kinds` in the answer lists them) and entity; sort by name, at, size, kind or type (- first for descending); limit (default 50, max 200) and offset (next_offset). Each item has its record (entity, record_id, record_label) and file_id for a file: name that id in an email's attachments field to attach it without uploading again. An issued document is attached with the email's own quotation or invoice field instead. Open a file with read_file (file_id) or get_document (entity, record_id as id, doc as document, version).",
             json!({"q": {"type": "string"}, "type": {"type": "string"}, "kind": {"type": "string"}, "entity": {"type": "string"}, "sort": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}), &[], true, false),
-        tool("list_documents", "List the documents a record has (such as a quotation or an invoice) and the versions kept when it was issued.",
-            json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
+        tool("list_documents", "Pass exactly one of id and template. With entity and id, list a record's documents and their kept versions. draft_current is true when an unversioned request opens a draft and the document has a kept version. preview_available is false when only kept versions are available. With entity and template (the template record id), list the readable document entities and definitions bound to that template entity. Each row reports whether the record is in use and whether its layout is valid, with every error. The current template is shown as id and version when readable, or null when unreadable or the fallback is used. The requested template record and source field must be readable.",
+            json!({"entity": ent, "id": id, "template": {"type": "string", "description": "Template record id, instead of id"}}), &["entity"], true, false),
         tool("preview_email", "Preview an email record before approving it. Shows intended recipients, message, attachment details, problems and status. Does not send or queue it.",
             json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
-        tool("get_document_data", "The data a document shows: the record, its lines and the document's state, with what its audience may not see left out. Without version, you get the latest issued version, or a DRAFT drawn now when none is issued yet or the record is back before its issue step (being revised). Set preview=true without a version to always get the draft.",
+        tool("get_document_data", "The data a document shows: the record, its lines and the document's state, with what its audience may not see left out. Without version, you get a draft if no version has been kept. A non-terminal state reachable from the initial state without taking the move that keeps the document also shows a draft, except when the state is reachable from where that move ends without going through the initial state or any state where the move starts. Otherwise you get the latest kept version. Set preview=true without a version to ask for the draft. A conditional document offers a draft only when the record uses it.",
             json!({"entity": ent, "id": id, "document": {"type": "string", "description": "Document name from list_documents, e.g. quotation"}, "version": {"type": "integer"}, "preview": {"type": "boolean"}}), &["entity", "id", "document"], true, false),
-        tool("get_document", "A document (such as a quotation or an invoice) as a PDF file, the same file the screen opens. Without version, you get the latest issued version, or a DRAFT drawn now when none is issued yet or the record is back before its issue step (being revised). Set preview=true without a version to always get the draft. Every draft page is marked DRAFT (for staff only). version: an issued version from list_documents. Only when you may read the record; a version made by someone who sees more than you is refused. The PDF comes back as an embedded application/pdf resource; over 5 MB, as its name and size only, with the REST address to download it.",
-            json!({"entity": ent, "id": id, "document": {"type": "string", "description": "Document name from list_documents, e.g. quotation"}, "version": {"type": "integer"}, "preview": {"type": "boolean"}}), &["entity", "id", "document"], true, false),
+        tool("get_document", "A document as a PDF file, the same file the screen opens. Without version, you get a draft if no version has been kept. A non-terminal state reachable from the initial state without taking the move that keeps the document also shows a draft, except when the state is reachable from where that move ends without going through the initial state or any state where the move starts. Otherwise you get the latest kept version. Set preview=true without a version to always get the draft. Set template to a template record id to preview that layout on this record. You must be able to read both records and the template source field. Omit version for a template preview. Every draft page is marked DRAFT (for staff only). version: a kept version from list_documents. Only when you may read the record; a version made by someone who sees more than you is refused. The PDF comes back as an embedded application/pdf resource; over 5 MB, as its name and size only, with the REST address to download it.",
+            json!({"entity": ent, "id": id, "document": {"type": "string", "description": "Document name from list_documents, e.g. quotation"}, "version": {"type": "integer"}, "preview": {"type": "boolean"}, "template": {"type": "string", "description": "Template record id for a draft preview"}}), &["entity", "id", "document"], true, false),
         tool("list_assets", "List the asset library: named images such as the logo or stamp that documents use, with their versions, which are missing and which documents use them. Read only: only an admin uploads or restores assets, in the Keelson UI.", json!({}), &[], true, false),
         tool("explain_record", "Explain a record from engine facts: each computed value and invariant with its expression, result and evaluation trace. Use this to answer 'why'.",
             json!({"entity": ent, "id": id}), &["entity", "id"], true, false),
@@ -233,7 +233,7 @@ fn read_file(app: &App, actor: &Actor, a: &Value) -> Result<Vec<Value>, String> 
 /// someone who sees more, and a draft shows only what the caller may see),
 /// as MCP content: its description, then the PDF as an embedded resource.
 fn get_document(app: &App, actor: &Actor, a: &Value) -> Result<Vec<Value>, String> {
-    if let Some(k) = a.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !["entity", "id", "document", "version", "preview"].contains(&k.as_str())) {
+    if let Some(k) = a.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !["entity", "id", "document", "version", "preview", "template"].contains(&k.as_str())) {
         return Err(format!("unknown argument `{k}`"));
     }
     let text = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -248,6 +248,13 @@ fn get_document(app: &App, actor: &Actor, a: &Value) -> Result<Vec<Value>, Strin
     }
     if a.get("preview").and_then(Value::as_bool) == Some(true) {
         q.push("preview=1".into());
+    }
+    if let Some(template) = a.get("template") {
+        let template = template.as_str().filter(|id| !id.is_empty()).ok_or_else(|| api_err((422, "invalid_document_template", "template must be a record id".into(), Some("template".into()))))?;
+        q.push(format!("template={}", crate::path_encode(template)));
+    }
+    if crate::documents::has_record_templates(&app.contract) || app.contract["entities"][&ent]["documents"][&doc].get("when").is_some() {
+        crate::set_clock(&app.contract);
     }
     let served = crate::documents::serve(&app.db, &app.contract, app.files.as_deref(), actor, &ent, &id, &doc, &q.join("&"), false).map_err(api_err)?;
     let crate::documents::Served::Pdf { body, file_id, filename, version, warnings } = served else {
@@ -460,7 +467,15 @@ fn call(app: &mut App, actor: &Actor, name: &str, a: &Value) -> Result<Value, St
             }
             ("POST", "/api/v1/batch".to_string(), json!({"operations": ops}).to_string())
         }
-        "list_documents" => ("GET", format!("/api/v1/documents/{}/{}", seg("entity")?, seg("id")?), String::new()),
+        "list_documents" => {
+            let path = match (a.get("id"), a.get("template")) {
+                (Some(_), None) => format!("/api/v1/documents/{}/{}", seg("entity")?, seg("id")?),
+                (None, Some(_)) => format!("/api/v1/documents?entity={}&template={}", seg("entity")?, seg("template")?),
+                (None, None) => return Err("provide either `id` or `template`".into()),
+                (Some(_), Some(_)) => return Err("provide only one of `id` or `template`".into()),
+            };
+            ("GET", path, String::new())
+        }
         "get_document_data" => {
             let mut q = vec![];
             if let Some(v) = a.get("version").and_then(|v| v.as_i64()) {

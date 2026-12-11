@@ -690,14 +690,19 @@ fn send_resend_accepts_the_logged_reply_recipients_before_or_after_filling_to() 
 }
 
 #[test]
-fn send_resend_attaches_the_kept_document_with_or_without_a_reply() {
-    let mut f = Fixture::production();
+fn mail_resend_attaches_the_kept_pdf_with_or_without_a_reply() {
+    let contract = CONTRACT.replace("values: [Draft, Issued]", "values: [Draft, Issued, Delivered]").replace(
+        "        - { name: issue, from: [Draft], to: Issued }",
+        "        - { name: issue, from: [Draft], to: Issued }\n        - { name: deliver, from: [Draft, Issued], to: Delivered }",
+    ).replace("template: \"<p>{{ record.detail }}</p>\"", "layout: [{ text: '{detail}' }]");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
     keelson_core::set_time(Some(AT - MINUTE));
     let doc = f.create("Issued", json!({"detail": "Original words"}));
     f.call("PATCH", &format!("/api/v1/records/Issued/{doc}"), json!({"stage": "Issued"}));
     let kept = keelson_core::documents::serve(&f.server.app.db, &f.server.app.contract, f.server.app.files.as_deref(),
-        &root(), "Issued", &doc, "notice", "", false).unwrap();
-    let keelson_core::documents::Served::Html { body: Some(kept), version: Some(_), .. } = kept else { panic!("no kept bytes") };
+        &root(), "Issued", &doc, "notice", "version=1&format=pdf", false).unwrap();
+    let keelson_core::documents::Served::Pdf { body: Some(kept), version: Some(1), .. } = kept else { panic!("no kept PDF") };
+    f.call("PATCH", &format!("/api/v1/records/Issued/{doc}"), json!({"stage": "Delivered", "detail": "Edited words"}));
     let original = f.incoming("original", json!({"from": TO, "direction": "IN", "thread": "thread", "at": keelson_core::iso(AT - MINUTE)}));
     keelson_core::set_time(Some(AT));
     let ids = [f.queue(json!({"document": doc})), f.queue(json!({"document": doc, "reply": original}))];
@@ -712,6 +717,7 @@ fn send_resend_attaches_the_kept_document_with_or_without_a_reply() {
         assert_eq!(m.messages.iter().filter(|msg| msg.reply_to.is_some()).count(), 1);
         for msg in &m.messages {
             assert_eq!(msg.attachments.len(), 1);
+            assert_eq!(msg.attachments[0].mime, "application/pdf");
             assert_eq!(msg.attachments[0].bytes, kept);
         }
     });
@@ -830,6 +836,43 @@ fn send_resend_rolls_back_one_bad_enqueue_and_keeps_the_other() {
     assert_eq!(f.record(&bad), before);
     assert_eq!(f.record(&good)["stage"], "Sending");
     assert_eq!(admin_told(&f, "Sending 1 email again").len(), 1);
+}
+
+#[test]
+fn documents_template_resend_uses_the_approving_persons_access() {
+    let contract = CONTRACT.replace(
+        "        template: \"<p>{{ record.detail }}</p>\"",
+        "        layout_from: { entity: LetterDesign, source: source, where: waiting, sort: id }\n        layout: [{ text: '{detail}' }]",
+    ) + r#"
+  LetterDesign:
+    fields:
+      source: { type: text, read: [] }
+      mail: { type: ref, entity: OutgoingMail }
+    computed:
+      waiting: { type: bool, expr: "mail.stage == 'Sending'" }
+"#;
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let id = f.queue(json!({}));
+    refuse_signin(&f);
+    assert_eq!(f.record(&id)["stage"], "Failed");
+    let template = f.create("LetterDesign", json!({"mail": id, "source": "layout: [{ text: '{resend_private_field}' }]"}));
+    let db = &f.server.app.db;
+    users::create(db, "clerk1", "clerk long password", Scope::Use).unwrap();
+    users::set_roles(db, "clerk1", &["clerk".into()]).unwrap();
+    let settings = sending::Settings { send_from: vec![FROM.into()], ..sending::Settings::default() };
+    for (owner, detail) in [("clerk1", false), ("root", true)] {
+        db.execute("UPDATE _sends SET owner = ?1 WHERE record = ?2", params![owner, id]).unwrap();
+        let err = sending::resend_refused(&f.server.app, "OutgoingMail", (AT + MINUTE) as i64, &settings, |_| true).unwrap_err();
+        assert_eq!(err.0, 422, "{err:?}");
+        if detail {
+            assert_eq!(err.3.as_deref(), Some("source"));
+            assert!(err.2.contains(&template) && err.2.contains("resend_private_field"), "{err:?}");
+        } else {
+            assert_eq!(err.3, None);
+            assert_eq!(err.2, "this change would put an invalid document template in use; ask someone who manages templates");
+        }
+        assert_eq!(f.record(&id)["stage"], "Failed");
+    }
 }
 
 #[test]
@@ -1503,3 +1546,50 @@ fn a_reply_with_no_to_line_goes_to_the_answered_sender_and_to_fields_add_to() {
 }
 
 invalid_contract!(compute_without_to, "      copy: { type: email }\n", "      copy: { type: email, compute: \"'a@b.example'\" }\n", "`compute:` is only for a field with `to:`");
+
+#[test]
+fn documents_when_email_requires_kept_bytes_even_after_the_condition_changes() {
+    let contract = CONTRACT.replace("        freeze_on: issue", "        freeze_on: issue\n        when: \"detail == 'Ready for delivery'\"");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+
+    let not_kept = f.create("Issued", json!({"detail": "Archive only"}));
+    f.call("PATCH", &format!("/api/v1/records/Issued/{not_kept}"), json!({"stage": "Issued"}));
+    let draft = f.draft(json!({"document": not_kept}));
+    let preview = f.call("GET", &email_path(&draft), Value::Null);
+    assert!(preview["problems"].as_array().unwrap().contains(&json!("Not issued yet: there is no kept document to send")), "{preview}");
+
+    let kept = f.create("Issued", json!({"detail": "Ready for delivery"}));
+    let record = format!("/api/v1/records/Issued/{kept}");
+    f.call("PATCH", &record, json!({"stage": "Issued"}));
+    f.call("PATCH", &record, json!({"detail": "Archived after delivery"}));
+    let email = f.queue(json!({"document": kept}));
+    MAIL.with_borrow_mut(|m| m.sends.push_back(sent()));
+    f.tick(0);
+    assert_eq!(f.record(&email)["stage"], "Sent");
+    MAIL.with_borrow(|m| {
+        let [message] = m.messages.as_slice() else { panic!("expected one email") };
+        assert!(message.attachments.iter().any(|a| a.bytes == b"<p>Ready for delivery</p>"));
+    });
+}
+
+#[test]
+fn documents_when_email_approver_must_be_able_to_open_the_kept_paper() {
+    let contract = CONTRACT
+        .replace("  clerk: { title: Clerk }", "  clerk: { title: Clerk }\n  publisher: { title: Publisher }")
+        .replace("      detail: { type: text }", "      detail: { type: text }\n      internal_detail: { type: text, read: [publisher] }")
+        .replace("{{ record.detail }}</p>", "{{ record.detail }} {{ record.internal_detail }}</p>")
+        .replace("        freeze_on: issue", "        freeze_on: issue\n        when: \"detail != ''\"");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let doc = f.create("Issued", json!({"detail": "Example paper", "internal_detail": "Internal wording"}));
+    f.call("PATCH", &format!("/api/v1/records/Issued/{doc}"), json!({"stage": "Issued"}));
+    let email = f.draft(json!({"document": doc}));
+    let db = &f.server.app.db;
+    users::create(db, "sample-clerk", "fictional clerk password", Scope::Use).unwrap();
+    users::set_roles(db, "sample-clerk", &["clerk".into()]).unwrap();
+    let clerk = users::actor_for(db, "sample-clerk").unwrap();
+    route(&mut f.server.app, &clerk, "PATCH", &path(&email), r#"{"stage":"Sending"}"#).unwrap();
+    f.tick(0);
+    assert_eq!(f.record(&email)["stage"], "Failed");
+    assert_eq!(f.record(&email)["error"], "You cannot read the Issued attached by this email");
+    MAIL.with_borrow(|m| assert!(m.messages.is_empty()));
+}

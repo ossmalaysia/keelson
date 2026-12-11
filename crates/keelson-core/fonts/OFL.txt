@@ -1,4 +1,5 @@
-Keelson Sans (KeelsonSans-Regular.ttf, KeelsonSans-Bold.ttf)
+Keelson Sans (KeelsonSans-Regular.ttf, KeelsonSans-Bold.ttf,
+KeelsonSans-Italic.ttf, KeelsonSans-BoldItalic.ttf)
 Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine.
 Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.
 

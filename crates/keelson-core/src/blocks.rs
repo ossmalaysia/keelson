@@ -297,34 +297,59 @@ fn label_runs(t: &str) -> Vec<Run> {
     out
 }
 
+/// Walk the original text once. Both document runs and stored text use the
+/// same parser, escaping and display formats.
+fn substitute<E>(s: &str, mut value: impl FnMut(&str) -> Result<Value, E>,
+    mut write: impl FnMut(String, bool), mut blank: impl FnMut(&str, Option<&str>, &Value, &str)) -> Result<(), E> {
+    for piece in pieces(s) {
+        match piece {
+            Piece::Lit(text) => write(text, false),
+            Piece::Ph(name, format) => {
+                let (fmt, labels) = format.as_deref().map(split_labels).unwrap_or((None, false));
+                let v = value(&name)?;
+                let text = show(&v, fmt);
+                blank(&name, format.as_deref(), &v, &text);
+                write(text, labels);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stored text keeps its whitespace and markup. List every unresolved blank
+/// so the caller can fix them together.
+pub(crate) fn fill_text<E>(s: &str, value: impl FnMut(&str) -> Result<Value, E>) -> Result<Result<String, Vec<String>>, E> {
+    let mut text = String::new();
+    let mut missing = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    substitute(s, value, |part, _| text.push_str(&part), |name, fmt, value, formatted| {
+        if fmt.is_some_and(|f| !format_ok(f)) || show(value, None).trim().is_empty() || formatted.trim().is_empty() {
+            let blank = match fmt {
+                Some(f) => format!("{{{name}|{f}}}"),
+                None => format!("{{{name}}}"),
+            };
+            if seen.insert(blank.clone()) {
+                missing.push(blank);
+            }
+        }
+    })?;
+    Ok(if missing.is_empty() { Ok(text) } else { Err(missing) })
+}
+
 fn fill_lines(s: &str, ctx: &Ctx) -> Option<Vec<Line>> {
     let (mut had, mut filled) = (false, false);
     let mut runs: Line = vec![];
     for (seg, bold) in segments(s) {
-        for p in pieces(&seg) {
-            let text = match p {
-                Piece::Lit(t) => t,
-                Piece::Ph(name, fmt) => {
-                    had = true;
-                    let (fmt, labels) = match fmt.as_deref() {
-                        Some(f) => split_labels(f),
-                        None => (None, false),
-                    };
-                    let t = show(&ctx.get(&name), fmt);
-                    if !t.trim().is_empty() {
-                        filled = true;
-                    }
-                    if labels && !bold {
-                        runs.extend(label_runs(&t));
-                        continue;
-                    }
-                    t
-                }
-            };
-            if !text.is_empty() {
+        let _: Result<(), std::convert::Infallible> = substitute(&seg, |name| Ok(ctx.get(name)), |text, labels| {
+            if labels && !bold {
+                runs.extend(label_runs(&text));
+            } else if !text.is_empty() {
                 runs.push(Run { text, bold });
             }
-        }
+        }, |_, _, _, text| {
+            had = true;
+            filled |= !text.trim().is_empty();
+        });
     }
     if had && !filled {
         return None;
@@ -354,7 +379,11 @@ fn truth(src: &str, ctx: &Ctx) -> bool {
     if let Some(c) = keelson_engine::clock() {
         c.bind(&mut b);
     }
-    match keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &b)) {
+    truthy(keelson_expr::parse(src).and_then(|e| keelson_expr::eval(&e, &b)))
+}
+
+pub(crate) fn truthy(result: Result<Value, keelson_expr::ExprError>) -> bool {
+    match result {
         Ok(Value::Bool(t)) => t,
         Ok(Value::Null) | Err(_) => false,
         Ok(Value::String(s)) => !s.trim().is_empty(),
@@ -373,25 +402,19 @@ fn shown(def: &Value, ctx: &Ctx) -> bool {
 
 /// A list of text lines (`text: "..."` or `text: [ "...", { text, when } ]`).
 fn text_lines(v: Option<&Value>, ctx: &Ctx) -> Vec<Line> {
-    let mut out = vec![];
-    let items: Vec<&Value> = match v {
-        Some(Value::Array(a)) => a.iter().collect(),
-        Some(x) => vec![x],
-        None => vec![],
-    };
-    for it in items {
+    resolved_lines(v, ctx).map(|(line, _)| line).collect()
+}
+
+fn resolved_lines<'a>(v: Option<&'a Value>, ctx: &'a Ctx) -> impl Iterator<Item = (Line, &'a Value)> + 'a {
+    let items = v.map(|v| v.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(v))).unwrap_or_default();
+    items.iter().flat_map(|it| {
         let (s, ok) = match it {
             Value::String(s) => (s.as_str(), true),
             Value::Object(_) => (it.get("text").and_then(|t| t.as_str()).unwrap_or(""), shown(it, ctx)),
             _ => ("", false),
         };
-        if ok {
-            if let Some(ls) = fill(s, ctx) {
-                out.extend(ls);
-            }
-        }
-    }
-    out
+        ok.then(|| fill(s, ctx)).flatten().into_iter().flatten().map(move |line| (line, it))
+    })
 }
 
 fn bullet_lines(value: &Value) -> Vec<String> {
@@ -512,6 +535,10 @@ impl Scope<'_> {
     }
 
     fn texts(&self, errs: &mut Vec<String>, at: &str, v: &Value, row: bool) {
+        self.check_lines(errs, at, v, row, false);
+    }
+
+    fn check_lines(&self, errs: &mut Vec<String>, at: &str, v: &Value, row: bool, styled: bool) {
         let items: Vec<&Value> = match v {
             Value::Array(a) => a.iter().collect(),
             other => vec![other],
@@ -521,7 +548,12 @@ impl Scope<'_> {
             match it {
                 Value::String(_) => self.text(errs, &at, it, row, &[]),
                 Value::Object(o) => {
-                    keys(errs, &at, it, &["text", "when"]);
+                    keys(errs, &at, it, if styled { &["text", "when", "size", "color", "space_after"] } else { &["text", "when"] });
+                    if styled {
+                        check_size(errs, &at, it);
+                        check_colors(errs, &at, it, &["color"]);
+                        check_lengths(errs, &at, it, &["space_after"]);
+                    }
                     match o.get("text") {
                         Some(t) => self.text(errs, &format!("{}.text", at), t, row, &[]),
                         None => errs.push(format!("{}: needs `text`", at)),
@@ -530,6 +562,30 @@ impl Scope<'_> {
                 }
                 _ => errs.push(format!("{}: must be text, or {{ text, when }}", at)),
             }
+        }
+    }
+
+    fn image_source(&self, errs: &mut Vec<String>, at: &str, def: &Value) {
+        if def.get("asset").is_none() && def.get("field").is_none() {
+            errs.push(format!("{at}: needs `asset` (a declared image), `field` (a file field), or both"));
+        }
+        if let Some(a) = def.get("asset") {
+            self.asset(errs, &format!("{at}.asset"), a, "image");
+        }
+        if let Some(f) = def.get("field") {
+            self.file_field(errs, &format!("{at}.field"), f);
+        }
+    }
+
+    fn small_image(&self, errs: &mut Vec<String>, at: &str, def: &Value) {
+        if def.is_string() {
+            self.asset(errs, at, def, "image");
+            return;
+        }
+        keys(errs, at, def, &["asset", "field", "height"]);
+        self.image_source(errs, at, def);
+        if def.get("height").is_some_and(|v| !length(v).is_some_and(|h| h.is_finite() && h > 0.0)) {
+            errs.push(format!("{at}.height: must be a positive length such as 8mm"));
         }
     }
 
@@ -610,11 +666,67 @@ impl Scope<'_> {
     }
 
     fn align(&self, errs: &mut Vec<String>, at: &str, v: Option<&Value>) {
+        self.check_align(errs, at, v, false);
+    }
+
+    fn check_align(&self, errs: &mut Vec<String>, at: &str, v: Option<&Value>, justify: bool) {
         if let Some(v) = v {
-            if !matches!(v.as_str(), Some("left" | "center" | "right")) {
-                errs.push(format!("{}: must be left, center or right", at));
+            if !matches!(v.as_str(), Some("left" | "center" | "right")) && !(justify && v.as_str() == Some("justify")) {
+                let choices = if justify { "left, center, right or justify" } else { "left, center or right" };
+                errs.push(format!("{at}: must be {choices}"));
             }
         }
+    }
+}
+
+fn check_colors(errs: &mut Vec<String>, at: &str, def: &Value, keys: &[&str]) {
+    for key in keys {
+        if def.get(key).is_some_and(|v| v.as_str().and_then(color).is_none()) {
+            errs.push(format!("{at}.{key}: must be a colour such as \"#1d3557\""));
+        }
+    }
+}
+
+fn check_lengths(errs: &mut Vec<String>, at: &str, def: &Value, keys: &[&str]) {
+    for key in keys {
+        if def.get(key).is_some_and(|v| !length(v).is_some_and(|h| h.is_finite() && h >= 0.0)) {
+            errs.push(format!("{at}.{key}: must be a non-negative length such as 2mm"));
+        }
+    }
+}
+
+fn check_middle(errs: &mut Vec<String>, at: &str, def: &Value) {
+    if def.get("valign").is_some_and(|v| v.as_str() != Some("middle")) {
+        errs.push(format!("{at}.valign: must be middle"));
+    }
+}
+
+fn check_band(errs: &mut Vec<String>, at: &str, def: &Value) {
+    check_size(errs, at, def);
+    check_bool(errs, at, def, "rule");
+    check_colors(errs, at, def, &["color", "rule_color"]);
+    check_lengths(errs, at, def, &["offset", "rule_gap"]);
+}
+
+fn check_size(errs: &mut Vec<String>, at: &str, def: &Value) {
+    check_size_key(errs, at, def, "size");
+}
+
+fn check_size_key(errs: &mut Vec<String>, at: &str, def: &Value, key: &str) {
+    if def.get(key).is_some_and(|v| !v.as_f64().is_some_and(|z| (5.0..=48.0).contains(&z))) {
+        errs.push(format!("{at}.{key}: must be a font size in points from 5 to 48"));
+    }
+}
+
+fn check_bool(errs: &mut Vec<String>, at: &str, def: &Value, key: &str) {
+    if def.get(key).is_some_and(|v| !v.is_boolean()) {
+        errs.push(format!("{at}.{key}: must be true or false"));
+    }
+}
+
+fn check_money(errs: &mut Vec<String>, at: &str, def: &Value) {
+    if def.get("money").is_some_and(|v| !v.is_boolean() && v.as_str() != Some("accounting")) {
+        errs.push(format!("{at}.money: must be true, false or accounting"));
     }
 }
 
@@ -646,7 +758,7 @@ pub fn check(s: &Scope, ddef: &Value) -> Vec<String> {
     let mut errs = vec![];
     let at = &s.at;
     if let Some(p) = ddef.get("page") {
-        keys(&mut errs, &format!("{}.page", at), p, &["size", "margin", "footer"]);
+        keys(&mut errs, &format!("{}.page", at), p, &["size", "margin", "header", "footer"]);
         if let Some(z) = p.get("size") {
             if !z.as_str().map(|z| SIZES.contains(&z)).unwrap_or(false) {
                 errs.push(format!("{}.page.size: must be one of {}", at, SIZES.join(", ")));
@@ -657,8 +769,38 @@ pub fn check(s: &Scope, ddef: &Value) -> Vec<String> {
                 errs.push(format!("{}.page.margin: must be one to four lengths such as \"14mm\" or \"14mm 14mm 18mm\"", at));
             }
         }
+        if let Some(h) = p.get("header") {
+            let at = format!("{at}.page.header");
+            if !h.is_object() {
+                errs.push(format!("{at}: must be a map with logo, text, rule or skip_first"));
+            }
+            keys(&mut errs, &at, h, &["logo", "text", "rule", "skip_first", "size", "color", "bold_color", "rule_color", "rule_gap", "offset"]);
+            if let Some(l) = h.get("logo") {
+                s.small_image(&mut errs, &format!("{at}.logo"), l);
+            }
+            if let Some(t) = h.get("text") {
+                s.texts(&mut errs, &format!("{at}.text"), t, false);
+            }
+            check_band(&mut errs, &at, h);
+            check_colors(&mut errs, &at, h, &["bold_color"]);
+            check_bool(&mut errs, &at, h, "skip_first");
+        }
         if let Some(f) = p.get("footer") {
-            s.text(&mut errs, &format!("{}.page.footer", at), f, false, &["page", "pages"]);
+            let at = format!("{at}.page.footer");
+            let text = if f.is_object() {
+                keys(&mut errs, &at, f, &["text", "align", "rule", "size", "color", "rule_color", "rule_gap", "offset"]);
+                s.align(&mut errs, &format!("{at}.align"), f.get("align"));
+                check_band(&mut errs, &at, f);
+                f.get("text")
+            } else {
+                Some(f)
+            };
+            if let Some(t) = text {
+                let at = if f.is_object() { format!("{at}.text") } else { at };
+                s.text(&mut errs, &at, t, false, &["page", "pages"]);
+            } else if f.get("rule").and_then(Value::as_bool) != Some(true) {
+                errs.push(format!("{at}: needs `text` or `rule: true`"));
+            }
         }
     }
     if let Some(st) = ddef.get("style") {
@@ -738,22 +880,23 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
         "text" => match body {
             Value::String(_) | Value::Array(_) => s.texts(errs, at, body, false),
             Value::Object(o) => {
-                keys(errs, at, body, &["text", "size", "align", "color", "when"]);
+                keys(errs, at, body, &["text", "size", "align", "color", "when", "list", "italic", "keep_with_next", "keep_with_previous", "numbered", "space_above", "space_below", "rule_color", "rule_gap", "bullet_indent", "bullet_offset", "bullet_gap", "keep_items"]);
                 match o.get("text") {
                     Some(t) => s.texts(errs, &format!("{}.text", at), t, false),
                     None => errs.push(format!("{}: needs `text`", at)),
                 }
-                if let Some(z) = o.get("size") {
-                    if !z.as_f64().map(|z| (5.0..=48.0).contains(&z)).unwrap_or(false) {
-                        errs.push(format!("{}.size: must be a font size in points from 5 to 48", at));
-                    }
+                check_size(errs, at, body);
+                check_colors(errs, at, body, &["color", "rule_color"]);
+                check_lengths(errs, at, body, &["space_above", "space_below", "rule_gap", "bullet_indent", "bullet_offset", "bullet_gap"]);
+                check_bool(errs, at, body, "italic");
+                check_bool(errs, at, body, "keep_with_next");
+                check_bool(errs, at, body, "keep_with_previous");
+                check_bool(errs, at, body, "keep_items");
+                check_bool(errs, at, body, "numbered");
+                if o.get("list").is_some_and(|v| v.as_str() != Some("bullet")) {
+                    errs.push(format!("{at}.list: must be bullet"));
                 }
-                if let Some(c) = o.get("color") {
-                    if c.as_str().and_then(color).is_none() {
-                        errs.push(format!("{}.color: must be a colour such as \"#1d3557\"", at));
-                    }
-                }
-                s.align(errs, &format!("{}.align", at), o.get("align"));
+                s.check_align(errs, &format!("{}.align", at), o.get("align"), true);
             }
             _ => errs.push(format!("{}: must be text, a list of lines, or {{ text, size, align }}", at)),
         },
@@ -786,12 +929,14 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             if let Some(t) = body.get("title") {
                 let at = format!("{}.title", at);
                 if t.is_object() {
-                    keys(errs, &at, t, &["text", "bold"]);
+                    keys(errs, &at, t, &["text", "bold", "size", "letter_spacing"]);
                     match t.get("text") {
                         Some(text) => s.text(errs, &format!("{}.text", at), text, false, &[]),
                         None => errs.push(format!("{}: needs `text`", at)),
                     }
                     check_bold(errs, &at, t);
+                    check_size(errs, &at, t);
+                    check_lengths(errs, &at, t, &["letter_spacing"]);
                 } else {
                     s.text(errs, &at, t, false, &[]);
                 }
@@ -810,7 +955,10 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             _ => errs.push(format!("{}: must be a list of boxes, e.g. [{{ title: ADDRESS, width: 2, text: [...] }}, ...]", at)),
         },
         "terms" => {
-            keys(errs, at, body, &["title", "rows", "when"]);
+            keys(errs, at, body, &["title", "rows", "when", "label_fill", "label_color", "padding_x", "padding_y", "valign"]);
+            check_colors(errs, at, body, &["label_fill", "label_color"]);
+            check_lengths(errs, at, body, &["padding_x", "padding_y"]);
+            check_middle(errs, at, body);
             if let Some(t) = body.get("title") {
                 s.text(errs, &format!("{}.title", at), t, false, &[]);
             }
@@ -866,21 +1014,80 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             _ => errs.push(format!("{}: must be the value to encode, e.g. \"{{code}}\", or {{ value, kind, width, height, align, text }}", at)),
         },
         "table" => {
-            keys(errs, at, body, &["rows", "columns", "notes", "total", "when"]);
-            if body.get("rows").and_then(|r| r.as_str()) != Some("lines") {
-                errs.push(format!("{}.rows: must be `lines` (the document's lines)", at));
+            keys(errs, at, body, &["rows", "where", "columns", "notes", "total", "when", "grid_color", "padding_x", "padding_y", "header_align", "header_size", "header", "valign", "keep_together"]);
+            check_colors(errs, at, body, &["grid_color"]);
+            check_bool(errs, at, body, "header");
+            check_bool(errs, at, body, "keep_together");
+            check_size_key(errs, at, body, "header_size");
+            check_middle(errs, at, body);
+            s.align(errs, &format!("{at}.header_align"), body.get("header_align"));
+            check_lengths(errs, at, body, &["padding_x", "padding_y"]);
+            let inline = body.get("rows").and_then(Value::as_array);
+            let line_rows = body.get("rows").and_then(Value::as_str) == Some("lines");
+            if !line_rows && inline.is_none() {
+                errs.push(format!("{at}.rows: must be `lines` or a list of rows, each a list of cells"));
             }
-            if ddef.get("lines").is_none() {
+            if line_rows && ddef.get("lines").is_none() {
                 errs.push(format!("{}: lists `lines`, but the document has no `lines` (add lines: {{ entity, via, sort }})", at));
+            }
+            if inline.is_some() && body.get("where").is_some() {
+                errs.push(format!("{at}.where: requires `rows: lines`"));
+            } else if let Some(filter) = body.get("where") {
+                let at = format!("{}.where", at);
+                match filter.as_str().map(keelson_expr::parse) {
+                    None => errs.push(format!("{}: must be an expression over the line fields", at)),
+                    Some(Err(e)) => errs.push(format!("{}: {}", at, e.0)),
+                    Some(Ok(expr)) => {
+                        if !keelson_expr::finds(&expr).is_empty() {
+                            errs.push(format!("{}: record lookups are not allowed; name a computed line field", at));
+                        }
+                        for path in keelson_expr::paths(&expr) {
+                            if path.len() != 1 {
+                                errs.push(format!("{}: `{}` must be a line field; use a computed line field for lookups", at, path.join(".")));
+                            } else if s.line_ent.is_some() {
+                                s.name(errs, &at, &path[0], true);
+                            }
+                        }
+                    }
+                }
             }
             let Some(cols) = body.get("columns").and_then(|c| c.as_array()).filter(|c| !c.is_empty()) else {
                 errs.push(format!("{}.columns: must be a list of columns, e.g. [{{ title: QTY, value: quantity, align: right }}]", at));
                 return;
             };
             let mut values = vec![];
+            if let Some(rows) = inline {
+                for (i, row) in rows.iter().enumerate() {
+                    let at = format!("{at}.rows[{i}]");
+                    let Some(cells) = row.as_array().filter(|cells| cells.len() == cols.len()) else {
+                        errs.push(format!("{at}: must be a list of {} cells, one for each column", cols.len()));
+                        continue;
+                    };
+                    for (j, cell) in cells.iter().enumerate() {
+                        let at = format!("{at}[{j}]");
+                        if let Some(v) = cell.get("value") {
+                            keys(errs, &at, cell, &["value", "money"]);
+                            s.name(errs, &format!("{at}.value"), v.as_str().unwrap_or(""), false);
+                            check_money(errs, &at, cell);
+                        } else {
+                            s.check_lines(errs, &at, cell, false, true);
+                        }
+                    }
+                }
+            }
             for (i, c) in cols.iter().enumerate() {
                 let at = format!("{}.columns[{}]", at, i);
-                keys(errs, &at, c, &["title", "value", "text", "bullets", "width", "align", "money", "barcode", "when"]);
+                if inline.is_some() && !c.is_object() {
+                    errs.push(format!("{at}: must be a map of column options"));
+                }
+                let mut allowed = vec!["title", "width", "align", "when", "fill", "alternate_fill", "color", "valign", "header_align"];
+                if inline.is_none() {
+                    allowed.extend(["value", "text", "bullets", "money", "barcode"]);
+                }
+                keys(errs, &at, c, &allowed);
+                check_colors(errs, &at, c, &["fill", "alternate_fill", "color"]);
+                check_middle(errs, &at, c);
+                s.align(errs, &format!("{at}.header_align"), c.get("header_align"));
                 if c.get("barcode").is_some() {
                     check_barcode_kind(errs, &at, c.get("barcode"));
                 }
@@ -893,23 +1100,23 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
                         s.name(errs, &format!("{}.value", at), name, true);
                         values.push(name.to_string());
                     }
-                    (None, Some(t)) => s.texts(errs, &format!("{}.text", at), t, true),
+                    (None, Some(t)) => s.check_lines(errs, &format!("{}.text", at), t, true, true),
+                    (None, None) if inline.is_some() => {},
                     _ => errs.push(format!("{}: needs either `value` (a field of the line) or `text` (lines with {{field}} placeholders)", at)),
                 }
                 if let Some(b) = c.get("bullets") {
                     s.name(errs, &format!("{}.bullets", at), b.as_str().unwrap_or(""), true);
                 }
-                if let Some(m) = c.get("money") {
-                    if !m.is_boolean() {
-                        errs.push(format!("{}.money: must be true or false", at));
-                    }
+                check_money(errs, &at, c);
+                if c.get("money").and_then(Value::as_str) == Some("accounting") && c.get("value").is_none() {
+                    errs.push(format!("{at}.money: accounting requires a `value` field"));
                 }
                 if let Some(w) = c.get("width") {
                     if width(w).is_none() {
                         errs.push(format!("{}.width: must be a share such as 2 (relative to the other columns), a percentage such as \"30%\", or a length such as 25mm", at));
                     }
                 }
-                s.align(errs, &format!("{}.align", at), c.get("align"));
+                s.check_align(errs, &format!("{}.align", at), c.get("align"), true);
                 s.when(errs, &at, c, false);
             }
             if let Some(notes) = body.get("notes") {
@@ -944,6 +1151,7 @@ fn check_block(s: &Scope, errs: &mut Vec<String>, at: &str, kind: &str, body: &V
             }
             match body.get("total") {
                 None => {}
+                Some(_) if inline.is_some() => errs.push(format!("{at}.total: requires `rows: lines`")),
                 Some(Value::Array(rows)) if !rows.is_empty() => {
                     for (i, t) in rows.iter().enumerate() {
                         check_total(s, errs, &format!("{}.total[{}]", at, i), t, &values);
@@ -972,8 +1180,12 @@ fn check_total(s: &Scope, errs: &mut Vec<String>, at: &str, t: &Value, values: &
         errs.push(format!("{}: must be a row such as {{ label: TOTAL, sums: {{ amount: subtotal }} }}", at));
         return;
     }
-    keys(errs, at, t, &["label", "sums", "group", "bold", "when"]);
+    keys(errs, at, t, &["label", "sums", "group", "bold", "when", "placement", "fill", "color", "money", "size", "prefix", "keep_with_previous"]);
     check_bold(errs, at, t);
+    check_colors(errs, at, t, &["fill", "color"]);
+    check_money(errs, at, t);
+    check_size(errs, at, t);
+    check_bool(errs, at, t, "keep_with_previous");
     let group = match t.get("group") {
         None => None,
         Some(g) => match g.as_str() {
@@ -987,9 +1199,19 @@ fn check_total(s: &Scope, errs: &mut Vec<String>, at: &str, t: &Value, values: &
             }
         },
     };
+    if let Some(p) = t.get("placement") {
+        if p.as_str() != Some("after_group") {
+            errs.push(format!("{at}.placement: must be after_group"));
+        } else if group.is_none() {
+            errs.push(format!("{at}.placement: after_group requires `group`"));
+        }
+    }
     let extra: Vec<&str> = group.into_iter().collect();
     if let Some(l) = t.get("label") {
         s.text(errs, &format!("{}.label", at), l, false, &extra);
+    }
+    if let Some(p) = t.get("prefix") {
+        s.text(errs, &format!("{at}.prefix"), p, false, &extra);
     }
     s.when_with(errs, at, t, false, &extra);
     match t.get("sums").and_then(|x| x.as_object()) {
@@ -1017,12 +1239,47 @@ fn check_bold(errs: &mut Vec<String>, at: &str, def: &Value) {
 }
 
 fn check_box(s: &Scope, errs: &mut Vec<String>, at: &str, b: &Value, single: bool) {
-    let allowed: &[&str] = if single { &["title", "text", "at", "align", "panel", "note", "when"] } else { &["title", "text", "width", "then", "align", "joined", "note", "when"] };
+    let mut allowed = vec!["title", "text", "align", "note", "when", "fill", "color", "image", "entries", "border", "padding"];
+    allowed.extend(if single { &["at", "panel"][..] } else { &["width", "then", "joined"][..] });
     if !b.is_object() {
         errs.push(format!("{}: must be a map such as {{ title: ADDRESS, text: [...] }}", at));
         return;
     }
-    keys(errs, at, b, allowed);
+    keys(errs, at, b, &allowed);
+    check_colors(errs, at, b, &["fill", "color"]);
+    check_bool(errs, at, b, "border");
+    check_lengths(errs, at, b, &["padding"]);
+    if let Some(entries) = b.get("entries") {
+        let at = format!("{at}.entries");
+        if let Some(entries) = entries.as_array() {
+            for (i, entry) in entries.iter().enumerate() {
+                let at = format!("{at}[{i}]");
+                keys(errs, &at, entry, &["text", "image", "min_height", "space_above", "rule_above", "rule_width", "rule_gap", "align_bottom", "size", "color", "when"]);
+                if let Some(t) = entry.get("text") {
+                    s.texts(errs, &format!("{at}.text"), t, false);
+                }
+                if let Some(image) = entry.get("image") {
+                    s.small_image(errs, &format!("{at}.image"), image);
+                }
+                if !entry.is_object() {
+                    errs.push(format!("{at}: must be a map"));
+                }
+                check_lengths(errs, &at, entry, &["min_height", "space_above", "rule_width", "rule_gap"]);
+                check_bool(errs, &at, entry, "align_bottom");
+                check_colors(errs, &at, entry, &["color", "rule_above"]);
+                check_size(errs, &at, entry);
+                s.when(errs, &at, entry, false);
+            }
+        } else {
+            errs.push(format!("{at}: must be a list of entries"));
+        }
+        if ["title", "text", "then", "image"].iter().any(|key| b.get(key).is_some()) {
+            errs.push(format!("{at}: use title, text, then and image inside the existing box format, or use entries"));
+        }
+    }
+    if let Some(image) = b.get("image") {
+        s.small_image(errs, &format!("{at}.image"), image);
+    }
     if let Some(a) = b.get("align") {
         if !matches!(a.as_str(), Some("left" | "center" | "right")) {
             errs.push(format!("{}.align: must be left, center or right", at));
@@ -1069,43 +1326,48 @@ fn check_box(s: &Scope, errs: &mut Vec<String>, at: &str, b: &Value, single: boo
 /// The assets a layout names (logo, images, the font), each once.
 pub fn asset_names(ddef: &Value) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    let mut add = |v: Option<&Value>| {
-        if let Some(n) = v.and_then(|v| v.as_str()) {
-            if !out.iter().any(|o| o == n) {
-                out.push(n.to_string());
-            }
-        }
-    };
-    add(ddef.pointer("/style/font"));
-    for item in ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten() {
-        if let Some((kind, body, _)) = split_item(item) {
-            match kind {
-                "header" => add(body.get("logo").map(|l| l.get("asset").unwrap_or(l))),
-                "image" => add(body.get("asset")),
-                _ => {}
-            }
-        }
+    if let Some(n) = ddef.pointer("/style/font").and_then(Value::as_str) {
+        out.push(n.into());
     }
+    visit_images(ddef, |v| add_name(&mut out, v.get("asset").unwrap_or(v)));
     out
 }
 
-/// The file fields the layout shows images from (header logos and image
-/// blocks), each once: names of the record and paths through links.
-pub fn image_fields(ddef: &Value) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for item in ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten() {
+fn add_name(out: &mut Vec<String>, value: &Value) {
+    if let Some(name) = value.as_str().filter(|n| !out.iter().any(|o| o == n)) {
+        out.push(name.into());
+    }
+}
+
+fn visit_images(ddef: &Value, mut visit: impl FnMut(&Value)) {
+    if let Some(logo) = ddef.pointer("/page/header/logo") {
+        visit(logo);
+    }
+    let box_images = |b: &Value, visit: &mut dyn FnMut(&Value)| {
+        b.get("image").into_iter().for_each(&mut *visit);
+        b.get("entries").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|entry| entry.get("image")).for_each(visit);
+    };
+    for item in ddef.get("layout").and_then(Value::as_array).into_iter().flatten() {
         let Some((kind, body, _)) = split_item(item) else { continue };
-        let f = match kind {
-            "header" => body.pointer("/logo/field"),
-            "image" => body.get("field"),
-            _ => None,
-        };
-        if let Some(f) = f.and_then(|f| f.as_str()) {
-            if !out.iter().any(|o| o == f) {
-                out.push(f.to_string());
-            }
+        match kind {
+            "header" => body.get("logo").into_iter().for_each(&mut visit),
+            "image" => visit(&body),
+            "box" => box_images(&body, &mut visit),
+            "boxes" => body.as_array().into_iter().flatten().for_each(|b| box_images(b, &mut visit)),
+            _ => {}
         }
     }
+}
+
+/// The file fields the layout shows images from, each once.
+pub fn image_fields(ddef: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    visit_images(ddef, |v| {
+        if let Some(field) = v.get("field") {
+            add_name(&mut out, field);
+        }
+    });
     out
 }
 
@@ -1126,6 +1388,7 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 /// A code's size in points: a 1D code 0.33 mm a module (EAN's nominal size)
@@ -1150,6 +1413,7 @@ fn align_of(v: Option<&Value>, default: Align) -> Align {
         Some("left") => Align::Left,
         Some("center") => Align::Center,
         Some("right") => Align::Right,
+        Some("justify") => Align::Justify,
         _ => default,
     }
 }
@@ -1160,6 +1424,7 @@ pub struct Img {
     pub name: String,
     pub mime: String,
     pub bytes: Arc<Vec<u8>>,
+    pub placeholder: Option<String>,
 }
 
 /// A column's width.
@@ -1205,6 +1470,76 @@ pub struct BoxDef {
     pub joined: bool,
     /// A `box` drawn as a tinted panel: a coloured rule on top, its title as coloured text.
     pub panel: bool,
+    pub fill: Option<[u8; 3]>,
+    pub color: Option<[u8; 3]>,
+    pub image: Option<SmallImage>,
+    pub appearance: BoxAppearance,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BoxAppearance {
+    pub borderless: bool,
+    pub padding: Option<f32>,
+    pub entries: Option<Vec<BoxEntry>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoxEntry {
+    pub lines: Vec<Line>,
+    pub image: Option<SmallImage>,
+    pub min_height: f32,
+    pub space_above: f32,
+    pub rule_above: Option<[u8; 3]>,
+    pub rule_width: Option<f32>,
+    pub rule_gap: f32,
+    pub align_bottom: bool,
+    pub size: Option<f32>,
+    pub color: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmallImage {
+    pub img: Img,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PageHeader {
+    pub logo: Option<SmallImage>,
+    pub lines: Vec<Line>,
+    pub rule: bool,
+    pub skip_first: bool,
+    pub style: BandStyle,
+    pub bold_color: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PageFooter {
+    pub text: String,
+    pub align: Align,
+    pub rule: bool,
+    pub style: BandStyle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BandStyle {
+    pub size: Option<f32>,
+    pub color: Option<[u8; 3]>,
+    pub rule_color: Option<[u8; 3]>,
+    pub rule_gap: Option<f32>,
+    pub offset: Option<f32>,
+}
+
+impl BandStyle {
+    fn from_def(def: &Value) -> Self {
+        Self {
+            size: size_at(def, "size"),
+            color: color_at(def, "color"),
+            rule_color: color_at(def, "rule_color"),
+            rule_gap: def.get("rule_gap").and_then(length),
+            offset: def.get("offset").and_then(length),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1214,11 +1549,36 @@ pub struct Column {
     pub align: Align,
     /// Each cell's value drawn as this kind of code, above the value.
     pub barcode: Option<String>,
+    pub fill: Option<[u8; 3]>,
+    pub alternate_fill: Option<[u8; 3]>,
+    pub color: Option<[u8; 3]>,
+    pub middle: bool,
+    pub header_align: Option<Align>,
+}
+
+impl Column {
+    pub fn row_fill(&self, index: usize) -> Option<[u8; 3]> {
+        if index % 2 == 1 { self.alternate_fill.or(self.fill) } else { self.fill }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CellLine {
+    pub line: Line,
+    pub size: Option<f32>,
+    pub color: Option<[u8; 3]>,
+    pub space_after: Option<f32>,
+}
+
+impl From<Line> for CellLine {
+    fn from(line: Line) -> Self {
+        Self { line, size: None, color: None, space_after: None }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Cell {
-    pub lines: Vec<Line>,
+    pub lines: Vec<CellLine>,
     pub bullets: Vec<String>,
     /// Drawn above the lines (a `barcode` column).
     pub code: Option<Code>,
@@ -1229,16 +1589,86 @@ pub struct TotalRow {
     pub label: String,
     pub cells: Vec<Option<String>>,
     pub bold: bool,
+    pub fill: Option<[u8; 3]>,
+    pub color: Option<[u8; 3]>,
+    /// Zero-based index of the last line in the group if placed in the body.
+    pub after: Option<usize>,
+    pub size: Option<f32>,
+    pub keep_with_previous: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TableStyle {
+    pub grid_color: Option<[u8; 3]>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub header_align: Option<Align>,
+    pub hide_header: bool,
+    pub inline_rows: bool,
+    pub header_size: Option<f32>,
+    pub middle: bool,
+    pub keep_together: bool,
+}
+
+pub(crate) enum TableRow<'a> {
+    Body(usize, &'a [Cell]),
+    Total(&'a TotalRow, bool),
+}
+
+/// Iterate in drawing order, with the first total of each consecutive set marked.
+pub(crate) fn table_rows<'a>(rows: &'a [Vec<Cell>], totals: &'a [TotalRow]) -> impl Iterator<Item = TableRow<'a>> {
+    let mut ordered: Vec<_> = totals.iter().collect();
+    ordered.sort_by_key(|t| t.after.unwrap_or(usize::MAX));
+    let mut totals = ordered.into_iter().peekable();
+    let (mut index, mut last_total) = (0, None);
+    std::iter::from_fn(move || {
+        if totals.peek().is_some_and(|t| index == rows.len() || t.after.is_some_and(|i| i < index)) {
+            let total = totals.next().unwrap();
+            let first = last_total != Some(total.after);
+            last_total = Some(total.after);
+            return Some(TableRow::Total(total, first));
+        }
+        let row = rows.get(index)?;
+        let item = TableRow::Body(index, row);
+        index += 1;
+        last_total = None;
+        Some(item)
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TextStyle {
+    pub italic: bool,
+    pub bullet: bool,
+    pub keep_with_next: bool,
+    pub keep_with_previous: bool,
+    pub space_above: Option<f32>,
+    pub space_below: Option<f32>,
+    pub rule_color: Option<[u8; 3]>,
+    pub rule_gap: Option<f32>,
+    pub bullet_indent: Option<f32>,
+    pub bullet_offset: Option<f32>,
+    pub bullet_gap: Option<f32>,
+    pub keep_items: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TermsStyle {
+    pub label_fill: Option<[u8; 3]>,
+    pub label_color: Option<[u8; 3]>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub middle: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Block {
-    Header { logo: Option<Img>, title: String, bold: bool, lines: Vec<Line>, rule: bool },
+    Header { logo: Option<Img>, title: String, bold: bool, title_size: Option<f32>, letter_spacing: Option<f32>, lines: Vec<Line>, rule: bool },
     Boxes(Vec<BoxDef>),
-    Text { lines: Vec<Line>, size: Option<f32>, align: Align, color: Option<[u8; 3]> },
+    Text { lines: Vec<Line>, size: Option<f32>, align: Align, color: Option<[u8; 3]>, style: TextStyle },
     /// `totals`: rows under the lines, each a label and a value per column.
-    Table { columns: Vec<Column>, rows: Vec<Vec<Cell>>, totals: Vec<TotalRow> },
-    Terms { title: Option<String>, rows: Vec<(String, Vec<Line>)> },
+    Table { columns: Vec<Column>, rows: Vec<Vec<Cell>>, totals: Vec<TotalRow>, style: TableStyle },
+    Terms { title: Option<String>, rows: Vec<(String, Vec<Line>)>, style: TermsStyle },
     Image { img: Img, width: Option<f32>, height: Option<f32>, align: Align },
     /// `text`: printed under the code.
     Barcode { code: Code, width: f32, height: f32, align: Align, text: Option<String> },
@@ -1254,6 +1684,8 @@ pub struct Doc {
     pub page: (f32, f32),
     pub margin: [f32; 4],
     pub footer: Option<String>,
+    pub page_header: Option<PageHeader>,
+    pub page_footer: Option<PageFooter>,
     pub color: [u8; 3],
     /// `style.fill`: title bars and table header cells drawn in this light
     /// colour with dark text, instead of `color` with white text.
@@ -1291,6 +1723,53 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
     resolve_with_barcode_budget(ddef, data, embeds, draft, crate::pdf::MAX_OPS)
 }
 
+fn color_at(def: &Value, key: &str) -> Option<[u8; 3]> {
+    def.get(key).and_then(Value::as_str).and_then(color)
+}
+
+fn size_at(def: &Value, key: &str) -> Option<f32> {
+    def.get(key).and_then(Value::as_f64).map(|s| s as f32)
+}
+
+fn enabled(def: &Value, key: &str) -> bool {
+    def.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+fn cell_lines(v: Option<&Value>, ctx: &Ctx) -> Vec<CellLine> {
+    resolved_lines(v, ctx).map(|(line, def)| CellLine {
+        line,
+        size: size_at(def, "size"),
+        color: color_at(def, "color"),
+        space_after: def.get("space_after").and_then(length),
+    }).collect()
+}
+
+fn money_value(val: &Value, mode: Option<&Value>) -> String {
+    let accounting = mode.and_then(Value::as_str) == Some("accounting");
+    let text = show(val, (accounting || mode.and_then(Value::as_bool) == Some(true)).then_some("money"));
+    if let Some(abs) = text.strip_prefix('-').filter(|_| accounting) {
+        format!("({abs})")
+    } else {
+        text
+    }
+}
+
+fn total_value(val: &Value, mode: Option<&Value>, prefix: &str) -> String {
+    let text = money_value(val, mode);
+    if prefix.is_empty() || text.is_empty() {
+        text
+    } else if let Some(value) = text.strip_prefix('(').filter(|_| mode.and_then(Value::as_str) == Some("accounting")) {
+        format!("({prefix} {value}")
+    } else {
+        format!("{prefix} {text}")
+    }
+}
+
+fn cell_value(val: &Value, mode: Option<&Value>) -> Vec<CellLine> {
+    let text = money_value(val, mode);
+    if text.is_empty() { vec![] } else { vec![vec![Run { text, bold: false }].into()] }
+}
+
 fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool, mut barcode_budget: usize) -> Result<Doc, String> {
     let null = Value::Null;
     let record = data.get("record").unwrap_or(&null);
@@ -1298,8 +1777,11 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
     let ctx = Ctx { record, doc, line: None };
     let lines: Vec<&Value> = data.get("lines").and_then(|l| l.as_array()).map(|l| l.iter().collect()).unwrap_or_default();
     let asset = |name: &str| -> Result<Img, String> {
+        if let Some(title) = embeds.placeholders.get(name) {
+            return Ok(Img { name: name.into(), mime: String::new(), bytes: Arc::default(), placeholder: Some(title.clone()) });
+        }
         match embeds.assets.get(name) {
-            Some((mime, bytes)) => Ok(Img { name: name.to_string(), mime: mime.clone(), bytes: bytes.clone() }),
+            Some((mime, bytes)) => Ok(Img { name: name.to_string(), mime: mime.clone(), bytes: bytes.clone(), placeholder: None }),
             None => Err(embeds.missing.get(name).cloned().unwrap_or_else(|| format!("asset `{}` is not available", name))),
         }
     };
@@ -1310,13 +1792,21 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
             let mut ids = vec![];
             crate::documents::image_files(record.get(f).unwrap_or(&null), &mut ids);
             if let Some((mime, bytes)) = ids.iter().find_map(|id| embeds.images.get(id)) {
-                return Ok(Some(Img { name: f.to_string(), mime: mime.clone(), bytes: bytes.clone() }));
+                return Ok(Some(Img { name: f.to_string(), mime: mime.clone(), bytes: bytes.clone(), placeholder: None }));
             }
         }
         match def.get("asset").and_then(|a| a.as_str()) {
             Some(a) => asset(a).map(Some),
             None => Ok(None),
         }
+    };
+    let small_image = |def: Option<&Value>, default_height: f32| -> Result<Option<SmallImage>, String> {
+        let Some(def) = def else { return Ok(None) };
+        let img = match def.as_str() {
+            Some(name) => Some(asset(name)?),
+            None => picture(def)?,
+        };
+        Ok(img.map(|img| SmallImage { img, height: def.get("height").and_then(length).unwrap_or(default_height) }))
     };
     let one = |v: Option<&Value>| -> String { v.and_then(|v| v.as_str()).and_then(|s| fill(s, &ctx)).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
     let page = ddef.get("page").cloned().unwrap_or(Value::Null);
@@ -1325,14 +1815,31 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
     let margin = page.get("margin").and_then(margins).unwrap_or(if receipt { [4.0 * MM; 4] } else { [14.0 * MM, 14.0 * MM, 18.0 * MM, 14.0 * MM] });
     let style = ddef.get("style").cloned().unwrap_or(Value::Null);
     let font = match style.get("font").and_then(|f| f.as_str()) {
-        Some(f) => Some(asset(f)?),
-        None => None,
+        Some(f) if !embeds.placeholders.contains_key(f) => Some(asset(f)?),
+        _ => None,
     };
     let mut out = Doc {
         title: doc.get("title").and_then(|t| t.as_str()).unwrap_or("Document").to_string(),
         page: page_size(size_name),
         margin,
         footer: page.get("footer").and_then(|f| f.as_str()).map(|f| f.to_string()),
+        page_header: match page.get("header") {
+            Some(h) => Some(PageHeader {
+                logo: small_image(h.get("logo"), 8.0 * MM)?,
+                lines: text_lines(h.get("text"), &ctx).into_iter().filter(|l| !plain(l).trim().is_empty()).collect(),
+                rule: enabled(h, "rule"),
+                skip_first: enabled(h, "skip_first"),
+                style: BandStyle::from_def(h),
+                bold_color: color_at(h, "bold_color"),
+            }),
+            None => None,
+        },
+        page_footer: page.get("footer").filter(|f| f.is_object()).map(|f| PageFooter {
+            text: f.get("text").and_then(Value::as_str).unwrap_or_default().into(),
+            align: align_of(f.get("align"), Align::Right),
+            rule: enabled(f, "rule"),
+            style: BandStyle::from_def(f),
+        }),
         color: style.get("color").and_then(|c| c.as_str()).and_then(color).unwrap_or([0x1d, 0x35, 0x57]),
         fill: style.get("fill").and_then(|c| c.as_str()).and_then(color),
         grid: style.get("grid").and_then(|g| g.as_bool()).unwrap_or(false),
@@ -1344,11 +1851,19 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
         bottom: vec![],
         draft,
     };
-    // the footer's own placeholders, page numbers aside
-    if let Some(f) = &out.footer {
-        let kept = f.replace("{page}", "\u{1}").replace("{pages}", "\u{2}");
-        out.footer = Some(fill(&kept, &ctx).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default().replace('\u{1}', "{page}").replace('\u{2}', "{pages}"));
+    if let Some(font) = style["font"].as_str().filter(|name| embeds.placeholders.contains_key(*name)) {
+        out.blocks.push(Block::Image { img: asset(font)?, width: None, height: None, align: Align::Left });
     }
+    // the footer's own placeholders, page numbers aside
+    let footer_text = |f: &str| {
+        let kept = f.replace("{page}", "\u{1}").replace("{pages}", "\u{2}");
+        fill(&kept, &ctx).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default().replace('\u{1}', "{page}").replace('\u{2}', "{pages}")
+    };
+    out.footer = out.footer.as_deref().map(footer_text);
+    if let Some(f) = &mut out.page_footer {
+        f.text = footer_text(&f.text);
+    }
+    let mut section = 0;
     for item in ddef.get("layout").and_then(|l| l.as_array()).into_iter().flatten() {
         let Some((kind, body, when)) = split_item(item) else { continue };
         if let Some(w) = when.and_then(|w| w.as_str()) {
@@ -1364,13 +1879,38 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
             "page_break" => Block::PageBreak,
             "spacer" => Block::Spacer(length(body.get("height").unwrap_or(&body)).unwrap_or(0.0)),
             "text" => match &body {
-                Value::Object(o) => Block::Text {
-                    lines: text_lines(o.get("text"), &ctx),
-                    size: o.get("size").and_then(|s| s.as_f64()).map(|s| s as f32),
-                    align: align_of(o.get("align"), Align::Left),
-                    color: o.get("color").and_then(|c| c.as_str()).and_then(color),
-                },
-                other => Block::Text { lines: text_lines(Some(other), &ctx), size: None, align: Align::Left, color: None },
+                Value::Object(o) => {
+                    let align = align_of(o.get("align"), Align::Left);
+                    let style = TextStyle {
+                        italic: enabled(&body, "italic"),
+                        bullet: o.get("list").and_then(Value::as_str) == Some("bullet"),
+                        keep_with_next: enabled(&body, "keep_with_next"),
+                        keep_with_previous: enabled(&body, "keep_with_previous"),
+                        space_above: o.get("space_above").and_then(length),
+                        space_below: o.get("space_below").and_then(length),
+                        rule_color: color_at(&body, "rule_color"),
+                        rule_gap: o.get("rule_gap").and_then(length),
+                        bullet_indent: o.get("bullet_indent").and_then(length),
+                        bullet_offset: o.get("bullet_offset").and_then(length),
+                        bullet_gap: o.get("bullet_gap").and_then(length),
+                        keep_items: enabled(&body, "keep_items"),
+                    };
+                    let mut lines = text_lines(o.get("text"), &ctx);
+                    let numbered = enabled(&body, "numbered");
+                    if numbered || style.italic || style.bullet || style.keep_with_next || style.keep_with_previous || style.rule_color.is_some() || align == Align::Justify {
+                        lines.retain(|line| !plain(line).trim().is_empty());
+                        if lines.is_empty() {
+                            continue;
+                        }
+                    }
+                    if numbered {
+                        section += 1;
+                        let bold = lines[0].first().is_some_and(|run| run.bold);
+                        lines[0].insert(0, Run { text: format!("{section}. "), bold });
+                    }
+                    Block::Text { lines, size: size_at(&body, "size"), align, color: color_at(&body, "color"), style }
+                }
+                other => Block::Text { lines: text_lines(Some(other), &ctx), size: None, align: Align::Left, color: None, style: TextStyle::default() },
             },
             "header" => Block::Header {
                 logo: match body.get("logo") {
@@ -1380,16 +1920,27 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                 },
                 title: one(body.get("title").map(|t| t.get("text").unwrap_or(t))),
                 bold: body.pointer("/title/bold").and_then(Value::as_bool).unwrap_or(true),
+                title_size: size_at(&body["title"], "size"),
+                letter_spacing: body.pointer("/title/letter_spacing").and_then(length),
                 lines: text_lines(body.get("text"), &ctx),
                 rule: body.get("rule").and_then(|r| r.as_bool()).unwrap_or(false),
             },
             "box" => {
                 bottom = body.get("at").and_then(|a| a.as_str()) == Some("bottom");
-                Block::Boxes(vec![box_of(&body, &ctx, &one)])
+                Block::Boxes(vec![box_of(&body, &ctx, &one, &small_image)?])
             }
-            "boxes" => Block::Boxes(body.as_array().into_iter().flatten().filter(|b| shown(b, &ctx)).map(|b| box_of(b, &ctx, &one)).collect()),
+            "boxes" => Block::Boxes(body.as_array().into_iter().flatten().filter(|b| shown(b, &ctx))
+                .map(|b| box_of(b, &ctx, &one, &small_image))
+                .collect::<Result<_, String>>()?),
             "terms" => Block::Terms {
                 title: body.get("title").map(|t| one(Some(t))).filter(|t| !t.is_empty()),
+                style: TermsStyle {
+                    label_fill: color_at(&body, "label_fill"),
+                    label_color: color_at(&body, "label_color"),
+                    padding_x: body.get("padding_x").and_then(length),
+                    padding_y: body.get("padding_y").and_then(length),
+                    middle: body["valign"].as_str() == Some("middle"),
+                },
                 rows: body
                     .get("rows")
                     .and_then(|r| r.as_array())
@@ -1423,15 +1974,27 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                         Block::Barcode { code, width, height, align: align_of(def.get("align"), Align::Left), text }
                     }
                     // the value itself, so the document still says what it is
-                    Err(e) => Block::Text { lines: vec![vec![Run { text: format!("{} ({} cannot be drawn: {})", value, kind, e), bold: false }]], size: None, align: Align::Left, color: None },
+                    Err(e) => Block::Text { lines: vec![vec![Run { text: format!("{} ({} cannot be drawn: {})", value, kind, e), bold: false }]], size: None, align: Align::Left, color: None, style: TextStyle::default() },
                 }
             }
             "table" => {
-                let cols: Vec<&Value> = body.get("columns").and_then(|c| c.as_array()).into_iter().flatten().filter(|c| shown(c, &ctx)).collect();
+                let filtered;
+                let inline = body.get("rows").and_then(Value::as_array);
+                let lines = if inline.is_some() {
+                    &[][..]
+                } else if let Some(src) = body.get("where").and_then(Value::as_str) {
+                    let expr = keelson_expr::parse(src).map_err(|e| format!("table.where: {}", e.0))?;
+                    filtered = lines.iter().copied().filter(|line| truthy(keelson_expr::eval(&expr, line))).collect::<Vec<_>>();
+                    &filtered
+                } else {
+                    &lines
+                };
+                let (column_indices, cols): (Vec<_>, Vec<_>) = body.get("columns").and_then(Value::as_array)
+                    .into_iter().flatten().enumerate().filter(|(_, c)| shown(c, &ctx)).unzip();
                 let columns: Vec<Column> = cols
                     .iter()
                     .map(|c| {
-                        let numeric = c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
+                        let numeric = enabled(c, "money") || c.get("money").and_then(Value::as_str) == Some("accounting");
                         let coded = c.get("barcode").is_some();
                         let align = align_of(c.get("align"), if numeric { Align::Right } else if coded { Align::Center } else { Align::Left });
                         let w = c.get("width").and_then(width).unwrap_or(if numeric || align == Align::Right { Width::Auto } else { Width::Share(1.0) });
@@ -1439,10 +2002,26 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                             .map(|lines| lines.iter().map(plain).collect::<Vec<_>>().join("\n")).unwrap_or_default();
                         let barcode = c.get("barcode").and_then(Value::as_str).map(str::to_string);
                         let w = if coded && c.get("width").is_none() { Width::Share(1.0) } else { w };
-                        Column { title, width: w, align, barcode }
+                        Column {
+                            title, width: w, align, barcode,
+                            fill: color_at(c, "fill"),
+                            alternate_fill: color_at(c, "alternate_fill"),
+                            color: color_at(c, "color"),
+                            middle: c.get("valign").and_then(Value::as_str) == Some("middle"),
+                            header_align: c.get("header_align").map(|a| align_of(Some(a), Align::Left)),
+                        }
                     })
                     .collect();
-                let mut rows = vec![];
+                let mut rows: Vec<Vec<Cell>> = inline.into_iter().flatten().map(|row| {
+                    column_indices.iter().map(|i| {
+                        let def = &row[*i];
+                        let lines = match def.get("value").and_then(Value::as_str) {
+                            Some(field) => cell_value(&ctx.get(field), def.get("money")),
+                            None => cell_lines(Some(def), &ctx),
+                        };
+                        Cell { lines, ..Cell::default() }
+                    }).collect()
+                }).collect();
                 let mut sums = vec![0.0f64; cols.len()];
                 let line_doc = |first| {
                     let mut fields = doc.as_object().cloned().unwrap_or_default();
@@ -1455,23 +2034,19 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                     let rc = Ctx { line: Some(l), doc: if index == 0 { &first_doc } else { &later_doc }, ..ctx };
                     let mut row = vec![];
                     for (i, c) in cols.iter().enumerate() {
-                        let money = c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
                         let mut cell = Cell::default();
                         if let Some(v) = c.get("value").and_then(|v| v.as_str()) {
                             let val = l.get(v).cloned().unwrap_or(Value::Null);
                             sums[i] += val.as_f64().unwrap_or(0.0);
-                            let t = show(&val, money.then_some("money"));
-                            if !t.is_empty() {
-                                cell.lines.push(vec![Run { text: t, bold: false }]);
-                            }
+                            cell.lines = cell_value(&val, c.get("money"));
                         } else {
-                            cell.lines = text_lines(c.get("text"), &rc);
+                            cell.lines = cell_lines(c.get("text"), &rc);
                         }
                         if let Some(b) = c.get("bullets").and_then(|b| b.as_str()) {
                             cell.bullets = bullet_lines(l.get(b).unwrap_or(&null));
                         }
                         if let Some(kind) = c.get("barcode").and_then(Value::as_str) {
-                            let value = cell.lines.iter().map(plain).collect::<Vec<_>>().join(" ");
+                            let value = cell.lines.iter().map(|l| plain(&l.line)).collect::<Vec<_>>().join(" ");
                             cell.code = crate::barcode::encode(kind, value.trim()).ok();
                             if let Some(code) = &cell.code {
                                 crate::pdf::charge_barcode(&mut barcode_budget, code)?;
@@ -1492,7 +2067,7 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                             .map(|field| bullet_lines(&ctx.get(field))).unwrap_or_default();
                         if !text.is_empty() || !bullets.is_empty() {
                             let mut row = vec![Cell::default(); columns.len()];
-                            row[0] = Cell { lines: text, bullets, code: None };
+                            row[0] = Cell { lines: text.into_iter().map(CellLine::from).collect(), bullets, code: None };
                             rows.push(row);
                         }
                     }
@@ -1505,13 +2080,18 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                 let mut totals = vec![];
                 for t in &defs {
                     let sums_def = t.get("sums").and_then(|s| s.as_object()).cloned().unwrap_or_default();
-                    let money_of = |c: &Value| c.get("money").and_then(|m| m.as_bool()).unwrap_or(false);
+                    let total_money = t.get("money");
                     let bold = t.get("bold").and_then(Value::as_bool).unwrap_or(true);
+                    let fill_color = color_at(t, "fill");
+                    let ink = color_at(t, "color");
+                    let size = size_at(t, "size");
+                    let keep_with_previous = enabled(t, "keep_with_previous");
                     match t.get("group").and_then(|g| g.as_str()) {
                         None => {
                             if !shown(t, &ctx) {
                                 continue;
                             }
+                            let prefix = one(t.get("prefix"));
                             let cells = cols
                                 .iter()
                                 .enumerate()
@@ -1519,35 +2099,34 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                                     let key = c.get("value").and_then(|v| v.as_str())?;
                                     let src = sums_def.get(key)?.as_str()?;
                                     let v = if src == "sum" { json!(sums[i]) } else { record.get(src).cloned().unwrap_or(Value::Null) };
-                                    Some(show(&v, money_of(c).then_some("money")))
+                                    Some(total_value(&v, total_money.or_else(|| c.get("money")), &prefix))
                                 })
                                 .collect();
-                            totals.push(TotalRow { label: one(t.get("label")), cells, bold });
+                            totals.push(TotalRow { label: one(t.get("label")), cells, bold, fill: fill_color, color: ink, after: None, size, keep_with_previous });
                         }
                         Some(g) => {
                             // one row per value of `g`, in the order the lines first show it;
                             // lines with no value in `g` are in no group
-                            let mut groups: Vec<(String, Value, Vec<f64>)> = vec![];
-                            for l in &lines {
+                            let mut groups: Vec<(Value, Vec<f64>, usize)> = vec![];
+                            let mut group_indices = std::collections::HashMap::new();
+                            for (index, l) in lines.iter().enumerate() {
                                 let raw = l.get(g).cloned().unwrap_or(Value::Null);
                                 let key = show(&raw, None);
                                 if key.trim().is_empty() {
                                     continue;
                                 }
-                                let at = match groups.iter().position(|x| x.0 == key) {
-                                    Some(i) => i,
-                                    None => {
-                                        groups.push((key, raw, vec![0.0; cols.len()]));
-                                        groups.len() - 1
-                                    }
-                                };
+                                let at = *group_indices.entry(key).or_insert_with(|| {
+                                    groups.push((raw, vec![0.0; cols.len()], index));
+                                    groups.len() - 1
+                                });
+                                groups[at].2 = index;
                                 for (i, c) in cols.iter().enumerate() {
                                     if let Some(v) = c.get("value").and_then(|v| v.as_str()) {
-                                        groups[at].2[i] += l.get(v).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        groups[at].1[i] += l.get(v).and_then(|x| x.as_f64()).unwrap_or(0.0);
                                     }
                                 }
                             }
-                            for (_, raw, gsums) in groups {
+                            for (raw, gsums, last) in groups {
                                 // the label and `when` see the record, with the group's value under `g`
                                 let mut seen = record.clone();
                                 if let Value::Object(o) = &mut seen {
@@ -1558,21 +2137,35 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
                                     continue;
                                 }
                                 let label = t.get("label").and_then(|v| v.as_str()).and_then(|s| fill(s, &gctx)).map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                                let prefix = t["prefix"].as_str().and_then(|p| fill(p, &gctx))
+                                    .map(|ls| ls.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default();
                                 let cells = cols
                                     .iter()
                                     .enumerate()
                                     .map(|(i, c)| {
                                         let key = c.get("value").and_then(|v| v.as_str())?;
                                         sums_def.get(key)?;
-                                        Some(show(&json!(gsums[i]), money_of(c).then_some("money")))
+                                        Some(total_value(&json!(gsums[i]), total_money.or_else(|| c.get("money")), &prefix))
                                     })
                                     .collect();
-                                totals.push(TotalRow { label, cells, bold });
+                                let after = (t.get("placement").and_then(Value::as_str) == Some("after_group")).then_some(last);
+                                totals.push(TotalRow { label, cells, bold, fill: fill_color, color: ink, after, size, keep_with_previous });
                             }
                         }
                     }
                 }
-                Block::Table { columns, rows, totals }
+                let style = TableStyle {
+                    grid_color: color_at(&body, "grid_color"),
+                    padding_x: body.get("padding_x").and_then(length),
+                    padding_y: body.get("padding_y").and_then(length),
+                    header_align: body.get("header_align").map(|a| align_of(Some(a), Align::Left)),
+                    hide_header: body.get("header").and_then(Value::as_bool) == Some(false),
+                    inline_rows: inline.is_some(),
+                    header_size: size_at(&body, "header_size"),
+                    keep_together: enabled(&body, "keep_together"),
+                    middle: body["valign"].as_str() == Some("middle"),
+                };
+                Block::Table { columns, rows, totals, style }
             }
             _ => continue,
         };
@@ -1585,24 +2178,51 @@ fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draf
     Ok(out)
 }
 
-fn box_of(b: &Value, ctx: &Ctx, one: &dyn Fn(Option<&Value>) -> String) -> BoxDef {
+fn box_of(
+    b: &Value, ctx: &Ctx, one: &dyn Fn(Option<&Value>) -> String,
+    small_image: &dyn Fn(Option<&Value>, f32) -> Result<Option<SmallImage>, String>,
+) -> Result<BoxDef, String> {
     let mut sections = vec![Section { title: b.get("title").map(|t| one(Some(t))), lines: text_lines(b.get("text"), ctx) }];
     if let Some(t) = b.get("then") {
         sections.push(Section { title: t.get("title").map(|x| one(Some(x))), lines: text_lines(t.get("text"), ctx) });
     }
-    BoxDef {
+    let entries = b.get("entries").and_then(Value::as_array).map(|entries| {
+        entries.iter().filter(|entry| shown(entry, ctx)).map(|entry| {
+            Ok(BoxEntry {
+                lines: text_lines(entry.get("text"), ctx),
+                image: small_image(entry.get("image"), 12.0 * MM)?,
+                min_height: entry.get("min_height").and_then(length).unwrap_or(0.0),
+                space_above: entry.get("space_above").and_then(length).unwrap_or(0.0),
+                rule_above: color_at(entry, "rule_above"),
+                rule_width: entry.get("rule_width").and_then(length),
+                rule_gap: entry.get("rule_gap").and_then(length).unwrap_or(0.0),
+                align_bottom: enabled(entry, "align_bottom"),
+                size: size_at(entry, "size"),
+                color: color_at(entry, "color"),
+            })
+        }).collect::<Result<Vec<_>, String>>()
+    }).transpose()?;
+    Ok(BoxDef {
         share: b.get("width").and_then(|w| w.as_f64()).unwrap_or(1.0) as f32,
         sections,
         note: text_lines(b.get("note"), ctx),
         align: align_of(b.get("align"), Align::Left),
         joined: b.get("joined").and_then(|j| j.as_bool()).unwrap_or(false),
         panel: b.get("panel").and_then(|p| p.as_bool()).unwrap_or(false),
-    }
+        fill: color_at(b, "fill"),
+        color: color_at(b, "color"),
+        image: small_image(b.get("image"), 12.0 * MM)?,
+        appearance: BoxAppearance {
+            borderless: b["border"].as_bool() == Some(false),
+            padding: b.get("padding").and_then(length),
+            entries,
+        },
+    })
 }
 
 // ---- HTML
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
 }
 
@@ -1614,11 +2234,14 @@ fn lines_html(ls: &[Line]) -> String {
     ls.iter().map(line_html).collect::<Vec<_>>().join("<br>\n")
 }
 
-fn hex(c: [u8; 3]) -> String {
+pub(crate) fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
 fn img_html(img: &Img, style: &str, alt: &str) -> String {
+    if let Some(title) = &img.placeholder {
+        return format!("<span class=\"keelson-asset-placeholder\" style=\"display:inline-flex;align-items:center;justify-content:center;background:#ddd;color:#333;padding:6pt;box-sizing:border-box;{style}\">{}</span>", esc(title));
+    }
     format!("<img src=\"{}\" alt=\"{}\" style=\"{}\">", crate::assets::data_url(&img.mime, &img.bytes), esc(alt), style)
 }
 
@@ -1669,16 +2292,77 @@ fn pt(x: f32) -> String {
 }
 
 /// The document as an HTML page: what the viewer shows and a browser prints.
-pub fn html(d: &Doc) -> String {
+pub fn html(d: &Doc) -> Result<String, String> {
     let c = hex(d.color);
     let (w, h) = d.page;
     let size = if h > 0.0 { format!("{} {}", pt(w), pt(h)) } else { format!("{} auto", pt(w)) };
-    let footer = d.footer.as_deref().map(|f| format!(" @bottom-right {{ content: {}; font: 8pt Arial, Helvetica, sans-serif; color: #555; }}", footer_css(f))).unwrap_or_default();
+    let mut footer = d.footer.as_deref().map(|f| format!(" @bottom-right {{ content: {}; font: 8pt Arial, Helvetica, sans-serif; color: #555; }}", footer_css(f))).unwrap_or_default();
+    let mut margins = d.margin;
+    let mut running = String::new();
+    let mut first = String::new();
+    let mut screen_header = String::new();
+    if d.page_header.is_some() || d.page_footer.is_some() {
+        let bands = crate::pdf::print_bands(d)?;
+        margins[0] = bands.top;
+        margins[2] = bands.bottom;
+        let width = pt(w - d.margin[1] - d.margin[3]);
+        if let Some(svg) = bands.header_svg {
+            let url = crate::assets::data_url("image/svg+xml", svg.as_bytes());
+            let header = d.page_header.as_ref().unwrap();
+            let position = header.style.offset.map(|offset| format!("vertical-align: top; padding-top: {};", pt(offset)))
+                .unwrap_or_else(|| "vertical-align: bottom; padding-bottom: 3mm;".into());
+            running = format!(" @top-center {{ content: url(\"{url}\"); {position} width: {width}; }}");
+            if header.skip_first {
+                first = format!("@page :first {{ margin-top: {}; @top-center {{ content: none; }} }}\n", pt(d.margin[0]));
+            }
+            let logo = header.logo.as_ref().map(|l| img_html(&l.img, &format!("height:{};max-width:100%;object-fit:contain;", pt(l.height)), "Logo")).unwrap_or_default();
+            let mut rule_style = String::new();
+            if header.rule {
+                css_color(&mut rule_style, "border-color", header.style.rule_color);
+                if let Some(gap) = header.style.rule_gap {
+                    rule_style.push_str(&format!("padding-bottom:{};", pt(gap)));
+                }
+            }
+            let mut ink = String::new();
+            css_color(&mut ink, "color", header.style.color);
+            if let Some(size) = header.style.size {
+                ink.push_str(&format!("font-size:{};", pt(size)));
+            }
+            let text = match header.bold_color {
+                Some(color) => header.lines.iter().map(|line| line.iter().map(|run| {
+                    if run.bold {
+                        format!("<b style=\"color:{}\">{}</b>", hex(color), esc(&run.text))
+                    } else {
+                        esc(&run.text)
+                    }
+                }).collect::<String>()).collect::<Vec<_>>().join("<br>"),
+                None => lines_html(&header.lines),
+            };
+            screen_header = format!("<div class=\"blk top running-header{}\"{}><div style=\"max-width:40%\">{logo}</div><div class=\"who\"{}>{text}</div></div>\n",
+                if header.rule { " rule" } else { "" }, inline_style(&rule_style), inline_style(&ink));
+        }
+        if let Some(f) = &d.page_footer {
+            if bands.footer_visible {
+                let align = align_css(f.align);
+                let content = if f.text.trim().is_empty() { "\"\"".into() } else { footer_css(&f.text) };
+                let rule = if f.rule {
+                    let color = f.style.rule_color.map(hex).unwrap_or_else(|| "#808080".into());
+                    let gap = f.style.rule_gap.map(pt).unwrap_or_else(|| "2mm".into());
+                    format!("border-top: 0.75pt solid {color}; padding-top: {gap};")
+                } else { String::new() };
+                let size = f.style.size.map(pt).unwrap_or_else(|| "8pt".into());
+                let color = f.style.color.map(hex).unwrap_or_else(|| "#555".into());
+                let position = f.style.offset.map(|offset| format!("vertical-align: bottom; width: {width}; margin-bottom: {};", pt(offset)))
+                    .unwrap_or_else(|| format!("vertical-align: top; width: {width}; margin-top: 3mm;"));
+                footer = format!(" @bottom-center {{ content: {content}; font: {size}/{leading} Arial, Helvetica, sans-serif; color: {color}; text-align: {align}; {position} {rule} }}", leading = d.leading);
+            }
+        }
+    }
     let mut o = String::new();
     o.push_str("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>");
     o.push_str(&esc(&d.title));
     o.push_str("</title>\n<style>\n");
-    o.push_str(&format!("@page {{ size: {}; margin: {} {} {} {};{} }}\n", size, pt(d.margin[0]), pt(d.margin[1]), pt(d.margin[2]), pt(d.margin[3]), footer));
+    o.push_str(&format!("@page {{ size: {}; margin: {} {} {} {};{}{} }}\n{}", size, pt(margins[0]), pt(margins[1]), pt(margins[2]), pt(margins[3]), running, footer, first));
     o.push_str(&format!(
         "body {{ font: {}/{} Arial, Helvetica, sans-serif; color: #222; margin: 0; }}\n\
 .sheet {{ max-width: {}; margin: 0 auto; padding: 8mm 0; }}\n\
@@ -1727,9 +2411,24 @@ h3 {{ font-size: 9pt; letter-spacing: 1px; color: {c}; margin: 0 0 2mm; }}\n\
     if d.grid {
         o.push_str(".boxes { align-items: flex-start; }\n.box { border-color: #222; }\n.lines th, .lines td { border: 1px solid #222; }\n.lines th, .lines th.r { text-align: center; }\n.total td { border-top: 1px solid #222; }\n.total td.lab { text-align: right; }\n");
     }
+    if !screen_header.is_empty() {
+        o.push_str("@media print { .running-header { display: none; } }\n");
+    }
     o.push_str("</style></head>\n<body><div class=\"sheet\">\n");
-    for b in d.blocks.iter() {
+    if d.page_header.as_ref().is_some_and(|h| !h.skip_first) {
+        o.push_str(&screen_header);
+    }
+    let mut chapter = false;
+    for (i, b) in d.blocks.iter().enumerate() {
         o.push_str(&block_html(b, d));
+        if matches!(b, Block::PageBreak) {
+            if chapter && d.blocks[i + 1..].iter().any(|b| !matches!(b, Block::PageBreak)) {
+                o.push_str(&screen_header);
+            }
+            chapter = false;
+        } else {
+            chapter = true;
+        }
     }
     for b in d.bottom.iter() {
         o.push_str("<div class=\"bottom\">");
@@ -1737,7 +2436,7 @@ h3 {{ font-size: 9pt; letter-spacing: 1px; color: {c}; margin: 0 0 2mm; }}\n\
         o.push_str("</div>");
     }
     o.push_str("</div></body></html>\n");
-    o
+    Ok(o)
 }
 
 /// A code in a table cell: a 1D code 0.25 mm a module and 9 mm tall, a QR code 16 mm.
@@ -1753,14 +2452,38 @@ fn align_class(a: Align) -> &'static str {
         Align::Left => "",
         Align::Center => "c",
         Align::Right => "r",
+        Align::Justify => "",
     }
+}
+
+fn align_css(a: Align) -> &'static str {
+    match a {
+        Align::Left => "left",
+        Align::Center => "center",
+        Align::Right => "right",
+        Align::Justify => "justify",
+    }
+}
+
+fn css_color(style: &mut String, property: &str, value: Option<[u8; 3]>) {
+    if let Some(c) = value {
+        style.push_str(&format!("{property}:{};", hex(c)));
+    }
+}
+
+fn inline_style(style: &str) -> String {
+    if style.is_empty() { String::new() } else { format!(" style=\"{style}\"") }
+}
+
+fn paragraphs_html(lines: impl IntoIterator<Item = String>) -> String {
+    lines.into_iter().map(|line| format!("<div>{line}</div>")).collect()
 }
 
 fn block_html(b: &Block, d: &Doc) -> String {
     match b {
         Block::PageBreak => "<div class=\"pb\"></div>\n".to_string(),
         Block::Spacer(h) => format!("<div style=\"height:{}\"></div>\n", pt(*h)),
-        Block::Text { lines, size, align, color } => {
+        Block::Text { lines, size, align, color, style } => {
             let mut st = String::new();
             if let Some(s) = size {
                 st.push_str(&format!("font-size:{};", pt(*s)));
@@ -1768,14 +2491,76 @@ fn block_html(b: &Block, d: &Doc) -> String {
             if let Some(c) = color {
                 st.push_str(&format!("color:{};", hex(*c)));
             }
-            format!("<div class=\"blk {}\" style=\"{}\">{}</div>\n", align_class(*align), st, lines_html(lines))
+            if style.italic {
+                st.push_str("font-style:italic;");
+            }
+            if style.keep_with_next {
+                st.push_str("break-inside:avoid;break-after:avoid;page-break-after:avoid;");
+            }
+            if style.keep_with_previous {
+                st.push_str("break-inside:avoid;break-before:avoid;");
+            }
+            if let Some(above) = style.space_above {
+                st.push_str(&format!("margin-top:{};", pt(above)));
+            }
+            if let Some(below) = style.space_below {
+                st.push_str(&format!("margin-bottom:{};", pt(below)));
+            }
+            if let Some(color) = style.rule_color {
+                st.push_str(&format!("border-bottom:0.75pt solid {};", hex(color)));
+                if let Some(gap) = style.rule_gap {
+                    st.push_str(&format!("padding-bottom:{};", pt(gap)));
+                }
+            }
+            if *align == Align::Justify {
+                st.push_str("text-align:justify;text-align-last:left;");
+            }
+            let text = if style.bullet {
+                let offset = style.bullet_offset.map(|offset| offset.min(style.bullet_indent.unwrap_or(4.0 * MM)));
+                let items: String = lines.iter().enumerate().map(|(i, line)| {
+                    let mut st = style.bullet_gap.filter(|_| i > 0)
+                        .map(|gap| format!("margin-top:{};", pt(gap))).unwrap_or_default();
+                    if style.keep_items {
+                        st.push_str("break-inside:avoid;");
+                    }
+                    let marker = offset.map(|offset| {
+                        st.push_str("position:relative;list-style:none;");
+                        let x = offset - style.bullet_indent.unwrap_or(4.0 * MM);
+                        format!("<span aria-hidden=\"true\" style=\"position:absolute;left:{x}pt;\">•</span>")
+                    }).unwrap_or_default();
+                    format!("<li{}>{marker}{}</li>", inline_style(&st), line_html(line))
+                }).collect();
+                let indent = style.bullet_indent.map(pt).unwrap_or_else(|| "4mm".into());
+                format!("<ul style=\"margin:0;padding-left:{indent};\">{items}</ul>")
+            } else if *align == Align::Justify {
+                paragraphs_html(lines.iter().map(line_html))
+            } else {
+                lines_html(lines)
+            };
+            format!("<div class=\"blk {}\" style=\"{}\">{text}</div>\n", align_class(*align), st)
         }
-        Block::Header { logo, title, bold, lines, rule } => {
+        Block::Header { logo, title, bold, title_size, letter_spacing, lines, rule } => {
             let img = logo.as_ref().map(|l| img_html(l, "", &d.title)).unwrap_or_default();
             let heading = if title.is_empty() {
                 String::new()
             } else {
-                let style = if *bold { "" } else { " style=\"font-size:24pt;font-weight:normal;letter-spacing:normal;\"" };
+                let mut st = String::new();
+                if let Some(size) = title_size {
+                    st.push_str(&format!("font-size:{};", pt(*size)));
+                } else if !*bold {
+                    st.push_str("font-size:24pt;");
+                }
+                if !*bold && letter_spacing.is_none() {
+                    st.push_str("font-weight:normal;letter-spacing:normal;");
+                } else {
+                    if !*bold {
+                        st.push_str("font-weight:normal;");
+                    }
+                    if let Some(spacing) = letter_spacing {
+                        st.push_str(&format!("letter-spacing:{};", pt(*spacing)));
+                    }
+                }
+                let style = inline_style(&st);
                 format!("<h1{}>{}</h1>", style, esc(title))
             };
             format!("<div class=\"blk top{}\"><div>{}</div><div class=\"who\">{}{}</div></div>\n", if *rule { " rule" } else { "" }, img, heading, lines_html(lines))
@@ -1789,7 +2574,11 @@ fn block_html(b: &Block, d: &Doc) -> String {
                     _ => groups.push(vec![bx]),
                 }
             }
-            let mut o = String::from("<div class=\"blk boxes\">");
+            let mut o = if boxes.iter().any(|b| b.appearance.entries.is_some()) {
+                String::from("<div class=\"blk boxes\" style=\"break-inside:avoid;\">")
+            } else {
+                String::from("<div class=\"blk boxes\">")
+            };
             for g in groups {
                 let share: f32 = g.iter().map(|b| b.share).sum();
                 let has_note = g.iter().any(|b| !b.note.is_empty());
@@ -1799,22 +2588,77 @@ fn block_html(b: &Block, d: &Doc) -> String {
                 o.push_str(&format!("<div class=\"group\" style=\"flex:{}\">", share));
                 for bx in &g {
                     let mut st = format!("flex:{};", bx.share);
+                    css_color(&mut st, "background-color", bx.fill);
+                    css_color(&mut st, "color", bx.color);
+                    if bx.fill.is_some() {
+                        st.push_str("print-color-adjust:exact;-webkit-print-color-adjust:exact;");
+                    }
                     if bx.align != Align::Left {
                         st.push_str(&format!("text-align:{};", if bx.align == Align::Center { "center" } else { "right" }));
                     }
+                    if bx.appearance.borderless && !bx.panel {
+                        st.push_str("border:0;");
+                    }
+                    if let Some(padding) = bx.appearance.padding {
+                        st.push_str(&format!("padding:{};", pt(padding)));
+                    }
                     o.push_str(&format!("<div class=\"box{}\" style=\"{}\">", if bx.panel { " panel" } else { "" }, st));
-                    for s in &bx.sections {
-                        if let Some(t) = &s.title {
-                            o.push_str(&format!("<h2>{}</h2>", esc(t)));
+                    if let Some(entries) = &bx.appearance.entries {
+                        for entry in entries {
+                            let mut st = format!("padding:0;min-height:{};margin-top:{};", pt(entry.min_height), pt(entry.space_above));
+                            css_color(&mut st, "color", entry.color);
+                            if let Some(size) = entry.size {
+                                st.push_str(&format!("font-size:{};", pt(size)));
+                            }
+                            if let Some(color) = entry.rule_above {
+                                let width = entry.rule_width.map(pt).unwrap_or_else(|| "0.75pt".into());
+                                st.push_str(&format!("border-top:{width} solid {};", hex(color)));
+                                if entry.rule_gap > 0.0 {
+                                    st.push_str(&format!("padding-top:{};", pt(entry.rule_gap)));
+                                }
+                            }
+                            if entry.align_bottom {
+                                st.push_str("display:flex;flex-direction:column;justify-content:flex-end;");
+                            }
+                            o.push_str(&format!("<div style=\"{st}\">"));
+                            if let Some(image) = &entry.image {
+                                let inset = (entry.min_height - image.height).max(0.0) / 2.0;
+                                let style = format!("display:block;width:100%;height:{};margin-block:{};max-width:100%;object-fit:contain;object-position:{} center;",
+                                    pt(image.height), pt(inset), align_css(bx.align));
+                                o.push_str(&img_html(&image.img, &style, &image.img.name));
+                            }
+                            let text = lines_html(&entry.lines);
+                            if entry.align_bottom && !text.is_empty() {
+                                o.push_str(&format!("<span>{text}</span>"));
+                            } else {
+                                o.push_str(&text);
+                            }
+                            o.push_str("</div>");
                         }
-                        o.push_str(&format!("<div>{}</div>", lines_html(&s.lines)));
+                    } else {
+                        let child_style = bx.appearance.padding.map(|_| " style=\"padding:0;\"").unwrap_or("");
+                        for s in &bx.sections {
+                            if let Some(t) = &s.title {
+                                let mut st = String::new();
+                                css_color(&mut st, "color", bx.color);
+                                o.push_str(&format!("<h2{}>{}</h2>", inline_style(&st), esc(t)));
+                            }
+                            o.push_str(&format!("<div{child_style}>{}</div>", lines_html(&s.lines)));
+                        }
+                        if let Some(image) = &bx.image {
+                            let style = format!("height:{};max-width:100%;object-fit:contain;object-position:{} center;",
+                                pt(image.height), align_css(bx.align));
+                            o.push_str(&format!("<div{child_style}>{}</div>", img_html(&image.img, &style, "Signature")));
+                        }
                     }
                     o.push_str("</div>");
                 }
                 o.push_str("</div>");
                 if has_note {
                     for bx in g.iter().filter(|b| !b.note.is_empty()) {
-                        o.push_str(&format!("<div class=\"box-note\" style=\"margin-top:1.5mm;overflow-wrap:anywhere;\">{}</div>", lines_html(&bx.note)));
+                        let mut st = String::from("margin-top:1.5mm;overflow-wrap:anywhere;");
+                        css_color(&mut st, "color", bx.color);
+                        o.push_str(&format!("<div class=\"box-note\" style=\"{st}\">{}</div>", lines_html(&bx.note)));
                     }
                     o.push_str("</div>");
                 }
@@ -1822,14 +2666,30 @@ fn block_html(b: &Block, d: &Doc) -> String {
             o.push_str("</div>\n");
             o
         }
-        Block::Terms { title, rows } => {
+        Block::Terms { title, rows, style } => {
             let mut o = String::from("<div class=\"blk\">");
             if let Some(t) = title {
                 o.push_str(&format!("<h3>{}</h3>", esc(t)));
             }
             o.push_str("<table class=\"terms\">");
+            let mut cells = String::new();
+            if let Some(padding) = style.padding_x {
+                cells.push_str(&format!("padding-inline:{};", pt(padding)));
+            }
+            if let Some(padding) = style.padding_y {
+                cells.push_str(&format!("padding-block:{};", pt(padding)));
+            }
+            if style.middle {
+                cells.push_str("vertical-align:middle;");
+            }
+            let mut labels = cells.clone();
+            css_color(&mut labels, "background-color", style.label_fill);
+            css_color(&mut labels, "color", style.label_color);
+            if style.label_fill.is_some() {
+                labels.push_str("print-color-adjust:exact;-webkit-print-color-adjust:exact;");
+            }
             for (l, v) in rows {
-                o.push_str(&format!("<tr><td>{}</td><td>{}</td></tr>", esc(l), lines_html(v)));
+                o.push_str(&format!("<tr><td{}>{}</td><td{}>{}</td></tr>", inline_style(&labels), esc(l), inline_style(&cells), lines_html(v)));
             }
             o.push_str("</table></div>\n");
             o
@@ -1848,7 +2708,7 @@ fn block_html(b: &Block, d: &Doc) -> String {
             let caption = text.as_ref().map(|t| format!("<div class=\"code-text\" style=\"width:{}\">{}</div>", pt(*width), esc(t))).unwrap_or_default();
             format!("<div class=\"blk {}\"><div class=\"code\">{}{}</div></div>\n", align_class(*align), crate::barcode::svg(code, *width, *height), caption)
         }
-        Block::Table { columns, rows, totals } => {
+        Block::Table { columns, rows, totals, style } => {
             let cls = |c: &Column| {
                 let mut v = vec![align_class(c.align)];
                 if c.width == Width::Auto {
@@ -1856,49 +2716,149 @@ fn block_html(b: &Block, d: &Doc) -> String {
                 }
                 v.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ")
             };
-            let style = |c: &Column| match c.width {
-                Width::Percent(p) => format!(" style=\"width:{:.1}%\"", p * 100.0),
-                Width::Fixed(f) => format!(" style=\"width:{}\"", pt(f)),
+            let width = |c: &Column| match c.width {
+                Width::Percent(p) => format!("width:{:.1}%", p * 100.0),
+                Width::Fixed(f) => format!("width:{}", pt(f)),
                 _ => String::new(),
             };
-            let mut o = String::from("<div class=\"blk\"><table class=\"lines\"><thead><tr>");
-            for c in columns {
-                o.push_str(&format!("<th class=\"{}\"{}>{}</th>", cls(c), style(c), esc(&c.title).replace('\n', "<br>")));
-            }
-            o.push_str("</tr></thead><tbody>\n");
-            for r in rows {
-                o.push_str("<tr>");
-                for (c, cell) in columns.iter().zip(r) {
-                    o.push_str(&format!("<td class=\"{}\">", cls(c)));
-                    if let Some(code) = &cell.code {
-                        let (w, h) = cell_code_size(code);
-                        o.push_str(&format!("<div><div class=\"code\">{}</div></div>", crate::barcode::svg(code, w, h)));
-                    }
-                    o.push_str(&lines_html(&cell.lines));
-                    if !cell.bullets.is_empty() {
-                        o.push_str("<ul>");
-                        for b in &cell.bullets {
-                            o.push_str(&format!("<li>{}</li>", esc(b)));
-                        }
-                        o.push_str("</ul>");
-                    }
-                    o.push_str("</td>");
+            let edges = |st: &mut String| {
+                if let Some(px) = style.padding_x {
+                    st.push_str(&format!("padding-inline:{};", pt(px)));
                 }
-                o.push_str("</tr>\n");
+                if let Some(py) = style.padding_y {
+                    st.push_str(&format!("padding-block:{};", pt(py)));
+                }
+                css_color(st, "border-color", style.grid_color);
+            };
+            let keep_table = if style.keep_together { " style=\"break-inside:avoid;\"" } else { "" };
+            let mut o = format!("<div class=\"blk\"{keep_table}><table class=\"lines\">");
+            if style.hide_header || style.inline_rows {
+                let shares: f32 = columns.iter().filter_map(|c| match c.width { Width::Share(s) => Some(s), _ => None }).sum();
+                let all_shares = columns.iter().all(|c| matches!(c.width, Width::Share(_)));
+                o.push_str("<colgroup>");
+                for c in columns {
+                    let st = match c.width {
+                        Width::Share(s) if all_shares => format!("width:{:.1}%", 100.0 * s / shares),
+                        _ => width(c),
+                    };
+                    o.push_str(&format!("<col{}>", inline_style(&st)));
+                }
+                o.push_str("</colgroup>");
             }
-            for (n, TotalRow { label, cells, bold }) in totals.iter().enumerate() {
+            if !style.hide_header {
+                o.push_str("<thead><tr>");
+                for c in columns {
+                    let mut st = width(c);
+                    let has_edges = style.padding_x.is_some() || style.padding_y.is_some() || style.grid_color.is_some();
+                    let align = c.header_align.or(style.header_align);
+                    if !st.is_empty() && (has_edges || align.is_some() || style.header_size.is_some() || style.middle) {
+                        st.push(';');
+                    }
+                    edges(&mut st);
+                    if let Some(a) = align {
+                        st.push_str(&format!("text-align:{};", align_css(a)));
+                    }
+                    if let Some(size) = style.header_size {
+                        st.push_str(&format!("font-size:{};", pt(size)));
+                    }
+                    if style.middle {
+                        st.push_str("vertical-align:middle;");
+                    }
+                    o.push_str(&format!("<th class=\"{}\"{}>{}</th>", cls(c), inline_style(&st), esc(&c.title).replace('\n', "<br>")));
+                }
+                o.push_str("</tr></thead>");
+            }
+            o.push_str("<tbody>\n");
+            let mut table_rows = table_rows(rows, totals).peekable();
+            while let Some(row) = table_rows.next() {
+                let keep = matches!(table_rows.peek(), Some(TableRow::Total(total, _)) if total.keep_with_previous);
+                let keep = if keep { " style=\"break-after:avoid;\"" } else { "" };
+                let (TotalRow { label, cells, bold, fill, color, size, .. }, first_total) = match row {
+                    TableRow::Total(total, first) => (total, first),
+                    TableRow::Body(index, r) => {
+                        o.push_str(&format!("<tr{keep}>"));
+                        for (c, cell) in columns.iter().zip(r) {
+                            let mut st = String::new();
+                            edges(&mut st);
+                            css_color(&mut st, "color", c.color);
+                            let fill = c.row_fill(index);
+                            css_color(&mut st, "background-color", fill);
+                            if fill.is_some() {
+                                st.push_str("print-color-adjust:exact;-webkit-print-color-adjust:exact;");
+                            }
+                            if c.middle || style.middle {
+                                st.push_str("vertical-align:middle;");
+                            }
+                            if c.align == Align::Justify {
+                                st.push_str("text-align:justify;text-align-last:left;");
+                            }
+                            o.push_str(&format!("<td class=\"{}\"{}>", cls(c), inline_style(&st)));
+                            if let Some(code) = &cell.code {
+                                let (w, h) = cell_code_size(code);
+                                o.push_str(&format!("<div><div class=\"code\">{}</div></div>", crate::barcode::svg(code, w, h)));
+                            }
+                            let paragraphs = c.align == Align::Justify || cell.lines.iter().any(|l| l.size.is_some() || l.space_after.is_some());
+                            let lines = cell.lines.iter().map(|l| {
+                                let text = line_html(&l.line);
+                                let mut st = String::new();
+                                if let Some(size) = l.size {
+                                    st.push_str(&format!("font-size:{};", pt(size)));
+                                }
+                                css_color(&mut st, "color", l.color);
+                                if let Some(gap) = l.space_after {
+                                    st.push_str(&format!("margin-bottom:{};", pt(gap)));
+                                }
+                                if paragraphs {
+                                    format!("<div{}>{text}</div>", inline_style(&st))
+                                } else if st.is_empty() {
+                                    text
+                                } else {
+                                    format!("<span style=\"{st}\">{text}</span>")
+                                }
+                            });
+                            o.push_str(&lines.collect::<Vec<_>>().join(if paragraphs { "" } else { "<br>\n" }));
+                            if !cell.bullets.is_empty() {
+                                o.push_str("<ul>");
+                                for b in &cell.bullets {
+                                    o.push_str(&format!("<li>{}</li>", esc(b)));
+                                }
+                                o.push_str("</ul>");
+                            }
+                            o.push_str("</td>");
+                        }
+                        o.push_str("</tr>\n");
+                        continue;
+                    }
+                };
                 let first = cells.iter().position(|c| c.is_some()).unwrap_or(cells.len());
-                let class = if n == 0 { "total" } else { "total more" };
-                let weight = if *bold { "" } else { " style=\"font-weight:normal;\"" };
-                o.push_str(&format!("<tr class=\"{}\">", class));
+                let class = if first_total { "total" } else { "total more" };
+                let mut st = String::new();
+                edges(&mut st);
+                if !*bold {
+                    st.push_str("font-weight:normal;");
+                }
+                if let Some(size) = size {
+                    st.push_str(&format!("font-size:{};", pt(*size)));
+                }
+                if style.middle {
+                    st.push_str("vertical-align:middle;");
+                }
+                css_color(&mut st, "color", *color);
+                css_color(&mut st, "background-color", *fill);
+                if fill.is_some() {
+                    st.push_str("print-color-adjust:exact;-webkit-print-color-adjust:exact;");
+                }
+                let attrs = inline_style(&st);
+                o.push_str(&format!("<tr class=\"{class}\"{keep}>"));
                 if d.grid && first >= 2 {
                     // the label beside its sums, the first column left empty
-                    o.push_str(&format!("<td></td><td class=\"lab\" colspan=\"{}\"{}>{}</td>", first - 1, weight, esc(label)));
+                    let blank_attrs = if fill.is_some() || style.grid_color.is_some() { attrs.as_str() } else { "" };
+                    o.push_str(&format!("<td{blank_attrs}></td><td class=\"lab\" colspan=\"{}\"{}>{}</td>", first - 1, attrs, esc(label)));
                 } else if first > 0 {
-                    o.push_str(&format!("<td colspan=\"{}\"{}>{}</td>", first, weight, esc(label)));
+                    o.push_str(&format!("<td colspan=\"{}\"{}>{}</td>", first, attrs, esc(label)));
                 }
                 for (c, v) in columns.iter().zip(cells).skip(first) {
-                    o.push_str(&format!("<td class=\"{}\"{}>{}</td>", cls(c), weight, esc(v.as_deref().unwrap_or(""))));
+                    o.push_str(&format!("<td class=\"{}\"{}>{}</td>", cls(c), attrs, esc(v.as_deref().unwrap_or(""))));
                 }
                 o.push_str("</tr>\n");
             }
@@ -1986,10 +2946,58 @@ mod tests {
         let budget = rects("code128", "sample") + rects("qr", "label");
         let embeds = Embeds::default();
         let doc = resolve_with_barcode_budget(&ddef, &data, &embeds, false, budget).unwrap();
-        assert_eq!(html(&doc).matches("<svg").count(), 2);
+        assert_eq!(html(&doc).unwrap().matches("<svg").count(), 2);
         assert!(crate::pdf::render(&doc).is_ok());
         let refused = resolve_with_barcode_budget(&ddef, &data, &embeds, false, budget - 1).err().unwrap();
         assert!(refused.contains("too large to draw") && refused.contains("drawing commands"), "{refused}");
+    }
+
+    #[test]
+    fn blocks_table_where_sets_rows_first_line_and_totals() {
+        let mut layout = json!({"layout": [{"table": {
+            "rows": "lines",
+            "columns": [
+                {"text": [{"text": "First item", "when": "doc.first_line"}, "{item}"]},
+                {"value": "amount", "money": true}
+            ],
+            "total": [
+                {"label": "{group_name} total", "group": "group_name", "sums": {"amount": "sum"}},
+                {"label": "Grand total", "sums": {"amount": "sum"}}
+            ],
+            "notes": [{"text": "{note}"}]
+        }}]});
+        let data = json!({"record": {"note": "Record note", "included": false}, "lines": [
+            {"item": "Excluded item", "included": false, "amount": 80, "group_name": "Shared"},
+            {"item": "Included item", "included": true, "amount": 30, "group_name": "Shared"},
+            {"item": "Adjustment", "included": true, "amount": -5, "group_name": "Shared"},
+            {"item": "Extra item", "included": true, "amount": 20},
+            {"item": "Other excluded item", "amount": 200, "group_name": "Excluded"}
+        ]});
+        let render = |layout: &Value, data: &Value| resolve(layout, data, &Embeds::default(), false).unwrap();
+        let original = render(&layout, &data);
+        let unfiltered = html(&original).unwrap();
+        assert!(unfiltered.contains("Excluded item") && unfiltered.contains("325.00"), "{unfiltered}");
+        layout["layout"][0]["table"]["where"] = json!("true");
+        let all = render(&layout, &data);
+        assert_eq!(unfiltered, html(&all).unwrap());
+        assert_eq!(crate::pdf::render(&original).unwrap().bytes, crate::pdf::render(&all).unwrap().bytes);
+
+        layout["layout"][0]["table"]["where"] = json!("included == true");
+        let filtered = render(&layout, &data);
+        let Block::Table { rows, totals, .. } = &filtered.blocks[0] else { panic!("expected a table") };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0][0].lines.iter().map(|l| plain(&l.line)).collect::<Vec<_>>(), ["First item", "Included item"]);
+        assert_eq!(rows[1][0].lines.iter().map(|l| plain(&l.line)).collect::<Vec<_>>(), ["Adjustment"]);
+        assert_eq!(plain(&rows[3][0].lines[0].line), "Record note");
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals[0].label, "Shared total");
+        assert_eq!(totals[0].cells[1].as_deref(), Some("25.00"));
+        assert_eq!(totals[1].cells[1].as_deref(), Some("45.00"));
+
+        layout["layout"][0]["table"]["where"] = json!("false");
+        let no_matches = json!({"lines": data["lines"], "record": {}});
+        let empty = json!({"lines": [], "record": {}});
+        assert_eq!(html(&render(&layout, &no_matches)), html(&render(&layout, &empty)));
     }
 
     #[test]
@@ -2028,8 +3036,8 @@ mod tests {
         let f = footer_css("R1\r} } body{background:#ff0000} .x{\u{c}\0'\\\" {page}");
         assert_eq!(f, "\"R1\\D \\7D  \\7D  body\\7B background:#ff0000\\7D  .x\\7B \\C \u{fffd}\\27 \\5C \\22  \" counter(page)");
         assert!(!f.chars().any(|c| c.is_control()) && f.matches('"').count() == 2, "{}", f);
-        let d = Doc { title: "<T>".into(), page: page_size("A4"), margin: [10.0; 4], footer: None, color: [0, 0, 0], fill: None, grid: false, leading: 1.4, gap: None, size: 9.0, font: None, blocks: vec![Block::Text { lines: vec![vec![Run { text: "<script>".into(), bold: true }]], size: None, align: Align::Left, color: None }], bottom: vec![], draft: false };
-        let h = html(&d);
+        let d = Doc { title: "<T>".into(), page: page_size("A4"), margin: [10.0; 4], footer: None, page_header: None, page_footer: None, color: [0, 0, 0], fill: None, grid: false, leading: 1.4, gap: None, size: 9.0, font: None, blocks: vec![Block::Text { lines: vec![vec![Run { text: "<script>".into(), bold: true }]], size: None, align: Align::Left, color: None, style: TextStyle::default() }], bottom: vec![], draft: false };
+        let h = html(&d).unwrap();
         assert!(h.contains("<b>&lt;script&gt;</b>") && h.contains("&lt;T&gt;") && !h.contains("<script>"));
     }
 }

@@ -80,9 +80,11 @@ flowchart TB
 | `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
 | `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
 | `…core/src/assets.rs` | The asset library: named, versioned images (logo, stamp) and fonts uploaded by an admin, bytes in the file store. |
-| `…core/src/documents.rs` | Documents: layouts or MiniJinja templates from the contract (escaped, fuel-limited, no loader), the data object per audience, freezing a version (HTML, and PDF for a layout) on a move inside the write. |
-| `…core/src/blocks.rs` | Block layouts: the contract check, filling text from the data object (`{field|format}`, `**bold**`, `when:`), the resolved `Doc`, and its HTML. |
-| `…core/src/pdf.rs` | Keelson's own PDF writer for a resolved `Doc`: text measured and wrapped with real font metrics (`ttf-parser`), pagination with repeated table headers, PNG/JPEG images, fonts embedded as subsets (`subsetter`), written with `pdf-writer`. Pure Rust, so the Worker draws PDFs too. Built-in font: `fonts/` (Liberation Sans cut down to Latin, OFL). |
+| `…core/src/documents.rs` | Documents: resolve a layout from the contract or a template record, filter the data for the viewer and audience, and keep the HTML and PDF on an issue move. Free HTML templates use escaped, fuel-limited MiniJinja with no loader. |
+| `…core/src/documents/templates.rs` | Template selection, source validation, previews and provenance. Checks writes and contract changes that can put an invalid source in use. |
+| `…core/src/blocks.rs` | Validates layouts and resolves the shared `Doc` for HTML and PDF. It evaluates text and block conditions, filters table lines and builds grouped totals before rendering. |
+| `…core/src/pdf.rs` | Measures, wraps and paginates the resolved `Doc`, including running page bands, repeated table headers and options for keeping content together. It uses `ttf-parser`, embedded font subsets and `pdf-writer`. The native host and Worker use the same renderer. Built-in regular, bold and italic faces are in `fonts/`. |
+| `…core/src/fill_from.rs` | Resolves create-time text from a linked record, checks data access and expands record placeholders. |
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
 | `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
 | `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
@@ -121,6 +123,9 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
    a list loads them a link at a time for all its rows.
 4. **Field validation**: unknown fields, required, enum values, numeric types,
    defaults; optimistic concurrency if the client sent `version`.
+   On create, `fill_from` runs after defaults and before required and record
+   rules. It copies text once from a readable linked record after checking
+   the condition and every placeholder against destination visibility.
 5. **Totals**: rollups over child records are recalculated from the children
    as they are now.
 6. **Engine rules**: lifecycle transition and guard, computed fields,
@@ -133,6 +138,28 @@ A write, for example `PATCH /api/v1/records/Deal/{id}`:
 
 Reads recalculate rollups and computed fields, then project the document down
 to the fields the live contract declares.
+
+An automation with `for_each.same` finds peers by comparing stored values
+on the triggering record and candidates. It applies the run-as role's read
+and field permissions and the loop's `where` before taking the bounded set
+of matches. Its actions use the same runner as linked loops.
+
+### Document rendering
+
+The document-level `when` checks the viewer's access to its dependencies
+before evaluating the record. On an issue move it evaluates the resulting
+record. A preview uses a readable template record selected by the caller.
+For an ordinary render, `layout_from` uses the first matching template
+in contract sort order, or the contract layout if none match. The caller
+and audience determine the data passed to the resolved layout. The
+template's source never enters that data.
+
+Record-backed documents use the same layout validation and drawing
+pipeline as inline layouts. Saved template previews use draft data and
+withhold document-only assets from a template that is outside the current
+selection. Kept versions retain their rendered files and template
+provenance. A later layout change or a false document condition cannot
+change those files. [Document options and preview routes](spec.md#document-layout-options)
 
 ## Data model
 
@@ -150,7 +177,7 @@ tables are the same on both. Tables starting with `_` belong to the engine.
 | `_contract_versions` | every contract that has been live, in order |
 | `_files` | uploaded attachments: who uploaded each and which record field holds it |
 | `_assets`, `_asset_versions` | each asset's current version; every version ever uploaded (never deleted) |
-| `_documents` | each kept document version: the files holding its HTML (and a layout's PDF), contract and asset versions used, the data it showed |
+| `_documents` | each kept document version: the files holding its HTML (and a layout's PDF), contract and asset versions used, the template record and version when selected, and the data it showed |
 
 Storing records as JSON documents is what makes contract changes cheap and
 non-destructive: adding a field needs no migration, and removing one loses
@@ -285,7 +312,7 @@ request. See [the skill](../skills/keelson/SKILL.md).
   Worker's Durable Object SQLite rejects `BEGIN`/`ROLLBACK` as SQL and the
   `worker` crate does not expose `transactionSync`, so batches answer
   `501 batch_not_supported` there.
-- PDFs are drawn for layout documents only (a free HTML template is printed by the browser), with no text shaping (scripts that join letters, such as Tamil or Arabic, show unjoined letters). A font asset is read whole for every PDF that uses it, and on the Cloudflare Worker every write first reads all current assets from R2, so a large CJK font makes writes slower there. On the Cloudflare Worker, assets and images a document embeds are read from R2 into memory first (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
+- PDFs are drawn for layout documents only (a free HTML template is printed by the browser), with no text shaping (scripts that join letters, such as Tamil or Arabic, show unjoined letters). A font asset is read whole for every PDF that uses it, so a large CJK font makes those renders slower. On the Cloudflare Worker, assets named by the resolved layouts of documents a write may keep are prefetched from R2. Other assets and images a document embeds are read into memory on demand (a request that needed them is run again once they are there), and a kept document whose R2 write fails after the move is left without its file.
 - No structured logging or metrics; Windows service mode has no log file.
 
 Lists and single-record GETs accept `fields=title,amount` as output projection. Metadata (`id`, `version`, `created_at`, `updated_at`) always remains; unknown or hidden names and an empty selection are errors. Repeated `fields` parameters are unioned. Projection never changes filtering, search, sorting or counts. `fields`, like `labels`, is reserved and cannot filter a same-named field. Labels are built before projection and follow only requested ref fields. Only the requested computed dependency closure is evaluated.

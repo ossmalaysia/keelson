@@ -20,7 +20,7 @@ fn ui_markdown_fields_render_safely_and_keep_the_source_editable() {
     for wiring in ["td.textContent=mdText(mdParse(s))", "format==='markdown'?mdText(mdParse(s))",
         "return markdownInput(f,String(val))", "return markdownView(s,f.title||f.label||k)",
         "d.format==='markdown'||", ".field-grid>.field:has(.md-editor){grid-column:1/-1",
-        "i.closest('.md-editor')?.querySelector('[data-value=\"edit\"]').click();errs[x.field].setError"] {
+        "i.closest('.md-editor')?.querySelector('[data-value=\"edit\"]').click()"] {
         assert!(UI.contains(wiring), "Markdown is missing {wiring}");
     }
     let rule = |selector| declarations(UI.split_once(selector).unwrap().1.split_once('}').unwrap().0);
@@ -346,6 +346,55 @@ fn ui_record_inputs_and_lines_use_components() {
     for helper in ["card", "banner", "link"] {
         assert!(related.contains(&format!("ui.{helper}(")));
     }
+}
+
+#[test]
+fn ui_template_preview_uses_its_record_form_and_pdf_components() {
+    let preview = UI.split_once("function templatePreview(").unwrap().1
+        .split_once("// Build → Assets:").unwrap().0;
+    for expected in [
+        "ui.card({title:'Preview',full:true})",
+        "ui.toolbar({filters:[usage],actions:[compare,refresh]})",
+        "ui.chip({label:row.in_use?'In use':'Not in use'",
+        "ui.refPicker(",
+        "placeholder:'Choose a record'",
+        "recordsEmpty?'No '+row.title+' yet to preview.'",
+        "sort:'-created_at'",
+        "ui.field({label:multipleDocuments?'Preview record':row.title+' to preview'",
+        "row.errors.map(",
+        "compare.setAttribute('aria-pressed'",
+        "viewPdf(url+query,title,section)",
+        "api('GET','/documents?'+filter)",
+        "panel('Layout in use · Draft','preview=1')",
+    ] {
+        assert!(preview.contains(expected), "missing preview wiring: {expected}");
+    }
+    let form = UI.split_once("async function form(").unwrap().1
+        .split_once("function askInputs(").unwrap().0;
+    assert!(form.contains("rec&&!modal&&sources.size?templatePreview("));
+    assert!(form.contains("if(preview)fm.append(preview.card)"));
+    assert!(form.contains("main.replaceChildren(fm);email?.load();preview?.load();related?.load()"));
+    assert!(form.contains("source?templateSource(v,label.id)"));
+    assert!(UI.contains("!x.draft_current&&x.preview_available!==false"));
+    assert!(UI.contains("input.wrap='off'"));
+    assert!(UI.contains("r.headers.get('Keelson-Warnings')"));
+    let pdf = UI.split_once("async function viewPdf(").unwrap().1
+        .split_once("function templateSources(").unwrap().0;
+    assert!(pdf.contains("actions:[save,tab,print]"));
+    assert!(pdf.contains("if(!body.isConnected)dispose()"));
+    assert!(pdf.contains("loading?.destroy()"));
+    assert!(UI.contains(".template-preview .toolbar-actions{flex-wrap:wrap;max-width:100%}"));
+    assert!(UI.contains(".template-preview-actions>[aria-live]{flex-basis:100%}"));
+    assert!(UI.contains(".template-previews>section{min-width:0;gap:var(--space-2)}"));
+    assert!(UI.contains(".field-grid+.template-preview{margin-top:var(--space-4)}"));
+    assert!(!preview.contains("ui.el('p','field-label',first.document_title)"));
+    assert!(form.contains("typeof f.fill_from==='string'?f.fill_from:f.fill_from?.from"));
+    assert!(form.contains("conditional=f.fill_from?.when!=null,ref=!rec&&!i.disabled&&from?.split('.')[0]"));
+    assert!(form.contains("'Left empty, this '+(conditional?'can be filled':'is filled')+' from the '"));
+    assert!(form.contains("fillHints.push([ref,field,id,!!f.required&&!conditional])"));
+    assert!(form.contains("def.required||hasFormValue(initialValue(key))"));
+    assert!(form.contains("className:'read-section edit-section',open"));
+    assert!(form.contains("if(message&&section)section.open=true"));
 }
 
 #[test]

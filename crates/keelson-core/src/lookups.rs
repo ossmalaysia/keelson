@@ -33,7 +33,7 @@ use crate::db::Db as Connection;
 use keelson_expr::{CLOCK_KEY, LINKS_KEY};
 use serde_json::{Map, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How many links one path may follow: `a.b.c.field` is three.
 pub const MAX_HOPS: usize = 3;
@@ -192,6 +192,8 @@ type Children = Vec<(String, Value)>;
 /// computed values were worked out at (`None`: stored values only).
 type Key = (String, String, Option<usize>);
 
+pub(crate) type RollupTotals = BTreeMap<(String, String), BTreeMap<String, i64>>;
+
 /// Reads linked records for the rules of one operation, each once. It must
 /// not outlive a write: what it read is kept, not read again.
 pub struct Loader<'a> {
@@ -212,6 +214,8 @@ pub struct Loader<'a> {
     pub pending: Option<(String, String, Option<Value>)>,
     /// Kept totals (`store: true` rollups) read so far, by entity, id and name, as stored.
     kept: RefCell<HashMap<(String, String, String), i64>>,
+    /// Totals calculated against contract definitions that are not built yet.
+    unbuilt_rollups: RollupTotals,
 }
 
 impl<'a> Loader<'a> {
@@ -226,6 +230,7 @@ impl<'a> Loader<'a> {
             worked: RefCell::new(HashMap::new()),
             pending: None,
             kept: RefCell::new(HashMap::new()),
+            unbuilt_rollups: BTreeMap::new(),
         }
     }
 
@@ -238,6 +243,11 @@ impl<'a> Loader<'a> {
         let mut l = Loader::new(db, contract);
         l.pending = Some((ent.to_string(), id.to_string(), data));
         l
+    }
+
+    pub(crate) fn with_rollup_totals(mut self, totals: RollupTotals) -> Self {
+        self.unbuilt_rollups = totals;
+        self
     }
 
     /// Cache only the server's raw database record, never a caller's projection.
@@ -457,6 +467,9 @@ impl<'a> Loader<'a> {
     pub fn kept_rollup(&self, ent: &str, name: &str, id: Option<&str>) -> Value {
         let Some(d) = crate::stored_rollups::def(self.contract, ent, name) else { return Value::Null };
         let Some(id) = id else { return d.shown(0) };
+        if let Some(totals) = self.unbuilt_rollups.get(&(ent.to_string(), name.to_string())) {
+            return d.shown(totals.get(id).copied().unwrap_or(0));
+        }
         let key = (ent.to_string(), id.to_string(), name.to_string());
         let cached = self.kept.borrow().get(&key).copied();
         let mut v = cached.unwrap_or_else(|| {
@@ -474,7 +487,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Record `id` of `ent` as stored, read once.
-    fn stored(&self, ent: &str, id: &str) -> Option<Value> {
+    pub(crate) fn stored(&self, ent: &str, id: &str) -> Option<Value> {
         let key = (ent.to_string(), id.to_string());
         if let Some(v) = self.stored.borrow().get(&key) {
             return v.clone();

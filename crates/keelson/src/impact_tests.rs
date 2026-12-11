@@ -4,7 +4,8 @@
 //! save does (rollups fresh, never a stored copy), and its lines are withheld
 //! from anyone who may not read all data, in both lists.
 use crate::test_support::*;
-use keelson_core::changes;
+use keelson_core::{changes, route, App};
+use keelson_core::auth::{Actor, Scope};
 use serde_json::{json, Value};
 
 const CONTRACT: &str = r#"
@@ -105,7 +106,60 @@ fn impact_dry_run_lines_are_withheld_in_both_lists() {
     let shown = format!("{} {}", theirs["impact"], theirs["already_true"]);
     assert!(!shown.contains("existing"), "{shown}");
     assert_eq!(texts(&theirs, "impact"), vec!["Existing records were checked against the new rules; the results are shown to admins only".to_string()]);
-    assert_eq!(changes::report_for(rep.clone(), true), rep);
+    let full = changes::report_for(rep.clone(), true);
+    assert_eq!(full["impact"], rep["impact"]);
+    assert_eq!(full["already_true"], rep["already_true"]);
+}
+
+#[test]
+fn change_reports_keep_invariant_impact_private_through_rebase() {
+    keelson_core::cases::set_scratch(crate::scratch_db);
+    let (db, contract) = fixture();
+    changes::ensure(&db).unwrap();
+    changes::record_version(&db, CONTRACT, "root", None, "first").unwrap();
+    let mut app = App { db, contract, contract_path: String::new(), throttle: Default::default(), files: None };
+    let builder = Actor { scope: Scope::Build, ..who("builder", &[]) };
+    let mut proposals = Vec::new();
+    for expr in ["qty == 2", "qty == 1"] {
+        let yaml = CONTRACT.replace("status == 'DRAFT'", expr);
+        let body = json!({"contract": yaml}).to_string();
+        let (_, validated) = route(&mut app, &builder, "POST", "/api/v1/changes/validate", &body).unwrap();
+        let (status, change) = route(&mut app, &builder, "POST", "/api/v1/changes", &body).unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(change["report"], validated);
+        proposals.push(change);
+    }
+    assert_eq!(proposals[0]["report"].to_string(), proposals[1]["report"].to_string());
+    assert_eq!(texts(&proposals[0]["report"], "impact"), [
+        "Existing records were checked against the new rules; the results are shown to admins only",
+    ]);
+
+    for (version, failures) in [(1, "3 of 3"), (2, "4 of 4")] {
+        if version == 2 {
+            insert_raw(&app.db, "Line", "l4", None, None, &json!({"status": "DRAFT", "qty": 1}).to_string());
+            let live = CONTRACT.replace("name: Impact", "name: Impact revised");
+            changes::record_version(&app.db, &live, "root", None, "rename").unwrap();
+            app.contract = changes::parse_and_check(&live).unwrap();
+            for proposal in &proposals {
+                let id = proposal["id"].as_str().unwrap();
+                let prepared = changes::prepare_rebase(&app.db, id).unwrap().unwrap();
+                assert!(changes::commit_rebase(&app.db, prepared).unwrap());
+            }
+        }
+        let mut restricted = Vec::new();
+        for (index, proposal) in proposals.iter().enumerate() {
+            let id = proposal["id"].as_str().unwrap();
+            let path = format!("/api/v1/changes/{id}?contract=0");
+            let (_, reviewed) = route(&mut app, &root(), "GET", &path, "").unwrap();
+            assert_eq!(reviewed["base_version"], version);
+            let impact = reviewed["report"]["impact"].to_string();
+            assert_eq!(impact.contains(&format!("{failures} existing Line records")), index == 0, "{impact}");
+            assert!(reviewed["report"]["already_true"].to_string().contains("1 of 3 existing Payment records"));
+            let (_, shown) = route(&mut app, &builder, "GET", &path, "").unwrap();
+            restricted.push(shown["report"].to_string());
+        }
+        assert_eq!(restricted[0], restricted[1]);
+    }
 }
 
 #[test]

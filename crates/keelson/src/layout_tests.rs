@@ -47,7 +47,7 @@ fn pdf_doc(bytes: &[u8]) -> lopdf::Document {
 
 /// The text of a page, read back through each font's ToUnicode map: one
 /// line per text object (lopdf's own extraction does not read CID fonts).
-fn page_text(d: &lopdf::Document, n: u32) -> String {
+pub(crate) fn page_text(d: &lopdf::Document, n: u32) -> String {
     let pid = d.get_pages()[&n];
     let mut maps: std::collections::HashMap<Vec<u8>, std::collections::HashMap<u16, String>> = Default::default();
     for (name, font) in d.get_page_fonts(pid).unwrap() {
@@ -761,7 +761,7 @@ fn grouped_total_rows_are_checked() {
 }
 
 #[test]
-fn an_image_through_a_link_decides_who_may_issue_and_open_the_kept_copy() {
+fn documents_keep_the_current_copy_after_delivery_and_enforce_its_permissions() {
     // companies are for managers only; a customer letter shows the company's logo
     let yaml = r#"
 keelson: 1
@@ -781,50 +781,152 @@ entities:
   Letter:
     fields:
       company: { type: ref, entity: Company }
-      status: { type: enum, values: [Draft, Sent], default: Draft }
+      subject: { type: text }
+      status: { type: enum, values: [Draft, Issued, Sent, Accepted, Declined, Withdrawn], default: Draft }
     lifecycle:
       field: status
       initial: Draft
-      states: [Draft, Sent]
+      states: [Draft, Issued, Sent, Accepted, Declined, Withdrawn]
       transitions:
-        - { name: send, from: [Draft], to: Sent }
-        - { name: redo, from: [Sent], to: Draft }
+        - { name: issue, from: [Draft], to: Issued }
+        - { name: send, from: [Draft, Issued], to: Sent }
+        - { name: accept, from: [Draft, Sent], to: Accepted }
+        - { name: decline, from: [Draft, Accepted], to: Declined }
+        - { name: withdraw, from: [Draft, Declined], to: Withdrawn }
+        - { name: redo, from: [Withdrawn], to: Draft }
     documents:
       letter:
         title: Letter
         audience: customer
-        freeze_on: send
+        freeze_on: issue
         layout:
           - header: { logo: { field: company.logo, asset: logo }, title: LETTER }
+          - text: "{subject}"
 "#;
     let mut t = workspace(yaml);
     let (admin, sales, manager) = (t.admin.clone(), t.sales.clone(), t.manager.clone());
     assert_eq!(t.upload_asset(&admin, "logo", LOGO.to_vec()).0, 201);
     let f = upload_file(&mut t, STAMP);
-    let (_, co) = t.json(&admin, "POST", "/api/v1/records/Company", json!({"name": "Anchor", "logo": f}));
-    let (c, l) = t.json(&admin, "POST", "/api/v1/records/Letter", json!({"company": co["id"]}));
+    let (_, co) = t.json(&admin, "POST", "/api/v1/records/Company", json!({"name": "Example Company", "logo": f}));
+    let (c, l) = t.json(&admin, "POST", "/api/v1/records/Letter", json!({"company": co["id"], "subject": "First letter"}));
     assert_eq!(c, 201, "{}", l);
     let id = l["id"].as_str().unwrap().to_string();
-    // sales may not read the company: the customer would see a logo they cannot, so they may not send it
-    let (c, e) = t.json(&sales, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Sent"}));
+    let record = format!("/api/v1/records/Letter/{id}");
+    let list = format!("/api/v1/documents/Letter/{id}");
+    let html = format!("{list}/letter");
+    let pdf = format!("{html}?format=pdf");
+    let data = format!("{html}?format=json");
+    let args = json!({"entity": "Letter", "id": id, "document": "letter"});
+    // Sales may read the letter, but may neither issue nor open a copy with this company's logo.
+    let (c, e) = t.json(&sales, "PATCH", &record, json!({"status": "Issued"}));
     assert_eq!(c, 403, "{}", e);
     assert!(e["error"]["message"].as_str().unwrap().contains("would leave out"), "{}", e);
-    let (c, e) = t.json(&manager, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Sent"}));
+    let (c, e) = t.json(&manager, "PATCH", &record, json!({"status": "Issued"}));
     assert_eq!(c, 200, "{}", e);
-    // the kept copy shows the company's logo: the manager opens it, sales does not
-    let path = format!("/api/v1/documents/Letter/{}/letter?format=pdf", id);
-    let r = get(&mut t, &manager, &path);
-    assert_eq!(r.status, 200);
-    assert_eq!(image_sizes(&pdf_doc(&r.body)), vec![(220, 220)]);
-    let r = get(&mut t, &sales, &path);
-    assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
-    let (_, list) = t.json(&sales, "GET", &format!("/api/v1/documents/Letter/{}", id), Value::Null);
-    assert_eq!(list["items"][0]["versions"][0]["may_open"], json!(false), "{}", list);
-    // a sales draft falls back to the asset
-    t.json(&manager, "PATCH", &format!("/api/v1/records/Letter/{}", id), json!({"status": "Draft"}));
-    let r = get(&mut t, &sales, &format!("{}&preview=1", path));
+    let kept_pdf = get(&mut t, &manager, &format!("{pdf}&version=1")).body;
+    let kept_html = get(&mut t, &manager, &format!("{html}?version=1")).body;
+    let (_, kept_data) = t.json(&manager, "GET", &format!("{data}&version=1"), Value::Null);
+    assert_eq!(image_sizes(&pdf_doc(&kept_pdf)), vec![(220, 220)]);
+    assert!(!page_text(&pdf_doc(&kept_pdf), 1).contains("DRAFT"));
+    assert_eq!(kept_data["doc"]["final"], true);
+    for status in ["Issued", "Sent", "Accepted", "Declined", "Withdrawn"] {
+        assert_eq!(t.json(&manager, "PATCH", &record, json!({"status": status, "subject": "Edited letter"})).0, 200);
+        assert_eq!(get(&mut t, &manager, &pdf).body, kept_pdf, "{status}");
+        assert_eq!(get(&mut t, &manager, &html).body, kept_html, "{status}");
+        assert_eq!(t.json(&manager, "GET", &data, Value::Null), (200, kept_data.clone()), "{status}");
+        for path in [&pdf, &html, &data] {
+            assert_eq!(get(&mut t, &sales, path).status, 403, "{status}");
+        }
+        let (_, listed) = t.json(&sales, "GET", &list, Value::Null);
+        assert!(listed["items"][0].get("draft_current").is_none(), "{listed}");
+        assert_eq!(listed["items"][0]["versions"][0]["may_open"], false, "{listed}");
+    }
+    let (error, content) = mcp(&mut t, &manager, "get_document", args.clone());
+    assert!(!error, "{content:?}");
+    assert_eq!(keelson_core::assets::unbase64(content[1]["resource"]["blob"].as_str().unwrap()).unwrap(), kept_pdf);
+    assert!(mcp(&mut t, &sales, "get_document", args).0);
+
+    // Revising makes the live draft current, with the fallback logo for sales.
+    assert_eq!(t.json(&manager, "PATCH", &record, json!({"status": "Draft"})).0, 200);
+    let r = get(&mut t, &sales, &pdf);
     assert_eq!(r.status, 200);
     assert_eq!(image_sizes(&pdf_doc(&r.body)), vec![(340, 80)]);
+    assert!(page_text(&pdf_doc(&r.body), 1).contains("DRAFT"));
+    assert_eq!(t.json(&sales, "GET", &list, Value::Null).1["items"][0]["draft_current"], true);
+    assert_eq!(t.json(&manager, "PATCH", &record, json!({"status": "Issued"})).0, 200);
+    let (code, reissued) = t.json(&manager, "GET", &data, Value::Null);
+    assert_eq!(code, 200);
+    assert_eq!(reissued["doc"]["version"], 2);
+    assert_eq!(reissued["record"]["subject"], "Edited letter");
+    assert_eq!(get(&mut t, &manager, &format!("{pdf}&version=1")).body, kept_pdf);
+
+    let (code, historical) = t.json(&admin, "POST", "/api/v1/records/Letter", json!({"subject": "Already sent"}));
+    assert_eq!(code, 201);
+    let other = historical["id"].as_str().unwrap();
+    assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Letter/{other}"), json!({"status": "Sent"})).0, 200);
+    let r = get(&mut t, &admin, &format!("/api/v1/documents/Letter/{other}/letter?format=pdf"));
+    assert_eq!(r.status, 200);
+    assert!(page_text(&pdf_doc(&r.body), 1).contains("DRAFT"));
+}
+
+#[test]
+fn documents_show_the_revised_quotation_submitted_for_approval_as_a_draft() {
+    let mut t = workspace(r#"
+keelson: 1
+app: { name: quotations, title: Quotations }
+entities:
+  Quotation:
+    fields:
+      subject: { type: text }
+      status: { type: enum, values: [DRAFT, PENDING_APPROVAL, APPROVED, ISSUED], default: DRAFT }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, PENDING_APPROVAL, APPROVED, ISSUED]
+      transitions:
+        - { name: submit, from: [DRAFT], to: PENDING_APPROVAL }
+        - { name: approve, from: [PENDING_APPROVAL], to: APPROVED }
+        - { name: issue, from: [APPROVED], to: ISSUED }
+        - { name: revise, from: [ISSUED], to: DRAFT }
+    documents:
+      quotation:
+        freeze_on: issue
+        layout:
+          - text: "{subject}"
+"#);
+    let admin = t.admin.clone();
+    let (code, q) = t.json(&admin, "POST", "/api/v1/records/Quotation", json!({"subject": "Original quotation"}));
+    assert_eq!(code, 201, "{q}");
+    let id = q["id"].as_str().unwrap();
+    let record = format!("/api/v1/records/Quotation/{id}");
+    let list = format!("/api/v1/documents/Quotation/{id}");
+    let html = format!("{list}/quotation");
+    for status in ["PENDING_APPROVAL", "APPROVED", "ISSUED"] {
+        let (code, r) = t.json(&admin, "PATCH", &record, json!({"status": status}));
+        assert_eq!(code, 200, "{r}");
+    }
+    let (code, r) = t.json(&admin, "PATCH", &record, json!({"status": "DRAFT", "subject": "Revised quotation"}));
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = t.json(&admin, "PATCH", &record, json!({"status": "PENDING_APPROVAL"}));
+    assert_eq!(code, 200, "{r}");
+
+    let r = get(&mut t, &admin, &html);
+    assert_eq!(r.status, 200);
+    let text = String::from_utf8(r.body).unwrap();
+    assert!(text.contains("keelson-draft") && text.contains("Revised quotation"), "{text}");
+    let r = get(&mut t, &admin, &format!("{html}?format=pdf"));
+    assert_eq!(r.status, 200);
+    let text = page_text(&pdf_doc(&r.body), 1);
+    assert!(text.contains("DRAFT") && text.contains("Revised quotation"), "{text}");
+    let (code, data) = t.json(&admin, "GET", &format!("{html}?format=json"), Value::Null);
+    assert_eq!(code, 200, "{data}");
+    assert_eq!(data["doc"]["final"], false);
+    assert_eq!(data["record"]["status"], "PENDING_APPROVAL");
+    assert_eq!(data["record"]["subject"], "Revised quotation");
+    let (code, listed) = t.json(&admin, "GET", &list, Value::Null);
+    assert_eq!(code, 200, "{listed}");
+    assert_eq!(listed["items"][0]["draft_current"], true);
+    assert_eq!(listed["items"][0]["versions"][0]["version"], 1);
 }
 
 /// One MCP tool call over `POST /mcp`: (isError, content).

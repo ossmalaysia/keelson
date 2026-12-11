@@ -191,6 +191,9 @@ fn write_all(app: &App, names: &[String], ents: &Map<String, Value>, partial: &P
                         Ok(rel)
                     };
                     let mut v = json!({"version": k.version, "kept_at": k.kept_at, "kept_by": k.kept_by, "filename": k.filename, "data": k.data, "hidden": k.hidden, "assets": k.assets});
+                    if let Some(template) = &k.template {
+                        v["template"] = template.to_json();
+                    }
                     if let Some(h) = &k.html {
                         v["html"] = json!(write(h, "html")?);
                     }

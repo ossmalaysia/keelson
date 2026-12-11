@@ -93,8 +93,8 @@ fn is_empty(v: Option<&Value>) -> bool {
 }
 
 /// The record's unfiltered label for the internal plan and its digest.
-fn label_of(edef: &Value, rec: &Value) -> Value {
-    labels::template(edef).and_then(|t| labels::of(&t, rec)).map(Value::String).unwrap_or(Value::Null)
+fn label_of(db: &Connection, edef: &Value, rec: &Value) -> Value {
+    labels::template(edef).and_then(|t| labels::name(db, edef, &t, rec)).map(Value::String).unwrap_or(Value::Null)
 }
 
 /// The bindings a merge expression sees: `keep`, `drop` (each with its
@@ -352,8 +352,8 @@ fn plan_with_vias<'a>(db: &Connection, contract: &'a Value, ent: &str, keep_id: 
     };
     Ok((json!({
         "entity": ent,
-        "keep": {"id": keep_id, "label": label_of(edef, &keep)},
-        "drop": {"id": drop_id, "label": label_of(edef, &drop)},
+        "keep": {"id": keep_id, "label": label_of(db, edef, &keep)},
+        "drop": {"id": drop_id, "label": label_of(db, edef, &drop)},
         "collapse": collapse,
         "moves": moves,
         "fill": fill,
@@ -726,7 +726,7 @@ fn check_end(view: &View<'_>, shown: &Value, touched: &BTreeMap<(String, String)
             let mut message = format!("the merge would break a rule of {}", ent);
             if readable() {
                 let label_rec = if actor.all_data { rec.clone() } else { Value::Object(before.clone()) };
-                let who = labels::template_for(contract, edef, actor).and_then(|t| labels::of(&t, &label_rec)).unwrap_or_else(|| id.clone());
+                let who = labels::template_for(contract, edef, actor).and_then(|t| labels::name(db, edef, &t, &label_rec)).unwrap_or_else(|| id.clone());
                 message.push_str(&format!(" {}", who));
                 let hide = access::hidden_paths(contract, edef, actor);
                 // Diagnostics can describe values produced only inside this failed merge.

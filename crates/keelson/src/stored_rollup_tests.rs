@@ -139,3 +139,51 @@ fn the_contract_check_refuses_what_cannot_be_kept_exactly() {
     let e = changes::parse_and_check(&with_doubled.replace(k, "kept: { type: number, rollup: { entity: Move, via: bin, op: sum, field: doubled, store: true } }")).unwrap_err().join("\n");
     assert!(e.contains("stored number or money field"), "{e}");
 }
+
+fn merge(db: &keelson_core::db::Db, c: &Value, ent: &str, keep: &str, body: Value) -> Result<Value, (u16, String, String)> {
+    keelson_core::merge::run(db, c, &root(), ent, keep, &body.to_string()).map(|(_, value)| value).map_err(|e| (e.0, e.1.into(), e.2))
+}
+
+#[test]
+fn creates_review_merge_recalculates_kept_totals_and_removes_deleted_parents() {
+    let (db, c) = open(&CONTRACT.replace("  Bin:\n", "  Bin:\n    merge: { roles: [], drop: delete }\n"));
+    let make_bin = |code| req(&db, &c, "POST", "/api/v1/records/Bin", json!({"code": code})).unwrap()["id"].as_str().unwrap().to_string();
+    let keep = make_bin("KEEP");
+    let drop = make_bin("DROP");
+    let other = make_bin("OTHER");
+    for (bin, qty) in [(&keep, 3), (&drop, 9), (&drop, -4), (&other, 1)] {
+        req(&db, &c, "POST", "/api/v1/records/Move", json!({"bin": bin, "qty": qty})).unwrap();
+    }
+    for id in [&keep, &other] {
+        db.execute("UPDATE _rollup_values SET value = 6000000 WHERE id = ?1 AND name = 'kept'", keelson_core::params![id]).unwrap();
+    }
+    let preview = merge(&db, &c, "Bin", &keep, json!({"drop": drop})).unwrap();
+    assert_eq!(bin(&db, &c, &keep)["kept"].as_f64(), Some(6.0), "preview leaves the database alone");
+    merge(&db, &c, "Bin", &keep, json!({"drop": drop, "confirm_token": preview["confirm_token"]})).unwrap();
+    let kept = bin(&db, &c, &keep);
+    let dropped_rows = db.query_row("SELECT count(*) FROM _rollup_values WHERE entity = 'Bin' AND id = ?1", keelson_core::params![drop], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((kept["kept"].as_f64(), kept["walked"].as_f64(), &kept["kept_count"], dropped_rows),
+               (Some(8.0), Some(8.0), &json!(3), 0));
+    assert_eq!(bin(&db, &c, &other)["kept"].as_f64(), Some(6.0), "an unrelated parent was left alone");
+}
+
+#[test]
+fn creates_review_merge_checks_the_final_floor() {
+    let (db, mut c) = open(&CONTRACT.replace("  Move:\n", "  Move:\n    merge: { roles: [], drop: delete }\n"));
+    let b = req(&db, &c, "POST", "/api/v1/records/Bin", json!({"code": "FLOOR"})).unwrap()["id"].as_str().unwrap().to_string();
+    let make_move = |qty| req(&db, &c, "POST", "/api/v1/records/Move", json!({"bin": b, "qty": qty})).unwrap()["id"].as_str().unwrap().to_string();
+    let keep = make_move(2);
+    let drop = make_move(7);
+    let minus = make_move(-4);
+    let expected = Some((422, "invariant_failed".into(), "Not enough stock".into()));
+    assert_eq!(merge(&db, &c, "Move", &keep, json!({"drop": drop})).err(), expected);
+    // A preview made under a lower floor must still be checked on confirmation.
+    c["entities"]["Bin"]["computed"]["kept"]["rollup"]["min"] = json!(-3);
+    let preview = merge(&db, &c, "Move", &keep, json!({"drop": drop})).unwrap();
+    c["entities"]["Bin"]["computed"]["kept"]["rollup"]["min"] = json!(0);
+    assert_eq!(merge(&db, &c, "Move", &keep, json!({"drop": drop, "confirm_token": preview["confirm_token"]})).err(), expected);
+    assert_eq!(bin(&db, &c, &b)["kept"].as_f64(), Some(5.0));
+    for id in [&keep, &drop, &minus] {
+        assert!(req(&db, &c, "GET", &format!("/api/v1/records/Move/{id}"), Value::Null).is_ok());
+    }
+}

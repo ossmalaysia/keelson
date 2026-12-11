@@ -323,6 +323,8 @@ people only, never readable by a guard, because an OAuth client chooses its own 
 record values. `current_owner` follows the account behind a session or OAuth token
 and the creator of an API key. The move is refused if the account is absent. API keys from
 before this change and CLI-created keys have a null `created_by`.
+When a move sets a field with `default: current_user`, a person can create the
+draft with themselves as the default. Only the move can change the value.
 
 A transition's `creates: [{ entity, data, for_each? }]` makes records in the move's
 transaction, after the record is stored in its new state. Each `data` value is an
@@ -332,7 +334,11 @@ on each record of `entity` whose ref `via` points to it and for which `where` ho
 access, defaults, numbering, invariants of it and its `part_of` parents, and automations
 apply; any refusal refuses the whole move with the created record's error, prefixed with
 the move name. Locks of the moving record do not apply to records it makes; all other
-locks do. An expression reading a value hidden from the caller returns `403`. A create
+locks do. The caller must be able to read every linked line, checked before
+the filter runs. An unreadable line or a hidden value used by `data` or `where`
+refuses the whole move with `403`. The contract check also refuses expressions
+that expose values or determine which records exist for readers who cannot
+read the source values. A create
 with a status, or a server whose writes are not transactional (Cloudflare Worker), returns
 `409 creates_unavailable`. See [Moves that make records](plans/move-creates.md).
 
@@ -889,8 +895,11 @@ stored computed values of every record it writes; it refuses (`409
 merge_busy`) while a linked record of a sending entity is in a locked stage,
 and (`409 record_locked`) when `drop` is locked, or `keep` is locked and
 would be filled or set. File fields filled from `drop` are re-owned. After
-writing, every changed record's invariants and `unique` fields are checked;
-any failure rolls the transaction back (`422 merge_refused`).
+writing, affected parents' kept rollups are recounted and deleted parents'
+kept values are removed. Floors apply to the final totals. Both preview and
+confirmation refuse a broken floor with `422 invariant_failed` and the
+rollup's message. Changed records' invariants and `unique` fields are then
+checked on confirmation. A failed check rolls the entire merge back.
 
 Surface: `POST /api/v1/records/{Entity}/{keep}/merge {drop}` previews (read
 of both records, update on both, and one of the merge `roles` or an
@@ -1323,6 +1332,9 @@ Base: `/api/v1`. One deployment serves one environment (environment is bound by 
 Filtering syntax: `?filter=` with the SQL-translatable CEL subset (validated, parameterised; never string-concatenated). Pagination: opaque cursor on `(sort keys, id)`. Response header `Keelson-Contract-Hash`.
 
 Documents are served with `Cache-Control: no-transform`, which tells proxies such as Cloudflare to skip rewrites such as email obfuscation and minification.
+Barcode and QR rectangles in layout blocks and table cells count toward the
+1,000,000 drawing-command limit. Excess barcode work is refused before layout
+in both PDF and HTML with `422 render_failed` and the "too large to draw" message.
 
 **Compatibility over time (REST + MCP).** `/v1` is the engine's API shape, not the contract's; contract changes never create `/v2`. Instead, breaking CRs MUST use **deprecation aliases**:
 

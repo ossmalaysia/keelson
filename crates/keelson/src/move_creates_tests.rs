@@ -197,7 +197,8 @@ fn an_approved_count_posts_one_movement_per_line_with_a_variance() {
 
 #[test]
 fn a_move_never_copies_a_value_its_maker_cannot_read() {
-    let s = Stock::new(&CONTRACT.replace("pick: \"id\" }", "pick: \"id\", value: \"bin.cost * picked_qty\" }"));
+    let s = Stock::new(&CONTRACT.replace("pick: \"id\" }", "pick: \"id\", value: \"bin.cost * picked_qty\" }")
+        .replace("value: { type: money }", "value: { type: money, read: [boss] }"));
     let b = s.bin("A-01", 10);
     let p = s.make("Pick", json!({"bin": b, "qty": 1}));
     let e = s.confirm(&who("pak", &["picker"]), &p, 1.0).unwrap_err();
@@ -239,4 +240,62 @@ fn the_contract_check_catches_mistakes_in_creates() {
         let e = bad(from, to);
         assert!(e.contains(says), "{}", e);
     }
+}
+
+#[test]
+fn creates_review_checks_every_lines_read_access_before_filtering() {
+    let src = CONTRACT.replace("via: count, where: \"variance != 0\"", "via: count, where: \"false\"");
+    let mut s = Stock::new(&src);
+    s.c["entities"]["CountLine"]["access"][0]["where"] = json!("bin.code == 'B-01'");
+    let bin = s.bin("A-01", 10);
+    let count = s.make("Count", json!({}));
+    s.make("CountLine", json!({"count": count, "bin": bin, "counted": 10}));
+    let path = format!("records/Count/{count}");
+    s.send(&root(), "PATCH", &path, json!({"status": "SUBMITTED"})).unwrap();
+    let refused = s.send(&who("nemi", &["picker"]), "PATCH", &path, json!({"status": "POSTED"})).map_err(|e| (e.0, e.2));
+    assert_eq!(refused.err(), Some((403, "the move post would use records you may not read".into())));
+    assert_eq!(s.status("Count", &count), "SUBMITTED");
+    assert_eq!(s.movements().len(), 1);
+}
+
+#[test]
+fn creates_review_refuses_a_hidden_filter_at_runtime() {
+    let mut s = Stock::new(CONTRACT);
+    // The runtime check also applies to a contract loaded before the copy check.
+    s.c["entities"]["Count"]["lifecycle"]["transitions"][1]["creates"][0]["for_each"]["where"] = json!("false && bin.cost > 0");
+    let bin = s.bin("A-01", 10);
+    let count = s.make("Count", json!({}));
+    s.make("CountLine", json!({"count": count, "bin": bin, "counted": 10}));
+    let path = format!("records/Count/{count}");
+    s.send(&root(), "PATCH", &path, json!({"status": "SUBMITTED"})).unwrap();
+    let refused = s.send(&who("nemi", &["picker"]), "PATCH", &path, json!({"status": "POSTED"}));
+    assert_eq!(refused.err().map(|e| e.0), Some(403));
+    assert_eq!(s.status("Count", &count), "SUBMITTED");
+}
+
+#[test]
+fn creates_review_checks_data_visibility_in_the_contract() {
+    let src = CONTRACT.replace("pick: \"id\" }", "pick: \"id\", value: \"bin.cost * picked_qty\" }");
+    let errors = changes::parse_and_check(&src).err().unwrap_or_default().join("\n");
+    assert!(errors.contains("`bin.cost` of Pick is not visible to everyone who can read Movement.value"), "{errors:?}");
+}
+
+#[test]
+fn creates_review_checks_filter_visibility_in_the_contract() {
+    let src = CONTRACT.replace("where: \"variance != 0\"", "where: \"variance != 0 && bin.cost > 0\"");
+    let errors = changes::parse_and_check(&src).err().unwrap_or_default().join("\n");
+    assert!(errors.contains("for_each.where: `bin.cost` of CountLine is not visible to everyone who can read Movement."), "{errors:?}");
+}
+
+#[test]
+fn creates_review_already_refuses_links_from_the_moving_record() {
+    let mut s = Stock::new(CONTRACT);
+    s.c["entities"]["Pick"]["lifecycle"]["transitions"][0]["creates"][0]["data"]["note"] = json!("bin.code");
+    s.c["entities"]["Bin"]["access"][0]["where"] = json!("code == 'B-01'");
+    let bin = s.bin("A-01", 10);
+    let pick = s.make("Pick", json!({"bin": bin, "qty": 1}));
+    let refused = s.confirm(&who("nemi", &["picker"]), &pick, 1.0).unwrap_err();
+    assert_eq!(refused.0, 403);
+    assert_eq!(s.status("Pick", &pick), "OPEN");
+    assert_eq!(s.movements().len(), 1);
 }

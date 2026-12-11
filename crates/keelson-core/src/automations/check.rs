@@ -684,12 +684,7 @@ fn field_error(tname: &str, tdef: &Value, f: &str) -> Option<String> {
 fn leaks(src: &Source, at: &str, tname: &str, tdef: &Value, f: &str, expr: &str, rel: Relation) -> Vec<String> {
     leaked(src, tdef, f, expr, rel)
         .into_iter()
-        .map(|(p, role)| {
-            format!(
-                "{}: `{}` of {} is not visible to everyone who can read {}.{} ({} cannot read it), so the automation would show it to them; give `{}` a `read` list that only allows people who can read it",
-                at, p, src.ename, tname, f, role, f
-            )
-        })
+        .map(|(p, role)| access::copy_leak_message(at, &p, src.ename, tname, f, &role, "automation"))
         .collect()
 }
 

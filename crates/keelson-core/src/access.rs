@@ -503,6 +503,32 @@ pub fn copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, pa
     leak_for(contract, edef, field, |actor| !reads_all(contract, source, actor) || lookup_hidden(contract, source, actor, path))
 }
 
+/// A move reads its own record in the destination state. A read rule for
+/// exactly that state grants access to every source record of this copy.
+pub(crate) fn move_copy_leak(contract: &Value, edef: &Value, field: &str, source: &Value, path: &[String], (stage, state): (&str, &Value), link: Option<&str>) -> Option<String> {
+    let matches_state = |rule: &&Value| {
+        let Some(Kind::Bin(eq, left, right)) = rule.get("where").and_then(Value::as_str)
+            .and_then(|w| keelson_expr::parse(w).ok()).map(|e| e.kind) else { return false };
+        let matches = |a: &Expr, b: &Expr| matches!((&a.kind, &b.kind),
+            (Kind::Path(p), Kind::Lit(v)) if p.as_slice() == [stage] && v == state);
+        eq == "==" && (matches(&left, &right) || matches(&right, &left))
+    };
+    leak_for(contract, edef, field, |actor| {
+        let reads_state = granting(source, &effective(contract, &actor.roles), "read")
+            .is_some_and(|rules| rules.iter().any(matches_state));
+        let reads_link = link.is_some_and(|l| reaches(contract, edef, l, source, actor));
+        !(reads_all(contract, source, actor) || reads_state || reads_link) || lookup_hidden(contract, source, actor, path)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_leak_message(at: &str, path: &str, source: &str, target: &str, field: &str, role: &str, action: &str) -> String {
+    let advice = if field == "id" { format!("limit who can read {}", target) }
+        else { format!("give `{}` a `read` list that only allows people who can read it", field) };
+    format!("{}: `{}` of {} is not visible to everyone who can read {}.{} ({} cannot read it), so the {} would show it to them; {}",
+        at, path, source, target, field, role, action, advice)
+}
+
 /// `copy_leak` for a value an automation found by a value (`find` in
 /// automations): `path` is a field of a record of `source` found by matching a
 /// value. Someone who can read `field` of `edef` but could never read

@@ -135,7 +135,7 @@ pub fn refusal(contract: &Value, edef: &Value, t: &Value) -> String {
 /// would change it is refused, so an approval record cannot be rewritten
 /// afterwards. Sending the value it already has (a form sends every field) is
 /// fine. `t` is the move this write makes, if any.
-pub fn protect_set_fields(edef: &Value, t: Option<&Value>, old: Option<&Value>, rec: &Value) -> Result<(), ApiErr> {
+pub fn protect_set_fields(edef: &Value, t: Option<&Value>, old: Option<&Value>, rec: &Value, actor: &Actor) -> Result<(), ApiErr> {
     let filled_now: Vec<&String> = t.and_then(|t| t.get("set")).and_then(|s| s.as_object()).map(|s| s.keys().collect()).unwrap_or_default();
     for mv in transitions(edef) {
         for name in mv.get("set").and_then(|s| s.as_object()).into_iter().flat_map(|s| s.keys()) {
@@ -144,6 +144,13 @@ pub fn protect_set_fields(edef: &Value, t: Option<&Value>, old: Option<&Value>, 
             }
             let before = old.and_then(|o| o.get(name)).cloned().unwrap_or(Value::Null);
             let after = rec.get(name).cloned().unwrap_or(Value::Null);
+            // A draft can start with its creator as owner and stamp the
+            // submitter again on a move. The create cannot choose another owner.
+            if old.is_none() && !actor.key && after.as_str() == Some(&actor.name)
+                && edef["fields"][name]["default"] == "current_user"
+            {
+                continue;
+            }
             if !crate::same_value(&before, &after) {
                 let fdef = edef.pointer(&format!("/fields/{}", name)).cloned().unwrap_or(Value::Null);
                 return Err((

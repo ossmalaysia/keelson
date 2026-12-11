@@ -1288,6 +1288,10 @@ pub const DRAFT_TEXT: &str = "DRAFT: this document has not been issued and chang
 /// `gather` read. Fails when a block that is shown needs an asset that is
 /// not available.
 pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Result<Doc, String> {
+    resolve_with_barcode_budget(ddef, data, embeds, draft, crate::pdf::MAX_OPS)
+}
+
+fn resolve_with_barcode_budget(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool, mut barcode_budget: usize) -> Result<Doc, String> {
     let null = Value::Null;
     let record = data.get("record").unwrap_or(&null);
     let doc = data.get("doc").unwrap_or(&null);
@@ -1413,6 +1417,7 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                 let kind = def.get("kind").and_then(Value::as_str).unwrap_or("code128");
                 match crate::barcode::encode(kind, &value) {
                     Ok(code) => {
+                        crate::pdf::charge_barcode(&mut barcode_budget, &code)?;
                         let (width, height) = barcode_size(&code, def.get("width").and_then(length), def.get("height").and_then(length));
                         let text = def.get("text").and_then(Value::as_bool).unwrap_or(kind != "qr").then_some(value);
                         Block::Barcode { code, width, height, align: align_of(def.get("align"), Align::Left), text }
@@ -1468,6 +1473,9 @@ pub fn resolve(ddef: &Value, data: &Value, embeds: &Embeds, draft: bool) -> Resu
                         if let Some(kind) = c.get("barcode").and_then(Value::as_str) {
                             let value = cell.lines.iter().map(plain).collect::<Vec<_>>().join(" ");
                             cell.code = crate::barcode::encode(kind, value.trim()).ok();
+                            if let Some(code) = &cell.code {
+                                crate::pdf::charge_barcode(&mut barcode_budget, code)?;
+                            }
                             if kind == "qr" && cell.code.is_some() {
                                 cell.lines.clear();
                             }
@@ -1965,6 +1973,23 @@ mod tests {
         for format in ["before:", "from: ", "before:|labels", "label", "lines:0-2|labels"] {
             assert!(!format_ok(format), "{format}");
         }
+    }
+
+    #[test]
+    fn barcode_blocks_and_table_cells_share_the_render_budget() {
+        let ddef = json!({"layout": [
+            {"barcode": {"value": "sample", "kind": "code128"}},
+            {"table": {"rows": "lines", "columns": [{"value": "sample", "barcode": "qr"}]}}
+        ]});
+        let data = json!({"lines": [{"sample": "label"}]});
+        let rects = |kind, text| crate::barcode::rect_count(&crate::barcode::encode(kind, text).unwrap());
+        let budget = rects("code128", "sample") + rects("qr", "label");
+        let embeds = Embeds::default();
+        let doc = resolve_with_barcode_budget(&ddef, &data, &embeds, false, budget).unwrap();
+        assert_eq!(html(&doc).matches("<svg").count(), 2);
+        assert!(crate::pdf::render(&doc).is_ok());
+        let refused = resolve_with_barcode_budget(&ddef, &data, &embeds, false, budget - 1).err().unwrap();
+        assert!(refused.contains("too large to draw") && refused.contains("drawing commands"), "{refused}");
     }
 
     #[test]

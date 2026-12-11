@@ -138,3 +138,191 @@ fn picks_take_the_earliest_expiry_or_the_oldest_lot_first() {
     let e = call(&db, &c, &rina, "POST", "records/StockTransfer", json!({"from_stock": old, "to_stock": new, "qty": 1})).unwrap_err();
     assert!(e.2.contains("same lot"), "{:?}", e);
 }
+
+#[test]
+fn creates_review_warehouse_approval_postings_are_owned_by_the_moves() {
+    let c = keelson_core::changes::parse_and_check(&template_text("wms").unwrap()).unwrap();
+    let transitions = |ent: &str| c["entities"][ent]["lifecycle"]["transitions"].as_array().unwrap();
+    let post = |ent: &str| transitions(ent).iter().find(|m| m["name"] == "post").unwrap();
+    let submit = transitions("Adjustment").iter().find(|m| m["name"] == "submit").unwrap();
+    let movement = &c["entities"]["StockMovement"];
+    let matching_rules = movement["invariants"].as_array().unwrap().iter()
+        .filter(|r| ["receipt_matches", "transfer_matches", "pick_matches"].contains(&r["id"].as_str().unwrap_or(""))).count();
+    assert_eq!(
+        (post("Adjustment")["creates"][0]["entity"].as_str(), post("CycleCount")["creates"][0]["for_each"]["entity"].as_str(),
+         submit["set"]["requested_by"].as_str(), movement["fields"]["adjustment"]["part_of"].as_bool(),
+         movement["fields"]["count_line"]["part_of"].as_bool(), matching_rules),
+        (Some("StockMovement"), Some("CountLine"), Some("current_owner"), Some(true), Some(true), 3),
+    );
+}
+
+fn approval_stock() -> (keelson_core::App, String, String, String, String) {
+    let (db, c) = test_support::open(&template_text("wms").unwrap());
+    users::ensure(&db).unwrap();
+    for name in ["nemi", "tavi", "vesa"] {
+        users::create(&db, name, "a long password 1", Scope::Use).unwrap();
+    }
+    let manager = who("vesa", &["manager"]);
+    let receiver = who("nemi", &["receiver"]);
+    let wh = post(&db, &c, &manager, "Warehouse", json!({"code": "WH-A", "name": "Brindle Depot"}));
+    let zone = post(&db, &c, &manager, "Zone", json!({"warehouse": wh, "code": "ZA"}));
+    let a = post(&db, &c, &manager, "Bin", json!({"zone": zone, "code": "A-01"}));
+    let b = post(&db, &c, &manager, "Bin", json!({"zone": zone, "code": "A-02"}));
+    let product = post(&db, &c, &manager, "Product", json!({"sku": "SP-1", "name": "Spindle", "unit_cost": 5}));
+    let supplier = post(&db, &c, &manager, "Supplier", json!({"name": "Thimble Supply"}));
+    let bin = post(&db, &c, &receiver, "BinStock", json!({"bin": a, "product": product}));
+    let other = post(&db, &c, &receiver, "BinStock", json!({"bin": b, "product": product}));
+    let receipt = post(&db, &c, &receiver, "Receipt", json!({"warehouse": wh, "supplier": supplier}));
+    let line = post(&db, &c, &receiver, "ReceiptLine", json!({"receipt": receipt, "product": product, "expected_qty": 20}));
+    post(&db, &c, &receiver, "StockMovement", json!({"bin_stock": bin, "qty": 20, "kind": "RECEIPT", "receipt_line": line}));
+    let app = keelson_core::App { db, contract: c, contract_path: String::new(), throttle: Default::default(), files: None };
+    (app, zone, bin, other, line)
+}
+
+#[test]
+fn warehouse_approval_is_the_only_way_to_post_an_adjustment_or_count() {
+    let (mut app, zone, bin, other, _) = approval_stock();
+    let receiver = who("nemi", &["receiver"]);
+    let picker = who("tavi", &["picker"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let make = |app: &keelson_core::App, a: &Actor, ent: &str, body| post(&app.db, &app.contract, a, ent, body);
+    let read = |app: &keelson_core::App, a: &Actor, path: &str| call(&app.db, &app.contract, a, "GET", path, Value::Null);
+    let change = |app: &keelson_core::App, a: &Actor, path: &str, body| call(&app.db, &app.contract, a, "PATCH", path, body);
+    let draft = || json!({"bin_stock": bin, "qty": 2, "reason": "FOUND"});
+
+    let adj = make(&app, &receiver, "Adjustment", draft());
+    let adjustment = format!("records/Adjustment/{adj}");
+    assert_eq!(read(&app, &receiver, &adjustment).unwrap()["requested_by"], "nemi");
+    assert_eq!(read(&app, &picker, &adjustment).unwrap_err().0, 404);
+    assert_eq!(change(&app, &receiver, &adjustment, json!({"requested_by": "tavi"})).unwrap_err().0, 403);
+    assert_eq!(change(&app, &receiver, &adjustment, json!({"status": "SUBMITTED", "requested_by": "tavi"})).unwrap()["requested_by"], "nemi");
+    assert_eq!(read(&app, &picker, &adjustment).unwrap_err().0, 404);
+    assert_eq!(change(&app, &receiver, &adjustment, json!({"status": "POSTED"})).unwrap_err().0, 403);
+
+    let count = make(&app, &supervisor, "CycleCount", json!({"zone": zone}));
+    let count_path = format!("records/CycleCount/{count}");
+    let line = make(&app, &supervisor, "CountLine", json!({"count": count, "bin_stock": bin}));
+    let duplicate = call(&app.db, &app.contract, &supervisor, "POST", "records/CountLine", json!({"count": count, "bin_stock": bin})).unwrap_err();
+    assert_eq!(duplicate.1, "not_unique", "{duplicate:?}");
+    let matched = make(&app, &supervisor, "CountLine", json!({"count": count, "bin_stock": other}));
+    change(&app, &picker, &count_path, json!({"status": "COUNTING"})).unwrap();
+    change(&app, &picker, &format!("records/CountLine/{line}"), json!({"counted_qty": 25})).unwrap();
+    change(&app, &picker, &format!("records/CountLine/{matched}"), json!({"counted_qty": 0})).unwrap();
+    assert_eq!(change(&app, &picker, &count_path, json!({"status": "SUBMITTED", "counted_by": "nemi"})).unwrap()["counted_by"], "tavi");
+
+    let adj_post = json!({"bin_stock": bin, "qty": 2, "kind": "ADJUSTMENT", "adjustment": adj});
+    let count_post = json!({"bin_stock": bin, "qty": 5, "kind": "COUNT", "count": count, "count_line": line});
+    for body in [&adj_post, &count_post] {
+        for actor in [&receiver, &picker, &supervisor, &test_support::root()] {
+            let refused = call(&app.db, &app.contract, actor, "POST", "records/StockMovement", body.clone()).unwrap_err();
+            assert_eq!(refused.1, "invariant_failed", "{refused:?}");
+        }
+        let (status, refused) = batch(&app.db, &app.contract, &receiver, json!([
+            {"method": "POST", "path": "/api/v1/records/StockMovement", "body": body}
+        ])).unwrap();
+        assert_eq!(status, 409, "{refused}");
+        let refused = keelson_core::mcp::handle(&mut app, &picker, &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "create_record", "arguments": {"entity": "StockMovement", "data": body}}
+        })).unwrap();
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(refused.to_string().contains("posted only by"), "{refused}");
+    }
+    assert_eq!(on_hand(&app.db, &app.contract, &receiver, &bin), 20.0);
+    assert_eq!(change(&app, &supervisor, &adjustment, json!({"status": "POSTED"})).unwrap()["approved_by"], "vesa");
+    assert_eq!(on_hand(&app.db, &app.contract, &receiver, &bin), 22.0);
+    assert_eq!(change(&app, &supervisor, &count_path, json!({"status": "POSTED"})).unwrap()["approved_by"], "vesa");
+    assert_eq!(on_hand(&app.db, &app.contract, &receiver, &bin), 25.0);
+    assert_eq!(on_hand(&app.db, &app.contract, &receiver, &other), 0.0);
+    for path in [&adjustment, &count_path] {
+        assert_eq!(change(&app, &supervisor, path, json!({"status": "POSTED"})).unwrap_err().0, 409);
+    }
+    let moves = read(&app, &receiver, "records/StockMovement").unwrap();
+    let moves = moves["items"].as_array().unwrap();
+    assert_eq!(moves.iter().filter(|m| m["kind"] == "ADJUSTMENT").count(), 1);
+    assert_eq!(moves.iter().filter(|m| m["kind"] == "COUNT").count(), 1);
+
+    let own = make(&app, &supervisor, "Adjustment", draft());
+    let own = format!("records/Adjustment/{own}");
+    assert_eq!(change(&app, &supervisor, &own, json!({"status": "SUBMITTED", "requested_by": "nemi"})).unwrap()["requested_by"], "vesa");
+    assert_eq!(change(&app, &supervisor, &own, json!({"status": "POSTED"})).unwrap_err().1, "guard_failed");
+    let key = Actor { via: keelson_core::auth::Via::Api, name: "workbench".into(), key: true, ..supervisor.clone() };
+    assert_eq!(change(&app, &key, &own, json!({"status": "POSTED"})).unwrap_err().1, "guard_failed");
+
+    let own_count = make(&app, &supervisor, "CycleCount", json!({"zone": zone}));
+    make(&app, &supervisor, "CountLine", json!({"count": own_count, "bin_stock": other, "counted_qty": 0}));
+    let own_count = format!("records/CycleCount/{own_count}");
+    for status in ["COUNTING", "SUBMITTED"] {
+        change(&app, &supervisor, &own_count, json!({"status": status})).unwrap();
+    }
+    assert_eq!(change(&app, &key, &own_count, json!({"status": "POSTED"})).unwrap_err().1, "guard_failed");
+}
+
+#[test]
+fn warehouse_movements_match_their_source_documents() {
+    let (app, _, bin, other, receipt_line) = approval_stock();
+    let (db, c) = (&app.db, &app.contract);
+    let receiver = who("nemi", &["receiver"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let manager = who("vesa", &["manager"]);
+    let supplier = post(db, c, &manager, "Supplier", json!({"name": "Dovetail Supply"}));
+    let product = post(db, c, &manager, "Product", json!({"sku": "SP-2", "name": "Mallet"}));
+    let stock = call(db, c, &receiver, "GET", &format!("records/BinStock/{bin}"), Value::Null).unwrap();
+    let bin_id = stock["bin"].as_str().unwrap();
+    let wrong_product = post(db, c, &receiver, "BinStock", json!({"bin": bin_id, "product": product}));
+    let transfer = post(db, c, &receiver, "StockTransfer", json!({"from_stock": bin, "to_stock": other, "qty": 4}));
+    let warehouse = post(db, c, &manager, "Warehouse", json!({"code": "WH-B", "name": "Thimble Depot"}));
+    let wrong_warehouse_receipt = post(db, c, &receiver, "Receipt", json!({"warehouse": warehouse, "supplier": supplier}));
+    let wrong_warehouse_line = post(db, c, &receiver, "ReceiptLine", json!({"receipt": wrong_warehouse_receipt, "product": stock["product"], "expected_qty": 10}));
+    let customer = post(db, c, &supervisor, "Customer", json!({"name": "Juniper Workshop"}));
+    let order = post(db, c, &supervisor, "OutboundOrder", json!({"warehouse": warehouse, "customer": customer}));
+    let line = post(db, c, &supervisor, "OrderLine", json!({"order": order, "product": stock["product"], "qty": 3}));
+    let pick = post(db, c, &supervisor, "PickTask", json!({"order": order, "order_line": line, "bin_stock": bin, "qty": 3}));
+    for (body, message) in [
+        (json!({"kind": "RECEIPT", "bin_stock": wrong_product, "qty": 1, "receipt_line": receipt_line}), "receipt's warehouse"),
+        (json!({"kind": "RECEIPT", "bin_stock": bin, "qty": 1, "receipt_line": wrong_warehouse_line}), "receipt's warehouse"),
+        (json!({"kind": "PUTAWAY", "bin_stock": bin, "qty": 4, "transfer": transfer}), "matching movement kind"),
+        (json!({"kind": "TRANSFER", "bin_stock": bin, "qty": -4, "transfer": transfer}), "matching movement kind"),
+        (json!({"kind": "PUTAWAY", "bin_stock": other, "qty": 1, "transfer": transfer}), "matching movement kind"),
+        (json!({"kind": "PICK", "bin_stock": other, "qty": -1, "pick_task": pick}), "task quantity"),
+        (json!({"kind": "PICK", "bin_stock": bin, "qty": -4, "pick_task": pick}), "task quantity"),
+        (json!({"kind": "PICK", "bin_stock": bin, "qty": -1, "pick_task": pick, "receipt_line": receipt_line}), "only the source"),
+    ] {
+        let refused = call(db, c, &receiver, "POST", "records/StockMovement", body).unwrap_err();
+        assert_eq!(refused.1, "invariant_failed", "{refused:?}");
+        assert!(refused.2.contains(message), "{refused:?}");
+    }
+    assert_eq!(on_hand(db, c, &receiver, &bin), 20.0);
+    assert_eq!(on_hand(db, c, &receiver, &other), 0.0);
+}
+
+#[test]
+fn warehouse_approval_rolls_back_a_count_with_legacy_duplicate_lines() {
+    let (app, zone, bin, _, _) = approval_stock();
+    let (db, c) = (&app.db, &app.contract);
+    let supervisor = who("vesa", &["supervisor"]);
+    let picker = who("tavi", &["picker"]);
+    let count = post(db, c, &supervisor, "CycleCount", json!({"zone": zone}));
+    let data = json!({"count": count, "bin_stock": bin, "counted_qty": 24});
+    post(db, c, &supervisor, "CountLine", data.clone());
+    // A count saved before the composite key was added.
+    let now = keelson_core::now();
+    test_support::insert_raw(db, "CountLine", "legacy-line", Some(&now), Some(&now), &data.to_string());
+    let path = format!("records/CycleCount/{count}");
+    for status in ["COUNTING", "SUBMITTED"] {
+        call(db, c, &picker, "PATCH", &path, json!({"status": status})).unwrap();
+    }
+    let refused = call(db, c, &supervisor, "PATCH", &path, json!({"status": "POSTED"})).unwrap_err();
+    assert_eq!(refused.1, "not_unique", "{refused:?}");
+    assert_eq!(on_hand(db, c, &picker, &bin), 20.0);
+    assert_eq!(call(db, c, &picker, "GET", &path, Value::Null).unwrap()["status"], "SUBMITTED");
+}
+
+#[test]
+fn all_builtin_templates_validate() {
+    for id in ["crm", "empty", "wms"] {
+        if let Err(errors) = keelson_core::changes::parse_and_check(&template_text(id).unwrap()) {
+            panic!("{id}: {errors:?}");
+        }
+    }
+}

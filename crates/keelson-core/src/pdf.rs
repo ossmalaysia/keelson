@@ -49,7 +49,7 @@ const MAX_DOC_PIXELS: u64 = 2 * MAX_PIXELS;
 /// The most characters of text in one document: about 400 pages of dense
 /// text. More is refused before anything is laid out.
 pub const MAX_CHARS: usize = 1_000_000;
-/// The most drawing commands in one document (a line of text, a rule, a box).
+/// The most drawing commands in one document (text, rules, boxes, barcode rectangles).
 pub const MAX_OPS: usize = 1_000_000;
 /// The longest page there is: PDF readers (Acrobat) show nothing taller than
 /// 200 inches. A receipt roll longer than that continues on a new page.
@@ -1126,7 +1126,7 @@ impl Pager {
     fn count(&mut self, n: usize) -> Result<(), String> {
         self.ops += n;
         if self.ops > MAX_OPS {
-            return Err(too_much(format!("more than {} drawing commands (lines of text, rules, boxes)", MAX_OPS)));
+            return Err(too_many_ops());
         }
         Ok(())
     }
@@ -1223,7 +1223,16 @@ fn too_much(what: String) -> String {
     format!("the document is too large to draw: {}; split it into smaller documents", what)
 }
 
-/// The characters of text a document draws.
+fn too_many_ops() -> String {
+    too_much(format!("more than {} drawing commands (lines of text, rules, boxes, barcode rectangles)", MAX_OPS))
+}
+
+/// Spend the drawing budget for a barcode before constructing any rectangles.
+pub(crate) fn charge_barcode(remaining: &mut usize, code: &crate::barcode::Code) -> Result<(), String> {
+    *remaining = remaining.checked_sub(crate::barcode::rect_count(code)).ok_or_else(too_many_ops)?;
+    Ok(())
+}
+
 /// A barcode or QR code as black rectangles in a `w` by `h` box.
 fn code_ops(ops: &mut Vec<Op>, code: &crate::barcode::Code, x: f32, y: f32, w: f32, h: f32) {
     for (rx, ry, rw, rh) in crate::barcode::rects(code, w, h) {
@@ -1304,6 +1313,18 @@ pub fn render(d: &Doc) -> Result<Output, String> {
     if n > MAX_CHARS {
         return Err(too_much(format!("{} characters of text, more than {}", n, MAX_CHARS)));
     }
+    let mut remaining = MAX_OPS;
+    for b in d.blocks.iter().chain(&d.bottom) {
+        match b {
+            Block::Barcode { code, .. } => charge_barcode(&mut remaining, code)?,
+            Block::Table { rows, .. } => {
+                for code in rows.iter().flatten().filter_map(|c| c.code.as_ref()) {
+                    charge_barcode(&mut remaining, code)?;
+                }
+            }
+            _ => {}
+        }
+    }
     let fonts = Fonts::new(d.font.as_ref().map(|f| f.bytes.as_slice()))?;
     let (pw, ph) = d.page;
     let [mt, mr, mb, ml] = d.margin;
@@ -1359,7 +1380,7 @@ pub fn render(d: &Doc) -> Result<Output, String> {
     let mut bottom_items = lay.bottom_blocks(&mut headers, 2.0 * MM);
     let laid: usize = items.iter().chain(&bottom_items).map(|i| if let Item::Atom(a) = i { a.ops.len() } else { 0 }).sum();
     if laid > MAX_OPS {
-        return Err(too_much(format!("more than {} drawing commands (lines of text, rules, boxes)", MAX_OPS)));
+        return Err(too_many_ops());
     }
     let mut gap = normal_gap;
     let (mut pager, mut orphaned) = paginate(d, width, &items, &bottom_items, &headers, gap)?;
@@ -1760,6 +1781,17 @@ mod tests {
         assert!(out.bytes.len() < 30_000, "{} bytes", out.bytes.len());
         // deterministic
         assert_eq!(render(&doc(vec![text("Hello Q-2026-0001")])).unwrap().bytes, render(&doc(vec![text("Hello Q-2026-0001")])).unwrap().bytes);
+    }
+
+    #[test]
+    fn creates_review_barcode_budget_is_checked_before_layout() {
+        // A synthetic resolved code, with a font that would stop layout if
+        // rendering reached it. No barcode rectangles are laid out.
+        let code = crate::barcode::Code::Bars([true, false].repeat(MAX_OPS + 1));
+        let mut d = doc(vec![Block::Barcode { code, width: 80.0, height: 30.0, align: Align::Left, text: None }]);
+        d.font = Some(crate::blocks::Img { name: "invalid".into(), mime: "font/ttf".into(), bytes: std::sync::Arc::new(vec![]) });
+        let error = render(&d).err().unwrap();
+        assert!(error.contains("too large to draw") && error.contains("drawing commands"), "{error}");
     }
 
     #[test]

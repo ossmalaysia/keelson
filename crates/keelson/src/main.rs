@@ -86,6 +86,9 @@ mod inbox_tests;
 mod pwa_tests;
 #[cfg(test)]
 mod caching_tests;
+mod live_stream;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod push_tests;
 #[cfg(test)]
@@ -260,13 +263,21 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
     let connector_mgr = Box::leak(Box::new(connector_server::Manager::for_server(contract_path, db_path, delivery)));
     keelson_core::connectors::register_puller(connector_mgr.mail());
     keelson_core::connectors::sending::register_sender(connector_mgr.mail());
-    let server = match tiny_http::Server::http((host, port)) {
+    let server = match tiny_http::Server::http_with_handoff((host, port), keelson_core::live::STREAM_PATH) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: cannot bind {}:{}: {}", host, port, e);
             return 1;
         }
     };
+    let streams = match live_stream::Streams::start(db_path, Default::default()) {
+        Ok(streams) => streams,
+        Err(e) => {
+            eprintln!("error: cannot start live watcher: {}", e);
+            return 1;
+        }
+    };
+    streams.install_shutdown();
     if app.contract.is_null() {
         println!("keelson: no contract at {} - open http://localhost:{} to choose a template or start empty", contract_path, port);
     } else {
@@ -347,6 +358,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
         let change_kick = change_kick.clone();
+        let streams = streams.clone();
         // one setup code and one brute-force brake for the whole server
         let (setup_code, setup_code_file, throttle, mgr, gate) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone(), core.gate.clone());
         // threads open their connections one at a time (PostgreSQL can trip
@@ -375,7 +387,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             while let Ok(req) = server.recv() {
                 // a tunnel turned on in Settings names the client in its headers from now on
                 worker.trust_proxy = mgr.trust_proxy();
-                if answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner) {
+                if answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner, &streams) {
                     if let Some(tx) = &change_kick { let _ = tx.try_send(()); }
                 }
             }
@@ -434,7 +446,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             }
         }
         core.trust_proxy = remote_mgr.trust_proxy();
-        if answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner) || reloaded {
+        if answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner, &streams) || reloaded {
             if let Some(tx) = &change_kick {
                 let _ = tx.try_send(());
             } else {
@@ -607,7 +619,7 @@ fn needs_write_queue(request: &keelson_core::http::Request) -> bool {
 
 /// Answer one HTTP request with the core, refusing bodies over the upload cap.
 /// With `write_lock`, a request that may write holds it while the core runs.
-fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner) -> bool {
+fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner, streams: &std::sync::Arc<live_stream::Streams>) -> bool {
     // the same cap for an upload that arrives inside an MCP call (upload_file)
     keelson_core::files::set_upload_max(max_upload);
     let url = req.url().to_string();
@@ -643,7 +655,15 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         peer_ip: req.remote_addr().map(|a| a.ip().to_canonical().to_string()),
     };
     let _writing = write_lock.filter(|_| needs_write_queue(&request)).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
-    let out = core.handle(&request);
+    let mut stream = None;
+    let out = if request.path == keelson_core::live::STREAM_PATH {
+        core.handle_with_live(&request, &mut |subscription| {
+            stream = Some(streams.admit(subscription, req.take_handoff_socket())?);
+            Ok(())
+        })
+    } else {
+        core.handle(&request)
+    };
     drop(_writing);
     let update_changes = (200..300).contains(&out.status) && request.method == "POST"
         && (matches!(request.path.as_str(), "/api/v1/changes" | "/mcp")
@@ -655,6 +675,10 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
                 let _ = tx.send(());
             }
         }
+    }
+    if let Some(pending) = stream {
+        pending.start(req, out);
+        return update_changes;
     }
     let mut resp = tiny_http::Response::from_data(out.body)
         .with_status_code(out.status)

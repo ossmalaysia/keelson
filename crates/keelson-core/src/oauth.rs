@@ -427,22 +427,29 @@ pub fn lookup(db: &Connection, bearer: &str) -> Option<Actor> {
     if !bearer.starts_with("kat_") {
         return None;
     }
+    lookup_hash(db, &sha(bearer))
+}
+
+pub(crate) fn lookup_hash(db: &Connection, digest: &str) -> Option<Actor> {
     let (actor, scope, expires, client): (String, String, i64, Option<String>) = db
         .query_row(
             "SELECT t.actor, t.scope, t.expires, c.name FROM _oauth_tokens t
              LEFT JOIN _oauth_clients c ON c.client_id = t.client_id
              WHERE t.hash = ?1 AND t.kind = 'access'",
-            params![sha(bearer)],
+            params![digest],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok()?;
-    if expires < epoch() || !still_valid(db, &actor) {
+    if expires < epoch() {
         return None;
     }
-    let role = users::list(db).into_iter().find(|u| u.0 == actor).and_then(|u| Scope::parse(&u.1))?;
+    let mut person = users::actor_for(db, &actor)?;
     // An AI client can never approve (capped at build), but it sees the same
     // records as the person it acts for.
-    Some(Actor { via: crate::auth::Via::Api, owner: Some(actor.clone()), client, key: false, roles: users::roles_of(db, &actor), all_data: role == Scope::Owner, name: actor, scope: Scope::parse(&scope)?.min_with(Scope::Build).min_with(role) })
+    person.via = crate::auth::Via::Api;
+    person.client = client;
+    person.scope = Scope::parse(&scope)?.min_with(Scope::Build).min_with(person.scope);
+    Some(person)
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

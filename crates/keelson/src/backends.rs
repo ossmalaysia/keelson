@@ -135,12 +135,26 @@ pub fn is_postgres_url(s: &str) -> bool {
 }
 
 pub fn open(target: &str) -> Result<Db, DbErr> {
+    open_target(target, false)
+}
+
+pub fn open_reader(target: &str) -> Result<Db, DbErr> {
+    open_target(target, true)
+}
+
+fn open_target(target: &str, read_only: bool) -> Result<Db, DbErr> {
     if is_postgres_url(target) {
         return Ok(Db::new(Box::new(Postgres { client: RefCell::new(pg_connect(target)?), url: target.to_string(), in_tx: std::cell::Cell::new(false), tx_failed: std::cell::Cell::new(false) })));
     }
-    let c = rusqlite::Connection::open(target).or_else(fail)?;
+    let c = if read_only {
+        rusqlite::Connection::open_with_flags(target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI)
+    } else {
+        rusqlite::Connection::open(target)
+    }.or_else(fail)?;
     let _ = c.busy_timeout(std::time::Duration::from_secs(5));
-    let _ = c.pragma_update(None, "journal_mode", "WAL");
+    if !read_only {
+        let _ = c.pragma_update(None, "journal_mode", "WAL");
+    }
     Ok(Db::new(Box::new(Sqlite(c))))
 }
 

@@ -1675,6 +1675,9 @@ tool:
   minute, 10 minutes and an hour, and a device the push service reports
   gone (404/410) is forgotten, as are a removed person's devices. The
   built-in screen turns the device off when the person signs out.
+  API keys see an empty inbox and `unread: 0` on `GET /api/v1/live`. The mark
+  and clear routes return 403 `people_only` for API keys. AI-app OAuth tokens
+  act as the person who authorized them.
 - **It acts as `run_as` and nothing more**: the actor `automation:<name>`
   with only that role, never an admin and never a person. Every rule,
   access rule, `roles:` on a move, guard and invariant applies; a refusal
@@ -1859,6 +1862,8 @@ navigations in the background, and offers Reload when new HTML is available.
 | `POST /api/v1/batch` | several record writes, all or nothing (see Header and lines) |
 | `GET /api/v1/meta`, `GET /api/v1/openapi.json` | the contract as JSON (as the person may know it), with what a screen needs: each entity's `title`, `label` (how its records are named), `menu: { show, group, path, order }`, `list` (its columns, or `null`), `parts` (`[{ entity, via }]`, its lines), each field's and each move's `title`, and at the top `menu`, the menu tree in order (see Contract format); OpenAPI 3.1. MCP: `describe_app` |
 | `GET /api/v1/automations`, `GET /api/v1/automations/runs?status=` | automations and their runs (see Automations) |
+| `GET /api/v1/live?since=<cursor>` | check for changed entity types the caller may read, the caller's unread notifications, the contract version and build. Keep the returned cursor and reload on `reset: true`. Use scope. |
+| `GET /api/v1/live/stream` | native Server-Sent Events with the same payload and the cursor as event ID. Resume with `Last-Event-ID` or `since`. Fall back to the JSON check on 429 or on hosts that return 501. |
 
 Record ids may hold any character an old system used (`cat_adobe:MYR`,
 `a/b`, `100%`, accented letters): always percent-encode the id as a path
@@ -2540,14 +2545,24 @@ business data in them:
 (the engine), `build` (the screen now served) and `contract_version`. The
 served page carries its own build (`<meta name="keelson-build">`), and the
 menu's foot shows "Keelson vX" (hover: the screen's build) and "Contract
-vN". An open screen asks `whoami` when it comes back into view and once a
-minute; when the build or the contract version differs from what it was
-drawn with, it shows "Update available — Refresh". Refresh drops the kept
+vN". An open screen compares the build and contract versions from the live
+feed with those it was drawn with and shows **Refresh** when they differ. Refresh drops the kept
 page and reloads, so the new one shows at once. If someone says a screen
 looks old or a page is empty where a count says otherwise: compare the
 foot's contract version with `whoami`, and have them press Refresh (or
 close and reopen the installed app). The Approvals page reads the contract
 again by itself when a waiting record is of a kind the screen does not know.
+
+**Live updates on the open screen.** Visible tabs for the same person share a
+stream where the browser supports it. When streaming is unavailable, the screen
+checks for changes every three seconds, or fifteen seconds after five minutes
+without input. It checks again on returning to view or on push. The bell count,
+the Approvals count and the open list, Notifications, Calendar or Summaries
+catch up quietly. Summaries keep the selected **From** and **To** dates as
+their results refresh. An open record offers **Load latest** when newer data is
+available. An edit or move only shows the notice when the record itself has a
+newer version, and asks before replacing unsaved values. An expired session
+shows a **Sign in** banner.
 
 **Notifications on a device (Web Push).** The native program makes a VAPID
 key pair on its first start and keeps it in the database; only the public

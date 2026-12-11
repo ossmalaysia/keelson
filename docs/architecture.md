@@ -78,12 +78,14 @@ flowchart TB
 | `…core/src/mcp.rs` | MCP JSON-RPC. Each tool maps to a REST route. |
 | `…core/src/parts.rs` | Header and lines: `part_of` links, the parent's locks and rules re-checked when a part changes, and `POST /api/v1/batch` (one transaction, rules checked at the end). |
 | `…core/src/changes.rs` | Change requests: validation, plain-language diff, data-impact dry run, approval, contract versions, rollback. |
+| `…core/src/live.rs` | Read-only audit cursors and access-filtered entity invalidation for the JSON live check and native stream. |
 | `…core/src/openapi.rs` | OpenAPI 3.1 generated from the live contract. |
 | `…core/src/assets.rs` | The asset library: named, versioned images (logo, stamp) and fonts uploaded by an admin, bytes in the file store. |
 | `…core/src/documents.rs` | Documents: layouts or MiniJinja templates from the contract (escaped, fuel-limited, no loader), the data object per audience, freezing a version (HTML, and PDF for a layout) on a move inside the write. |
 | `…core/src/blocks.rs` | Block layouts: the contract check, filling text from the data object (`{field|format}`, `**bold**`, `when:`), the resolved `Doc`, and its HTML. |
 | `…core/src/pdf.rs` | Keelson's own PDF writer for a resolved `Doc`: text measured and wrapped with real font metrics (`ttf-parser`), pagination with repeated table headers, PNG/JPEG images, fonts embedded as subsets (`subsetter`), written with `pdf-writer`. Pure Rust, so the Worker draws PDFs too. Built-in font: `fonts/` (Liberation Sans cut down to Latin, OFL). |
 | `crates/keelson` | **The native host.** Command line, socket loop (`tiny_http`), dev mode, stdio MCP, and `backends.rs` with the SQLite and PostgreSQL drivers (TLS modes, reconnects, SQL rewriting for PostgreSQL). |
+| `crates/keelson/src/live_stream.rs` | One watcher with a separate database connection, handing events to bounded queues and socket writers outside the request pool. |
 | `crates/keelson/src/service.rs` | Service mode: systemd, launchd, Windows SCM. |
 | `crates/keelson-worker` | **The Cloudflare host.** A Worker fetch handler that forwards to one Durable Object per workspace, and a driver for that object's SQLite storage. |
 

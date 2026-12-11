@@ -1,6 +1,7 @@
 use std::io::Result as IoResult;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use crate::connection::Connection;
 #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
@@ -86,6 +87,7 @@ pub struct RefinedTcpStream {
     stream: Stream,
     close_read: bool,
     close_write: bool,
+    preserve_read: Option<Arc<AtomicBool>>,
 }
 
 impl RefinedTcpStream {
@@ -101,12 +103,14 @@ impl RefinedTcpStream {
             stream: read,
             close_read: true,
             close_write: false,
+            preserve_read: None,
         };
 
         let write = RefinedTcpStream {
             stream: write,
             close_read: false,
             close_write: true,
+            preserve_read: None,
         };
 
         (read, write)
@@ -121,11 +125,19 @@ impl RefinedTcpStream {
     pub(crate) fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
         self.stream.peer_addr()
     }
+
+    pub(crate) fn prepare_handoff(&mut self) -> Option<(TcpStream, Arc<AtomicBool>)> {
+        let Stream::Http(Connection::Tcp(socket)) = &self.stream else { return None };
+        let socket = socket.try_clone().ok()?;
+        let preserve_read = Arc::new(AtomicBool::new(false));
+        self.preserve_read = Some(preserve_read.clone());
+        Some((socket, preserve_read))
+    }
 }
 
 impl Drop for RefinedTcpStream {
     fn drop(&mut self) {
-        if self.close_read {
+        if self.close_read && !self.preserve_read.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             self.stream.shutdown(Shutdown::Read).ok();
         }
 

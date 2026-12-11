@@ -116,7 +116,7 @@ use util::MessagesQueue;
 pub use common::{HTTPVersion, Header, HeaderField, Method, StatusCode};
 pub use connection::{ConfigListenAddr, ListenAddr, Listener};
 pub use request::{ReadWrite, Request};
-pub use response::{Response, ResponseBox};
+pub use response::{date_header, Response, ResponseBox};
 pub use test::TestRequest;
 
 mod client;
@@ -204,6 +204,16 @@ impl Server {
         })
     }
 
+    /// Accept a GET on this path as the last request on its TCP connection.
+    /// It can take a socket handle for detecting disconnects or aborting an
+    /// `into_writer()` response. The path does not include the query string.
+    pub fn http_with_handoff<A: ToSocketAddrs>(
+        addr: A,
+        path: &'static str,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        Self::from_listener_inner(ConfigListenAddr::from_socket_addrs(addr)?.bind()?, None, Some(path))
+    }
+
     /// Shortcut for an HTTPS server on a specific address.
     #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
     #[inline]
@@ -246,7 +256,14 @@ impl Server {
         listener: L,
         ssl_config: Option<SslConfig>,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
-        let listener = listener.into();
+        Self::from_listener_inner(listener.into(), ssl_config, None)
+    }
+
+    fn from_listener_inner(
+        listener: Listener,
+        ssl_config: Option<SslConfig>,
+        handoff: Option<&'static str>,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         // building the "close" variable
         let close_trigger = Arc::new(AtomicBool::new(false));
 
@@ -314,7 +331,7 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable))
+                        Ok(ClientConnection::new(write_closable, read_closable, handoff))
                     }
                     Err(e) => Err(e),
                 };

@@ -24,6 +24,7 @@ pub mod import;
 pub mod inbox;
 pub mod labels;
 pub mod listing;
+pub mod live;
 pub mod views;
 pub mod lookups;
 pub mod move_creates;
@@ -1942,7 +1943,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             "roles": access::effective(&app.contract, &actor.roles), "sees_all_data": actor.all_data,
             "setup": setup, "contract_version": changes::current_version(&app.db), "version": env!("CARGO_PKG_VERSION"),
             // the screen's build now served (pwa.rs): an open screen with another one offers a refresh
-            "build": pwa::build_tag(&http::ui_page()),
+            "build": http::ui_build(),
         }))),
         ("GET", ["templates"]) => Ok((200, template_list())),
         // ---- remote access: the status, read only on this surface (MCP, batch). Changes are

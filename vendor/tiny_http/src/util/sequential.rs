@@ -124,6 +124,16 @@ impl<R: Read + Send> Read for SequentialReader<R> {
     }
 }
 
+impl<R: Read + Send> SequentialReader<R> {
+    /// Access the reader after this request has read from it and owns its turn.
+    pub(crate) fn reader_mut(&mut self) -> Option<&mut R> {
+        match &mut self.inner {
+            SequentialReaderInner::MyTurn(reader) => Some(reader),
+            _ => None,
+        }
+    }
+}
+
 impl<W: Write + Send> Write for SequentialWriter<W> {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         if let Some(v) = self.trigger.as_mut() {

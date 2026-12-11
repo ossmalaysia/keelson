@@ -290,6 +290,12 @@ fn cutoff() -> String {
     crate::iso(crate::unix_millis().saturating_sub(EXPIRE_DAYS * 86_400_000))
 }
 
+pub fn unread_count(db: &Connection, actor: &Actor) -> Result<i64, crate::db::DbErr> {
+    if actor.key { return Ok(0); }
+    db.query_row("SELECT COUNT(*) FROM _notifications WHERE \"user\" = ?1 AND archived_at IS NULL AND read_at IS NULL",
+        params![actor.name], |r| r.get(0))
+}
+
 /// `GET /api/v1/notifications?unread=1|read=1&group=1&limit=&offset=`: the
 /// person's own, newest first, without the cleared ones and the read ones
 /// past `EXPIRE_DAYS`. `group=1` folds repeats into one item: the same rule
@@ -316,6 +322,9 @@ pub fn list(db: &Connection, actor: &Actor, query: &str) -> Result<Value, ApiErr
     }
     if unread && read {
         return Err((400, "bad_request", "give unread=1 or read=1, not both".into(), Some("read".into())));
+    }
+    if actor.key {
+        return Ok(json!({"items": [], "unread": 0, "read": 0, "more": false}));
     }
     let only = if unread { " AND read_at IS NULL" } else if read { " AND read_at IS NOT NULL" } else { "" };
     let cut = cutoff();
@@ -366,7 +375,7 @@ pub fn list(db: &Connection, actor: &Actor, query: &str) -> Result<Value, ApiErr
         (rows.into_iter().take(limit as usize).map(|(v, _)| v).collect(), more)
     };
     let count = |extra: &str| -> i64 { db.query_row(&format!("SELECT COUNT(*) FROM _notifications WHERE {}{}", SHOWN, extra), params![actor.name, cut], |r| r.get(0)).unwrap_or(0) };
-    Ok(json!({"items": items, "unread": count(" AND read_at IS NULL"), "read": count(" AND read_at IS NOT NULL"), "more": more}))
+    Ok(json!({"items": items, "unread": unread_count(db, actor).unwrap_or(0), "read": count(" AND read_at IS NOT NULL"), "more": more}))
 }
 
 fn counts(db: &Connection, actor: &Actor) -> Result<Value, ApiErr> {
@@ -375,6 +384,7 @@ fn counts(db: &Connection, actor: &Actor) -> Result<Value, ApiErr> {
 
 /// `POST /api/v1/notifications/{id}/read`, or `read-all`.
 pub fn mark_read(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Value, ApiErr> {
+    person(actor)?;
     let now = crate::now();
     match id {
         Some(id) => {
@@ -395,6 +405,7 @@ pub fn mark_read(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Val
 /// are kept (`archived_at`), never deleted, so the record of what was sent
 /// stays.
 pub fn clear(db: &Connection, actor: &Actor, id: Option<&str>) -> Result<Value, ApiErr> {
+    person(actor)?;
     let now = crate::now();
     match id {
         Some(id) => {

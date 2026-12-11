@@ -82,8 +82,8 @@ pub(super) struct Draft<'a> {
     pub message: Message,
     signature: String,
     inputs: Vec<(&'a String, &'a Value)>,
-    values: Value,
-    bad_recipient: bool,
+    pub(super) values: Value,
+    pub(super) bad_recipient: bool,
 }
 
 impl<'a> Draft<'a> {
@@ -107,6 +107,12 @@ impl<'a> Draft<'a> {
             attachments: vec![],
         };
         Ok(Self { message, signature: get("signature_html"), inputs, values, bad_recipient })
+    }
+
+    pub(super) fn content_hash(&self) -> String {
+        let msg = &self.message;
+        let content = json!([msg.from, msg.from_name, msg.subject, msg.text, self.signature]);
+        documents::sha_hex(content.to_string().as_bytes())
     }
 
     pub fn finish(self, app: &App, connector: &str, redirect: Option<&str>, sent_by: Option<&str>) -> Result<(Message, Recipients), String> {

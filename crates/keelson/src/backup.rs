@@ -14,12 +14,31 @@
 //! manifest.json. The manifest hashes every other member (not itself).
 use ring::{aead, hkdf, rand::{SecureRandom, SystemRandom}};
 use sha2::{Digest, Sha256};
-use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}};
+use std::{fmt, fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}};
 use serde_json::{json, Value};
 
 pub type Result<T> = io::Result<T>;
 const CHUNK: usize = 1024 * 1024;
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid backup or recovery key") }
+#[derive(Debug)]
+struct BackupError { message: &'static str, detail: Option<String> }
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.message) }
+}
+impl std::error::Error for BackupError {}
+fn fixed_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
+    io::Error::new(kind, BackupError { message, detail: None })
+}
+pub fn error(message: &'static str) -> io::Error { fixed_error(io::ErrorKind::Other, message) }
+pub fn detailed_error(message: &'static str, detail: String) -> io::Error {
+    io::Error::other(BackupError { message, detail: Some(detail) })
+}
+fn backup_error(err: &io::Error) -> Option<&BackupError> { err.get_ref()?.downcast_ref() }
+pub fn detail(err: &io::Error) -> Option<&str> { backup_error(err)?.detail.as_deref() }
+pub fn fixed_message(err: &io::Error) -> Option<&'static str> { Some(backup_error(err)?.message) }
+pub fn remap(err: io::Error, message: &'static str) -> io::Error {
+    match detail(&err) { Some(detail) => detailed_error(message, detail.into()), None => error(message) }
+}
+fn invalid() -> io::Error { fixed_error(io::ErrorKind::InvalidData, "invalid backup or recovery key") }
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
     SystemRandom::new().fill(&mut b).map_err(|_| invalid())?;
@@ -301,14 +320,14 @@ impl Provider for Folder {
         let source = tmp.0.join("check");
         fs::write(&source, b"Keelson backup check")?;
         let name = format!(".check-{}", hex(&random::<16>()?));
-        self.put(&name, &source).map_err(|_| io::Error::other("cannot write backup folder"))?;
+        self.put(&name, &source).map_err(|_| error("cannot write backup folder"))?;
         let read = self.get(&name, &tmp.0.join("read")).and_then(|_| {
             if fs::read(tmp.0.join("read"))? != b"Keelson backup check" { return Err(invalid()); }
             Ok(())
         });
         let delete = self.delete(&name);
-        read.map_err(|_| io::Error::other("cannot read backup folder"))?;
-        delete.map_err(|_| io::Error::other("cannot delete from backup folder"))
+        read.map_err(|_| error("cannot read backup folder"))?;
+        delete.map_err(|_| error("cannot delete from backup folder"))
     }
 }
 pub fn matches_app(name: &str, app: &str) -> bool {

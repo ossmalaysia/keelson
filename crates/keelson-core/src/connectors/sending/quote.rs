@@ -1,7 +1,7 @@
 use super::{message::escape_lines, text, Reply};
 use crate::auth::Actor;
 use crate::db::OptionalExtension;
-use crate::{access, connectors, get_one, params, timezone_offset, App, Connection};
+use crate::{access, connectors, dberr, get_one, params, timezone_offset, ApiErr, App, Connection};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,10 @@ impl MailFields<'_> {
 
     fn subject(&self, record: &Value) -> Option<String> {
         nonempty(self.get(record, "subject")).map(|s| s.trim().to_string())
+    }
+
+    fn thread<'a>(&'a self, record: &'a Value) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
+        Some((nonempty(self.get(record, "thread"))?, self.field("thread")?, self.field("direction")?, self.field("at")?))
     }
 }
 
@@ -129,11 +133,8 @@ pub(super) fn load(app: &App, reader: Option<&Actor>, entity: &str, id: &str, ma
 }
 
 fn older_ids(app: &App, entity: &str, fields: &MailFields<'_>, original: &Value) -> Result<Vec<String>, String> {
-    let thread = fields.get(original, "thread");
-    let (Some(thread_field), Some(direction), Some(at)) = (fields.field("thread"), fields.field("direction"), fields.field("at"))
-        else { return Ok(vec![]) };
+    let Some((thread, thread_field, direction, at)) = fields.thread(original) else { return Ok(vec![]) };
     let Some(through) = time_key(fields.get(original, "at")) else { return Ok(vec![]) };
-    if thread.trim().is_empty() { return Ok(vec![]); }
     let column = |name| app.db.data_field(name);
     let message_id = fields.field("internet_message_id").map(column).unwrap_or_else(|| "NULL".into());
     // Read only the keys until we know which bodies to load.
@@ -155,6 +156,24 @@ fn older_ids(app: &App, entity: &str, fields: &MailFields<'_>, original: &Value)
     Ok(older.into_iter()
         .filter(|(_, _, message_id)| message_id.as_deref().and_then(nonempty).is_none_or(|key| seen.insert(key.into())))
         .take(MAX_MESSAGES - 1).map(|(_, id, _)| id).collect())
+}
+
+/// Check the answered thread even for mail the original sender cannot read.
+pub(super) fn reply_since(app: &App, entity: &str, id: &str, approved: &str) -> Result<(bool, String), ApiErr> {
+    let original = get_one(&app.db, entity, id)?;
+    let fields = MailFields(connectors::from_fields(&app.contract["entities"][entity]));
+    let from = fields.get(&original, "from").trim().to_string();
+    let Some((thread, thread_field, direction, at)) = fields.thread(&original) else { return Ok((false, from)) };
+    let col = |f| app.db.data_field(f);
+    let sql = format!("SELECT {} FROM \"{}\" WHERE {} = ?1 AND {} = 'OUT'", col(at), entity, col(thread_field), col(direction));
+    let mut stmt = app.db.prepare(&sql).map_err(dberr)?;
+    let approved = time_key(approved);
+    for at in stmt.query_map(params![thread], |r| r.get::<_, Option<String>>(0)).map_err(dberr)? {
+        if at.map_err(dberr)?.as_deref().and_then(time_key).is_some_and(|at| Some(at) > approved) {
+            return Ok((true, from));
+        }
+    }
+    Ok((false, from))
 }
 
 fn time_key(at: &str) -> Option<(String, String)> {

@@ -1,4 +1,4 @@
-use crate::backup::{self, Folder, Provider, Result, Scratch};
+use crate::backup::{self, error, Folder, Provider, Result, Scratch};
 use std::{fs::{self, File}, io, path::{Path, PathBuf}};
 use serde_json::Value;
 
@@ -34,9 +34,9 @@ fn r2(args: &[String]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn app_name(contract: &Value) -> Result<&str> {
-    let name = contract["app"]["name"].as_str().ok_or_else(|| io::Error::other("contract needs app.name"))?;
+    let name = contract["app"]["name"].as_str().ok_or_else(|| error("contract needs app.name"))?;
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
-        return Err(io::Error::other("app.name must use letters, digits, hyphens or underscores for backups"));
+        return Err(error("app.name must use letters, digits, hyphens or underscores for backups"));
     }
     Ok(name)
 }
@@ -102,17 +102,17 @@ pub fn main(args: &[String], restoring: bool) -> i32 {
 }
 
 pub(crate) fn publish(db_path: &str, contract_path: &str, provider: &dyn Provider, key: &[u8; 32]) -> Result<(String, u64, String)> {
-    if crate::backends::is_postgres_url(db_path) { return Err(io::Error::other("PostgreSQL backups use the database's own tools")); }
-    if !Path::new(&db_path).is_file() { return Err(io::Error::other("database does not exist")); }
+    if crate::backends::is_postgres_url(db_path) { return Err(error("PostgreSQL backups use the database's own tools")); }
+    if !Path::new(&db_path).is_file() { return Err(error("database does not exist")); }
     let contract_bytes = fs::read(contract_path)?;
-    let contract: Value = serde_yaml::from_slice(&contract_bytes).map_err(|_| io::Error::other("cannot read contract"))?;
+    let contract: Value = serde_yaml::from_slice(&contract_bytes).map_err(|_| error("cannot read contract"))?;
     let app = app_name(&contract)?;
     provider.check()?;
     let tmp = Scratch::new(&std::env::temp_dir())?;
     let snapshot = tmp.0.join("snapshot");
     fs::create_dir(&snapshot)?;
     let db_dest = snapshot.join("keelson.db");
-    crate::backends::open(db_path).and_then(|db| db.backup_to(&db_dest.to_string_lossy())).map_err(|_| io::Error::other("cannot copy database"))?;
+    crate::backends::open(db_path).and_then(|db| db.backup_to(&db_dest.to_string_lossy())).map_err(|_| error("cannot copy database"))?;
     fs::write(snapshot.join("contract.yaml"), contract_bytes)?;
     let files = crate::filestore::files_dir(db_path);
     if files.exists() {
@@ -122,11 +122,11 @@ pub(crate) fn publish(db_path: &str, contract_path: &str, provider: &dyn Provide
             fs::copy(files.join(name), dest)?;
         }
     }
-    let db = rusqlite::Connection::open_with_flags(&db_dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| io::Error::other("cannot read snapshot"))?;
+    let db = rusqlite::Connection::open_with_flags(&db_dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| error("cannot read snapshot"))?;
     let mut count = 0u64;
     if let Some(entities) = contract["entities"].as_object() {
         for name in entities.keys() {
-            count += db.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")), [], |r| r.get::<_, u64>(0)).map_err(|_| io::Error::other("cannot count snapshot records"))?;
+            count += db.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")), [], |r| r.get::<_, u64>(0)).map_err(|_| error("cannot count snapshot records"))?;
         }
     }
     let created = keelson_core::now();

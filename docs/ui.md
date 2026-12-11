@@ -41,6 +41,7 @@ Screen renderers compose the shared `ui.*` helpers:
 - Values: `ui.chip` with `ui.toneFor` lifecycle tones, and `ui.counter`. Enum values retain `humanEnum` formatting.
 - Forms: `ui.input`, `ui.textarea`, `ui.select`, `ui.checkbox`, `ui.toggle`, `ui.fileInput`, `ui.refPicker`, `ui.field` and `ui.formError`. `.field-grid` lays out fields; `.form-row` wraps fields and their action. `.field-label.is-sr` preserves accessible labels when the visible control is self-describing.
 - Read view: `dl.read-list` contains `.read-item` with `dt.read-label` above `dd.read-value`; `.read-item-full` spans long text/files. `details.read-section` retains folded contract sections and `.read-heading` introduces Worked out. Read-only dialogs widen past six values.
+- Markdown fields span the full width in forms and record pages. `markdownView` opens on Preview with a Preview / Source control above the text. `markdownInput` uses the same control and opens on Edit with a Preview option. The `.md` content uses the current theme and keeps wide tables in keyboard-focusable scroll regions.
 - Code view: `pre.code-view` holds `.code-line` rows, each with a `.tok-ln` line number and `.tok-key`, `.tok-str`, `.tok-num`, `.tok-com` spans coloured from the semantic text tokens; a search match is a `mark`. The Contract page uses it for reading (parts fold as `details.read-section`), beside the plain editor.
 - Content and feedback: `ui.card`, `ui.banner`, `ui.appBanner`, `ui.toast`, `ui.empty`, `ui.skeleton`. Card/File subparts include `.card-image` and `.file-preview`; inbox summaries use `.meta-list` and notifications use `.notice-item`.
 - Email: a sending record starts with a `ui.card` that shows addresses, subject,
@@ -138,8 +139,10 @@ interactive verification remain separate from these source checks.
 ## Summaries
 
 `#/Summaries` is available to every signed-in person beside Notifications when one
-startup `GET /api/v1/views` returns items. The cached catalogue supplies cards in
-API order; only this page runs `GET /api/v1/views/<name>`. The heading is
+startup `GET /api/v1/views` returns summary views. The cached catalogue supplies
+cards in API order. Calendar views are listed separately and are excluded from
+the Summaries period controls and cards. Each card runs `GET /api/v1/views/<name>`.
+The heading is
 “Summaries” and the hint is “Worked out now from the records you can see. Ask your
 AI client for charts.” The period bar (`.sum-period`) shows only when some view has
 a date: labelled “From” / “To” date inputs side by side (also on a phone), a ghost
@@ -188,6 +191,35 @@ several views, an empty period, truncation, a `too_many_records` error, and a
 record sheet at 390/1280 in light/dark. Browser capture and interaction review
 are assigned to the reviewer; the script also checks currency bar widths,
 request bounds, label chunk sizes and one Tab stop per row.
+
+## Calendar views
+
+A view with `layout: calendar` appears by its label at the start of its entity's
+menu group and in the command palette. For an ungrouped entity it appears just
+before the entity, and for an entity outside the menu it appears beside Summaries.
+Both pages use the startup `GET /api/v1/views` catalogue.
+
+`#/Calendar/<name>?at=YYYY-MM-DD&show=month|week` opens the period containing `at`.
+The defaults are today in the workspace time zone and Month. Previous, Today,
+Next, the Month/Week switch and the declared enum and reference filters update
+the address. Back and Forward restore that selection, and the address can be
+shared. Reference filters use the record picker. The selected filters are sent
+with the inclusive `from` and `to` dates to `GET /api/v1/views/<name>`.
+
+On desktop, Month shows four to six Monday-first weeks and requests every day it
+shows, including the muted days from adjacent months. A day shows up to three
+record links and a “more” button opens all its records in a sheet. Week shows
+seven days with one row per lane, sorted by label. The lane headings stay in
+view when scrolling sideways. Without configured lanes the week has one
+unlabelled row. On phones, Month and Week show an agenda of days with records.
+Month on a phone covers the named month, and Week covers Monday through Sunday.
+Records spanning days appear on each covered day in the displayed range.
+
+Chips link to the records and have accessible labels with the record label, lane
+when available, colour value and date. The legend lists the colour values shown
+in the result and uses “Other” for records without a colour. An empty desktop
+period keeps its grid. A truncated result shows the number of records shown and
+the total, with a prompt to filter or shorten the period.
 
 ## HTTP caching
 

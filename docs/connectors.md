@@ -129,8 +129,15 @@ posts first, at most 25 per page, and cannot tell a deleted post (it stays as it
 
 Microsoft stops accepting the saved sign-in when the account's password is changed or reset, when
 it has not been used for 90 days, when an administrator revokes it, or when a Conditional Access
-policy requires it. The sync then stops with "reconnect: sign in again", the status shows **Sign in
-again**, and the failing-sync alert reaches the admins after 15 minutes. Press **Connect again**.
+policy requires it. A reading connector stops syncing and tells admins at once. Press **Connect
+again** under Settings > Connectors.
+
+On SQLite, a send-only connector with a saved Microsoft sign-in refreshes its token at startup
+and every hour, even when the send queue is empty. A network error, throttling, server error or
+failure to save the refresh is checked again after five minutes. If Microsoft refuses the saved
+sign-in, the connector shows **Sign in again** and tells admins once, with the account and the
+reason when known. The hourly checks continue. A successful check or a new sign-in can restore
+sending and resume eligible approved emails.
 
 A tenant can block device sign-in with Conditional Access ("authentication flows"). Then sign-in
 cannot be used there: connect with an app registration instead (below).
@@ -416,15 +423,44 @@ counts after three minutes and must be confirmed by another complete empty resul
 minutes later. When the connector cannot look, the mail stays Unknown for a person to check.
 A failure before anything reached the provider (the sign-in service gave no usable answer, or the
 send request could not find the provider's address) is also retried after 1, 5 and 30 minutes:
-nothing was sent. A refused sign-in is final.
+nothing was sent. A sign-in refusal ends that send attempt and records Failed. For a send-only
+connector, the server checks the saved sign-in immediately for Microsoft's reason. If sendMail
+answered `401`, a successful immediate token refresh leaves **Sign in again** visible until a later
+scheduled check succeeds or an owner signs in again.
 The person who queued the mail is notified of a final failure or an unknown result. The
 notification names the email and gives the error, when the person may still read the email.
-When a send fails because the connector cannot send at all (not signed in for sending, or the
-provider answers 401 or 403), the admins are also told, once until an email goes out again:
-"Email sending stopped", with the mailbox, the time and the error. A problem with one email (a
-bad address, a large attachment) does not tell them. The first email that goes out after that
-tells them "Email sending working again"; emails that failed meanwhile are not sent again by
-themselves.
+Admins get one **Email sending stopped** notification per outage, whether a check detects it
+first or a send fails because of the connection. They get one **Email sending working again**
+notification when sending resumes. An error specific to one email, such as a bad address or a
+large attachment, goes only to the person who queued it.
+
+For a send-only connector, a new sign-in or a successful health check that clears **Sign in again**
+marks a resend. Once the sender is ready, the worker checks all of these conditions.
+
+- The latest attempt for the record used this connector, failed in the past seven days, and
+  its result was applied without error. The log says **Sign in again to allow sending** and the
+  provider code is blank or `401`. The record has at most three such failures in that window.
+- The record is in the configured Failed state at exactly one version after the attempted
+  send. All recipient lines are valid and the To and CC lists match the logged recipients,
+  either before or after filling a reply's To from the answered mail.
+- The send move must include the configured Failed state in its `from` list.
+- The From mailbox, sender name, subject, message text and signature still match what the
+  worker prepared for the failed attempt. Emails that failed before this upgrade stay Failed
+  for a person to review and resend.
+- Each attached kept document was rendered at or before approval, and a reply's thread
+  contains no outgoing mail later than approval. Approval time for these checks is the
+  creation time of the first attempt for that record version.
+- The mailbox is still in both `send_from` and the connector's sender choices. The person
+  who queued it still has an account, can update the email, has any role the send move
+  requires and passes its current guard as a screen user. They can still read the attached
+  document records and the answered mail. The email passes the current invariants with
+  links and computed values.
+
+Eligible emails go back to Sending with their original approval and a new attempt and tag.
+Each person gets one notice listing up to ten of their emails, with names only for records
+they can read. Any other email stays Failed for a person to review and send from its record.
+A startup with a healthy sign-in alone leaves Failed emails as they are. The AI agent can
+review the log and status. Approval and manual resend still follow the contract's existing moves.
 
 Read attempts newest first with `GET /api/v1/connectors/<Entity>/sends?limit=&offset=` or
 `connector_sends` in MCP. Both need build scope or higher. The log keeps the record id,

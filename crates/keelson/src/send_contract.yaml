@@ -24,6 +24,8 @@ entities:
       document: { type: ref, entity: Issued, to: attach_document }
       reply: { type: ref, entity: IncomingMail, to: reply_to }
       owner: { type: user }
+      approved_by: { type: user }
+      approved_at: { type: datetime }
       error: { type: text, from: error }
       at: { type: datetime, from: sent_at }
       message_id: { type: text, from: internet_message_id }
@@ -36,7 +38,7 @@ entities:
       initial: Draft
       lock_states: [Sending, Unknown]
       transitions:
-        - { name: send, from: [Draft, Failed], to: Sending, guard: "user.via == 'screen'" }
+        - { name: send, from: [Draft, Failed], to: Sending, guard: "user.via == 'screen'", set: { approved_by: current_owner, approved_at: now } }
         - { name: sent, from: [Sending], to: Sent, roles: [connector], guard: "user.via == 'system'" }
         - { name: failed, from: [Sending], to: Failed, roles: [connector] }
         - { name: unknown, from: [Sending], to: Unknown, roles: [connector] }

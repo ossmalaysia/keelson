@@ -358,7 +358,7 @@ pub const RECONNECT: &str = "reconnect: sign in again";
 pub(crate) const SIGN_IN_UNREACHABLE: &str = "the Microsoft sign-in service could not be reached";
 
 impl GErr {
-    fn words(&self) -> String {
+    pub(crate) fn words(&self) -> String {
         match self {
             GErr::SignIn(w) => format!("sign-in failed: {}", w),
             GErr::Reconnect(w) => format!("{} ({})", RECONNECT, w),
@@ -429,6 +429,8 @@ pub struct MailPuller {
     tokens: Mutex<HashMap<String, (String, Instant)>>,
     /// One refresh at a time, so two never race to save a rotated token.
     refreshing: Mutex<()>,
+    /// Serialize token writes, allowing a new sign-in while a refresh is in flight.
+    sign_in_write: Mutex<()>,
     /// The ids of Sent Items and Deleted Items, per mailbox.
     folder_ids: Mutex<HashMap<String, (String, String)>>,
     /// The longest wait for one Retry-After.
@@ -447,6 +449,7 @@ impl MailPuller {
             poster: ureq::AgentBuilder::new().redirects(0).max_idle_connections(0).max_idle_connections_per_host(0).timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(120)).build(),
             tokens: Mutex::default(),
             refreshing: Mutex::default(),
+            sign_in_write: Mutex::default(),
             folder_ids: Mutex::default(),
             max_wait: Duration::from_secs(60),
             tries: 4,
@@ -493,7 +496,7 @@ impl MailPuller {
 
     /// Saves a new sign-in and forgets the previous access tokens.
     pub fn save_sign_in(&self, entity: &str, v: &Value) -> Result<(), String> {
-        let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.sign_in_write.lock().unwrap_or_else(|e| e.into_inner());
         self.store_sign_in(entity, v)?;
         self.clear_tokens(entity);
         Ok(())
@@ -511,7 +514,7 @@ impl MailPuller {
 
     /// Forgets a sign-in and the access tokens made from it.
     pub fn forget_sign_in(&self, entity: &str) -> Result<(), String> {
-        let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.sign_in_write.lock().unwrap_or_else(|e| e.into_inner());
         self.clear_tokens(entity);
         match &self.source {
             Source::Fixed { token, .. } => {
@@ -535,39 +538,51 @@ impl MailPuller {
     }
 
     fn token(&self, entity: &str, s: &Settings) -> Result<String, GErr> {
+        self.token_for(entity, s, None)
+    }
+
+    /// Refresh this saved sign-in even when its access token is still cached.
+    pub(crate) fn check_sign_in(&self, entity: &str, checked: &Value) -> Result<(), GErr> {
+        let s = self.settings(entity).map_err(GErr::SignIn)?;
+        if !matches!(s.auth, Auth::SignIn { .. }) { return Err(GErr::NotConnected); }
+        self.token_for(entity, &s, Some(checked)).map(|_| ())
+    }
+
+    fn token_for(&self, entity: &str, s: &Settings, checked: Option<&Value>) -> Result<String, GErr> {
         let key = MailPuller::token_key(entity, s);
-        if let Some((t, until)) = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            if Instant::now() < *until {
-                return Ok(t.clone());
-            }
-        }
+        let cached = || self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+            .filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.clone());
+        if let Some(t) = checked.is_none().then(cached).flatten() { return Ok(t); }
         let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((t, until)) = self.tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            if Instant::now() < *until {
-                return Ok(t.clone());
-            }
-        }
-        let (v, life) = match &s.auth {
+        if let Some(t) = checked.is_none().then(cached).flatten() { return Ok(t); }
+        let v = match &s.auth {
             Auth::App { tenant_id, client_id, client_secret } => {
                 let url = format!("{}/{}/oauth2/v2.0/token", s.login(), keelson_core::path_encode(tenant_id));
                 let form = [("client_id", client_id.as_str()), ("client_secret", client_secret.as_str()), ("scope", "https://graph.microsoft.com/.default"), ("grant_type", "client_credentials")];
-                let v = self.token_request(&url, &form).map_err(|b| match b {
+                self.token_request(&url, &form).map_err(|b| match b {
                     Value::String(why) => GErr::SignIn(unreachable_words(&why)),
                     b => GErr::SignIn(sign_in_words(&b)),
-                })?;
-                let life = expires_in(&v);
-                (v, life)
+                })?
             }
             Auth::SignIn { tenant, client_id } => {
                 let saved = self.signed_in(entity).map_err(|_| GErr::NotConnected)?.ok_or(GErr::NotConnected)?;
+                let changed = || GErr::SignIn("the saved sign-in changed during the refresh".into());
+                if checked.is_some_and(|t| t.get("connected_at") != saved.get("connected_at")) { return Err(changed()); }
                 let refresh = saved.get("refresh_token").and_then(|r| r.as_str()).filter(|r| !r.is_empty()).ok_or(GErr::NotConnected)?.to_string();
                 let scopes = saved.get("scopes").and_then(|r| r.as_str()).unwrap_or(BASE_SCOPES).to_string();
                 let url = format!("{}/{}/oauth2/v2.0/token", s.login(), keelson_core::path_encode(tenant));
                 let form = [("client_id", client_id.as_str()), ("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("scope", scopes.as_str())];
-                let v = self.token_request(&url, &form).map_err(|b| match b {
-                    Value::String(why) => GErr::SignIn(unreachable_words(&why)),
-                    b => GErr::Reconnect(refresh_words(&b)),
-                })?;
+                let answer = self.token_request(&url, &form);
+                let _write = self.sign_in_write.lock().unwrap_or_else(|e| e.into_inner());
+                if self.signed_in(entity).map_err(GErr::SignIn)?.as_ref() != Some(&saved) { return Err(changed()); }
+                let v = match answer {
+                    Ok(v) => v,
+                    Err(Value::String(why)) => return Err(GErr::SignIn(unreachable_words(&why))),
+                    Err(body) => {
+                        self.drop_token(entity, s);
+                        return Err(GErr::Reconnect(refresh_words(&body)));
+                    }
+                };
                 // the new refresh token is saved before its access token is used:
                 // a crash between the two must never lose the only valid token
                 let mut next = saved.clone();
@@ -580,12 +595,16 @@ impl MailPuller {
                 if next != saved {
                     self.store_sign_in(entity, &next).map_err(|_| GErr::SignIn("the new sign-in could not be saved".into()))?;
                 }
-                let life = expires_in(&v);
-                (v, life)
+                return self.cache_token(key, &v);
             }
         };
+        self.cache_token(key, &v)
+    }
+
+    fn cache_token(&self, key: String, v: &Value) -> Result<String, GErr> {
         let token = v.get("access_token").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).ok_or_else(|| GErr::SignIn("the sign-in service gave no token".into()))?;
         // used until five minutes before it expires (or half its life, if shorter)
+        let life = expires_in(v);
         let until = Instant::now() + Duration::from_secs(life.saturating_sub(300).max(life / 2));
         self.tokens.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (token.to_string(), until));
         Ok(token.to_string())
@@ -607,7 +626,15 @@ impl MailPuller {
                 read_body(r).ok().and_then(|b| serde_json::from_slice(&b).ok())
                     .ok_or_else(|| json!(format!("it answered {} without a sign-in result", status)))
             }
-            Err(ureq::Error::Status(_, r)) => Err(read_body(r).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}))),
+            Err(ureq::Error::Status(status, r)) => {
+                if (400..500).contains(&status) && status != 429 {
+                    if let Some(body) = read_body(r).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .filter(|b| b["error"].as_str().is_some()) {
+                        return Err(body);
+                    }
+                }
+                Err(json!(format!("it answered {} without a sign-in result", status)))
+            }
             Err(ureq::Error::Transport(t)) => Err(json!(t.kind().to_string())),
         }
     }

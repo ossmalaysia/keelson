@@ -101,6 +101,8 @@ pub(crate) struct World {
     pub(crate) device: VecDeque<String>,
     /// A refresh refused with this body.
     pub(crate) refresh_reject: Option<Value>,
+    pub(crate) refresh_status: Option<u16>,
+    pub(crate) refresh_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub(crate) refreshes: u32,
     /// The refresh tokens refreshes were made with, in order.
     pub(crate) refresh_seen: Vec<String>,
@@ -149,6 +151,9 @@ fn reply(w: &mut World, rq: &Seen) -> (u16, Vec<(&'static str, String)>, Value) 
         let grant = form(&rq.body, "grant_type");
         if grant == "refresh_token" {
             w.refresh_seen.push(form(&rq.body, "refresh_token"));
+            if let Some(status) = w.refresh_status {
+                return (status, vec![], json!({"error": "temporarily_unavailable"}));
+            }
             if let Some(e) = &w.refresh_reject {
                 return (400, vec![], e.clone());
             }
@@ -322,13 +327,22 @@ pub(crate) fn stub() -> Stub {
                 headers: rq.headers().iter().map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string())).collect(),
                 body,
             };
-            let ((code, headers, out), delay) = {
+            let ((code, headers, out), delay, gate) = {
                 let mut w = w.lock().unwrap();
                 w.seen.push(seen.clone());
                 let delay = if seen.url.ends_with("/sendMail") { w.send_delay } else { Duration::ZERO };
-                (reply(&mut w, &seen), delay)
+                let gate = (form(&seen.body, "grant_type") == "refresh_token").then(|| w.refresh_gate.take()).flatten();
+                (reply(&mut w, &seen), delay, gate)
             };
             if !delay.is_zero() { std::thread::sleep(delay); }
+            if let Some((started, release)) = gate {
+                std::thread::spawn(move || {
+                    let _ = started.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                    let _ = rq.respond(tiny_http::Response::from_string(out.to_string()).with_status_code(code));
+                });
+                continue;
+            }
             // `{"__raw": text}` is a body sent as it is (a file's content), not JSON
             let body = out.get("__raw").and_then(|r| r.as_str()).map(String::from).unwrap_or_else(|| out.to_string());
             let mut resp = tiny_http::Response::from_string(body).with_status_code(code);

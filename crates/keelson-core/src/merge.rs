@@ -726,7 +726,16 @@ fn check_end(view: &View<'_>, shown: &Value, touched: &BTreeMap<(String, String)
             let mut message = format!("the merge would break a rule of {}", ent);
             if readable() {
                 let label_rec = if actor.all_data { rec.clone() } else { Value::Object(before.clone()) };
-                let who = labels::template_for(contract, edef, actor).and_then(|t| labels::name(db, edef, &t, &label_rec)).unwrap_or_else(|| id.clone());
+                let who = labels::template_for(contract, edef, actor)
+                    .filter(|t| {
+                        // A linked label can expose values written only inside the failed merge.
+                        actor.all_data || !labels::fields_of(t).iter().filter_map(|f| f.split_once('.')).any(|(link, _)| {
+                            crate::lookups::ref_target(edef, link).zip(before.get(link).and_then(Value::as_str))
+                                .is_some_and(|(target, linked_id)| touched.contains_key(&(target.to_string(), linked_id.to_string())))
+                        })
+                    })
+                    .and_then(|t| labels::name(db, edef, &t, &label_rec))
+                    .unwrap_or_else(|| id.clone());
                 message.push_str(&format!(" {}", who));
                 let hide = access::hidden_paths(contract, edef, actor);
                 // Diagnostics can describe values produced only inside this failed merge.

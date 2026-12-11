@@ -2,6 +2,32 @@
   "$comment": "The one source of Keelson's release notes. scripts/release-notes.mjs writes the website's releases page from it and prints each GitHub release's text. Newest first. Text may use `code`, **bold** and [links](https://...). The release-notes skill drafts entries; see docs/releasing.md.",
   "releases": [
     {
+      "version": "0.0.11",
+      "date": "2026-12-11",
+      "summary": "A calendar view, readable Markdown fields, barcodes on documents, a warehouse template, moves and automations that make records, and contract proposals that keep up with each other.",
+      "changes": [
+        "**Calendar view**: `layout: calendar` on a view shows records by month or by week, with one row per person, room or any other `lane`, and a day-by-day list on a phone. It shows only what the person may read.",
+        "**Markdown fields**: `format: markdown` on a text field opens as a readable page, with the raw text under **Source** and in the editor. Links are limited to web and email addresses, pictures are not loaded, and HTML tags show as plain text.",
+        "**Barcodes and QR codes** on documents: a `barcode` block, or `barcode: code128` on a table column, prints Code 128, EAN-13 or QR codes as sharp lines in the PDF.",
+        "**Scanning**: `input: barcode` marks a text field that is filled in by scanning. In the dialog a move opens, Enter now goes to the next empty field, so a scanner no longer sends it early, and phones whose browser can read barcodes get a camera button.",
+        "**Warehouse template**: `keelson init --template wms` starts a warehouse app with receiving, putaway, picking, cycle counts and a stock ledger.",
+        "**Moves that make records**: `creates:` on a lifecycle move makes records in the same save, such as the stock movement for a confirmed pick. If one is refused, the move is refused too. Not yet on the Cloudflare Worker.",
+        "**Running totals**: `store: true` on a `sum` or `count` rollup keeps the total instead of adding it up on every read, and `min` sets a floor that no save may cross.",
+        "**Automations can add lines and choose a record**: `create` works inside `for_each`, and `first()` picks one by order and condition, such as the lot that expires first or the person with the fewest open jobs.",
+        "**Waiting proposals stay up to date**: approving one contract change no longer makes the others stale. Each is moved onto the new contract and tested again. It goes stale only when it changes the same part or is no longer valid, and you are told why. If a proposal was updated after you opened it, you are asked to read the new version before approving.",
+        "**The built-in guide for AI clients** now tells them to look before they add: list the entities and fields that exist, extend those first, name any overlap they find, and explain the plan before proposing a change.",
+        "**Email after an expired sign-in**: admins are told when a Microsoft 365 sign-in for sending expires. After someone signs in again, approved emails that failed only for that reason are sent, unless the email changed, was already answered, is older than seven days, or its approver may no longer send it.",
+        "**Backups**: large uploads get more time, a failed scheduled backup is tried again after a growing wait, and owners get one alert per outage and one when it recovers.",
+        "`default: now` on a `datetime` field and `default: today` on a `date` field fill in the moment a record is made.",
+        "An entity's `sort:` may be a computed value, such as a code read through a link.",
+        "A record's `label` may read one step through a link, such as `{bin.code} / {product.sku}`. Anyone who may not read every part gets no label.",
+        "**Install app** is always in the Account menu until the app is installed, with the steps for your browser.",
+        "In the dialog a move opens, fields are spaced properly and only required ones are marked with `*`.",
+        "A `sum` of no records shows `0` instead of `-0`.",
+        "The merge dialog no longer shows an internal id when a record's name is hidden from you."
+      ]
+    },
+    {
       "version": "0.0.10",
       "date": "2026-12-10",
       "summary": "Merge duplicate records, start one record from another, a Files page and PDF viewer, email and background jobs that recover on their own, and smaller, faster contract changes.",

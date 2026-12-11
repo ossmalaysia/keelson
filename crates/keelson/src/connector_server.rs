@@ -14,6 +14,7 @@
 //! on one machine.
 use crate::connector_m365::{self as m365, MailPuller};
 use crate::remote_access;
+use keelson_core::connectors::sending;
 use keelson_core::connectors::{self, service::Host, Puller, Report};
 use keelson_core::remote_access::Refusal;
 use keelson_core::App;
@@ -43,6 +44,19 @@ fn bad(msg: impl Into<String>) -> Refusal {
     (400, "invalid_settings", msg.into())
 }
 
+fn send_only(edef: &Value) -> bool {
+    sending::connector_of(edef) == Some(m365::NAME) && connectors::source_of(edef).is_none()
+}
+
+fn signin_reason(error: Option<&str>) -> Option<&str> {
+    error?.strip_prefix(m365::RECONNECT)?.strip_prefix(" (")?.strip_suffix(')')
+        .filter(|why| !why.is_empty() && *why != "Microsoft no longer accepts the saved sign-in")
+}
+
+fn sign_in_id(token: Option<&Value>) -> Option<&Value> {
+    token.map(|t| &t["connected_at"])
+}
+
 /// What the status file keeps.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct State {
@@ -57,6 +71,8 @@ pub struct State {
     pub next_run: Option<u64>,
     /// The saved sign-in was refused: someone must sign in again.
     pub reconnect_needed: bool,
+    /// Resume eligible approved emails after a send-only sign-in recovers.
+    pub resend_pending: bool,
 }
 
 impl State {
@@ -74,6 +90,7 @@ impl State {
             had_failed_items: v.get("had_failed_items").and_then(|x| x.as_bool()).unwrap_or(false),
             next_run: v.get("next_run").and_then(|x| x.as_u64()),
             reconnect_needed: v.get("reconnect_needed").and_then(|x| x.as_bool()).unwrap_or(false),
+            resend_pending: v.get("resend_pending").and_then(Value::as_bool).unwrap_or(false),
         }
     }
     fn value(&self) -> Value {
@@ -82,6 +99,7 @@ impl State {
             "totals": {"created": self.totals[0], "updated": self.totals[1], "removed": self.totals[2], "failed": self.totals[3]},
             "failing_since": self.failing_since, "failing_alerted": self.failing_alerted, "had_failed_items": self.had_failed_items, "next_run": self.next_run,
             "reconnect_needed": self.reconnect_needed,
+            "resend_pending": self.resend_pending,
         })
     }
 }
@@ -96,8 +114,9 @@ struct Inner {
     /// Sign-ins in progress or just ended, per entity (kept in memory: a page
     /// reload asks again; a restart forgets them, and the person starts again).
     signins: Mutex<HashMap<String, SignIn>>,
-    /// One read-modify-write of a settings file at a time.
+    /// One read-modify-write of settings or status, or new sign-in, at a time.
     settings_lock: Mutex<()>,
+    send_checks: Mutex<HashMap<String, u64>>,
     jobs: jobs::Jobs,
 }
 
@@ -179,6 +198,7 @@ impl Manager {
             running: Mutex::default(),
             signins: Mutex::default(),
             settings_lock: Mutex::default(),
+            send_checks: Mutex::default(),
             jobs: jobs::Jobs::default(),
         }))
     }
@@ -333,7 +353,12 @@ impl Manager {
         let reads = edef.and_then(connectors::source_of).is_some();
         let sends = edef.and_then(connectors::sending::connector_of) == Some(connector);
         let blocked = if sends && !reads && connector == m365::NAME {
-            connectors::sending::Sender::ready(self.mail(), ent, &Map::new()).err()
+            if st.reconnect_needed {
+                let why = signin_reason(st.last_error.as_deref()).map(|why| format!(" ({})", why)).unwrap_or_default();
+                Some(format!("Microsoft no longer accepts the saved sign-in{}. Sign in again so emails can be sent.", why))
+            } else {
+                sending::Sender::ready(self.mail(), ent, &Map::new()).err()
+            }
         } else {
             self.blocked(ent, connector, &raw)
         };
@@ -383,9 +408,10 @@ impl Manager {
 
     /// Saves settings: only the settable fields; a secret left out or empty keeps the saved one.
     pub fn update(&self, ent: &str, body: &Value) -> Result<Value, Refusal> {
-        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let fields = body.as_object().ok_or_else(|| bad("settings must be an object"))?;
-        let mut raw = self.raw(ent)?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let previous = self.raw(ent)?;
+        let mut raw = previous.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
         for (k, v) in fields {
             if IGNORED.contains(&k.as_str()) {
                 continue;
@@ -450,6 +476,8 @@ impl Manager {
         }
         // the chosen mailboxes: one kept as it was saved, a new one checked now (readable, and its kind)
         if let Some(list) = fields.get("mailboxes").and_then(|m| m.as_array()) {
+            let sign_in = self.mail().signed_in(ent).ok().flatten();
+            drop(one);
             let saved = m365::mailboxes_of(&Value::Object(raw.clone()));
             let settings = m365::Settings::parse(&Value::Object(raw.clone())).map_err(|e| (409, "not_connected", format!("connect first: {}", e)))?;
             let mut chosen: Vec<m365::Mailbox> = vec![];
@@ -466,6 +494,11 @@ impl Manager {
             }
             raw.insert("mailboxes".into(), Value::Array(chosen.iter().map(|m| m.value()).collect()));
             raw.remove("mailbox");
+            one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let current = self.mail().signed_in(ent).ok().flatten();
+            if self.raw(ent)? != previous || sign_in_id(sign_in.as_ref()) != sign_in_id(current.as_ref()) {
+                return Err((409, "conflict", "The connector changed while the mailboxes were checked. Try again.".into()));
+            }
         }
         let contract = self.contract()?;
         let raw = Value::Object(raw);
@@ -483,6 +516,7 @@ impl Manager {
         let mut st = self.state(ent);
         st.next_run = Some(keelson_core::unix_millis());
         self.save_state(ent, &st)?;
+        drop(one);
         let connector = connectors::service::configured(&contract).into_iter().find(|(e, _)| e == ent).map(|(_, c)| c).unwrap_or_default();
         Ok(self.entity_status(self.open().ok().as_ref(), ent, &connector))
     }
@@ -573,19 +607,39 @@ impl Manager {
                 m365::Poll::Done { refresh_token, access_token, scopes } => {
                     let (name, address) = self.0.mail.account(target, &access_token).unwrap_or_default();
                     let account = json!({"name": name, "address": address});
-                    let saved = json!({"refresh_token": refresh_token, "scopes": scopes, "account": account, "connected_at": keelson_core::now()});
+                    let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.0.signins.lock().unwrap_or_else(|e| e.into_inner()).get(ent)
+                        .is_some_and(|si| si.generation == generation && si.state == "waiting") { return; }
+                    let mut raw = match self.raw(ent) {
+                        Ok(raw) => raw.unwrap_or_else(|| json!({})),
+                        Err(e) => return finish("failed", Some(e.2), None),
+                    };
+                    let now = keelson_core::unix_millis();
+                    let at = keelson_core::iso(now);
+                    let former = self.mail().signed_in(ent).ok().flatten();
+                    let at = if former.as_ref().and_then(|t| t["connected_at"].as_str()) == Some(&at) {
+                        keelson_core::iso(now + 1)
+                    } else { at };
+                    let saved = json!({"refresh_token": refresh_token, "scopes": scopes, "account": account, "connected_at": at});
                     if self.0.mail.save_sign_in(ent, &saved).is_err() {
                         return finish("failed", Some("Signed in, but the sign-in could not be saved on this server.".into()), None);
                     }
                     // from now on this entity reads with the sign-in
-                    let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut raw = self.raw(ent).ok().flatten().unwrap_or_else(|| json!({}));
                     raw["auth"] = json!("signin");
-                    let _ = self.write_settings(ent, raw);
+                    if self.write_settings(ent, raw).is_err() {
+                        return finish("failed", Some("Signed in, but the connector settings could not be saved.".into()), None);
+                    }
                     let mut st = self.state(ent);
+                    if self.contract().ok().is_some_and(|c| send_only(&c["entities"][ent])) {
+                        st.last_error = None;
+                        st.resend_pending = true;
+                        self.0.send_checks.lock().unwrap_or_else(|e| e.into_inner()).remove(ent);
+                    }
                     st.reconnect_needed = false;
                     st.next_run = Some(keelson_core::unix_millis());
-                    let _ = self.save_state(ent, &st);
+                    if self.save_state(ent, &st).is_err() {
+                        return finish("failed", Some("Signed in, but the connector status could not be saved.".into()), None);
+                    }
                     return finish("connected", None, Some(account));
                 }
             }
@@ -611,6 +665,7 @@ impl Manager {
 
     /// Forgets the sign-in (and stops one in progress). Records are kept.
     pub fn disconnect(&self, ent: &str) -> Result<Value, Refusal> {
+        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(si) = self.0.signins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(ent) {
             si.generation += 1;
             si.state = "failed";
@@ -618,6 +673,7 @@ impl Manager {
         }
         self.0.signins.lock().unwrap_or_else(|e| e.into_inner()).remove(ent);
         self.0.mail.forget_sign_in(ent).map_err(|e| (500, "state_unwritable", e))?;
+        self.0.send_checks.lock().unwrap_or_else(|e| e.into_inner()).remove(ent);
         Ok(json!({"state": "not_connected"}))
     }
 
@@ -668,7 +724,7 @@ impl Manager {
         let secret = self.secrets(ent);
         let puller = self.puller(connector).ok_or_else(|| (409, "not_synced", format!("this build does not sync `{}`", connector)))?;
         let now = keelson_core::unix_millis();
-        let mut st = self.state(ent);
+        let sign_in = self.mail().signed_in(ent).ok().flatten();
         let mut report = Report::default();
         let app = self.open();
         let result: Result<(), String> = match &app {
@@ -684,6 +740,14 @@ impl Manager {
                 Ok(())
             })(),
         };
+        let reply = || match &result {
+            Ok(()) => Ok(json!({"report": report.to_json()})),
+            Err(e) => Err((502, "sync_failed", redact(e, &secret))),
+        };
+        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.mail().signed_in(ent).ok().flatten();
+        if sign_in_id(sign_in.as_ref()) != sign_in_id(current.as_ref()) { return reply(); }
+        let mut st = self.state(ent);
         st.last_run = Some(keelson_core::iso(now));
         st.last_counts = Some(json!({"created": report.created, "updated": report.updated, "unchanged": report.unchanged, "removed": report.removed, "failed": report.failed.len()}));
         st.totals[0] += report.created as u64;
@@ -739,10 +803,7 @@ impl Manager {
                 notify(app, ent, kind, &st.last_run.clone().unwrap_or_default(), &title, &body);
             }
         }
-        match result {
-            Ok(()) => Ok(json!({"report": report.to_json()})),
-            Err(e) => Err((502, "sync_failed", redact(&e, &secret))),
-        }
+        reply()
     }
 
     /// What the entity reads, for people: its mailboxes, or the entity's name.
@@ -776,6 +837,7 @@ impl Manager {
     /// the admins here (once) when the run itself did not (a state saved
     /// before this check existed, or a refusal seen outside a run).
     fn alert_blocked_signin(&self, ent: &str, raw: &Option<Value>) {
+        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.state(ent);
         if !st.reconnect_needed || st.failing_alerted { return; }
         let Ok(app) = self.open() else { return };
@@ -819,9 +881,97 @@ impl Manager {
     }
 
     pub(crate) fn send_tick(&self, app: &App, clock: impl Fn() -> i64) -> Result<(), keelson_core::ApiErr> {
-        connectors::sending::tick(app, &self.0.delivery, clock, |entity| connectors::sending::Settings {
+        let mut error = None;
+        let mut checked = HashMap::new();
+        for (ent, def) in app.contract["entities"].as_object().into_iter().flatten() {
+            if !send_only(def) || !self.signin_mode(ent) { continue; }
+            let token = match self.mail().signed_in(ent) {
+                Ok(token) => token,
+                Err(e) => { error.get_or_insert((500, "state_unreadable", e, None)); continue; }
+            };
+            if let Some(token) = &token {
+                let due = self.0.send_checks.lock().unwrap_or_else(|e| e.into_inner()).get(ent).copied().unwrap_or(0);
+                if !self.postgres() && due <= clock().max(0) as u64 {
+                    if let Err(e) = self.check_send_signin(app, ent, Some(token), false, &clock) { error.get_or_insert(e); }
+                }
+            }
+            if let Err(e) = self.resend_pending(app, ent, clock()) { error.get_or_insert(e); }
+            checked.insert(ent.clone(), token);
+        }
+        let refused = sending::tick(app, &self.0.delivery, &clock, |entity| sending::Settings {
             send_from: self.send_from(entity), secrets: self.secrets(entity),
-        })
+            signin_managed: checked.contains_key(entity),
+            reconnect_needed: checked.contains_key(entity) && self.state(entity).reconnect_needed,
+        })?;
+        for ent in refused {
+            if let Some(token) = checked.get(&ent) {
+                if let Err(e) = self.check_send_signin(app, &ent, token.as_ref(), true, &clock) { error.get_or_insert(e); }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn signin_mode(&self, ent: &str) -> bool {
+        self.raw(ent).is_ok_and(|raw| m365::auth_mode(raw.as_ref().unwrap_or(&Value::Null)) == "signin")
+    }
+
+    fn check_send_signin(&self, app: &App, ent: &str, checked: Option<&Value>, refused_send: bool,
+        clock: &impl Fn() -> i64) -> Result<(), keelson_core::ApiErr> {
+        let answer = checked.map(|t| self.mail().check_sign_in(ent, t)).unwrap_or(Err(m365::GErr::NotConnected));
+        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.mail().signed_in(ent).map_err(|e| (500, "state_unreadable", e, None))?;
+        if !self.signin_mode(ent) || sign_in_id(checked) != sign_in_id(current.as_ref()) { return Ok(()); }
+        let mut st = self.state(ent);
+        let mut next = match answer {
+            Ok(()) | Err(m365::GErr::Reconnect(_)) => 60,
+            Err(_) => 5,
+        };
+        let result = (|| {
+            let before = st.clone();
+            if let Err(e @ m365::GErr::Reconnect(_)) = &answer {
+                st.last_error = Some(redact(&e.words(), &self.secrets(ent)));
+                st.reconnect_needed = true;
+            } else if refused_send {
+                st.reconnect_needed = true;
+            } else if answer.is_ok() {
+                st.resend_pending |= st.reconnect_needed;
+                st.reconnect_needed = false;
+                st.last_error = None;
+            }
+            if st != before { self.save_state(ent, &st).map_err(|e| (e.0, e.1, e.2, None))?; }
+            if st.reconnect_needed && (refused_send || matches!(answer, Err(m365::GErr::Reconnect(_)))) {
+                let for_account = current.as_ref().and_then(|t| ["address", "name"].into_iter().find_map(|f|
+                    t["account"][f].as_str().filter(|a| !a.is_empty()))).map(|a| format!(" for {}", a)).unwrap_or_default();
+                let why = signin_reason(st.last_error.as_deref()).map(|why| format!(": {}", why)).unwrap_or_default();
+                let title = app.contract["entities"][ent]["title"].as_str().unwrap_or(ent);
+                let body = format!("Emails cannot be sent. Microsoft no longer accepts the saved sign-in{}{}. Sign in again in Settings > Connectors > {}. Approved emails that fail only because of the sign-in are sent again automatically after that if still eligible.",
+                    for_account, why, title);
+                sending::connection_down(app, ent, &body)?;
+            } else if before.reconnect_needed && !st.reconnect_needed {
+                sending::connection_up(app, ent)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() { next = 5; }
+        self.0.send_checks.lock().unwrap_or_else(|e| e.into_inner()).insert(ent.into(), clock().max(0) as u64 + next * 60_000);
+        result
+    }
+
+    fn resend_pending(&self, app: &App, ent: &str, now: i64) -> Result<(), keelson_core::ApiErr> {
+        let _one = self.0.settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state(ent);
+        if !st.resend_pending || st.reconnect_needed || !self.signin_mode(ent) { return Ok(()); }
+        let def = &app.contract["entities"][ent];
+        let Some(options) = def["send"].as_object() else { return Ok(()) };
+        if sending::Sender::ready(self.mail(), ent, options).is_err() { return Ok(()); }
+        let raw = self.raw(ent).map_err(|e| (e.0, e.1, e.2, None))?.unwrap_or(Value::Null);
+        let token = self.mail().signed_in(ent).map_err(|e| (500, "state_unreadable", e, None))?;
+        let choices = m365::can_send_from(&raw, token.as_ref());
+        sending::connection_up(app, ent)?;
+        let settings = sending::Settings { send_from: self.send_from(ent), ..sending::Settings::default() };
+        sending::resend_refused(app, ent, now, &settings, |mailbox| choices.iter().any(|a| a.eq_ignore_ascii_case(mailbox)))?;
+        st.resend_pending = false;
+        self.save_state(ent, &st).map_err(|e| (e.0, e.1, e.2, None))
     }
 
     /// One turn of the loop: every entity that is due and ready is run.

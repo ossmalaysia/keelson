@@ -124,6 +124,23 @@ keelson user list
 
 2. **Edit `contract.yaml`** to add what the app needs (format below).
 
+   **Look before you add.** Before you add an entity or a field, or propose
+   any contract change:
+   1. List what is there: the entities, and the fields of every entity near
+      the subject (`get_contract` without arguments for the outline, then
+      `part` for each one, or `describe_app`). Search by meaning, not only by
+      name: titles, labels and descriptions too.
+   2. Extend what exists. A new field, value or view on an existing entity
+      comes before a new entity, and an existing field before a new one. Add
+      a new one only when nothing there can hold it, and say why.
+   3. Name any overlap you find, also one that was there before, such as an
+      `Exchange rate` and a `Currency rate` that both hold rates. Say which
+      one the app should keep and ask the owner. Never remove or merge one
+      unasked.
+   4. Explain the plan in plain words before you propose: what you found,
+      what you will extend, what is new and why, and what happens to the
+      records already there.
+
 3. **Check it loaded.** After every edit:
 
    ```bash
@@ -173,6 +190,7 @@ keelson user list
 
    **Proposing over MCP, without a shell** (no `keelson propose`): do not
    re-type the whole contract, which for a large app takes minutes per call.
+   First do "Look before you add" above.
    1. `get_contract` with no arguments: its `version` and the outline (each
       top-level section and each entity, with its lines).
    2. `get_contract` with `part` (an entity such as `Quotation`, or a section
@@ -191,6 +209,19 @@ keelson user list
    `next_offset` as `offset` to keep reading. Use `get_change` with the change
    `id` for its report and set `contract: true` if you need the proposed YAML
    and test cases. `list_changes` with no arguments includes up to 200 reports.
+   When another version goes live on a native server, a waiting change is
+   merged onto that version and tested again. While `updating` is true, the
+   AI agent should wait and check the change again in a minute. When the
+   report has `rebased`, read the new diff, impact and test results and tell
+   the owner what changed before they approve. For a rebased change, the
+   owner's approval must include the `base_version` from the change response
+   they reviewed, which the Changes page sends automatically. On
+   `409 change_updated`, reload the change and read the report again before
+   approving with the refreshed `base_version`. If the status is `stale`,
+   read its `note`. If all the changes are already live, tell the owner. Otherwise,
+   explain the reason, read the current contract and rework the edits before
+   proposing again. On the Worker, approval of a proposal based on an older
+   version still makes it stale.
    Over REST: `GET /api/v1/contract?outline=1`, `?part=<name>`, `?cases=0`
    (the whole contract without its tests); `POST /api/v1/changes` (and
    `/changes/validate`) with `{summary, base_version, edits}`. Read changes with
@@ -234,6 +265,7 @@ entities:
 - Field types: `text`, `number`, `money`, `date` (written `YYYY-MM-DD`), `datetime` (ISO 8601 with `Z` or an offset, e.g. `2026-11-29T09:30:00+08:00`; stored and returned in UTC as `2026-11-29T01:30:00Z`), `enum` (+ `values`), `ref` (+ `entity`), `bool`, `email`, `phone`, `url` (checked on every write), `user` (an account's sign-in name, see Roles), `file` (see Files).
 - `money` option `currency`: the field holding the money's currency (`amount: { type: money, currency: currency }`, an enum or text field of the same entity), or a fixed code when every value is in one currency (`currency: MYR`). Views never add up money of different currencies.
 - Field options: `required`, `default` (`default: now` on a `datetime` field and `default: today` on a `date` field stamp the moment a record is made, in `app.timezone`, also when it is sent empty; a value given is kept, and an update never re-stamps), `unique: true` (no two records may share the value), `label` (the name used in error messages, e.g. `label: "Quote number"`), `index: true` (add database indexes for stored text, date, datetime, enum, number or money columns people sort or filter on), `code: { from: name, length: 3, drop: [SDN, BHD] }` (a `unique: true` text field left empty on create gets the first free code of exactly `length` characters made from the `from` field: initials, then more letters, the trailing `drop` words left off; a taken one gets 2, 3 ... as `SK2`; a taken code typed in is refused with the next free one named; when every code tried is taken the create is refused with `no_free_code`; such a field is never empty and need not be `required`), `format: html` (text fields, stored or computed: the screen shows the value rendered in a sandboxed frame with a Source button, and edits it as markup with a live preview; REST and MCP read and write the markup as written). A `file` field also takes `accept`, `max_mb`, `multiple` and `reuse` (see Files).
+- `format: markdown` applies to stored and computed text fields. The record opens on Preview, with a Preview / Source control above the text. The full-width editor opens on Edit and can Preview the current text. Lists and phone cards show plain text. The AI agent reads and writes the Markdown source through REST and MCP.
 - **Names people see** (optional): `title: Quotation line` on an entity
   is what menus and headings call it. `/api/v1/meta` (MCP `describe_app`)
   gives every entity a `title` (its own, or its name in words:
@@ -598,14 +630,16 @@ a `ref` to its parent, then:
   never copied (`403`). Moves from an existing record only; not on the
   Cloudflare Worker (`409 creates_unavailable`: use a batch there).
 
-### Views (summaries)
+### Views
 
-The built-in screen shows available views on Summaries, with date bounds and record drill-down.
+#### Summaries
+
+The built-in screen shows available summary views on Summaries, with date bounds and record drill-down.
 A drill-down lists the group's records as a table of the entity's `list` columns (less the
 grouped fields, which every row shares; a money column shows its currency), 20 to a page.
 
-A top-level `views:` map defines named summaries, computed fresh over the records
-this person may read. AI clients draw charts from the returned numbers.
+A top-level `views:` map defines named summaries and calendars over the records
+this person may read. The AI agent can draw charts from summary results.
 
 ```yaml
 views:
@@ -689,6 +723,75 @@ When **the owner asks for a number**:
    before computing a total.
 3. Answer with the definition (`description`/`where`), period, separate numbers
    per currency, and `_empty` counts. Explain truncation. Draw charts yourself.
+
+**Calendar views**
+
+```yaml
+views:
+  schedule:
+    label: Schedule
+    on: Entry
+    where: "state == 'ACTIVE'"
+    layout: calendar
+    calendar:
+      date: starts_on
+      end: ends_on
+      lane: resource
+      colour_by: [project.state, kind]
+      label: [project.title, kind]
+    filters: [resource, kind]
+    limit: 500
+```
+
+- `layout: calendar` and the `calendar` map are required together. The map
+  accepts the five keys shown above. `date` is required and `end` is optional.
+  Each names an own date or datetime field. An optional top-level `date` must
+  equal `calendar.date`. Summary views require `measures`. Calendars reject
+  `group_by`, `measures` and `sort`. Ad-hoc `summarize` rejects both
+  `layout` and `calendar`.
+- `lane` is optional and names an own stored ref, enum, text, user, email or
+  bool field. Optional `colour_by` and `label` each take a path or a list of
+  one to three paths. A path can read an own stored or computed non-file
+  field, or follow one stored ref to a stored non-file, non-ref field. An
+  own ref in `label` uses the linked record's label. `colour_by` rejects
+  own refs.
+- Pass both `from` and `to` as inclusive `YYYY-MM-DD` dates in
+  `app.timezone`, with `from` on or before `to`. With neither bound the
+  engine clock supplies the current local month. The range includes records
+  with an overlapping span. An end before the start is treated as missing.
+  Declared exact filters and `where` also apply. `group` is refused.
+- A calendar is withheld if its entity is unreadable or `where`, a filter,
+  `date`, `end` or `lane` uses a hidden own field. Unreadable colour and
+  label paths are omitted from discovery, the served contract and results.
+  This includes a hidden field, a hidden ref, an unreadable target entity
+  or a hidden target field. Each linked record must also pass row access.
+  The first non-null, non-empty value wins. Trying the next path lets a
+  record with a missing or unreadable link show a fallback value.
+- `list_views` returns `layout: calendar`, the readable `calendar` block,
+  `date` set to its date field and empty `group_by` and `measures` lists.
+  A run returns `name`, `label`, `description`, `on`, `where`, `layout`,
+  `calendar`, `date: {field, from, to}`, `filters_applied`, `timezone`,
+  UTC `as_of`, `rows`, `colours`, `records`, `limit` and `truncated`.
+  Colour and label paths in discovery and run metadata are lists when present.
+- Each row contains `id`, the stored `date` and `end`, and local
+  `day` and `end_day` as `YYYY-MM-DD`. With a missing end, `end` is null
+  and `end_day` equals `day`. `lane` is the raw value. For a ref,
+  `lane_label` is the access-checked record label or null. Other lanes
+  use the value itself. `colour` and `label` hold the chosen values.
+  `colour_field` and `label_field` give their paths. Missing values and
+  paths are null.
+- Rows sort by date, end, lane label and id before the limit of 1–1000 rows
+  (default 500). `records` gives the full match count and `truncated`
+  flags omitted rows. The 20,000-record cap applies to the combined date and
+  overlap reads before `where`. The `colours` legend lists
+  `{field, value, index}` for readable enum paths in path and declared value
+  order, starting at index 0 and staying stable even when there are no rows.
+
+For a calendar request, the AI agent should choose a calendar from
+`list_views`, then call `run_view` with `from`, `to` and any declared
+filters. State the returned period and say when `truncated` is true. A null
+label means the label is unavailable to this person. The linked record may
+exist and be unreadable.
 
 **Ad-hoc summaries:** MCP `summarize` and `POST /api/v1/summarize` (use scope)
 accept `{entity, filters: [{field, op, value}], group_by: [...], measures:
@@ -2678,16 +2781,45 @@ after it is added. Choose `send_from` from `can_send_from` and check Exchange
 delegation for shared mailboxes. Group mailboxes cannot send. An attachment over
 3 MB fails. Replies whose encoded MIME exceeds 4 MB go as new `RE:` emails.
 
+For a send-only entity on SQLite, the worker checks the saved sign-in at startup
+and every hour. It retries temporary check errors in five minutes. The connector
+status shows **Sign in again** when the saved sign-in is refused, and admins
+get one alert per outage and one recovery note.
+
+After a new sign-in or a health check that clears the refusal, the worker
+automatically resumes eligible approved mail from that send-only entity. The
+latest attempt must match the connector, have failed within the last seven days,
+and have applied the Failed result without error. Its error must be **Sign in again to allow sending**
+with a blank or `401` code, and the record may have at most three such failures
+in that time. The record must still be Failed at exactly the attempt's record
+version plus one. Every recipient line must be valid and the current To and CC
+must match the logged lists, with or without a reply's fallback To. The From
+mailbox, sender name, subject, message text and signature must match what the
+worker prepared for the failed attempt. Emails that failed before this upgrade
+stay Failed for a person to review and resend. No attached kept document or
+outgoing email in the answered thread may be newer than
+approval, measured by the first attempt's creation time for that record version.
+The send move must include the configured Failed state in its `from` list.
+The mailbox must still be in `send_from` and the sender choices. The person
+who queued the email must still have an account, be able to update the email,
+hold any role the send move requires and pass its current guard as a screen user.
+They must still be able to read the attachment and reply references. The record
+must pass its current invariants after evaluating links and computed values. The original approval is kept,
+and the worker gives each person one notice for their resumed emails.
+
 When an email fails, read the sending entity's email log with `connector_sends`
 or `GET /api/v1/connectors/<Entity>/sends`.
 
-1. For “Sign in again to allow sending”, reconnect the sending entity. For a
-   Send As error, check the account's mailbox delegation in Exchange.
+1. For “Sign in again to allow sending”, ask an owner to reconnect the
+   sending entity. Wait for the worker to resume eligible approved emails.
+   Read the record again afterward. A person reviews and resends any email
+   that stays Failed from its record. For a Send As error, check the account's
+   mailbox delegation in Exchange.
 2. Reduce attachments named in size errors. For a Microsoft `400` error, correct
    the issue in the log. For `429` or `503`, let the worker retry.
 3. For Unknown, check the sending mailbox's Sent Items before sending again.
 
-### An AI agent drafting an email (any MCP client)
+### The AI agent drafting an email (any MCP client)
 
 When the contract has an entity with `send:` (call `describe_app`; in the sales
 portal it is `OutgoingMail`), draft through it; never send mail any other way.

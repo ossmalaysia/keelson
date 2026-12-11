@@ -639,6 +639,63 @@ fn uniqueness_does_not_echo_a_new_value_from_a_hidden_field() {
     assert_eq!(err, (422, "not_unique", "the merge would break a uniqueness rule of Customer".into(), None));
 }
 
+fn refused_merge_with_linked_label(actor: &Actor, label_points_to_keep: bool) -> (String, String) {
+    let (db, c) = test_support::open(r#"
+roles:
+  manager: { title: Manager }
+entities:
+  Parent:
+    fields:
+      title: { type: text }
+      alternate_title: { type: text, read: [] }
+    access:
+      - { roles: [manager], allow: [read, update] }
+    merge:
+      roles: [manager]
+      keep:
+        set: { title: "drop.alternate_title" }
+      drop: delete
+  Child:
+    label: "{parent.title}"
+    fields:
+      parent: { type: ref, entity: Parent, required: true }
+      placement: { type: ref, entity: Parent, required: true }
+    access:
+      - { roles: [manager], allow: [read] }
+    invariants:
+      - { id: placement_title, expr: "placement.title == 'Dapplemere'", message: "The child needs its original placement" }
+"#);
+    let keep = id(&call(&db, &c, "POST", "records/Parent", json!({"title": "Bramblewick"})));
+    let drop = id(&call(&db, &c, "POST", "records/Parent", json!({"title": "Dapplemere", "alternate_title": "Fablethimble"})));
+    let untouched = id(&call(&db, &c, "POST", "records/Parent", json!({"title": "Wrenwhistle"})));
+    let parent = if label_points_to_keep { &keep } else { &untouched };
+    let child = id(&call(&db, &c, "POST", "records/Child", json!({"parent": parent, "placement": drop})));
+    let p = merge_as(&db, &c, actor, "Parent", &keep, json!({"drop": drop})).unwrap();
+    let (status, code, message) = merge_as(&db, &c, actor, "Parent", &keep, json!({"drop": drop, "confirm_token": p["confirm_token"]})).unwrap_err();
+    assert_eq!((status, code.as_str()), (422, "merge_refused"));
+    assert_eq!(get(&db, &c, "Parent", &keep)["title"], "Bramblewick");
+    assert_eq!(get(&db, &c, "Child", &child)["placement"], drop);
+    (child, message)
+}
+
+#[test]
+fn refused_merge_label_uses_id_when_link_points_to_touched_record() {
+    let (child, message) = refused_merge_with_linked_label(&manager(), true);
+    assert_eq!(message, format!("the merge would break a rule of Child {}: The child needs its original placement", child));
+}
+
+#[test]
+fn refused_merge_label_reads_through_link_to_untouched_record() {
+    let (_, message) = refused_merge_with_linked_label(&manager(), false);
+    assert_eq!(message, "the merge would break a rule of Child Wrenwhistle: The child needs its original placement");
+}
+
+#[test]
+fn refused_merge_label_reads_through_link_for_all_data_actor() {
+    let (_, message) = refused_merge_with_linked_label(&root(), true);
+    assert_eq!(message, "the merge would break a rule of Child Fablethimble: The child needs its original placement");
+}
+
 #[test]
 fn uniqueness_does_not_echo_a_link_to_an_unreadable_record() {
     let (db, mut c) = test_support::open(CONTRACT);

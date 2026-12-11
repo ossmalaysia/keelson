@@ -1,7 +1,7 @@
-use crate::backup::{Provider, Scratch};
-use crate::backup_s3::{Credentials, S3, MULTIPART};
-use crate::backup_r2::Cloudflare;
-use std::{collections::VecDeque, fs, sync::{Arc, Mutex}};
+use crate::backup::{detail, Provider, Scratch};
+use crate::backup_s3::{upload_timeout, Credentials, Http, S3, MULTIPART, REQUEST_TIMEOUT};
+use crate::backup_r2::{Cloudflare, Rest};
+use std::{collections::VecDeque, fs, io, sync::{Arc, Mutex}, time::Duration};
 
 // HTTP requests are handled in process, before the socket transport. Even an
 // unexpected request fails here; tests cannot contact Cloudflare or S3.
@@ -10,7 +10,7 @@ fn reply(method: &'static str, path: &str, body: &str) -> Reply {
     Reply { method, path: path.into(), status: 200, body: body.into(), headers: Vec::new() }
 }
 #[derive(Clone)]
-struct Request { body: Vec<u8>, authorization: String, hash: String }
+struct Request { body: Vec<u8>, authorization: String, hash: String, timeout: Duration }
 struct Stub { replies: Arc<Mutex<VecDeque<Reply>>>, requests: Arc<Mutex<Vec<Request>>> }
 impl Stub {
     fn new(replies: Vec<Reply>) -> Self {
@@ -20,7 +20,7 @@ impl Stub {
         let replies = self.replies.clone();
         let recorded = self.requests.clone();
         let check = Mutex::new(String::new());
-        crate::backup_s3::Http::stub(Arc::new(move |method, url, headers, body| {
+        Http::stub(Arc::new(move |method, url, headers, body, timeout| {
             let reply = replies.lock().unwrap().pop_front().expect("unexpected HTTP request");
             assert_eq!(method, reply.method);
             let path = url.strip_prefix("http://127.0.0.1").unwrap();
@@ -42,7 +42,7 @@ impl Stub {
                 let canonical = format!("{method}\n{path}\n{query}\nhost:{host}\nx-amz-content-sha256:{hash}\nx-amz-date:{date}\n\n{names}\n{hash}");
                 assert_eq!(authorization, creds().sign("auto", &date, &canonical, names));
             }
-            recorded.lock().unwrap().push(Request { body: body.to_vec(), authorization, hash });
+            recorded.lock().unwrap().push(Request { body: body.to_vec(), authorization, hash, timeout });
             let mut raw = format!("HTTP/1.1 {} Test\r\n", reply.status);
             for (name, value) in reply.headers { raw.push_str(&format!("{name}: {value}\r\n")); }
             raw.push_str(&format!("Content-Length: {}\r\n\r\n{}", reply.body.len(), reply.body));
@@ -51,9 +51,79 @@ impl Stub {
     }
     fn s3(&self) -> S3 { S3::new("http://127.0.0.1".into(), "auto".into(), "backups".into(), creds(), true).unwrap().with_http(self.http()) }
     fn cf(&self) -> Cloudflare { Cloudflare::stub("http://127.0.0.1".into(), "private-token".into(), self.http()) }
+    fn rest(&self) -> Rest { rest(self.http()) }
     fn finish(self) -> Vec<Request> { assert!(self.replies.lock().unwrap().is_empty(), "missing HTTP request"); self.requests.lock().unwrap().clone() }
 }
 fn creds() -> Credentials { Credentials { access: "test-access".into(), secret: "private-secret".into() } }
+fn rest(http: Http) -> Rest {
+    Rest::with("http://127.0.0.1".into(), ACCOUNT.into(), "backups".into(), Box::new(|| Ok("private-token".into())), http).unwrap()
+}
+
+#[test]
+fn backup_upload_timeout_scales_and_is_capped() {
+    for (size, secs) in [(0, 120), (60 * 256 * 1024, 120), (61 * 256 * 1024, 121), (98_600_000, 436),
+        (1739 * 256 * 1024, 1799), (1740 * 256 * 1024, 1800), (u64::MAX, 1800)] {
+        assert_eq!(upload_timeout(size), Duration::from_secs(secs));
+    }
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets/backups/objects/archive");
+    let stub = Stub::new(vec![reply("PUT", &path, r#"{"success":true,"result":{"key":"archive"}}"#)]);
+    let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
+    let source = tmp.0.join("source");
+    let size = 16 * 1024 * 1024;
+    fs::File::create(&source).unwrap().set_len(size).unwrap();
+    stub.rest().put("archive", &source).unwrap();
+    assert_eq!(stub.finish()[0].timeout, upload_timeout(size));
+}
+
+#[test]
+fn backup_rest_details_keep_status_and_redact_credentials() {
+    let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
+    let source = tmp.0.join("source");
+    fs::write(&source, b"encrypted").unwrap();
+    for (status, status_error) in [(503, false), (503, true), (200, false)] {
+        let p = rest(Http::stub(Arc::new(move |method, _, headers, _, _| {
+            assert_eq!(method, "PUT");
+            let text = format!("Unavailable\r\n\t {} https://host.test/private private-token abcdefghijklmnopqrstuvwxyz0123456789 {}",
+                headers[0].1, "é".repeat(200));
+            let body = serde_json::json!({"success":false,"errors":[{"code":10001,"message":text}]}).to_string();
+            let response = ureq::Response::new(status, "Test", &body)?;
+            if status_error { Err(response.into()) } else { Ok(response) }
+        })));
+        let err = p.put("archive", &source).unwrap_err();
+        assert_eq!(err.to_string(), "Cloudflare request failed");
+        let diagnostic = detail(&err).unwrap();
+        assert!(diagnostic.starts_with(&format!("upload: HTTP {status}: 10001 Unavailable ")));
+        for secret in ["\r", "\n", "\t", "Bearer ", "private-token", "host.test", "abcdefghijklmnopqrstuvwxyz"] {
+            assert!(!diagnostic.contains(secret), "{diagnostic}");
+        }
+        assert_eq!(diagnostic.chars().count(), 200);
+    }
+}
+
+#[test]
+fn backup_s3_status_and_rest_transport_or_read_errors_have_details() {
+    let mut rejected = reply("GET", "/backups/?list-type=2",
+        "<Error><Code>SlowDown</Code><Message>Try again &amp; remove test-access private-secret</Message></Error>");
+    rejected.status = 503;
+    let stub = Stub::new(vec![rejected]);
+    let err = stub.s3().list().unwrap_err();
+    assert_eq!(err.to_string(), "S3 request failed; check endpoint, credentials and bucket permissions");
+    assert_eq!(detail(&err), Some("list: HTTP 503: SlowDown Try again & remove [redacted] [redacted]"));
+    assert_eq!(stub.finish()[0].timeout, REQUEST_TIMEOUT);
+
+    let p = rest(Http::stub(Arc::new(|_, _, _, _, _| Err(io::Error::new(io::ErrorKind::TimedOut, "https://secret.test/private-token").into()))));
+    let err = p.list().unwrap_err();
+    assert_eq!(err.to_string(), "Cloudflare request failed");
+    let diagnostic = detail(&err).unwrap();
+    assert!(diagnostic.starts_with("list: timeout after ") && diagnostic.ends_with(" s (limit 120 s)"));
+    assert!(!diagnostic.contains("secret.test"));
+
+    let p = rest(Http::stub(Arc::new(|_, _, _, _, _| "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nnot-a-chunk\r\n".parse())));
+    let err = p.list().unwrap_err();
+    assert_eq!(err.to_string(), "cannot read provider response");
+    let diagnostic = detail(&err).unwrap();
+    assert!(diagnostic.starts_with("list: HTTP 200: read failed after ") && diagnostic.ends_with(" s (limit 120 s)"));
+}
 
 #[test]
 fn backup_sigv4_aws_s3_vectors() {
@@ -107,6 +177,7 @@ fn backup_s3_put_get_delete_and_paginated_list() {
         assert_eq!(req.hash, crate::backup::hex(&Sha256::digest(&req.body)));
         assert!(req.authorization.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
         assert!(!req.authorization.contains("private-secret"));
+        assert_eq!(req.timeout, REQUEST_TIMEOUT);
     }
 }
 #[test]
@@ -122,6 +193,9 @@ fn backup_s3_multipart_upload_and_completion() {
     let source = tmp.0.join("large"); fs::File::create(&source).unwrap().set_len(MULTIPART + 1).unwrap();
     stub.s3().put("large", &source).unwrap();
     let reqs = stub.finish();
+    assert_eq!(reqs[0].timeout, REQUEST_TIMEOUT);
+    for req in &reqs[1..=9] { assert_eq!(req.timeout, upload_timeout(req.body.len() as u64)); }
+    assert_eq!(reqs[10].timeout, upload_timeout(MULTIPART + 1));
     assert_eq!(reqs[1].body.len(), 8 * 1024 * 1024);
     assert_eq!(reqs[9].body.len(), 1);
     let complete = String::from_utf8(reqs[10].body.clone()).unwrap();
@@ -132,17 +206,22 @@ fn backup_s3_multipart_aborts_part_and_embedded_completion_errors() {
     for completion in [false, true] {
         let mut replies = vec![reply("POST", "/backups/large?uploads=", "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>")];
         for part in 1..=if completion { 9 } else { 1 } {
-            let mut r = reply("PUT", &format!("/backups/large?partNumber={part}&uploadId=id"), "private-secret");
+            let mut r = reply("PUT", &format!("/backups/large?partNumber={part}&uploadId=id"), "<Error><Code>AccessDenied</Code></Error>");
             if completion { r.headers.push(("ETag", "\"etag\"".into())); } else { r.status = 403; }
             replies.push(r);
         }
         if completion { replies.push(reply("POST", "/backups/large?uploadId=id", "<Error><Message>private-secret</Message></Error>")); }
-        replies.push(reply("DELETE", "/backups/large?uploadId=id", ""));
+        let mut abort = reply("DELETE", "/backups/large?uploadId=id", "<Error><Code>AbortFailed</Code></Error>");
+        if !completion { abort.status = 500; }
+        replies.push(abort);
         let stub = Stub::new(replies);
         let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
         let source = tmp.0.join("large"); fs::File::create(&source).unwrap().set_len(MULTIPART + 1).unwrap();
-        let err = stub.s3().put("large", &source).unwrap_err().to_string();
-        assert!(!err.contains("private-secret")); stub.finish();
+        let err = stub.s3().put("large", &source).unwrap_err();
+        let expected = if completion { "complete multipart upload: HTTP 200: [redacted]" } else { "upload part: HTTP 403: AccessDenied" };
+        assert_eq!(detail(&err), Some(expected));
+        assert!(!err.to_string().contains("private-secret"));
+        assert_eq!(stub.finish().last().unwrap().timeout, REQUEST_TIMEOUT);
     }
 }
 #[test]
@@ -151,7 +230,9 @@ fn backup_s3_exact_threshold_uses_single_put() {
     let tmp = Scratch::new(&std::env::temp_dir()).unwrap();
     let source = tmp.0.join("large"); fs::File::create(&source).unwrap().set_len(MULTIPART).unwrap();
     stub.s3().put("large", &source).unwrap();
-    assert_eq!(stub.finish()[0].body.len() as u64, MULTIPART);
+    let requests = stub.finish();
+    assert_eq!(requests[0].body.len() as u64, MULTIPART);
+    assert_eq!(requests[0].timeout, upload_timeout(MULTIPART));
 }
 #[test]
 fn backup_s3_check_cleans_up_after_read_failure() {

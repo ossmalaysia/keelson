@@ -43,6 +43,7 @@ fn ids(page: &Value) -> Vec<&str> {
 
 #[test]
 fn changes_list_pages_are_light_and_stable() {
+    keelson_core::cases::set_scratch(crate::scratch_db);
     let mut app = fixture();
     let a = builder();
     let first = get(&mut app, &a, "");
@@ -60,7 +61,7 @@ fn changes_list_pages_are_light_and_stable() {
     assert_eq!(first["items"][0]["tests"], Value::Null);
     assert_eq!(first["items"][1], json!({"id": OLD, "status": "proposed", "summary": OLD, "base_version": 1,
         "created_by": "builder", "surface": "mcp", "created_at": "2026-01-01", "decided_by": null, "decided_at": null,
-        "note": null, "version": null, "class": "breaking", "tests": {"passed": 76, "failed": 1}}));
+        "note": null, "version": null, "class": "breaking", "tests": {"passed": 76, "failed": 1}, "updating": true}));
     assert_eq!(first["items"][2]["version"], 2);
     assert_eq!(first["items"][2]["tests"], Value::Null);
     for c in first["items"].as_array().unwrap().iter().chain(second["items"].as_array().unwrap()) {

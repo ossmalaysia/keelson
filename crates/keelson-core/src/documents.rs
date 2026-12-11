@@ -1138,7 +1138,7 @@ pub enum Imported {
     Already(i64),
 }
 
-fn sha_hex(b: &[u8]) -> String {
+pub(crate) fn sha_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
 }
 

@@ -29,6 +29,7 @@ pub mod lookups;
 pub mod move_creates;
 pub mod mcp;
 pub mod merge;
+pub mod merge3;
 pub mod numbering;
 pub mod oauth;
 pub mod openapi;
@@ -281,6 +282,7 @@ pub fn ensure_tables(db: &Connection, contract: &Value) -> Result<(), String> {
     let _ = db.execute(if db.is_postgres() { "ALTER TABLE _audit ADD COLUMN IF NOT EXISTS ip TEXT" } else { "ALTER TABLE _audit ADD COLUMN ip TEXT" }, params![]);
     documents::migrate(db);
     connectors::migrate(db);
+    connectors::sending::migrate(db);
     push::migrate(db);
     // databases created by an earlier build of automations
     for m in automations::MIGRATIONS {
@@ -600,13 +602,14 @@ pub fn check_contract(c: &Value) -> Vec<String> {
                                 errs.push(format!("{prefix}: currency must name an enum or text field"));
                             }
                         }
-                        // `format: html`: a text value the screen shows rendered (sandboxed, no scripts)
-                        // with its source a click away; the value itself is stored and served as written
+                        // Formatted text is stored and served as written.
                         if let Some(format) = fdef.get("format") {
-                            if format != "html" {
-                                errs.push(format!("{name}.{fname}: format must be `html`"));
-                            } else if fdef["type"] != "text" {
-                                errs.push(format!("{name}.{fname}: format `html` is only allowed on text fields"));
+                            match format.as_str() {
+                                Some(format @ ("html" | "markdown")) if fdef["type"] != "text" => {
+                                    errs.push(format!("{name}.{fname}: format `{format}` is only allowed on text fields"));
+                                }
+                                Some("html" | "markdown") => {}
+                                _ => errs.push(format!("{name}.{fname}: format must be `html` or `markdown`")),
                             }
                         }
                     }
@@ -889,11 +892,15 @@ pub fn visible(edef: &Value, mut rec: Value) -> Value {
 }
 
 pub fn audit(db: &Connection, ent: &str, id: &str, action: &str) {
+    let _ = audit_checked(db, ent, id, action);
+}
+
+fn audit_checked(db: &Connection, ent: &str, id: &str, action: &str) -> Result<usize, ApiErr> {
     let (actor, surface) = CTX.with(|c| c.borrow().clone());
-    let _ = db.execute(
+    db.execute(
         "INSERT INTO _audit (entity, record_id, action, at, actor, surface, ip) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![ent, id, action, now(), actor, surface, client_ip()],
-    );
+    ).map_err(dberr)
 }
 
 pub fn dberr(e: db::DbErr) -> ApiErr {
@@ -2282,16 +2289,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             }
             let b = parse_body(body)?;
             let surface = CTX.with(|c| c.borrow().1.clone());
-            let text = changes::proposed_text(&app.db, &b)?;
-            let chg = changes::propose_with_cases(
-                &app.db,
-                &app.contract,
-                &text,
-                b.get("summary").and_then(|c| c.as_str()).unwrap_or(""),
-                &actor.name,
-                &surface,
-                cases_in(&b)?,
-            )?;
+            let chg = changes::propose_request(&app.db, &app.contract, &b, &actor.name, &surface)?;
             Ok((201, changes::change_for(chg, actor.all_data)))
         }
         ("GET", ["changes", id]) => {
@@ -2302,7 +2300,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         }
         ("POST", ["changes", id, "approve"]) => {
             need(actor, Scope::Owner)?;
-            let (chg, new) = changes::approve(&app.db, &app.contract_path, id, &actor.name)?;
+            let (chg, new) = changes::approve_with_report(&app.db, &app.contract_path, id, &actor.name, body)?;
             app.contract = new; // hot swap: live for the next request, no restart
             Ok((200, changes::change_for(chg, actor.all_data)))
         }
@@ -2406,15 +2404,18 @@ mod field_type_tests {
     }
 
     #[test]
-    fn format_html_is_allowed_only_on_text_fields() {
-        let with = |f: Value| json!({"entities": {"Profile": {"fields": {"name": {"type": "text"}, "signature": f}}}});
-        assert!(check_contract(&with(json!({"type": "text", "format": "html"}))).is_empty());
-        let e = check_contract(&with(json!({"type": "text", "format": "markdown"})));
-        assert_eq!(e, vec!["Profile.signature: format must be `html`"]);
-        let e = check_contract(&with(json!({"type": "number", "format": "html"})));
-        assert_eq!(e, vec!["Profile.signature: format `html` is only allowed on text fields"]);
-        let computed = json!({"entities": {"Mail": {"fields": {"name": {"type": "text"}}, "computed": {"body": {"type": "money", "format": "html", "compute": "1"}}}}});
-        assert!(check_contract(&computed).iter().any(|m| m == "Mail.body: format `html` is only allowed on text fields"));
+    fn format_is_allowed_only_on_text_fields() {
+        let stored = |f: Value| json!({"entities": {"Runbook": {"fields": {"name": {"type": "text"}, "body": f}}}});
+        let computed = |f: Value| json!({"entities": {"Runbook": {"fields": {"name": {"type": "text"}}, "computed": {"body": f}}}});
+        for format in ["html", "markdown"] {
+            assert!(check_contract(&stored(json!({"type": "text", "format": format}))).is_empty());
+            assert!(check_contract(&computed(json!({"type": "text", "format": format, "expr": "name"}))).is_empty());
+            let msg = format!("Runbook.body: format `{format}` is only allowed on text fields");
+            assert_eq!(check_contract(&stored(json!({"type": "number", "format": format}))), vec![msg.clone()]);
+            assert_eq!(check_contract(&computed(json!({"type": "money", "format": format, "expr": "1"}))), vec![msg]);
+        }
+        assert_eq!(check_contract(&stored(json!({"type": "text", "format": "plain"}))),
+            vec!["Runbook.body: format must be `html` or `markdown`"]);
     }
 
     #[test]

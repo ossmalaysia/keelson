@@ -7,8 +7,8 @@ mod queue;
 
 pub(crate) use contract::check;
 pub use message::{Attachment, Delivery, Message, Recipients, Reply};
-pub(crate) use queue::{enqueue, is_on, list, stalled_record, DDL};
-pub use queue::{tick, waiting, Settings, Waiting};
+pub(crate) use queue::{enqueue, is_on, list, migrate, stalled_record, DDL};
+pub use queue::{connection_down, connection_up, resend_refused, tick, waiting, Settings, Waiting};
 
 use super::{Fact, FactType};
 use crate::auth::Actor;
@@ -62,6 +62,8 @@ pub enum Lookup {
 /// The host supplies the service that talks to the provider.
 pub trait Sender: Send + Sync {
     fn connector(&self) -> &'static str;
+    /// The final refusal text that identifies an expired or unusable sign-in.
+    fn signin_error(&self) -> Option<&'static str> { None }
     /// Check that the connector is signed in and has permission to send.
     fn ready(&self, entity: &str, options: &Map<String, Value>) -> Result<(), String>;
     /// Write `message.tag_header()` on the outgoing mail.

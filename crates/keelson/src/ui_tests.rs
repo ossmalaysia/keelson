@@ -262,6 +262,13 @@ fn ui_overlay_navigation_and_layers() {
     assert!(UI.contains("opener?.isConnected"));
     assert!(UI.contains("new ResizeObserver("));
     assert!(UI.contains(".style.setProperty('--banner-stack-h'"));
+    assert_eq!(themes()[0]["--banner-stack-h"], "0px");
+    assert!(UI.contains(".banner-stack:not(:empty){padding-bottom:env(safe-area-inset-bottom)}"));
+    assert!(UI.contains(".action-bar{position:sticky;bottom:0;"));
+    assert!(UI.contains("@media (max-width:768px){#main .action-bar{padding-bottom:calc(var(--space-3) + max(0px, env(safe-area-inset-bottom) - var(--banner-stack-h)))}}"));
+    assert!(!UI.contains("bottom:var(--banner-stack-h)"));
+    assert!(UI.contains("padding-bottom:calc(var(--space-6) + var(--banner-stack-h))"));
+    assert!(UI.contains("padding-bottom:calc(var(--space-3) + var(--banner-stack-h))"));
     for legacy in ["function flash(", "function offline(", "function showUpdate(", "ov.onclick="] {
         assert!(!UI.contains(legacy), "unmigrated overlay: {legacy}");
     }
@@ -403,7 +410,7 @@ fn ui_navigation_topbar_focus_and_counters() {
 
 #[test]
 fn ui_inbox_labels_money_and_decisions() {
-    let inbox = UI.split_once("async function approvalsPage(again)").unwrap().1
+    let inbox = UI.split_once("async function approvalsPage(again,quiet)").unwrap().1
         .split_once("// Search and go to").unwrap().0;
     // an item of a kind the open screen does not know: read the contract again, never leave the page blank
     assert!(inbox.contains("if(!again&&j.items.some(it=>!meta.entities[it.entity])){await reloadMeta();"));
@@ -422,15 +429,43 @@ fn ui_inbox_labels_money_and_decisions() {
 
 #[test]
 fn ui_offers_a_refresh_when_a_newer_screen_or_contract_is_live() {
-    // the page knows the build it was served with, and the open screen compares it with whoami's
+    // The page compares its build and contract with the live answer.
     assert!(UI.contains("<meta name=\"keelson-build\" content=\"__BUILD__\">"));
-    assert!(UI.contains("async function poll(){if(!meta||document.hidden)return;pollInbox();checkLive();"));
+    let live = UI.split_once("function liveAnswer(w,prev)").unwrap().1.split_once("async function startLive()").unwrap().0;
+    assert!(live.contains("unread=w.unread;paintCount()") && live.contains("ui.appBanner('update-bar',updateBanner())"));
     assert!(UI.contains("w.build!==BUILD") && UI.contains("w.contract_version!==me.contract_version"));
+    assert!(live.contains("if(newBuild)checkServiceWorker(w.build)"));
+    let visibility = UI.split_once("function liveVisibility()").unwrap().1.split_once("for(const type of").unwrap().0;
+    assert!(visibility.contains("checkServiceWorker();") && UI.contains("navigator.serviceWorker?.getRegistration();await r?.update()"));
     // Refresh drops the kept copy of the page first, or the service worker would answer with the old one
     assert!(UI.contains("if(k.startsWith('keelson-shell-'))await (await caches.open(k)).delete('/')"));
     // the menu's foot names the contract version; applying or rolling back a change reads it again
     assert!(UI.contains("side.append(foot(me.version,me.contract_version))"));
     assert!(!UI.contains("meta=await api('GET','/meta');show("), "after a change, me is read again too");
+}
+
+#[test]
+fn ui_live_checks_resume_quietly_and_keep_open_page_state() {
+    let live = UI.split_once("// live-helpers:start").unwrap().1.split_once("// live-helpers:end").unwrap().0;
+    for part in ["locks.request('keelson-live:'+person", "new Source('/api/v1/live/stream'",
+        "stream.addEventListener('live'", "stream.addEventListener('end'", "s.source?.close()",
+        "livePollDelay", "liveDelay", "liveSequence"] {
+        assert!(live.contains(part), "missing live behavior: {part}");
+    }
+    let quiet = UI.split_once("async function quietGet(").unwrap().1.split_once("function liveScreen(").unwrap().0;
+    assert!(quiet.contains("redirect:'manual'") && quiet.contains("r.status===401"));
+    assert!(!quiet.contains("await api(") && !quiet.contains("gateSignIn()"));
+    assert!(UI.contains("await startLive();") && UI.contains("keepView(main,body)") &&
+        UI.contains("This record was changed by someone else") && UI.contains("This record has new information"));
+    assert!(UI.contains("locked=true;ui.appBanner('live-signin',null)"));
+    assert!(UI.contains("if(locked)return;\n ui.appBanner('live-signin',"));
+    let related = UI.split_once("function relatedSections(").unwrap().1
+        .split_once("function queuedEmailNotice(").unwrap().0;
+    assert!(related.contains("merge=j=>{for(const[e,m]of Object.entries(j._labels||{}))"));
+    assert!(related.contains("merge(j);\n  probes?.push({url:path,data:j,active:()=>el.isConnected});"));
+    assert!(related.contains("probes?.push({url,data:j,active:()=>ul.isConnected});"));
+    let test = include_str!("../../../ui/live.test.cjs");
+    assert!(test.contains("// live-helpers:start") && test.contains("vm.runInContext"));
 }
 
 #[test]
@@ -440,7 +475,7 @@ fn ui_notifications_unread_and_push_toggle() {
     for required in ["ui.pageHeader(", "ui.card({flush:true,body:[list,none,more]})", "'notice-item'",
         "if(!n.read_at)", "it.dataset.unread=''", "'field-label is-sr','Unread'", "ui.empty(",
         "'/notifications/read-all'", "'/notifications/clear-read'", "encodeURIComponent(id)+'/'+how", "openUrl(n.url)",
-        "group=1&limit='+NOTICE_PAGE", "'unread=1':'read=1'", "label:'Clear read'", "'Show earlier'", "n.read_at?'clear':'read'",
+        "group=1&limit='+limit", "'unread=1':'read=1'", "label:'Clear read'", "'Show earlier'", "n.read_at?'clear':'read'",
         "ui.iconButton({icon:'close'", "swipeAside(it,dismiss)"] {
         assert!(notices.contains(required), "missing notification contract: {required}");
     }
@@ -807,15 +842,17 @@ fn ui_send_only_signin_outage_has_one_danger_banner_for_all_readers() {
 fn ui_background_jobs_banner_card_and_record_notice_use_their_scoped_status() {
     assert!(UI.find("id=\"jobs-banner\"").unwrap() < UI.find("id=\"top\"").unwrap());
     let jobs = UI.split_once("function paintJobs(jobs){").unwrap().1.split_once("function emailLog").unwrap().0;
-    for part in ["can('owner')&&jobs?.state==='stalled'", "if(!can('owner'))", "api('GET','/connectors/jobs')",
+    for part in ["can('owner')&&jobs?.state==='stalled'", "if(!can('owner'))", "quietGet('/connectors/jobs')",
         "title:'Background jobs'", "cardsOnPhone:true", "api('POST','/connectors/jobs/restart',{})"] {
         assert!(jobs.contains(part), "missing {part}");
     }
     let record = UI.split_once("function queuedEmailNotice").unwrap().1.split_once("// The fields a move asks for").unwrap().0;
     for part in ["Waiting · sending stalled", "r.$sending?.stalled_since", "r.$sending.queued_at", "tone:'warning'",
-        "can('owner')?['Tell an admin or see '", "if(E.sends&&chip"] {
+        "can('owner')?['Tell an admin or see '", "if(E.sends&&chip",
+        "if(stageChanged&&!editing&&!dirty&&!overlays.length)", "await openRecord(ent,rec.id,true)"] {
         assert!(record.contains(part), "missing {part}");
     }
+    assert!(UI.contains("if(screen?.queuedEmail)screen.work.request()"));
     for private in ["last_error", "disk_free_bytes", "queue.waiting", "OutgoingMail"] { assert!(!record.contains(private)); }
 }
 
@@ -825,7 +862,7 @@ fn ui_audit_log_list_is_drawn_after_it_loads() {
     // the Audit log is a list that is not an entity, so that check must let it through
     // (it once stayed on the loading skeleton for good)
     let show = UI.split_once("async function show(n,q)").unwrap().1.split_once("// One record on its own page").unwrap().0;
-    assert!(show.contains("if(cur!==n||(n!=='Audit'&&!meta.entities[n]))return;\n render()}"));
+    assert!(show.contains("if(!p.active()||(n!=='Audit'&&!meta.entities[n]))return;\n render()}"));
     assert!(!show.contains("if(cur!==n||!meta.entities[n])return;"), "Audit is never stopped by the entity check");
 }
 
@@ -1003,12 +1040,15 @@ fn ui_summaries_use_views_and_record_lists_only() {
     assert!(!page.contains("'None'"));
     // the period bar shows only when a view has a date, and says which ones it bounds
     assert!(page.contains("summaryViews.filter(v=>v.date)"));
+    assert!(page.contains("label:'From',control:from") && page.contains("label:'To',control:to"));
     assert!(page.contains("go('#/Summaries'"));
     assert!(page.contains("if(v.date)"));
+    assert!(page.contains("liveScreen(summaryViews.map(v=>v.on),30000,true)"));
+    assert!(page.contains("livePageReady(livePage,") && page.contains("keepView(content,()=>paint(data))"));
     assert!(page.contains("endpoint=(v,p)=>'/views/'"));
     for call in page.split("api(").skip(1) {
         assert!(call.starts_with("'GET',endpoint(v,p)") ||
-            call.starts_with("'GET',endpoint(v,params(v))") ||
+            call.starts_with("'GET',url") ||
             call.starts_with("'GET','/records/'"), "unexpected API call: {call}");
     }
     assert_eq!(page.matches(".style.").count(), 1);

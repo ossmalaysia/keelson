@@ -1326,6 +1326,11 @@ Base: `/api/v1`. One deployment serves one environment (environment is bound by 
 | `GET /meta/contract` | effective contract (filtered by principal) |
 | `GET /meta/ui` | UI metadata for renderer |
 | `GET /openapi.json` | OpenAPI 3.1, regenerated per version |
+| `GET /live?since=<cursor>` | read-only invalidation hints for visible entity types, own unread notifications, contract version and build |
+| `GET /live/stream` | native Server-Sent Events with the same live payload |
+| `GET /notifications` | caller's inbox and read and unread counts |
+| `POST /notifications/{id}/read`, `POST /notifications/read-all` | mark one or all notifications read |
+| `POST /notifications/{id}/clear`, `POST /notifications/clear-read` | clear one notification or all read notifications from the inbox |
 | `/changes/*` | Change requests (build scope to read or propose, owner to decide). `GET /changes` returns `{items, total, limit, offset, next_offset?}` with proposed changes first, each group newest first with id as the tie-breaker. `limit` defaults to 25 (1–200), `offset` to 0. Light items include the applied version, change class and test counts when known. `report=1` includes full reports with viewer redaction. `GET /changes/{id}` includes the report, proposed contract and test cases. Use `contract=0` to read just the change and its report. |
 | `/approvals/*` | pending operations + CR approvals |
 
@@ -1335,6 +1340,29 @@ Documents are served with `Cache-Control: no-transform`, which tells proxies suc
 Barcode and QR rectangles in layout blocks and table cells count toward the
 1,000,000 drawing-command limit. Excess barcode work is refused before layout
 in both PDF and HTML with `422 render_failed` and the "too large to draw" message.
+
+Both live routes accept a session cookie or bearer credential with Use scope.
+`GET /live` returns `{cursor, reset, types, unread, contract_version, build}`.
+Keep the opaque cursor for the next call. A missing or invalid cursor resets
+to the log head. A check reads up to 4,096 new audit rows. PostgreSQL also
+checks the previous 64 sequence slots for late commits. A transaction that
+commits further behind can be missed. A server restart or switch to another
+host process can reset the cursor. The only entity names returned are live
+types the caller may ever read. `unread` is the caller's own notification
+count.
+
+API keys receive an empty inbox, `unread: 0` on `GET /live`, and 403
+`people_only` on all four notification write routes. OAuth access tokens from
+AI apps act as the person who authorized them.
+
+The stream sends an initial `live` event, then events for visible type
+changes, resets, unread counts or new contract versions. Its event ID is the
+cursor. Send `Last-Event-ID` or `?since=` to resume, with the header taking
+precedence. A heartbeat comment arrives every 15 seconds. Revoked
+credentials end the stream. The server closes streams after about an hour
+so clients reconnect through any sign-in gate. Use
+`GET /live` when the stream is unavailable, including 501
+`stream_not_supported` on the Worker or 429 `too_many_streams`.
 
 **Compatibility over time (REST + MCP).** `/v1` is the engine's API shape, not the contract's; contract changes never create `/v2`. Instead, breaking CRs MUST use **deprecation aliases**:
 

@@ -2,7 +2,7 @@
 //! its socket loop and the Cloudflare Worker feeds it from a fetch event, so
 //! sign-in, the API, MCP and the built-in screens are the same code on both.
 use crate::auth::{self, Actor, Scope};
-use crate::{access, asset, assets, documents, files, params, audit, changes, ensure_tables, err_json, mcp, oauth, openapi, pct, route, set_ctx, users, App};
+use crate::{access, asset, assets, documents, files, params, audit, changes, ensure_tables, err_json, live, mcp, oauth, openapi, pct, route, set_ctx, users, ApiErr, App};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -82,6 +82,14 @@ pub fn security_headers(secure: bool) -> Vec<(String, String)> {
 /// a change shows without a rebuild), else the copy built into the program.
 pub fn ui_page() -> String {
     std::fs::read_to_string("ui/index.html").unwrap_or_else(|_| include_str!("../../../ui/index.html").to_string())
+}
+
+pub fn ui_build() -> String {
+    static EMBEDDED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match std::fs::read_to_string("ui/index.html") {
+        Ok(page) => crate::pwa::build_tag(&page),
+        Err(_) => EMBEDDED.get_or_init(|| crate::pwa::build_tag(include_str!("../../../ui/index.html"))).clone(),
+    }
 }
 
 /// The current `logo` asset's bytes when it is a PNG.
@@ -213,12 +221,15 @@ pub struct Server {
     /// between the threads of a server so every answer tells the same.
     pub gate: std::sync::Arc<crate::remote_access::Gate>,
     loaded_version: i64,
+    live_contract: live::Contract,
 }
+
+type AcceptStream<'a> = &'a mut dyn FnMut(live::Subscription) -> Result<(), ApiErr>;
 
 impl Server {
     pub fn new(app: App, public_url: &str, dev: bool, follow_database: bool) -> Server {
         let loaded_version = changes::current_version(&app.db);
-        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, gate: Default::default(), backups: None, connectors: None, loaded_version }
+        Server { app, public_url: public_url.to_string(), dev, dev_errors: vec![], setup_code: users::setup_code(), setup_code_file: None, follow_database, trust_proxy: false, remote_access: None, gate: Default::default(), backups: None, connectors: None, loaded_version, live_contract: Default::default() }
     }
 
     /// The server's public base URL: explicit --public-url, else what the proxy/tunnel reports.
@@ -232,13 +243,22 @@ impl Server {
     }
 
     pub fn handle(&mut self, req: &Request) -> Response {
+        self.handle_request(req, None)
+    }
+
+    /// A native host can accept the authenticated stream and supply the transport.
+    pub fn handle_with_live(&mut self, req: &Request, accept: AcceptStream<'_>) -> Response {
+        self.handle_request(req, Some(accept))
+    }
+
+    fn handle_request(&mut self, req: &Request, accept: Option<AcceptStream<'_>>) -> Response {
         let (ip, reliable) = client_ip(req, self.trust_proxy);
         crate::set_client_ip(ip, reliable);
         crate::remote_access::set_host(self.remote_access.clone());
         crate::remote_access::set_gate(Some(self.gate.clone()));
         crate::backups::set_host(self.backups.clone());
         crate::connectors::service::set_host(self.connectors.clone());
-        let mut out = self.answer(req);
+        let mut out = self.answer(req, accept);
         let meta = req.path == "/api/v1/meta";
         if req.path.starts_with("/api/v1/") {
             // Also covers errors and early authentication responses.
@@ -297,7 +317,7 @@ impl Server {
         crate::automations::run_due(&self.app, max_runs, budget_ms)
     }
 
-    fn answer(&mut self, req: &Request) -> Response {
+    fn answer(&mut self, req: &Request, accept: Option<AcceptStream<'_>>) -> Response {
         crate::set_clock(&self.app.contract);
         let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).map(|s| s.trim().to_string()));
         let host_hdr = req.header("Host").unwrap_or_default();
@@ -311,7 +331,7 @@ impl Server {
         crate::uploadlink::set_base(&base);
         // PostgreSQL may be shared by several instances, or changed by another
         // process: follow the contract the database says is live.
-        if self.follow_database && !self.dev {
+        if self.follow_database && !self.dev && !matches!(req.path.as_str(), "/api/v1/live" | live::STREAM_PATH) {
             self.follow_contract();
         }
         let secure = base.starts_with("https://");
@@ -464,8 +484,8 @@ impl Server {
         } else if req.path == "/mcp" || req.path.starts_with("/api/") {
             // A bearer credential (OAuth token or API key) wins; otherwise the browser session.
             let actor = match bearer.as_deref() {
-                Some(b) => oauth::lookup(&self.app.db, b).ok_or(()).or_else(|_| auth::authenticate(&self.app.db, Some(b))),
-                None if self.dev && local && session_actor.is_none() => Ok(Actor { via: crate::auth::Via::Api, client: None, owner: None, key: false, name: "dev".to_string(), scope: Scope::Owner, roles: vec![], all_data: true }),
+                Some(b) => auth::bearer_actor(&self.app.db, b).ok_or(()),
+                None if self.dev && local && session_actor.is_none() => Ok(auth::dev_actor()),
                 None => session_actor.clone().ok_or(()),
             };
             match actor {
@@ -474,6 +494,45 @@ impl Server {
                     // RFC 9728: tell MCP clients where to start the OAuth flow
                     headers.push(("WWW-Authenticate".into(), format!("Bearer realm=\"keelson\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", base)));
                     (401, "application/json", err_json("unauthorized", "sign in, or send `Authorization: Bearer <key or token>`").into_bytes())
+                }
+                Ok(actor) if matches!(req.path.as_str(), "/api/v1/live" | live::STREAM_PATH) => {
+                    let stream = req.path == live::STREAM_PATH;
+                    let allow = if stream { "GET, HEAD" } else { "GET" };
+                    if req.method != "GET" && !(stream && req.method == "HEAD") {
+                        headers.push(("Allow".into(), allow.into()));
+                        json_out(405, json!({"error": {"code": "method_not_allowed", "message": format!("use {allow}"), "field": null}}))
+                    } else {
+                        let result = (|| {
+                            crate::need(&actor, Scope::Use)?;
+                            let since = live::since(&req.query)?;
+                            if stream {
+                                let Some(accept) = accept else {
+                                    return Err((501, "stream_not_supported", "use GET /api/v1/live on this server".into(), None));
+                                };
+                                if req.method == "GET" {
+                                    let credentials = match bearer {
+                                        Some(token) => live::Credentials::bearer(&token),
+                                        None if session_actor.is_some() => live::Credentials::session(cookie.as_deref().unwrap()),
+                                        None => live::Credentials::Dev,
+                                    };
+                                    accept(live::Subscription { actor, credentials, since: req.header("Last-Event-ID").or(since) })?;
+                                }
+                                headers.push(("Cache-Control".into(), "no-store, no-transform".into()));
+                                headers.push(("X-Accel-Buffering".into(), "no".into()));
+                                Ok((200, "text/event-stream", vec![]))
+                            } else {
+                                let db = &self.app.db;
+                                let data = db.read_snapshot(|| {
+                                    let (version, contract) = self.live_contract.get(db)?;
+                                    let delta = live::delta(db, since.as_deref())?;
+                                    let unread = crate::push::unread_count(db, &actor)?;
+                                    Ok(delta.answer(delta.visible_types(contract, &actor), unread, version, &ui_build()))
+                                }).map_err(crate::dberr)?.map_err(crate::dberr)?;
+                                Ok(json_out(200, data))
+                            }
+                        })();
+                        result.unwrap_or_else(|(c, code, message, field)| json_out(c, json!({"error": {"code": code, "message": message, "field": field}})))
+                    }
                 }
                 Ok(actor) if req.path == "/mcp" => {
                     set_ctx(&actor.name, "mcp");

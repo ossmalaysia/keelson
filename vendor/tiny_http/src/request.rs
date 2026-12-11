@@ -2,7 +2,7 @@ use std::io::Error as IoError;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::str::FromStr;
 
 use std::sync::mpsc::Sender;
@@ -48,6 +48,7 @@ use chunked_transfer::Decoder;
 ///
 /// If you want to build fake requests to test your server, use [`TestRequest`](crate::test::TestRequest).
 pub struct Request {
+    pub(crate) handoff_socket: Option<TcpStream>,
     // where to read the body from
     data_reader: Option<Box<dyn Read + Send + 'static>>,
 
@@ -227,6 +228,7 @@ where
     };
 
     Ok(Request {
+        handoff_socket: None,
         data_reader: Some(reader),
         response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
         remote_addr,
@@ -398,6 +400,12 @@ impl Request {
         } else {
             writer
         }
+    }
+
+    /// Takes the socket handle for a connection's configured handoff request.
+    /// Use `into_writer()` to write the response in normal pipeline order.
+    pub fn take_handoff_socket(&mut self) -> Option<TcpStream> {
+        self.handoff_socket.take()
     }
 
     /// Extract the response `Writer` object from the Request, dropping this `Writer` has the same side effects

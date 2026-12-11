@@ -338,8 +338,12 @@ pub fn end_session(db: &Connection, token: &str) {
 }
 
 pub fn session(db: &Connection, token: &str) -> Option<Actor> {
+    session_hash(db, &hex(&Sha256::digest(token.as_bytes())))
+}
+
+pub(crate) fn session_hash(db: &Connection, digest: &str) -> Option<Actor> {
     let (user, expires): (String, i64) = db
-        .query_row("SELECT \"user\", expires FROM _sessions WHERE hash = ?1", params![hex(&Sha256::digest(token.as_bytes()))], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT \"user\", expires FROM _sessions WHERE hash = ?1", params![digest], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?;
     if expires < epoch() {
         return None;

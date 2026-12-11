@@ -351,6 +351,7 @@ pub fn run_as_windows_service(name: &str) -> i32 {
             let _ = tx.send(crate::serve_from_args(&serve_args));
         });
         let code = rx.recv().unwrap_or(1);
+        crate::live_stream::stop_server();
         // SQLite commits are durable per write, so stopping is just exiting.
         let _ = handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()));
         std::process::exit(code);

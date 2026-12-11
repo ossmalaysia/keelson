@@ -130,10 +130,21 @@ pub fn revoke(db: &Connection, name: &str) -> usize {
 /// Resolve an API key. `Err(())` = missing or wrong.
 #[allow(clippy::result_unit_err)]
 pub fn authenticate(db: &Connection, bearer: Option<&str>) -> Result<Actor, ()> {
-    let key = bearer.ok_or(())?;
+    authenticate_hash(db, &hash(bearer.ok_or(())?))
+}
+
+pub(crate) fn authenticate_hash(db: &Connection, digest: &str) -> Result<Actor, ()> {
     let (name, scope, roles, owner): (String, String, Option<String>, Option<String>) = db
-        .query_row("SELECT name, scope, roles, created_by FROM _keys WHERE hash = ?1", params![hash(key)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row("SELECT name, scope, roles, created_by FROM _keys WHERE hash = ?1", params![digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|_| ())?;
     let scope = Scope::parse(&scope).ok_or(())?;
     Ok(Actor { via: Via::Api, owner, client: Some(name.clone()), name, scope, roles: parse_roles(roles), all_data: scope == Scope::Owner, key: true })
+}
+
+pub(crate) fn bearer_actor(db: &Connection, bearer: &str) -> Option<Actor> {
+    crate::oauth::lookup(db, bearer).or_else(|| authenticate(db, Some(bearer)).ok())
+}
+
+pub(crate) fn dev_actor() -> Actor {
+    Actor { via: Via::Api, client: None, owner: None, key: false, name: "dev".into(), scope: Scope::Owner, roles: vec![], all_data: true }
 }

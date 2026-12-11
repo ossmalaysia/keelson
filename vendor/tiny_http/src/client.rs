@@ -6,6 +6,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read};
 
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 
 use crate::common::{HTTPVersion, Method};
 use crate::util::RefinedTcpStream;
@@ -34,6 +35,7 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+    handoff: Option<&'static str>,
 }
 
 /// Error that can happen when reading a request.
@@ -51,6 +53,7 @@ impl ClientConnection {
     pub fn new(
         write_socket: RefinedTcpStream,
         mut read_socket: RefinedTcpStream,
+        handoff: Option<&'static str>,
     ) -> ClientConnection {
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
@@ -65,6 +68,7 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            handoff,
         }
     }
 
@@ -136,6 +140,12 @@ impl ClientConnection {
             (method, path, version, headers)
         };
 
+        let handoff = if method == Method::Get && version <= (1, 1) && path.split('?').next() == self.handoff {
+            self.next_header_source.reader_mut().and_then(|reader| reader.get_mut().prepare_handoff())
+        } else {
+            None
+        };
+
         // building the writer for the request
         let writer = self.sink.next().unwrap();
 
@@ -144,7 +154,7 @@ impl ClientConnection {
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
         // building the next reader
-        let request = crate::request::new_request(
+        let mut request = crate::request::new_request(
             self.secure,
             method,
             path,
@@ -163,6 +173,14 @@ impl ClientConnection {
                 }
             }
         })?;
+
+        if let Some((socket, preserve_read)) = handoff {
+            // This connection has no more requests. Its read half stays open
+            // for the recipient of the socket to detect disconnects.
+            preserve_read.store(true, Ordering::Relaxed);
+            request.handoff_socket = Some(socket);
+            self.no_more_requests = true;
+        }
 
         // return the request
         Ok(request)

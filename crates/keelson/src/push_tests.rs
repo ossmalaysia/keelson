@@ -2,7 +2,7 @@
 //! Push subscriptions and delivery (with a stand-in for the push service).
 use crate::documents_tests::{workspace, T};
 use crate::push_send::{self, Transport};
-use keelson_core::auth::Scope;
+use keelson_core::auth::{self, Scope};
 use keelson_core::users;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -119,6 +119,34 @@ fn notify_tells_the_people_it_names_only_about_what_they_may_read() {
     assert_eq!(c, 404, "not someone else's");
     let (_, r) = as_person(&mut t, &mei, "POST", "/api/v1/notifications/read-all", Value::Null);
     assert_eq!(r["unread"], json!(0));
+}
+
+#[test]
+fn a_key_sharing_a_persons_name_has_no_inbox_access() {
+    let mut t = workspace(APP);
+    let ali = person(&mut t, "ali", &["tech"]);
+    let key = auth::create(&t.s.app.db, "ali", Scope::Use, &["tech".into()]).unwrap();
+    t.s.app.db.execute(
+        "INSERT INTO _notifications (id, \"user\", title, created_at, read_at) VALUES ('n1', 'ali', 'New job', ?1, NULL), ('n2', 'ali', 'Seen it', ?1, ?1)",
+        keelson_core::params![keelson_core::now()],
+    ).unwrap();
+
+    let inbox = "/api/v1/notifications";
+    let before = as_person(&mut t, &ali, "GET", inbox, Value::Null);
+    assert_eq!(before.0, 200, "{}", before.1);
+    assert_eq!(before.1["unread"], json!(1));
+    assert_eq!(before.1["read"], json!(1));
+
+    assert_eq!(t.json(&key, "GET", inbox, Value::Null), (200, json!({"items": [], "unread": 0, "read": 0, "more": false})));
+    let (c, r) = t.json(&key, "GET", "/api/v1/live", Value::Null);
+    assert_eq!(c, 200, "{}", r);
+    assert_eq!(r["unread"], json!(0));
+    for action in ["read-all", "n1/read", "clear-read", "n1/clear"] {
+        let (c, r) = t.json(&key, "POST", &format!("{inbox}/{action}"), Value::Null);
+        assert_eq!(c, 403, "{action}: {r}");
+        assert_eq!(r["error"]["code"], "people_only", "{action}: {r}");
+    }
+    assert_eq!(as_person(&mut t, &ali, "GET", inbox, Value::Null), before);
 }
 
 #[test]

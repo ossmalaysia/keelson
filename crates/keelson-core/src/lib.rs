@@ -2441,7 +2441,8 @@ mod field_type_tests {
         assert!(check_contract(&c).is_empty(), "{:?}", check_contract(&c));
         assert_eq!(c["entities"]["Contact"]["fields"]["email"]["type"], "email");
         assert_eq!(c["entities"]["Company"]["fields"]["website"]["type"], "url");
-        assert_eq!(template_list()["items"][0]["version"], "1.1.0");
+        let items = template_list()["items"].as_array().unwrap().clone();
+        assert_eq!(items.iter().find(|t| t["id"] == "crm").unwrap()["version"], "1.1.0");
     }
 }
 

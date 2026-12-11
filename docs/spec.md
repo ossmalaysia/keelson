@@ -239,7 +239,9 @@ Field flags: `required`, `unique`, `immutable`, `searchable`, `indexed`, `pii`, 
 - **`sensitive`** = business-confidential, not personal (cost, margin): hidden from roles without access and excluded from AI context at `masked_sample` level, but not subject to PDPA workflows.
 - **`file_kind`** (entity option): the name of an `enum` or `text` field of the entity whose value is the "document type" of each file the record holds, on the Files page and in `GET /api/v1/files` (`file_kind: kind` on a Document). Without it a record's files use the entity's title. The check refuses any other field type or an unknown field.
 - **`code`** (text field with `unique: true`): `code: { from: name, length: 3, drop: [SDN, BHD] }`. On create, an empty value is filled with the first free code made from the `from` text field: its initials, then more letters of its words, exactly `length` characters (2–20), the trailing words in `drop` left off (a legal form), `X` for anything still missing; a taken code gets 2, 3, ... with the letters cut short to keep the length (`SK2`, `S10`). A value typed in is kept as typed; when it is taken, the `not_unique` refusal names the next free code for the record's name. When every code tried for the name is taken, the create is refused (`no_free_code`) and a code must be typed. A code field is never left empty (it counts as filled for numbering patterns), and the length is the contract's: the core fixes none.
-- **`format: html`** (text field, stored or computed): the value is HTML, such as an email signature. Only the screen changes: the read view shows it rendered in a sandboxed frame (no scripts, no forms, no same-origin access; links open in a new tab), with a Source button for the markup as written; the form edits the markup in a text box with a live preview under it; a list cell shows its text without tags. The value is stored, checked, computed and served on REST and MCP exactly as written, so the AI agent reads and writes the markup itself. Any other `format`, or `html` on another type, is refused when the contract loads.
+- **`format: html`** (text field, stored or computed): the value is HTML, such as an email signature. Only the screen changes: the read view shows it rendered in a sandboxed frame (no scripts, no forms, no same-origin access; links open in a new tab), with a Source button for the markup as written; the form edits the markup in a text box with a live preview under it; a list cell shows its text without tags. The value is stored, checked, computed and served on REST and MCP exactly as written, so the AI agent reads and writes the markup itself.
+- Use **`format: markdown`** on stored or computed text fields. The read view starts on Preview, with a Preview / Source control above the text. The form starts on Edit and offers a Preview option. List cells and phone cards show plain text. HTML tags appear as text. Image syntax shows its label with a link when the address uses `http:`, `https:` or `mailto:`, the supported link schemes. Storage, validation, computation, REST and MCP use the Markdown source as written.
+- The contract accepts only `html` and `markdown` as formats for text fields.
 - `unique` on a soft-delete entity compiles to a partial unique index (`WHERE deleted_at IS NULL`) on Postgres and SQLite.
 
 System columns added by the compiler (not declared): `id uuid v7`, `created_at`, `created_by`, `updated_at`, `updated_by`, `row_version bigint` (optimistic concurrency), `deleted_at` (soft delete, when entity `soft_delete: true`, default true).
@@ -536,8 +538,8 @@ automations:
 
 ### 4.12 Views
 
-A top-level `views:` map defines named summaries, computed fresh over the records
-this person may read. AI clients draw charts from the returned numbers.
+A top-level `views:` map defines named summaries and calendars over the records
+this person may read. The AI agent can draw charts from summary results.
 
 ```yaml
 views:
@@ -621,6 +623,75 @@ When **the owner asks for a number**:
    before computing a total.
 3. Answer with the definition (`description`/`where`), period, separate numbers
    per currency, and `_empty` counts. Explain truncation. Draw charts yourself.
+
+**Calendar views**
+
+```yaml
+views:
+  schedule:
+    label: Schedule
+    on: Entry
+    where: "state == 'ACTIVE'"
+    layout: calendar
+    calendar:
+      date: starts_on
+      end: ends_on
+      lane: resource
+      colour_by: [project.state, kind]
+      label: [project.title, kind]
+    filters: [resource, kind]
+    limit: 500
+```
+
+- `layout: calendar` and the `calendar` map are required together. The map
+  accepts the five keys shown above. `date` is required and `end` is optional.
+  Each names an own date or datetime field. An optional top-level `date` must
+  equal `calendar.date`. Summary views require `measures`. Calendars reject
+  `group_by`, `measures` and `sort`. Ad-hoc `summarize` rejects both
+  `layout` and `calendar`.
+- `lane` is optional and names an own stored ref, enum, text, user, email or
+  bool field. Optional `colour_by` and `label` each take a path or a list of
+  one to three paths. A path can read an own stored or computed non-file
+  field, or follow one stored ref to a stored non-file, non-ref field. An
+  own ref in `label` uses the linked record's label. `colour_by` rejects
+  own refs.
+- Pass both `from` and `to` as inclusive `YYYY-MM-DD` dates in
+  `app.timezone`, with `from` on or before `to`. With neither bound the
+  engine clock supplies the current local month. The range includes records
+  with an overlapping span. An end before the start is treated as missing.
+  Declared exact filters and `where` also apply. `group` is refused.
+- A calendar is withheld if its entity is unreadable or `where`, a filter,
+  `date`, `end` or `lane` uses a hidden own field. Unreadable colour and
+  label paths are omitted from discovery, the served contract and results.
+  This includes a hidden field, a hidden ref, an unreadable target entity
+  or a hidden target field. Each linked record must also pass row access.
+  The first non-null, non-empty value wins. Trying the next path lets a
+  record with a missing or unreadable link show a fallback value.
+- `list_views` returns `layout: calendar`, the readable `calendar` block,
+  `date` set to its date field and empty `group_by` and `measures` lists.
+  A run returns `name`, `label`, `description`, `on`, `where`, `layout`,
+  `calendar`, `date: {field, from, to}`, `filters_applied`, `timezone`,
+  UTC `as_of`, `rows`, `colours`, `records`, `limit` and `truncated`.
+  Colour and label paths in discovery and run metadata are lists when present.
+- Each row contains `id`, the stored `date` and `end`, and local
+  `day` and `end_day` as `YYYY-MM-DD`. With a missing end, `end` is null
+  and `end_day` equals `day`. `lane` is the raw value. For a ref,
+  `lane_label` is the access-checked record label or null. Other lanes
+  use the value itself. `colour` and `label` hold the chosen values.
+  `colour_field` and `label_field` give their paths. Missing values and
+  paths are null.
+- Rows sort by date, end, lane label and id before the limit of 1–1000 rows
+  (default 500). `records` gives the full match count and `truncated`
+  flags omitted rows. The 20,000-record cap applies to the combined date and
+  overlap reads before `where`. The `colours` legend lists
+  `{field, value, index}` for readable enum paths in path and declared value
+  order, starting at index 0 and staying stable even when there are no rows.
+
+For a calendar request, the AI agent should choose a calendar from
+`list_views`, then call `run_view` with `from`, `to` and any declared
+filters. State the returned period and say when `truncated` is true. A null
+label means the label is unavailable to this person. The linked record may
+exist and be unreadable.
 
 **Ad-hoc summaries:** MCP `summarize` and `POST /api/v1/summarize` (use scope)
 accept `{entity, filters: [{field, op, value}], group_by: [...], measures:
@@ -999,6 +1070,42 @@ The read planner builds SQL from: entity + requested fields + view/filters + row
 
 Retention jobs prune `keelson_outbox` (dispatched > 7 days), `keelson_idempotency` (> 24 h), `keelson_jobs` (completed > 30 days), expired preview environments, and soft-deleted records past `retention.soft_deleted`. All configurable.
 
+### 6.5.2 Sending after a sign-in recovers
+
+The native SQLite worker refreshes the saved sign-in of each send-only Microsoft 365 connector
+at startup and hourly. It checks again in five minutes after a temporary error. A refusal sets
+`reconnect_needed` and gives REST and MCP connector status a readable `reason`. The same alert
+and recovery ids cover refusals found by health checks and final send failures. An immediate
+refresh diagnoses the failure. A successful immediate refresh leaves the flag set for the next
+scheduled check or a new sign-in.
+
+Saving a new sign-in or clearing the flag through the scheduled check sets the private
+`resend_pending` mark. The worker consumes it when the send-only connector has a usable
+sign-in and the database work succeeds. For each record it requires the latest attempt to
+match the connector, to have failed within seven days with the sender's sign-in error and
+code blank or `401`, and to have had its result applied without error. At most three such
+failures may exist for the record in that period. The record must be in the failed result
+state at the attempt's record version plus one. Valid current recipients must match the
+logged lists before or after a reply's fallback To is filled. The From mailbox, sender name,
+subject, message text and signature must match the values prepared for the failed attempt.
+Emails that failed before this upgrade stay Failed for a person to review and resend.
+Kept documents must have been rendered by approval, and the answered thread must have no
+outgoing mail later than approval.
+The first attempt's creation time for that record version is used for these comparisons.
+The send move must include the configured Failed state in its `from` list.
+The mailbox must still be in the configured list and the connector's choices, the owner must
+still have an account and be able to read the attachment and reply references, and current
+computed values and links must satisfy the invariants. The owner must still be able to update
+the email, hold any role required by the send move and pass its current guard as a screen user.
+
+The worker compares and increments the version, writes the sending state under the connector
+actor, updates stored rollups, fires the send move's automations and inserts a fresh attempt
+with the original owner in one database transaction. The original approval fields and any
+records created by the approval are preserved. Each owner gets one
+notice per run, naming up to ten readable records and counting the rest. The AI agent can
+read connector status and the send log with build scope. The recovery mark and engine move
+have no public entry point. Other failures stay in the failed result state.
+
 ### 6.6 Errors
 
 All surfaces map kernel errors to one model:
@@ -1318,9 +1425,22 @@ Rules:
 
 ### 11.2 Lifecycle
 
-`draft → validating → (invalid | awaiting_approval) → approved → deploying(expand → swap → backfill) → live → (contract_pending → contracted) | rolled_back | rejected | superseded`
+`draft → validating → (invalid | awaiting_approval) → approved → deploying(expand → swap → backfill) → live → (contract_pending → contracted) | rolled_back | rejected | stale`
 
-- A CR is based on `base_hash`. If the environment moved on before approval, the CR is marked `superseded`; Build mode can re-propose it against the new base in one step (v1 has no automatic rebase).
+- A proposed change records its `base_version`. On native servers, when a new
+  version goes live, a background job merges the change from that base to the
+  newest contract, merges any carried tests by name, validates the result,
+  and runs the tests again. The API shows `updating: true` while it waits for
+  this work. Approval waits for the new report, which records its first and
+  latest base versions in `report.rebased`. After reviewing the updated
+  report, the owner must send the change's `base_version` from that response
+  in `POST /api/v1/changes/{id}/approve`. An omitted or outdated version
+  returns `409 change_updated`. Proposals that have never been rebased can
+  still be approved with an empty body.
+- A conflict, invalid merge, missing base or change already present in the live
+  contract makes the proposal `stale`, with the reason in `note`. Test failures
+  appear in the report for the owner to review. On the Worker, trying to
+  approve a change based on an older version still makes it stale.
 - Only one CR deploys per environment at a time (environment lock).
 
 ### 11.3 Classification
@@ -1622,10 +1742,10 @@ Two independent reviews were run on v0: one for extensibility/architecture, one 
 | Rollups (§4.5.1) | New: cross-record aggregates (e.g. `last_activity_at`) maintained in-transaction |
 | Runtime (§6) | FOR SHARE on guard-read rows, optional SERIALIZABLE with retry, effect-vs-field-policy semantics, outbox leases, automation idempotency keys, race-free jobs, housekeeping, ref batch loading |
 | Migrations (§7.5) | Invalid-index recovery, volatile-default handling, PG18 path, SQLite PRAGMA order |
-| Change mgmt (§11) | Class table fixed (policy changes = logic), self-approval rules, simple dry run (scratch schema + read-only prod scan), no auto-rebase, revert CR, single active instance in v1 |
+| Change mgmt (§11) | Class table fixed (policy changes = logic), self-approval rules, simple dry run (scratch schema + read-only prod scan), automatic rebase of waiting changes on native servers, revert CR, single active instance in v1 |
 | Build/UI (§10, §12) | Synthetic preview data, `cr_draft` simulation, personal views table/API, export, local→cloud promotion |
 | Crates (§3.3) | `keelson-plan` split out; compiler emits neutral `SurfaceModel` |
-| Deferred from v1 | Cedar, multi-tenancy, column encryption, audit hash chain, provider branching, auto-rebase, MCP toolsets/prompts, WASM compiler build, npx shim, multi-instance rollout |
+| Deferred from v1 | Cedar, multi-tenancy, column encryption, audit hash chain, provider branching, MCP toolsets/prompts, WASM compiler build, npx shim, multi-instance rollout |
 
 Open items still marked [VERIFY]: IdP support for Client ID Metadata Documents with Claude/ChatGPT connectors; MCP client tool-count limits; LISTEN behaviour per pooler/provider; WASM compile of `cel` and the compiler crate; final binary size with zen-engine; CEL↔SQL null/decimal semantics.
 

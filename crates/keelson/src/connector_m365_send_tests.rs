@@ -36,7 +36,7 @@ const OUTGOING: &str = r#"
       initial: Draft
       lock_states: [Sending]
       transitions:
-        - { name: queue, from: [Draft], to: Sending }
+        - { name: queue, from: [Draft, Failed], to: Sending }
         - { name: sent, from: [Sending], to: Sent, roles: [connector] }
         - { name: failed, from: [Sending], to: Failed, roles: [connector] }
         - { name: unknown, from: [Sending], to: Unknown, roles: [connector] }
@@ -338,6 +338,225 @@ fn manager(dir: &Path, mail: MailPuller) -> (Manager, keelson_core::App) {
     let (path, db) = (path.to_str().unwrap(), db.to_str().unwrap());
     let app = crate::open_app(path, db).unwrap();
     (Manager::with_puller(path, db, mail), app)
+}
+
+const HOUR: u64 = 3_600_000;
+const AT: u64 = 1_797_000_000_000;
+
+fn send_only(s: &Stub) -> (Scratch, Manager, keelson_core::App) {
+    let dir = Scratch::new(&std::env::temp_dir()).unwrap();
+    write_settings(&dir.0, OUT, &json!({
+        "auth": "signin", "signin_client_id": "client-made-up", "login_url": s.base,
+        "graph_url": format!("{}/v1.0", s.base), "send_from": [OWN],
+    }));
+    let path = dir.0.join("contract.yaml");
+    std::fs::write(&path, format!("{}{}", CONTRACT, OUTGOING)).unwrap();
+    let db = dir.0.join("keelson.db");
+    let (path, db) = (path.to_str().unwrap(), db.to_str().unwrap());
+    let app = crate::open_app(path, db).unwrap();
+    app.db.execute("INSERT INTO _users (name, role, salt, hash, rounds, created_at) VALUES ('root', 'owner', '', '', 1, '2026-01-01')", keelson_core::params![]).unwrap();
+    let mgr = Manager::for_server(path, db, keelson_core::connectors::sending::Delivery { production: true, redirect: None });
+    (dir, mgr, app)
+}
+
+fn mfa() -> Value {
+    json!({"error": "invalid_grant", "error_codes": [50076], "error_description": "AADSTS50076: made-up out-refresh"})
+}
+
+fn save_send_signin(mgr: &Manager, scopes: bool) {
+    let mut signed_in = token("out-refresh", scopes);
+    signed_in["connected_at"] = json!(keelson_core::iso(AT));
+    mgr.mail().save_sign_in(OUT, &signed_in).unwrap();
+}
+
+fn send_notices(app: &keelson_core::App, title: &str) -> Vec<String> {
+    keelson_core::push::ensure(&app.db).unwrap();
+    app.db.prepare("SELECT body FROM _notifications WHERE title = ?1 ORDER BY created_at").unwrap()
+        .query_map(keelson_core::params![title], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn send_health_tick(mgr: &Manager, at: u64) {
+    keelson_core::set_time(Some(at));
+    assert!(!mgr.tick());
+    keelson_core::set_time(None);
+}
+
+#[test]
+fn send_health_refreshes_a_cached_signin_and_alerts_once_per_outage() {
+    let s = stub();
+    let (_dir, mgr, mut app) = send_only(&s);
+    save_send_signin(&mgr, true);
+    sent(send(mgr.mail(), &Message { from: OWN.into(), ..message() }));
+    s.w().refresh_reject = Some(mfa());
+    for at in [AT, AT + 1000, AT + HOUR] { send_health_tick(&mgr, at); }
+    assert_eq!(s.w().refresh_seen.len(), 3, "the first check ignored the cached access token");
+    let status = mgr.status(&app.contract);
+    let c = status["connectors"].as_array().unwrap().iter().find(|c| c["entity"] == OUT).unwrap();
+    let reason = "Microsoft no longer accepts the saved sign-in (a multi-factor sign-in is required again). Sign in again so emails can be sent.";
+    assert_eq!(c["reason"], reason);
+    assert_eq!(c["reconnect_needed"], true);
+    keelson_core::connectors::service::set_host(Some(std::sync::Arc::new(mgr.clone())));
+    let mcp = keelson_core::mcp::handle(&mut app, &crate::test_support::root(), &json!({"id": 1, "method": "tools/call",
+        "params": {"name": "connector_status", "arguments": {}}})).unwrap();
+    keelson_core::connectors::service::set_host(None);
+    assert!(mcp["result"]["content"][0]["text"].as_str().unwrap().contains(reason), "{mcp}");
+    let down = send_notices(&app, "Email sending stopped");
+    assert_eq!(down.len(), 1, "{down:?}");
+    for words in [OWN, "a multi-factor sign-in is required again", "Settings > Connectors > OutgoingMail", "approved"] {
+        assert!(down[0].to_lowercase().contains(&words.to_lowercase()), "{down:?}");
+    }
+    assert!(!down[0].contains("out-refresh") && !down[0].contains("sync"));
+    s.w().refresh_reject = None;
+    send_health_tick(&mgr, AT + 2 * HOUR);
+    assert!(!mgr.state(OUT).reconnect_needed);
+    assert!(mgr.state(OUT).last_error.is_none());
+    send_health_tick(&mgr, AT + 3 * HOUR);
+    assert_eq!(send_notices(&app, "Email sending working again").len(), 1);
+    s.w().refresh_reject = Some(mfa());
+    send_health_tick(&mgr, AT + 4 * HOUR);
+    assert_eq!(send_notices(&app, "Email sending stopped").len(), 2, "no email went out between the outages");
+}
+
+#[test]
+fn send_health_waits_for_first_signin_and_retries_temporary_errors_in_five_minutes() {
+    let s = stub();
+    let (dir, mgr, app) = send_only(&s);
+    send_health_tick(&mgr, AT);
+    assert!(s.w().refresh_seen.is_empty());
+    save_send_signin(&mgr, true);
+    s.w().refresh_status = Some(503);
+    send_health_tick(&mgr, AT + 1);
+    assert_eq!(s.w().refresh_seen.len(), 1);
+    assert!(!mgr.state(OUT).reconnect_needed);
+    assert!(mgr.state(OUT).last_error.is_none());
+    send_health_tick(&mgr, AT + 300_000);
+    assert_eq!(s.w().refresh_seen.len(), 1);
+    s.w().refresh_status = Some(429);
+    send_health_tick(&mgr, AT + 300_001);
+    assert_eq!(s.w().refresh_seen.len(), 2);
+    assert!(!mgr.state(OUT).reconnect_needed);
+    let mut raw = m365::read_raw(&dir.0, OUT).unwrap().unwrap();
+    raw["login_url"] = json!("http://127.0.0.1:1");
+    write_settings(&dir.0, OUT, &raw);
+    send_health_tick(&mgr, AT + 600_001);
+    assert!(!mgr.state(OUT).reconnect_needed);
+    assert!(mgr.state(OUT).last_error.is_none());
+    assert!(send_notices(&app, "Email sending stopped").is_empty());
+}
+
+fn sign_in_again(s: &Stub, mgr: &Manager) {
+    s.w().me = json!({"displayName": "Owner", "mail": OWN});
+    s.w().device.push_back("ok_send".into());
+    mgr.connect(OUT, false, true).unwrap();
+    for _ in 0..400 {
+        if mgr.connect_state(OUT)["state"] == "connected" { return; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the new sign-in did not finish");
+}
+
+#[test]
+fn send_health_drops_an_answer_for_a_signin_replaced_during_the_check() {
+    let s = stub();
+    let (_dir, mgr, app) = send_only(&s);
+    save_send_signin(&mgr, true);
+    s.w().refresh_reject = Some(mfa());
+    let (started, wait) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    s.w().refresh_gate = Some((started, gate));
+    std::thread::scope(|threads| {
+        let checking = threads.spawn(|| send_health_tick(&mgr, AT + 1));
+        wait.recv_timeout(Duration::from_secs(2)).expect("the health check did not refresh");
+        sign_in_again(&s, &mgr);
+        release.send(()).unwrap();
+        checking.join().unwrap();
+    });
+    assert!(!mgr.state(OUT).reconnect_needed);
+    assert!(mgr.state(OUT).last_error.is_none());
+    assert!(send_notices(&app, "Email sending stopped").is_empty());
+}
+
+#[test]
+fn send_refresh_http_failures_are_retryable() {
+    let s = stub();
+    let p = sender(&s);
+    for status in [429, 503] {
+        s.w().refresh_status = Some(status);
+        assert!(matches!(send(&p, &message()), SendOutcome::Failed { code: None, retry_after: Some(_), .. }));
+    }
+    assert!(posts(&s).is_empty());
+}
+
+#[test]
+fn send_refusals_mark_the_outage_and_signin_or_health_recovery_resends_once() {
+    let s = stub();
+    let (dir, mgr, mut app) = send_only(&s);
+    let registered = Box::leak(Box::new(mgr.clone()));
+    keelson_core::connectors::sending::register_sender(registered.mail());
+    let queue = |app: &mut keelson_core::App, subject: &str| {
+        let who = crate::test_support::root();
+        let (_, draft) = keelson_core::route(app, &who, "POST", "/api/v1/records/OutgoingMail",
+            &json!({"mailbox": OWN, "subject": subject, "body": "Draft to send"}).to_string()).unwrap();
+        let id = draft["id"].as_str().unwrap();
+        keelson_core::route(app, &who, "POST", "/api/v1/records/Recipient",
+            &json!({"mail": id, "kind": "TO", "email": MAILBOX}).to_string()).unwrap();
+        keelson_core::route(app, &who, "PATCH", &format!("/api/v1/records/OutgoingMail/{id}"), r#"{"stage":"Sending"}"#).unwrap();
+        id.to_string()
+    };
+    let stage = |app: &keelson_core::App, id: &str| keelson_core::get_one(&app.db, OUT, id).unwrap()["stage"].clone();
+    keelson_core::set_time(Some(AT));
+    save_send_signin(&mgr, false);
+    let old = queue(&mut app, "Old sign-in failure");
+    send_health_tick(&mgr, AT);
+    assert_eq!(stage(&app, &old), "Failed");
+    assert!(mgr.state(OUT).reconnect_needed, "ready refused");
+    assert_eq!(send_notices(&app, "Email sending stopped").len(), 1);
+
+    // A healthy first tick alone leaves failed mail alone.
+    std::fs::remove_file(dir.0.join("connectors/OutgoingMail.status.json")).unwrap();
+    save_send_signin(&mgr, true);
+    let restarted = Manager::for_server(dir.0.join("contract.yaml").to_str().unwrap(),
+        dir.0.join("keelson.db").to_str().unwrap(), keelson_core::connectors::sending::Delivery { production: true, redirect: None });
+    send_health_tick(&restarted, AT + 1);
+    assert_eq!(stage(&app, &old), "Failed");
+
+    // The saved token passes ready(), but the refresh in send() is refused.
+    keelson_core::set_time(Some(AT + 2));
+    save_send_signin(&mgr, true);
+    s.w().refresh_reject = Some(mfa());
+    let refused = queue(&mut app, "Refresh refused");
+    send_health_tick(&mgr, AT + 2);
+    assert_eq!(stage(&app, &refused), "Failed");
+    assert!(mgr.state(OUT).last_error.unwrap().contains("multi-factor"));
+    send_health_tick(&mgr, AT + HOUR + 2);
+    assert_eq!(send_notices(&app, "Email sending stopped").len(), 1);
+
+    // A completed device sign-in and a successful health tick can both see recovery.
+    s.w().refresh_reject = None;
+    sign_in_again(&s, &mgr);
+    send_health_tick(&mgr, AT + 2 * HOUR + 2);
+    send_health_tick(&mgr, AT + 2 * HOUR + 3);
+    assert_eq!(stage(&app, &old), "Sent");
+    assert_eq!(stage(&app, &refused), "Sent");
+    assert_eq!(posts(&s).len(), 2);
+    assert_eq!(send_notices(&app, "Sending 2 emails again").len(), 1);
+    assert_eq!(send_notices(&app, "Email sending working again").len(), 1);
+
+    // A fresh token does not make sendMail's 401 disappear.
+    keelson_core::set_time(Some(AT + 2 * HOUR + 4));
+    s.w().send_answers.push_back((401, None, json!({"error": {"code": "InvalidAuthenticationToken"}})));
+    let unauthorized = queue(&mut app, "Unauthorized");
+    send_health_tick(&mgr, AT + 2 * HOUR + 4);
+    assert_eq!(stage(&app, &unauthorized), "Failed");
+    assert!(mgr.state(OUT).reconnect_needed);
+    assert!(mgr.state(OUT).last_error.is_none());
+    assert_eq!(send_notices(&app, "Email sending stopped").len(), 2);
+    send_health_tick(&mgr, AT + 3 * HOUR + 4);
+    send_health_tick(&mgr, AT + 3 * HOUR + 5);
+    assert_eq!(stage(&app, &unauthorized), "Sent");
+    assert!(!mgr.state(OUT).reconnect_needed);
+    assert_eq!(posts(&s).len(), 4);
+    assert_eq!(send_notices(&app, "Email sending working again").len(), 2);
 }
 
 #[test]

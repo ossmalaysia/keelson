@@ -1,15 +1,16 @@
 use super::{contract, message::Draft, result_fact, sender, text, Delivery, Lookup, SendOutcome};
 use crate::auth::{Actor, Scope};
 use crate::db::OptionalExtension;
-use crate::{connectors, dberr, get_one, iso, new_id, params, ApiErr, App, Connection};
+use crate::{access, approvals, connectors, dberr, get_one, iso, new_id, params, ApiErr, App, Connection};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS _sends (
     id TEXT PRIMARY KEY, entity TEXT NOT NULL, record TEXT NOT NULL, connector TEXT NOT NULL, record_version INTEGER NOT NULL,
     attempt INTEGER NOT NULL, state TEXT NOT NULL, tag TEXT NOT NULL, mailbox TEXT, recipients TEXT, error TEXT, provider_code TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, owner TEXT, due_at BIGINT, attempt_at BIGINT, first_empty BIGINT,
-    apply_at BIGINT, apply_error TEXT, sent_at TEXT, message_id TEXT,
+    apply_at BIGINT, apply_error TEXT, sent_at TEXT, message_id TEXT, content TEXT,
     UNIQUE (entity, record, record_version, attempt)
 );
 CREATE INDEX IF NOT EXISTS _sends_due ON _sends (due_at);
@@ -17,6 +18,13 @@ CREATE INDEX IF NOT EXISTS _sends_apply ON _sends (apply_at);
 CREATE INDEX IF NOT EXISTS _sends_log ON _sends (entity, created_at, id);
 CREATE INDEX IF NOT EXISTS _sends_waiting ON _sends (entity, created_at) WHERE state = 'queued';
 ";
+
+pub(crate) fn migrate(db: &Connection) {
+    let _ = db.execute(
+        if db.is_postgres() { "ALTER TABLE _sends ADD COLUMN IF NOT EXISTS content TEXT" } else { "ALTER TABLE _sends ADD COLUMN content TEXT" },
+        params![],
+    );
+}
 
 const MINUTE: i64 = 60_000;
 const CLAIM: i64 = 5 * MINUTE;
@@ -55,10 +63,14 @@ pub(crate) fn stalled_record(db: &Connection, ent: &str, edef: &Value, id: &str,
 pub(crate) fn enqueue(db: &Connection, ent: &str, edef: &Value, id: &str, version: i64, mv: Option<&Value>, actor: &Actor) -> Result<(), ApiErr> {
     let Some(connector) = super::connector_of(edef) else { return Ok(()) };
     if !is_on(edef, mv) { return Ok(()); }
+    enqueue_attempt(db, ent, id, connector, version, actor.owner.as_deref(), crate::unix_millis() as i64)
+}
+
+fn enqueue_attempt(db: &Connection, ent: &str, id: &str, connector: &str, version: i64, owner: Option<&str>, now: i64) -> Result<(), ApiErr> {
     let tag = new_id();
     db.execute(
         "INSERT INTO _sends (id, entity, record, connector, record_version, attempt, state, tag, created_at, updated_at, owner, due_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, 'queued', ?1, ?6, ?6, ?7, ?8)",
-        params![tag, ent, id, connector, version, crate::now(), actor.owner, crate::unix_millis() as i64],
+        params![tag, ent, id, connector, version, iso(now.max(0) as u64), owner, now],
     ).map_err(dberr)?;
     Ok(())
 }
@@ -121,6 +133,9 @@ impl Attempt {
 pub struct Settings {
     pub send_from: Vec<String>,
     pub secrets: Vec<String>,
+    /// The host can diagnose a sign-in refusal and send the shared down alert.
+    pub signin_managed: bool,
+    pub reconnect_needed: bool,
 }
 
 impl Settings {
@@ -138,7 +153,8 @@ impl Settings {
 
 /// Run due sends and apply any recorded outcomes. The clock is read again
 /// after talking to a provider, so delays start when its answer arrived.
-pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: impl Fn(&str) -> Settings) -> Result<(), ApiErr> {
+pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: impl Fn(&str) -> Settings) -> Result<HashSet<String>, ApiErr> {
+    let mut refused = HashSet::new();
     for row in due(&app.db, clock())? {
         let now = clock();
         if row.apply_at.is_some_and(|t| t <= now) {
@@ -152,11 +168,22 @@ pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: i
                 if let Some(lease) = row.claim(&app.db, "sending", now)? {
                     let settings = settings(&row.entity);
                     let (outcome, down) = send(app, &row, edef, delivery, &settings, lease)?;
-                    let error = match &outcome { SendOutcome::Failed { error, .. } => Some(settings.redact(error.clone())), _ => None };
-                    let last_sent = last_sent(&app.db, &row.entity);
+                    let (error, signin) = match &outcome {
+                        SendOutcome::Failed { error, code, .. } => (
+                            Some(settings.redact(error.clone())),
+                            code.as_deref().is_none_or(|c| c == "401") &&
+                                sender(&row.connector).and_then(|s| s.signin_error()) == Some(error.as_str()),
+                        ),
+                        _ => (None, false),
+                    };
                     let after = clock();
                     let done = finish(app, &row, "sending", lease, outcome, &settings, now, after)?;
-                    connection_alerts(app, &row, done, down, error.as_deref(), last_sent.as_deref(), after);
+                    if done == Some("failed") && signin { refused.insert(row.entity.clone()); }
+                    if done == Some("failed") && (down || signin) && !(signin && settings.signin_managed) {
+                        let _ = attempt_down(app, &row, error.as_deref(), after);
+                    } else if done == Some("sent") && !settings.reconnect_needed && !refused.contains(&row.entity) {
+                        let _ = connection_up(app, &row.entity);
+                    }
                 }
             }
             "sending" => {
@@ -178,7 +205,7 @@ pub fn tick(app: &App, delivery: &Delivery, clock: impl Fn() -> i64, settings: i
     for row in due(&app.db, now)?.into_iter().filter(|row| row.apply_at.is_some_and(|t| t <= now)) {
         apply(app, &row, now)?;
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// The outcome, and whether it shows that the connector cannot send at all
@@ -201,8 +228,8 @@ fn send(app: &App, row: &Attempt, edef: &Value, delivery: &Delivery, settings: &
     };
     let mailbox = &draft.message.from;
     let recipients = draft.message.recipients.clone();
-    let logged = app.db.execute("UPDATE _sends SET mailbox = ?2, recipients = ?3 WHERE id = ?1 AND state = 'sending' AND due_at = ?4",
-        params![row.id, mailbox, recipients.log().to_string(), lease]).map_err(dberr)?;
+    let logged = app.db.execute("UPDATE _sends SET mailbox = ?2, recipients = ?3, content = ?4 WHERE id = ?1 AND state = 'sending' AND due_at = ?5",
+        params![row.id, mailbox, recipients.log().to_string(), draft.content_hash(), lease]).map_err(dberr)?;
     if logged == 0 { return failed("The send claim expired".into()); }
     let redirect = match delivery.target() { Ok(target) => target, Err(error) => return failed(error) };
     let Some(sender) = sender(&row.connector) else { return failed("This server has no sender for the connector".into()) };
@@ -280,38 +307,64 @@ fn finish(app: &App, row: &Attempt, held: &str, lease: i64, outcome: SendOutcome
     }).map_err(dberr)?
 }
 
-/// When the entity last sent an email (`sent_at` of its latest sent email),
-/// the mark of one stretch of sending that works.
-fn last_sent(db: &Connection, entity: &str) -> Option<String> {
-    db.query_row("SELECT MAX(sent_at) FROM _sends WHERE entity = ?1 AND state = 'sent'", params![entity], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+const DOWN: &str = "Email sending stopped";
+const UP: &str = "Email sending working again";
+
+/// The last alert's outage mark and time. These ids also identify alerts
+/// written before periodic sign-in checks existed.
+fn connection_notice(db: &Connection, entity: &str, kind: &str, title: &str) -> Result<Option<(String, String)>, ApiErr> {
+    let prefix = format!("send-{}-{}-", kind, entity);
+    let pattern = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let mut st = db.prepare("SELECT id, \"user\", created_at FROM _notifications WHERE id LIKE ?1 ESCAPE '\\' AND title = ?2 ORDER BY created_at DESC, id DESC").map_err(dberr)?;
+    let rows = st.query_map(params![pattern, title], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(dberr)?;
+    for row in rows {
+        let (id, user, at) = row.map_err(dberr)?;
+        if let Some(mark) = id.strip_prefix(&prefix).and_then(|id| id.strip_suffix(&format!("-{}", user)))
+            .filter(|mark| *mark == "never" || keelson_expr::normalize_datetime(mark).is_some()) {
+            return Ok(Some((mark.into(), at)));
+        }
+    }
+    Ok(None)
 }
 
-/// Tells the admins once when sending stops because the connector cannot
-/// send at all, and once when an email goes out again after that. One
-/// stretch of failures is keyed by the last email sent before it, so a
-/// hundred failed emails tell them once.
-fn connection_alerts(app: &App, row: &Attempt, done: Option<&str>, down: bool, error: Option<&str>, last_sent: Option<&str>, now: i64) {
-    let mark = last_sent.unwrap_or("never");
-    let down_id = format!("send-down-{}-{}", row.entity, mark);
-    match done {
-        Some("failed") if down => {
-            // the mailbox is logged during the attempt, after `row` was read
-            let mailbox: Option<String> = app.db.query_row("SELECT mailbox FROM _sends WHERE id = ?1", params![row.id], |r| r.get(0)).ok().flatten();
-            let from = mailbox.or_else(|| row.mailbox.clone()).filter(|m| !m.is_empty()).map(|m| format!(" from {}", m)).unwrap_or_default();
-            let error = error.unwrap_or("the connector is not ready").trim().trim_end_matches('.');
-            let body = format!(
-                "An email{} could not be sent at {}: {}. Every email will fail the same way until this is fixed, and the person who sent each one is told. Open Settings > Connectors and press Connect again.",
-                from, crate::local_time(&app.contract, now.max(0) as u64), error,
-            );
-            crate::push::notify_admins(&app.db, &down_id, "Email sending stopped", &body, "#/Connectors");
-        }
-        Some("sent") if crate::push::admins_told(&app.db, &down_id) => {
-            let body = format!("An email went out again at {}. Emails that failed while it was stopped are not sent again by themselves: send them again from their records.",
-                crate::local_time(&app.contract, now.max(0) as u64));
-            crate::push::notify_admins(&app.db, &format!("send-up-{}-{}", row.entity, mark), "Email sending working again", &body, "#/Connectors");
-        }
-        _ => {}
-    }
+/// Tell admins once per outage, whether seen by a send or a sign-in check.
+pub fn connection_down(app: &App, entity: &str, body: &str) -> Result<(), ApiErr> {
+    let db = &app.db;
+    db.transaction(|| {
+        let up = connection_notice(db, entity, "up", UP)?;
+        let down = connection_notice(db, entity, "down", DOWN)?;
+        if down.is_some() && down.as_ref().map(|n| &n.0) != up.as_ref().map(|n| &n.0) { return Ok(()); }
+        let sent: Option<String> = db.query_row("SELECT MAX(sent_at) FROM _sends WHERE entity = ?1 AND state = 'sent'",
+            params![entity], |r| r.get(0)).map_err(dberr)?;
+        let mark = sent.into_iter().chain(up.map(|n| n.1)).max().unwrap_or_else(|| "never".into());
+        crate::push::notify_admins_checked(db, &format!("send-down-{}-{}", entity, mark), DOWN, body, "#/Connectors")?;
+        Ok(())
+    }).map_err(dberr)?
+}
+
+/// Close an outage if admins were told it began.
+pub fn connection_up(app: &App, entity: &str) -> Result<(), ApiErr> {
+    let db = &app.db;
+    db.transaction(|| {
+        let Some((mark, _)) = connection_notice(db, entity, "down", DOWN)? else { return Ok(()) };
+        if connection_notice(db, entity, "up", UP)?.is_some_and(|n| n.0 == mark) { return Ok(()); }
+        let body = format!("Email sending resumed at {}. Approved emails that failed only because of the sign-in are sent again automatically if still eligible. Send other failed emails again from their records.",
+            crate::local_time(&app.contract, crate::unix_millis()));
+        crate::push::notify_admins_checked(db, &format!("send-up-{}-{}", entity, mark), UP, &body, "#/Connectors")?;
+        Ok(())
+    }).map_err(dberr)?
+}
+
+fn attempt_down(app: &App, row: &Attempt, error: Option<&str>, now: i64) -> Result<(), ApiErr> {
+    // The mailbox is logged during the attempt, after `row` was read.
+    let mailbox: Option<String> = app.db.query_row("SELECT mailbox FROM _sends WHERE id = ?1", params![row.id], |r| r.get(0)).map_err(dberr)?;
+    let from = mailbox.or_else(|| row.mailbox.clone()).filter(|m| !m.is_empty()).map(|m| format!(" from {}", m)).unwrap_or_default();
+    let error = error.unwrap_or("the connector is not ready").trim().trim_end_matches('.');
+    let body = format!(
+        "An email{} could not be sent at {}: {}. Every email will fail the same way until this is fixed, and the person who sent each one is told. Open Settings > Connectors and press Connect again.",
+        from, crate::local_time(&app.contract, now.max(0) as u64), error,
+    );
+    connection_down(app, &row.entity, &body)
 }
 
 fn reconcile(app: &App, row: &Attempt, edef: &Value, lease: i64, clock: &impl Fn() -> i64) -> Result<(), ApiErr> {
@@ -390,6 +443,158 @@ fn apply(app: &App, row: &Attempt, now: i64) -> Result<(), ApiErr> {
     Ok(())
 }
 
+struct Refused {
+    id: String,
+    record: String,
+    version: i64,
+    owner: Option<String>,
+    recipients: Option<String>,
+    content: Option<String>,
+    approved: String,
+}
+
+/// Continue an earlier approval after its sending connector recovers.
+/// The host owns the recovery trigger. Each record is isolated inside the
+/// transaction so its move, audit and enqueue commit with the owner's notice.
+pub fn resend_refused(app: &App, entity: &str, now: i64, settings: &Settings, can_send: impl Fn(&str) -> bool) -> Result<(), ApiErr> {
+    let edef = &app.contract["entities"][entity];
+    if connectors::source_of(edef).is_some() || !app.db.transactional() { return Ok(()); }
+    let Some(connector) = super::connector_of(edef) else { return Ok(()) };
+    let (Some(error), Some(on)) = (sender(connector).and_then(|s| s.signin_error()), contract::on_move(edef)) else { return Ok(()) };
+    let db = &app.db;
+    let since = iso(now.saturating_sub(7 * 24 * 60 * MINUTE).max(0) as u64);
+    let at = iso(now.max(0) as u64);
+    let (actor, surface) = crate::ctx();
+    crate::set_ctx(&connectors::actor(connector).name, "connector");
+    let done = db.transaction(|| {
+        let mut stmt = db.prepare(
+            "SELECT s.id, s.record, s.record_version, s.owner, s.recipients, s.content, first.created_at
+             FROM _sends s JOIN _sends first ON first.entity = s.entity AND first.record = s.record
+                AND first.record_version = s.record_version AND first.attempt = 1
+             WHERE s.entity = ?1 AND s.connector = ?2 AND s.state = 'failed' AND s.error = ?3
+                AND (s.provider_code IS NULL OR s.provider_code = '401')
+                AND s.updated_at BETWEEN ?4 AND ?5 AND s.apply_at IS NULL AND s.apply_error IS NULL
+                AND s.id = (SELECT latest.id FROM _sends latest WHERE latest.entity = s.entity AND latest.record = s.record
+                    ORDER BY latest.record_version DESC, latest.attempt DESC LIMIT 1)
+                AND (SELECT COUNT(*) FROM _sends f WHERE f.entity = s.entity AND f.record = s.record
+                    AND f.state = 'failed' AND f.error = ?3 AND (f.provider_code IS NULL OR f.provider_code = '401')
+                    AND f.updated_at BETWEEN ?4 AND ?5) <= 3
+             ORDER BY s.updated_at, s.id"
+        ).map_err(dberr)?;
+        let rows = stmt.query_map(params![entity, connector, error, since, at], |r| Ok(Refused {
+            id: r.get(0)?, record: r.get(1)?, version: r.get(2)?, owner: r.get(3)?, recipients: r.get(4)?, content: r.get(5)?, approved: r.get(6)?,
+        })).map_err(dberr)?.collect::<Result<Vec<_>, _>>().map_err(dberr)?;
+        let mut notices = BTreeMap::<String, Vec<(String, String)>>::new();
+        let mut error = None;
+        for row in rows {
+            let Some(owner) = row.owner.as_deref().and_then(|name| crate::users::actor_for(db, name)) else { continue };
+            db.execute_batch("SAVEPOINT resend_email").map_err(dberr)?;
+            match resend_one(app, entity, edef, connector, on, &row, &owner, settings, &can_send, now) {
+                Ok(label) => {
+                    db.execute_batch("RELEASE SAVEPOINT resend_email").map_err(dberr)?;
+                    if let Some(label) = label { notices.entry(owner.name).or_default().push((row.id, label)); }
+                }
+                Err(e) => {
+                    db.execute_batch("ROLLBACK TO SAVEPOINT resend_email; RELEASE SAVEPOINT resend_email").map_err(dberr)?;
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        for (user, emails) in notices {
+            let n = emails.len();
+            let title = if n == 1 { "Sending 1 email again".into() } else { format!("Sending {} emails again", n) };
+            let mut body = "The saved sign-in expired. These approved emails failed because of it and are being sent now:".to_string();
+            for (_, label) in emails.iter().take(10) { body.push_str(&format!("\n• {}", label)); }
+            if n > 10 { body.push_str(&format!("\nand {} more", n - 10)); }
+            let id = format!("send-again-{}", emails[0].0);
+            crate::push::enqueue(db, &user, &id, (&title, Some(&body), None), None, None)?;
+        }
+        Ok::<_, ApiErr>(error)
+    });
+    crate::set_ctx(&actor, &surface);
+    match done.map_err(dberr)?? {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resend_one(app: &App, entity: &str, edef: &Value, connector: &str, on: &Value, row: &Refused, owner: &Actor,
+    settings: &Settings, can_send: &impl Fn(&str) -> bool, now: i64) -> Result<Option<String>, ApiErr> {
+    let Some(content) = row.content.as_deref() else { return Ok(None) };
+    let db = &app.db;
+    let stage = text(&edef["lifecycle"], "field");
+    let Some((raw, created, updated)) = db.query_row(
+        &format!("SELECT data, created_at, updated_at FROM \"{}\" WHERE id = ?1 AND version = ?2", entity),
+        params![row.record, row.version + 1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ).optional().map_err(dberr)? else { return Ok(None) };
+    let Ok(mut data) = serde_json::from_str::<serde_json::Map<String, Value>>(&raw) else { return Ok(None) };
+    if data.get(stage) != edef["send"]["results"].get("failed") { return Ok(None); }
+    let cur = crate::record(&row.record, row.version + 1, &created, &updated, &raw);
+    if !access::can(db, &app.contract, edef, owner, "update", &cur) || !approvals::may_move_for(&app.contract, edef, owner, on) {
+        return Ok(None);
+    }
+    let old = Value::Object(data.clone());
+    data.insert(stage.into(), on["to"].clone());
+    let at = iso(now.max(0) as u64);
+    let version = row.version + 2;
+    let mut worked = Value::Object(data);
+    let values = crate::record(&row.record, version, &created, &at, &worked.to_string());
+    let draft = Draft::load(app, entity, edef, &row.record, &row.id, values.clone(), None)
+        .map_err(|message| (500, "db_error", message, None))?;
+    let mailbox = &draft.message.from;
+    if draft.content_hash() != content || draft.bad_recipient || !settings.allows(mailbox) || !can_send(mailbox) ||
+        super::check_refs(db, &app.contract, edef, owner, &draft.values).is_err() {
+        return Ok(None);
+    }
+    let loader = crate::lookups::Loader::new(db, &app.contract);
+    let mut old_worked = old.clone();
+    crate::work_out(&loader, entity, edef, Some(&row.record), &mut old_worked);
+    crate::work_out(&loader, entity, edef, Some(&row.record), &mut worked);
+    if !keelson_engine::check_transition_as(edef, Some(&old_worked), &worked, Some(&access::user_binding(&app.contract, owner))).is_empty() ||
+        !keelson_engine::check_invariants(edef, &worked).is_empty() {
+        return Ok(None);
+    }
+    let mut recipients = draft.message.recipients;
+    let logged = row.recipients.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let before_reply = recipients.log();
+    for (field, def) in super::to_fields(edef) {
+        let id = text(&draft.values, field);
+        if id.is_empty() { continue; }
+        let target = text(def, "entity");
+        match text(def, "to") {
+            "attach_document" => {
+                let newer = db.query_row("SELECT 1 FROM _documents WHERE entity = ?1 AND record_id = ?2 AND rendered_at > ?3 LIMIT 1",
+                    params![target, id, row.approved], |_| Ok(())).optional().map_err(dberr)?;
+                if newer.is_some() { return Ok(None); }
+            }
+            "reply_to" => {
+                let (answered, from) = super::quote::reply_since(app, target, id, &row.approved)?;
+                if answered { return Ok(None); }
+                if recipients.to.is_empty() && super::message::address_ok(&from) { recipients.to.push(from); }
+            }
+            _ => {}
+        }
+    }
+    if recipients.to.is_empty() || !logged.is_some_and(|r| r == before_reply || r == recipients.log()) { return Ok(None); }
+    crate::lookups::detach(&mut worked);
+    let n = db.execute(&format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND version = ?4", entity),
+        params![worked.to_string(), at, row.record, row.version + 1]).map_err(dberr)?;
+    if n == 0 { return Ok(None); }
+    crate::stored_rollups::on_write(db, &app.contract, entity, Some(&old), Some(&worked))?;
+    crate::audit_checked(db, entity, &row.record, "update")?;
+    enqueue_attempt(db, entity, &row.record, connector, version, Some(&owner.name), now)?;
+    crate::automations::on_write(db, &app.contract, entity, &row.record, Some(&old), worked.as_object().unwrap(), Some(on), version)?;
+    let label = crate::access::can(db, &app.contract, edef, owner, "read", &values)
+        .then(|| mail_label(app, edef, owner, &values)).flatten();
+    Ok(Some(label.unwrap_or_else(|| "Email".into())))
+}
+
+fn mail_label(app: &App, edef: &Value, user: &Actor, rec: &Value) -> Option<String> {
+    crate::labels::template_for(&app.contract, edef, user).and_then(|t| crate::labels::of(&t, rec))
+        .map(|n| n.chars().take(120).collect())
+}
+
 /// Tells the person who sent it. The body names the email and gives the
 /// error itself (already redacted), so the notification alone says what
 /// happened; both only when the person may still read the email.
@@ -406,8 +611,7 @@ fn notify(app: &App, row: &Attempt, state: &str, error: Option<&str>) -> Result<
     let error = error.map(|e| e.trim().trim_end_matches('.')).filter(|e| !e.is_empty());
     let body = match (&rec, error) {
         (Some(rec), Some(error)) => {
-            let name = crate::labels::template_for(&app.contract, edef, &user).and_then(|t| crate::labels::of(&t, rec));
-            let name = name.map(|n| format!("“{}”: ", n.chars().take(120).collect::<String>())).unwrap_or_default();
+            let name = mail_label(app, edef, &user, rec).map(|n| format!("“{}”: ", n)).unwrap_or_default();
             format!("{}{}. {}", name, error, next)
         }
         _ if state == "failed" => "Open the record or email log to see what happened.".to_string(),

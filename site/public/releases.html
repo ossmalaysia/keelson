@@ -88,8 +88,32 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="v0.0.11">
+      <h2><a href="#v0.0.11">0.0.11</a> <span class="meta">11 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">A calendar view, readable Markdown fields, barcodes on documents, a warehouse template, moves and automations that make records, and contract proposals that keep up with each other.</p>
+      <ul>
+        <li><b>Calendar view</b>: <code>layout: calendar</code> on a view shows records by month or by week, with one row per person, room or any other <code>lane</code>, and a day-by-day list on a phone. It shows only what the person may read.</li>
+        <li><b>Markdown fields</b>: <code>format: markdown</code> on a text field opens as a readable page, with the raw text under <b>Source</b> and in the editor. Links are limited to web and email addresses, pictures are not loaded, and HTML tags show as plain text.</li>
+        <li><b>Barcodes and QR codes</b> on documents: a <code>barcode</code> block, or <code>barcode: code128</code> on a table column, prints Code 128, EAN-13 or QR codes as sharp lines in the PDF.</li>
+        <li><b>Warehouse template</b>: <code>keelson init --template wms</code> starts a warehouse app with receiving, putaway, picking, cycle counts and a stock ledger.</li>
+        <li><b>Moves that make records</b>: <code>creates:</code> on a lifecycle move makes records in the same save, such as the stock movement for a confirmed pick. If one is refused, the move is refused too. Not yet on the Cloudflare Worker.</li>
+        <li><b>Running totals</b>: <code>store: true</code> on a <code>sum</code> or <code>count</code> rollup keeps the total instead of adding it up on every read, and <code>min</code> sets a floor that no save may cross.</li>
+        <li><b>Automations can add lines and choose a record</b>: <code>create</code> works inside <code>for_each</code>, and <code>first()</code> picks one by order and condition, such as the lot that expires first or the person with the fewest open jobs.</li>
+        <li><b>Waiting proposals stay up to date</b>: approving one contract change no longer makes the others stale. Each is moved onto the new contract and tested again. It goes stale only when it changes the same part or is no longer valid, and you are told why. If a proposal was updated after you opened it, you are asked to read the new version before approving.</li>
+        <li><b>Email after an expired sign-in</b>: admins are told when a Microsoft 365 sign-in for sending expires. After someone signs in again, approved emails that failed only for that reason are sent, unless the email changed, was already answered, is older than seven days, or its approver may no longer send it.</li>
+        <li><b>Backups</b>: large uploads get more time, a failed scheduled backup is tried again after a growing wait, and owners get one alert per outage and one when it recovers.</li>
+        <li><code>default: now</code> on a <code>datetime</code> field and <code>default: today</code> on a <code>date</code> field fill in the moment a record is made.</li>
+        <li>An entity's <code>sort:</code> may be a computed value, such as a code read through a link.</li>
+        <li><b>Install app</b> is always in the Account menu until the app is installed, with the steps for your browser.</li>
+        <li>In the dialog a move opens, fields are spaced properly and only required ones are marked with <code>*</code>.</li>
+        <li>A <code>sum</code> of no records shows <code>0</code> instead of <code>-0</code>.</li>
+        <li>The merge dialog no longer shows an internal id when a record's name is hidden from you.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.11">Downloads and checksums</a></p>
+    </section>
+
     <section class="release" id="v0.0.10">
-      <h2><a href="#v0.0.10">0.0.10</a> <span class="meta">10 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.10">0.0.10</a> <span class="meta">10 Dec 2026</span></h2>
       <p class="summary">Merge duplicate records, start one record from another, a Files page and PDF viewer, email and background jobs that recover on their own, and smaller, faster contract changes.</p>
       <ul>
         <li><b>Merge duplicates</b>: a <code>merge:</code> section on an entity lets the roles you name merge one record into another. Everything that links to the duplicate moves to the record you keep, after a preview that shows what will happen, and it is all or nothing. An API key may preview a merge, but only a signed-in person can confirm it. Also on REST and MCP (<code>preview_merge</code>, <code>merge_records</code>). Not yet on the Cloudflare Worker.</li>

@@ -5,8 +5,8 @@
 //! registered client id (and secret, for a confidential client) and the scopes.
 //! Cloudflare is the first; a provider that only offers keys keeps using keys.
 //! Tokens never leave the server: the browser only carries the one-time code.
-use crate::backup::{hex, random, Result};
-use crate::backup_s3::{encode, error, response_text, Http};
+use crate::backup::{error, hex, random, remap, Result};
+use crate::backup_s3::{encode, response_text, Http, REQUEST_TIMEOUT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex};
@@ -113,13 +113,14 @@ impl Signins {
 pub fn refresh(http: &Http, client: &Client, grant: &Grant, now_ms: u64) -> Result<Grant> {
     if grant.refresh.is_empty() { return Err(error("sign in again: no refresh token was granted")); }
     exchange(http, client, &[("grant_type", "refresh_token"), ("refresh_token", &grant.refresh)], Some(&grant.refresh), now_ms)
-        .map_err(|_| error("sign in again: the provider refused to renew access"))
+        .map_err(|err| remap(err, "sign in again: the provider refused to renew access"))
 }
 /// Best effort: tells the provider to forget the refresh token.
 pub fn revoke(http: &Http, client: &Client, grant: &Grant) {
     let mut form = vec![("token", grant.refresh.as_str()), ("token_type_hint", "refresh_token")];
     if client.secret.is_empty() { form.push(("client_id", &client.id)); }
-    let _ = http.send("POST", &client.revoke, &auth_headers(client).iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>(), form_body(&form).as_bytes());
+    let _ = http.send("POST", &client.revoke, &auth_headers(client).iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>(),
+        form_body(&form).as_bytes(), "revoke sign-in", REQUEST_TIMEOUT);
 }
 fn auth_headers(client: &Client) -> Vec<(&'static str, String)> {
     let mut headers = vec![("Content-Type", "application/x-www-form-urlencoded".to_string()), ("Accept", "application/json".to_string())];
@@ -137,9 +138,10 @@ fn exchange(http: &Http, client: &Client, fields: &[(&str, &str)], old_refresh: 
     // A public client (no secret) names itself in the body; a confidential one uses Basic.
     if client.secret.is_empty() { form.push(("client_id", &client.id)); }
     let headers = auth_headers(client);
-    let response = http.send("POST", &client.token, &headers.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>(), form_body(&form).as_bytes())
-        .map_err(|_| error("the provider refused the sign-in"))?;
-    if !(200..300).contains(&response.status()) { return Err(error("the provider refused the sign-in")); }
+    let failed = "the provider refused the sign-in";
+    let response = http.send("POST", &client.token, &headers.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>(),
+        form_body(&form).as_bytes(), "exchange sign-in token", REQUEST_TIMEOUT).map_err(|err| remap(err, failed))?;
+    if !(200..300).contains(&response.status()) { return Err(response.reject(failed, |_| String::new())); }
     let value: Value = serde_json::from_str(&response_text(response)?).map_err(|_| error("invalid sign-in response"))?;
     let access = value["access_token"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
         .ok_or_else(|| error("invalid sign-in response"))?;

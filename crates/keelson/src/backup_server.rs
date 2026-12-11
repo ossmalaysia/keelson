@@ -1,5 +1,5 @@
 //! Private settings, scheduled copies and public status for the native host.
-use crate::{backup::{self, Provider}, backup_s3::{Credentials, S3}, remote_access};
+use crate::{backup::{self, detail, detailed_error, error, fixed_message, remap, Provider}, backup_s3::{Credentials, S3}, remote_access};
 use keelson_core::{backups::Host, remote_access::Refusal};
 use serde_json::{json, Value};
 use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, thread, time::{Duration, Instant}};
@@ -7,7 +7,6 @@ use std::{fs, io::{self, Read}, path::{Path, PathBuf}, sync::{Arc, Condvar, Mute
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const LIST_ERROR: &str = "Cannot list backups. Check the provider connection.";
 
-fn error(message: &'static str) -> io::Error { io::Error::other(message) }
 fn refusal(err: io::Error) -> Refusal {
     let message = err.to_string();
     // Only our fixed messages may reach a client, never a transport or filesystem error.
@@ -118,36 +117,69 @@ struct Status {
     last_attempt: Option<String>, last_success: Option<String>, last_error: Option<String>,
     size: u64, duration_ms: u64, next_run: Option<String>, success_ms: Option<u64>,
     runs: Vec<Value>, pending_notification: Option<String>,
+    failures: u32, retry_at: Option<u64>, outage: bool, attempt_ms: Option<u64>, notification_seq: u64,
 }
 impl Status {
     fn parse(v: Value) -> io::Result<Self> {
+        let last_error: Option<String> = serde_json::from_value(v["last_error"].clone()).map_err(|_| error("invalid backup status"))?;
+        let outage = last_error.as_deref().is_some_and(|err| err != INTERRUPTED);
         Ok(Self {
             last_attempt: serde_json::from_value(v["last_attempt"].clone()).map_err(|_| error("invalid backup status"))?,
             last_success: serde_json::from_value(v["last_success"].clone()).map_err(|_| error("invalid backup status"))?,
-            last_error: serde_json::from_value(v["last_error"].clone()).map_err(|_| error("invalid backup status"))?,
+            last_error,
             size: serde_json::from_value(v["size"].clone()).map_err(|_| error("invalid backup status"))?,
             duration_ms: serde_json::from_value(v["duration_ms"].clone()).map_err(|_| error("invalid backup status"))?,
             next_run: serde_json::from_value(v["next_run"].clone()).map_err(|_| error("invalid backup status"))?,
             success_ms: serde_json::from_value(v["success_ms"].clone()).map_err(|_| error("invalid backup status"))?,
             runs: serde_json::from_value(v["runs"].clone()).map_err(|_| error("invalid backup status"))?,
             pending_notification: serde_json::from_value(v["pending_notification"].clone()).map_err(|_| error("invalid backup status"))?,
+            failures: serde_json::from_value::<Option<_>>(v["failures"].clone()).map_err(|_| error("invalid backup status"))?.unwrap_or_default(),
+            retry_at: serde_json::from_value(v["retry_at"].clone()).map_err(|_| error("invalid backup status"))?,
+            outage: serde_json::from_value::<Option<_>>(v["outage"].clone()).map_err(|_| error("invalid backup status"))?.unwrap_or(outage),
+            attempt_ms: serde_json::from_value(v["attempt_ms"].clone()).map_err(|_| error("invalid backup status"))?,
+            notification_seq: serde_json::from_value::<Option<_>>(v["notification_seq"].clone()).map_err(|_| error("invalid backup status"))?.unwrap_or_default(),
         })
     }
-    fn value(&self) -> Value { json!({"last_attempt": self.last_attempt, "last_success": self.last_success, "last_error": self.last_error, "size": self.size, "duration_ms": self.duration_ms, "next_run": self.next_run, "success_ms": self.success_ms, "runs": self.runs, "pending_notification": self.pending_notification}) }
+    fn value(&self) -> Value { json!({"last_attempt": self.last_attempt, "last_success": self.last_success, "last_error": self.last_error, "size": self.size, "duration_ms": self.duration_ms, "next_run": self.next_run, "success_ms": self.success_ms, "runs": self.runs, "pending_notification": self.pending_notification,
+        "failures": self.failures, "retry_at": self.retry_at, "outage": self.outage, "attempt_ms": self.attempt_ms, "notification_seq": self.notification_seq}) }
+    fn clear_retry(&mut self) { self.failures = 0; self.retry_at = None; }
+    fn queue_notification(&mut self, title: &str) {
+        self.notification_seq = self.notification_seq.saturating_add(1);
+        self.pending_notification = Some(title.into());
+    }
+    fn fail(&mut self, message: &str) {
+        self.last_error = Some(message.into());
+        if !self.outage { self.queue_notification("Backup failed"); }
+        self.outage = true;
+    }
 }
 const INTERRUPTED: &str = "Backup interrupted before completion.";
 const DAY: u64 = 86_400_000;
+const MINUTE: u64 = 60_000;
+fn local_midnight(now: u64, off_ms: i64) -> u64 {
+    ((now as i64 + off_ms).div_euclid(DAY as i64) * DAY as i64 - off_ms).max(0) as u64
+}
 /// The next run: `s.time` is a time of day in the app's own time zone (`app.timezone`, `off_ms` from UTC).
 fn next(s: &Settings, status: &Status, now: u64, off_ms: i64) -> Option<u64> {
     if !s.enabled { return None; }
-    // the UTC instant of today's midnight in the app's time zone
-    let today = ((now as i64 + off_ms).div_euclid(DAY as i64) * DAY as i64 - off_ms).max(0) as u64;
-    let time = s.minute().ok()? * 60_000;
+    if status.retry_at.is_some() { return status.retry_at; }
+    let today = local_midnight(now, off_ms);
+    let time = s.minute().ok()? * MINUTE;
     if status.success_ms.is_some_and(|last| last >= today) { return Some(today + DAY + time); }
     let yesterday = today.saturating_sub(DAY);
     let missed = today >= DAY && s.enabled_at <= yesterday + time
         && !status.success_ms.is_some_and(|last| last >= yesterday);
     Some(if missed { now } else { (today + time).max(now) })
+}
+fn begin_retry(s: &Settings, status: &mut Status, now: u64, off_ms: i64) -> io::Result<(u64, u64)> {
+    let slot = local_midnight(now, off_ms) + s.minute()? * MINUTE;
+    let upcoming = if now < slot { slot } else { slot + DAY };
+    // A retry from an earlier slot may be overdue or have been clipped to this slot.
+    if status.retry_at.is_some_and(|retry| retry <= upcoming.saturating_sub(DAY)) { status.clear_retry(); }
+    status.failures = status.failures.saturating_add(1);
+    let delay = [5, 15, 30, 60][status.failures.min(4) as usize - 1] * MINUTE;
+    status.retry_at = Some((now + delay).min(upcoming));
+    Ok((delay, upcoming))
 }
 #[derive(Default)]
 struct WranglerToken { generation: u64, value: Option<(String, Instant)> }
@@ -284,7 +316,7 @@ impl Manager {
         let _ = fetch.list(provider, &self.wrangler_cache);
         Ok(())
     }
-    pub(crate) fn warm_at_start(self: &Arc<Self>) {
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
         if crate::backends::is_postgres_url(&self.db) || !self.root.join("settings.json").exists() { return; }
         let manager = self.clone();
         let _ = spawn_backup_thread(move || { let _ = manager.warm_archives(); });
@@ -357,6 +389,7 @@ impl Manager {
         let generated = old.is_none() || body["rotate_key"] == true;
         if generated { s.recovery_key = backup::key_text(&backup::random()?); }
         let mut status = self.state()?;
+        status.clear_retry();
         status.next_run = next(&s, &status, keelson_core::unix_millis(), self.offset_ms()).map(keelson_core::iso);
         self.write_status(&status)?;
         save(&self.root.join("settings.json"), &s.value())?;
@@ -374,8 +407,11 @@ impl Manager {
         let mut query = db.prepare("SELECT name FROM _users WHERE role = 'owner'").map_err(|_| error("cannot find backup admins"))?;
         let owners = query.query_map([], |r| r.get::<_, String>(0)).map_err(|_| error("cannot find backup admins"))?
             .collect::<Result<Vec<_>, _>>().map_err(|_| error("cannot find backup admins"))?;
+        let at = state.last_attempt.as_deref().unwrap_or("unknown");
+        // Keep the original id for pending notifications from older status files.
+        let event = if state.notification_seq == 0 { at.into() } else { format!("{at}-{}", state.notification_seq) };
         for name in owners {
-            let id = format!("backup-{}-{title}-{name}", state.last_attempt.as_deref().unwrap_or("unknown"));
+            let id = format!("backup-{event}-{title}-{name}");
             db.execute("INSERT INTO _notifications (id, \"user\", title, body, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING",
                 keelson_core::params![id, name, title, "Open Settings > Backups for details.", "#/Backups", keelson_core::now()]).map_err(|_| error("cannot notify admins"))?;
         }
@@ -391,20 +427,26 @@ impl Manager {
         let _lock = self.run_lock()?;
         let s = self.settings()?.ok_or_else(|| error("set up backups first"))?;
         let mut status = self.state()?;
+        let offset = self.offset_ms();
         if status.last_error.as_deref() == Some(INTERRUPTED) {
-            status.last_error = Some("Backup was interrupted. Check the server and run again.".into());
-            status.pending_notification = Some("Backup failed".into());
-            status.runs.insert(0, json!({"created_at": status.last_attempt, "size": null, "duration_ms": null, "error": status.last_error}));
+            status.fail("Backup was interrupted. Check the server and run again.");
+            status.runs.insert(0, json!({"created_at": status.last_attempt, "size": null, "duration_ms": null, "error": status.last_error, "detail": INTERRUPTED}));
             status.runs.truncate(s.keep);
+            let now = keelson_core::unix_millis();
+            status.next_run = next(&s, &status, now, offset).map(keelson_core::iso);
             self.write_status(&status)?;
+            let secs = status.attempt_ms.map_or(0, |start| now.saturating_sub(start) / 1000);
+            eprintln!("keelson: backups: run failed after {secs} s: {INTERRUPTED}");
         }
         self.notify(&mut status)?;
         let now = keelson_core::unix_millis();
-        if scheduled && !next(&s, &status, now, self.offset_ms()).is_some_and(|t| t <= now) { return Ok(None); }
+        if scheduled && !next(&s, &status, now, offset).is_some_and(|t| t <= now) { return Ok(None); }
+        let retry = if scheduled { Some(begin_retry(&s, &mut status, now, offset)?) } else { None };
         self.clear_wrangler_token();
-        let failed_before = status.last_error.is_some();
+        status.attempt_ms = Some(now);
         status.last_attempt = Some(keelson_core::iso(now));
         status.last_error = Some(INTERRUPTED.into());
+        status.next_run = next(&s, &status, now, offset).map(keelson_core::iso);
         self.write_status(&status)?;
         let started = Instant::now();
         let result = (|| {
@@ -413,41 +455,59 @@ impl Manager {
             backup::retain(provider.as_ref(), &result.2, s.keep)?;
             Ok::<_, io::Error>(result)
         })();
+        let finished = keelson_core::unix_millis();
         status.duration_ms = started.elapsed().as_millis() as u64;
-        match &result {
+        let failure_detail = match &result {
             Ok((_, size, _)) => {
                 status.size = *size; status.success_ms = Some(now); status.last_success = Some(keelson_core::iso(now)); status.last_error = None;
-                if failed_before { status.pending_notification = Some("Backups are working again".into()); }
+                status.clear_retry();
+                if status.outage { status.queue_notification("Backups are working again"); }
+                status.outage = false;
+                None
             }
-            Err(_) => {
-                status.last_error = Some("Backup failed. Check the provider connection and local file permissions.".into());
-                status.pending_notification = Some("Backup failed".into());
+            Err(err) => {
+                if let Some((delay, slot)) = retry { status.retry_at = Some((finished + delay).min(slot)); }
+                status.fail("Backup failed. Check the provider connection and local file permissions.");
+                let detail = detail(err).or_else(|| fixed_message(err)).unwrap_or("backup failed; see backup status");
+                eprintln!("keelson: backups: run failed after {} s: {detail}", status.duration_ms / 1000);
+                Some(detail)
             }
-        }
-        status.runs.insert(0, json!({"created_at": status.last_attempt, "size": result.as_ref().ok().map(|r| r.1), "duration_ms": status.duration_ms, "error": status.last_error}));
+        };
+        status.runs.insert(0, json!({"created_at": status.last_attempt, "size": result.as_ref().ok().map(|r| r.1), "duration_ms": status.duration_ms, "error": status.last_error, "detail": failure_detail}));
         status.runs.truncate(s.keep);
-        status.next_run = next(&s, &status, now, self.offset_ms()).map(keelson_core::iso);
+        status.next_run = next(&s, &status, finished, offset).map(keelson_core::iso);
         let written = self.write_status(&status);
         self.clear_archives();
-        Ok(Some((|| {
-            written?;
-            self.notify(&mut status)?;
-            result.map(|(name, size, _)| json!({"name": name, "size": size})).map_err(|_| error("backup failed; see backup status"))
-        })()))
+        if let Err(err) = written.and_then(|_| self.notify(&mut status)) {
+            if let Some(detail) = failure_detail {
+                let message = fixed_message(&err).unwrap_or("cannot save backup state");
+                return Ok(Some(Err(detailed_error(message, detail.into()))));
+            }
+            return Err(err);
+        }
+        Ok(Some(result.map(|(name, size, _)| json!({"name": name, "size": size}))
+            .map_err(|err| remap(err, "backup failed; see backup status"))))
     }
     pub fn start(self: &Arc<Self>) {
         if crate::backends::is_postgres_url(&self.db) { return; }
-        self.warm_at_start();
+        self.warm_in_background();
         let manager = self.clone();
         let _ = spawn_backup_thread(move || loop {
+            let mut wait = MINUTE;
             if manager.root.join("settings.json").exists() {
                 let result = manager.run_once(true);
-                if matches!(&result, Err(_) | Ok(Some(Err(_)))) {
-                    eprintln!("keelson: backups: scheduled run failed; check Settings > Backups and private state files");
+                match result {
+                    Err(_) => eprintln!("keelson: backups: could not process the schedule; check Settings > Backups and private state files"),
+                    Ok(attempt) => {
+                        if attempt.is_some() { manager.warm_in_background(); }
+                        if let (Ok(Some(s)), Ok(status)) = (manager.settings(), manager.state()) {
+                            let now = keelson_core::unix_millis();
+                            if let Some(at) = next(&s, &status, now, manager.offset_ms()) { wait = wait.min(at.saturating_sub(now)); }
+                        }
+                    }
                 }
-                if matches!(result, Ok(Some(_))) { let _ = manager.warm_archives(); }
             }
-            thread::sleep(Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(wait));
         }).expect("cannot start backup scheduler");
     }
     fn status(&self) -> io::Result<Value> {

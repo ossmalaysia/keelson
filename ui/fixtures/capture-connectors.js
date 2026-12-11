@@ -13,6 +13,13 @@ globalThis.captureConnectors = async (page) => {
   const wait = (ms) => page.waitForTimeout(ms || 500);
   page.on('dialog', d => { log.push('native ' + d.type() + ': ' + d.message()); d.dismiss(); });
   page.on('pageerror', e => log.push('page error: ' + e));
+  await page.route('**/api/v1/meta', async route => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const meta = await response.json();
+    meta.entities.OutgoingMail = { title: 'Outgoing mail', sends: true };
+    return route.fulfill({ response, json: meta });
+  });
   await page.goto(BASE); await wait(800);
   await page.evaluate(async () => { for (const k of await caches.keys()) await caches.delete(k); for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); });
   await page.goto(BASE); await wait(800);
@@ -43,6 +50,9 @@ globalThis.captureConnectors = async (page) => {
           { id: 'accounts-payable-and-receivable@example.test|AAMkAD-made-up', error: 'Sender is not an email address', at: '2026-12-03T17:38:38Z' }] }, connect: { state: 'connected', account: dana } },
     'failing': { c: { ...base, connected: true, account: dana, reconnect_needed: true, mailboxes: [boxes[0]], reason: 'sign in again: Microsoft no longer accepts the saved sign-in', last_run: '2026-12-03T17:44:46Z', last_success: '2026-12-02T09:00:00Z',
         last_error: 'sign in again (the sign-in was revoked or its password changed)' }, connect: { state: 'connected', account: dana } },
+    'send-only-failing': { c: { ...base, entity: 'OutgoingMail', syncs: false, connected: true, account: dana, reconnect_needed: true,
+        reason: 'Microsoft no longer accepts the saved sign-in (a multi-factor sign-in is required again). Sign in again so emails can be sent.',
+        can_send_from: [dana.address], settings: { send_from: [dana.address] } }, connect: { state: 'connected', account: dana } },
     'chooser': { c: { ...base, connected: true, account: dana, mailboxes: [], reason: 'no mailbox chosen yet' }, connect: { state: 'connected', account: dana }, chooser: true },
     // an alert about failed items, opened after they have all synced
     'recovered': { c: { ...base, connected: true, account: dana, group_access: true, mailboxes: [boxes[0]], last_run: '2026-12-03T17:44:46Z', last_success: '2026-12-03T17:44:46Z', next_run: '2026-12-03T17:46:46Z',
@@ -54,6 +64,7 @@ globalThis.captureConnectors = async (page) => {
   await page.route('**/api/v1/connectors**', async route => {
     const u = new URL(route.request().url()), p = u.pathname, json = (status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
     if (p.endsWith('/connectors')) return json(200, { available: true, connectors: [cur.c] });
+    if (p.endsWith('/sends')) return json(200, { items: [] });
     if (p.endsWith('/connect')) return json(200, cur.connect);
     if (p.endsWith('/reread')) return json(200, { entity: 'Mail', marked: 120, rereading: 120 });
     if (p.endsWith('/mailboxes')) {
@@ -77,5 +88,6 @@ globalThis.captureConnectors = async (page) => {
     await page.screenshot({ path: `${OUT}connectors-${name}-${w}-${cs}.png`, fullPage: true });
   }
   await page.unroute('**/api/v1/connectors**');
+  await page.unroute('**/api/v1/meta');
   return log.length ? log.join('\n') : 'ok: ' + Object.keys(STATES).length + ' states';
 }

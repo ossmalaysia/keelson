@@ -37,8 +37,8 @@ Wrangler's login on its own. Keelson asks again after five minutes.
 - `CLOUDFLARE_API_TOKEN` in the service's environment also works: Wrangler
   returns it instead of its login. A global API key (`CLOUDFLARE_API_KEY`) is
   refused, since R2 needs a bearer token.
-- Uploads go through Cloudflare's REST API, with the same 300 MB cap as the
-  sign-in below.
+- Uploads use a single PUT through Cloudflare's REST API, with the same 300 MB
+  cap and size-based timeout as the sign-in below.
 - To stop, run `wrangler logout` on the server, or switch the setting.
 
 ### Sign in with Cloudflare
@@ -56,10 +56,13 @@ token), so signed-in backups use the Cloudflare REST API for R2 objects
 (`/accounts/{account}/r2/buckets/{bucket}/objects`). Each run renews the
 short-lived access token with the refresh token and saves the renewal before
 using it, since Cloudflare may rotate refresh tokens. The REST API takes at
-most 300 MB in one upload: a larger archive fails with a message to connect
-with an API token instead. If Cloudflare stops renewing access (the
-authorization was revoked or has expired), runs fail and notify owners until
-someone signs in again. **Disconnect Cloudflare** revokes the refresh token
+most 300 MB in a single PUT. A larger archive fails with a message to connect
+with an API token instead. Uploads get 60 seconds plus one second per 256 KiB,
+with a minimum of two minutes and a maximum of 30 minutes. S3 uploads use the
+same rule for the object or each multipart part, and for multipart completion
+based on the full object size. Other requests keep a two-minute timeout, and
+connections have a 15-second timeout. If Cloudflare stops renewing access,
+the first failed run notifies owners. **Disconnect Cloudflare** revokes the refresh token
 (best effort) and deletes the saved tokens.
 
 Set up the client once per server:
@@ -110,21 +113,26 @@ Do not add settings to git. The server user must own the files.
 
 ## Schedule and status
 
-Daily time is **UTC**, independent of the app's display timezone. `keelson
-serve` checks once per minute, starting immediately. Once a backup succeeds
+Daily time uses the app's configured time zone (UTC by default). `keelson
+serve` checks at least once per minute, starting immediately. Once a backup succeeds
 today it will not run again automatically today. If yesterday's run was
-missed, startup catches up even before today's scheduled time. Failed runs
-retry on subsequent ticks. A process lock permits only one run or settings
-change at a time, including local CLI runs. Manual runs are permitted with
-the schedule off.
+missed, startup catches up even before today's scheduled time. Scheduled
+failures wait 5, 15, 30, then 60 minutes between retries, measured from the
+end of each attempt and capped at the next daily slot. That slot starts the
+sequence over. The retry time survives a restart or an interrupted attempt.
+Saving settings clears the wait. Manual runs can start during a wait or with
+the schedule off. A failed manual run leaves the retry timing as it was, and
+any success clears it. A process lock permits only one run or settings change
+at a time, including local CLI runs.
 
 Status records attempt, success, error, size in bytes, duration in milliseconds,
 next run and the newest N run results. A crash leaves an interrupted-attempt
-error visible. Provider-list failures are shown separately. Each failed run
-adds an in-app notification for owners; the first success after a failure
+error visible. Provider-list failures are shown separately. The first failure
+in an outage adds an in-app notification for owners, and the first success
 adds a recovery notification. Pending notifications are retried on the next
-scheduler tick. Provider errors and file errors are replaced by plain messages
-without credentials. A state-file write failure is reported in the server log.
+scheduler tick. Each new entry in `status.runs` includes `detail`, a redacted
+provider diagnostic or fixed local error message on failure and `null` on
+success. The server logs the same diagnostic with the elapsed run time.
 
 Status returns the last fetched archive list and its `listed_at` time. If the
 list is more than five minutes old, one background refresh starts and status
@@ -167,7 +175,7 @@ saved sign-in (`verify` then only lists accounts). `GET /backups` reports
 Settings fields: `provider` (`folder`, `s3`, `r2`), `auth` (R2 only: `token`,
 `signin` or `wrangler`), `path`, `endpoint`, `region`,
 `bucket`, `account`, `access_key`, `secret_key`, `token`, `path_style`, `enabled`,
-`time` (`HH:MM`, UTC), `keep` (positive number). `rotate_key: true` generates and returns
+`time` (`HH:MM` in the app's time zone), `keep` (positive number). `rotate_key: true` generates and returns
 a new recovery key. Clients cannot supply a recovery key in settings.
 
 MCP exposes `backup_status` for builders and owners, and `backup_now` for

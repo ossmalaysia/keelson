@@ -11,12 +11,15 @@ mod people_tests;
 mod list_tests;
 #[cfg(test)]
 mod view_tests;
+#[cfg(test)] mod calendar_tests;
 #[cfg(test)]
 mod related_tests;
 #[cfg(test)]
 mod impact_tests;
 #[cfg(test)]
 mod changes_list_tests;
+#[cfg(test)]
+mod rebase_tests;
 #[cfg(test)]
 mod create_from_tests;
 #[cfg(test)]
@@ -199,27 +202,31 @@ fn open_app(contract_path: &str, db_path: &str) -> Result<App, String> {
     // With PostgreSQL the database is the source of truth for the contract, so a
     // server with no disk of its own (or a fresh copy of the image) comes back
     // with the app it had. The file is rewritten to match.
-    if db.is_postgres() {
-        if let Some(yaml) = changes::current_yaml(&db) {
-            if std::fs::read_to_string(contract_path).ok().as_deref() != Some(yaml.as_str()) {
-                if let Some(dir) = std::path::Path::new(contract_path).parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                std::fs::write(contract_path, &yaml).map_err(|e| format!("cannot write {}: {}", contract_path, e))?;
-                eprintln!("keelson: contract restored from the database (version {})", changes::current_version(&db));
+    let stored = if db.is_postgres() { changes::current_yaml(&db) } else { None };
+    if let Some(yaml) = &stored {
+        if std::fs::read_to_string(contract_path).ok().as_deref() != Some(yaml.as_str()) {
+            if let Some(dir) = std::path::Path::new(contract_path).parent() {
+                let _ = std::fs::create_dir_all(dir);
             }
+            std::fs::write(contract_path, yaml).map_err(|e| format!("cannot write {}: {}", contract_path, e))?;
+            eprintln!("keelson: contract restored from the database (version {})", changes::current_version(&db));
         }
     }
     // No contract file yet = setup mode: the UI shows the template gallery.
-    let (contract, text) = if std::path::Path::new(contract_path).exists() {
-        let text = std::fs::read_to_string(contract_path).map_err(|e| format!("cannot read {}: {}", contract_path, e))?;
-        (changes::parse_and_check(&text).map_err(|e| e.join("\n"))?, Some(text))
+    let from_db = stored.is_some();
+    let text = if from_db {
+        stored
+    } else if std::path::Path::new(contract_path).exists() {
+        Some(std::fs::read_to_string(contract_path).map_err(|e| format!("cannot read {}: {}", contract_path, e))?)
     } else {
-        (Value::Null, None)
+        None
     };
+    let contract = text.as_deref().map(changes::parse_and_check).transpose().map_err(|e| e.join("\n"))?.unwrap_or(Value::Null);
     ensure_tables(&db, &contract)?;
     if let Some(t) = text {
-        changes::sync_from_disk(&db, &t)?;
+        if !from_db {
+            changes::sync_from_disk(&db, &t)?;
+        }
         // contract tests in files beside it join those kept with it (same name: the file's wins)
         match local_cases(contract_path, &[]) {
             Ok(cases) if !cases.is_empty() => changes::merge_cases(&db, &cases).map_err(|e| e.2)?,
@@ -334,8 +341,10 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
         Some(lock) => Runner::Kick(spawn_automation_runner(contract_path, db_path, lock.clone())),
         None => Runner::Inline,
     };
+    let change_kick = write_lock.as_ref().map(|lock| spawn_change_updater(contract_path, db_path, lock.clone()));
     for n in 1..workers {
         let (server, contract_path, db_path, public_url, write_lock, runner) = (server.clone(), contract_path.to_string(), db_path.to_string(), public_url.to_string(), write_lock.clone(), runner.clone());
+        let change_kick = change_kick.clone();
         // one setup code and one brute-force brake for the whole server
         let (setup_code, setup_code_file, throttle, mgr, gate) = (core.setup_code.clone(), core.setup_code_file.clone(), core.app.throttle.clone(), remote_mgr.clone(), core.gate.clone());
         // threads open their connections one at a time (PostgreSQL can trip
@@ -364,7 +373,9 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             while let Ok(req) = server.recv() {
                 // a tunnel turned on in Settings names the client in its headers from now on
                 worker.trust_proxy = mgr.trust_proxy();
-                answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
+                if answer(req, &mut worker, max_upload, max_upload_mb, write_lock.as_deref(), &runner) {
+                    if let Some(tx) = &change_kick { let _ = tx.try_send(()); }
+                }
             }
         });
         let _ = opened_rx.recv();
@@ -387,14 +398,17 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
     // left from before a restart) when idle for a tick, or a tick has passed
     let tick = std::time::Duration::from_secs(30);
     let mut last_tick = std::time::Instant::now();
+    let mut change_updates = ChangeUpdates::new();
     loop {
         let next = if dev { server.recv_timeout(tick) } else { server.recv().map(Some) };
         let Ok(next) = next else { break };
         if dev && (next.is_none() || last_tick.elapsed() >= tick) {
             run_automations(&mut core, None);
+            run_change_updater(&core.app.db, None, &mut change_updates, changes::prepare_rebase_at);
             last_tick = std::time::Instant::now();
         }
         let Some(req) = next else { continue };
+        let mut reloaded = false;
         if dev {
             let now_text = std::fs::read_to_string(contract_path).ok();
             if now_text != dev_text {
@@ -404,6 +418,7 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
                         Ok(()) => {
                             core.app.contract = c;
                             core.dev_errors.clear();
+                            reloaded = true;
                             eprintln!("keelson: contract reloaded (v{})", changes::current_version(&core.app.db));
                         }
                         Err(e) => core.dev_errors = vec![e],
@@ -417,7 +432,13 @@ fn serve(contract_path: &str, db_path: &str, (host, port): (&str, u16), public_u
             }
         }
         core.trust_proxy = remote_mgr.trust_proxy();
-        answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner);
+        if answer(req, &mut core, max_upload, max_upload_mb, write_lock.as_deref(), &runner) || reloaded {
+            if let Some(tx) = &change_kick {
+                let _ = tx.try_send(());
+            } else {
+                run_change_updater(&core.app.db, None, &mut change_updates, changes::prepare_rebase_at);
+            }
+        }
     }
     tunnel::stop();
     0
@@ -466,7 +487,11 @@ fn spawn_automation_runner(contract_path: &str, db_path: &str, lock: std::sync::
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let (contract_path, db_path) = (contract_path.to_string(), db_path.to_string());
     std::thread::spawn(move || {
-        let app = match open_app(&contract_path, &db_path) {
+        let opened = {
+            let _writing = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            open_app(&contract_path, &db_path)
+        };
+        let app = match opened {
             Ok(a) => a,
             Err(e) => return eprintln!("keelson: the automation runner could not start: {}", e),
         };
@@ -483,9 +508,104 @@ fn spawn_automation_runner(contract_path: &str, db_path: &str, lock: std::sync::
     tx
 }
 
+const CHANGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct ChangeUpdates {
+    next_tick: std::time::Instant,
+    errors: std::collections::HashSet<(String, i64)>,
+    panics: std::collections::HashSet<(String, i64)>,
+}
+
+impl ChangeUpdates {
+    fn new() -> Self {
+        Self { next_tick: std::time::Instant::now() + CHANGE_TICK, errors: Default::default(), panics: Default::default() }
+    }
+}
+
+fn run_change_updater(
+    db: &Connection,
+    lock: Option<&std::sync::Mutex<()>>,
+    state: &mut ChangeUpdates,
+    prepare: impl Fn(&Connection, &str, i64) -> Result<Option<changes::Prepared>, keelson_core::ApiErr>,
+) {
+    loop {
+        let now = std::time::Instant::now();
+        if now >= state.next_tick {
+            state.next_tick = now + CHANGE_TICK;
+            state.errors.clear();
+        }
+        let waiting = match changes::rebase_needed(db) {
+            Ok(waiting) => waiting,
+            Err(e) => return eprintln!("keelson: change updater could not read waiting changes: {}", e.2),
+        };
+        if let Some((_, live)) = waiting.first() {
+            state.panics.retain(|(_, v)| v == live);
+        }
+        let Some(key) = waiting.into_iter().find(|k| !state.errors.contains(k) && !state.panics.contains(k)) else { return };
+        let (id, live) = (&key.0, key.1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(db, id, live)));
+        match result {
+            Ok(Ok(Some(prepared))) => {
+                let _writing = lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                if let Err(e) = changes::commit_rebase(db, prepared) {
+                    eprintln!("keelson: change updater could not save {id} for v{live}: {}", e.2);
+                    state.errors.insert(key);
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                eprintln!("keelson: change updater could not prepare {id} for v{live}: {}", e.2);
+                state.errors.insert(key);
+            }
+            Err(_) => {
+                eprintln!("keelson: change updater panicked preparing {id} for v{live}");
+                state.panics.insert(key);
+            }
+        }
+    }
+}
+
+fn spawn_change_updater(contract_path: &str, db_path: &str, lock: std::sync::Arc<std::sync::Mutex<()>>) -> std::sync::mpsc::SyncSender<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let (contract_path, db_path) = (contract_path.to_string(), db_path.to_string());
+    let started = std::thread::Builder::new().name("change updater".into()).spawn(move || {
+        let opened = {
+            let _writing = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            open_app(&contract_path, &db_path)
+        };
+        let _ = opened_tx.send(());
+        let app = match opened {
+            Ok(app) => app,
+            Err(e) => return eprintln!("keelson: change updater could not open the app: {e}"),
+        };
+        let mut state = ChangeUpdates::new();
+        loop {
+            run_change_updater(&app.db, Some(&lock), &mut state, changes::prepare_rebase_at);
+            let until_tick = state.next_tick.saturating_duration_since(std::time::Instant::now());
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(until_tick) {
+                return;
+            }
+        }
+    });
+    match started {
+        Ok(_) => { let _ = opened_rx.recv(); }
+        Err(e) => eprintln!("keelson: change updater could not start: {e}"),
+    }
+    tx
+}
+
+fn needs_write_queue(request: &keelson_core::http::Request) -> bool {
+    if matches!(request.method.as_str(), "GET" | "HEAD") || request.path.starts_with("/api/v1/remote-access/")
+        || request.path.starts_with("/api/v1/backups/") { return false; }
+    // A native backup uses its own run lock and database connections.
+    !(request.method == "POST" && request.path == "/mcp" && serde_json::from_slice::<serde_json::Value>(&request.body)
+        .is_ok_and(|msg| msg.is_object() && msg["method"] == "tools/call" && msg["params"]["name"] == "backup_now"))
+}
+
 /// Answer one HTTP request with the core, refusing bodies over the upload cap.
 /// With `write_lock`, a request that may write holds it while the core runs.
-fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner) {
+fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, max_upload: u64, max_upload_mb: f64, write_lock: Option<&std::sync::Mutex<()>>, runner: &Runner) -> bool {
     // the same cap for an upload that arrives inside an MCP call (upload_file)
     keelson_core::files::set_upload_max(max_upload);
     let url = req.url().to_string();
@@ -508,7 +628,7 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
             }
         }
         let _ = req.respond(resp);
-        return;
+        return false;
     }
     let request = keelson_core::http::Request {
         method: req.method().as_str().to_string(),
@@ -520,12 +640,12 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         peer_loopback: req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false),
         peer_ip: req.remote_addr().map(|a| a.ip().to_canonical().to_string()),
     };
-    // remote-access setup talks to Cloudflare for many seconds and writes no records:
-    // it does not hold up other writes (it keeps one change at a time itself)
-    let reads_only = matches!(request.method.as_str(), "GET" | "HEAD") || request.path.starts_with("/api/v1/remote-access/");
-    let _writing = write_lock.filter(|_| !reads_only).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    let _writing = write_lock.filter(|_| needs_write_queue(&request)).map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
     let out = core.handle(&request);
     drop(_writing);
+    let update_changes = (200..300).contains(&out.status) && request.method == "POST"
+        && (matches!(request.path.as_str(), "/api/v1/changes" | "/mcp")
+            || request.path.starts_with("/api/v1/changes/") || request.path.starts_with("/api/v1/versions/"));
     if keelson_core::automations::take_queued() {
         match runner {
             Runner::Inline => run_automations(core, None),
@@ -543,6 +663,7 @@ fn answer(mut req: tiny_http::Request, core: &mut keelson_core::http::Server, ma
         }
     }
     let _ = req.respond(resp);
+    update_changes
 }
 
 /// Runs every automation run that is due now on `app` (no lock: one process, one thread).

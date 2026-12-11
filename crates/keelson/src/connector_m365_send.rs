@@ -91,6 +91,7 @@ impl MailPuller {
 
 impl Sender for MailPuller {
     fn connector(&self) -> &'static str { mail::NAME }
+    fn signin_error(&self) -> Option<&'static str> { Some(RECONNECT) }
 
     fn ready(&self, entity: &str, _: &Map<String, Value>) -> Result<(), String> {
         self.send_settings(entity).map(|_| ())

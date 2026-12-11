@@ -18,6 +18,17 @@ fn fixture() -> (Scratch, std::sync::Arc<Manager>) {
     let manager = Manager::new(contract.to_str().unwrap(), db.to_str().unwrap());
     (tmp, manager)
 }
+fn saved_status(tmp: &Scratch) -> Value {
+    serde_json::from_slice(&fs::read(tmp.0.join("backups/status.json")).unwrap()).unwrap()
+}
+fn restart(tmp: &Scratch) -> Arc<Manager> {
+    Manager::new(tmp.0.join("contract.yaml").to_str().unwrap(), tmp.0.join("keelson.db").to_str().unwrap())
+}
+fn notifications(tmp: &Scratch) -> Vec<String> {
+    let db = crate::backends::open(tmp.0.join("keelson.db").to_str().unwrap()).unwrap();
+    db.prepare("SELECT title FROM _notifications WHERE \"user\"='admin' ORDER BY rowid").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
 #[test]
 fn backup_settings_secrets_once_private_and_rotation() {
     let (tmp, m) = fixture();
@@ -50,20 +61,31 @@ fn backup_scope_checks_and_worker_status() {
 }
 #[test]
 fn backup_failure_recorded_notifies_and_recovery_notifies() {
+    let _reset = ResetTime;
     let (tmp, m) = fixture();
     let path = tmp.0.join("blocked"); fs::write(&path, "not a folder").unwrap();
     m.call("settings", &json!({"path": path})).unwrap();
-    assert!(m.call("run", &json!({})).is_err());
+    keelson_core::set_time(Some(1_800_000_000_000));
+    for _ in 0..3 {
+        assert!(m.call("run", &json!({})).is_err());
+    }
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
     let status = m.call("status", &json!({})).unwrap();
     assert!(status["status"]["last_error"].is_string());
+    // Creating the destination failed with a raw filesystem error.
+    assert_eq!(status["status"]["runs"][0]["detail"], "backup failed; see backup status");
     fs::remove_file(&path).unwrap();
     m.call("run", &json!({})).unwrap();
     let status = m.call("status", &json!({})).unwrap();
     assert!(status["status"]["last_error"].is_null());
+    assert!(status["status"]["runs"][0]["detail"].is_null());
     assert_eq!(status["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(notifications(&tmp), ["Backup failed", "Backups are working again"]);
+    fs::rename(&path, tmp.0.join("copies")).unwrap();
+    fs::write(&path, "not a folder").unwrap();
+    assert!(m.run(false).is_err());
+    assert_eq!(notifications(&tmp), ["Backup failed", "Backups are working again", "Backup failed"]);
     let db = crate::backends::open(tmp.0.join("keelson.db").to_str().unwrap()).unwrap();
-    let count: i64 = db.query_row("SELECT COUNT(*) FROM _notifications WHERE \"user\"='admin'", keelson_core::params![], |r| r.get(0)).unwrap();
-    assert_eq!(count, 2);
     let count: i64 = db.query_row("SELECT COUNT(*) FROM _notifications WHERE \"user\"='staff'", keelson_core::params![], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
 }
@@ -136,7 +158,7 @@ fn with_blocked_archive_lists(test: impl FnOnce(&Arc<Manager>, Receiver<Sender<L
         "access_key":"test-access","secret_key":"test-secret","path_style":true})).unwrap();
     let (requests, started) = mpsc::channel();
     let first = AtomicBool::new(true);
-    Http::with_stub(Arc::new(move |method, url, _, _| {
+    Http::with_stub(Arc::new(move |method, url, _, _, _| {
         assert_eq!(method, "GET");
         assert!(url.ends_with("?list-type=2"));
         let reply = if first.swap(false, Relaxed) {
@@ -146,7 +168,7 @@ fn with_blocked_archive_lists(test: impl FnOnce(&Arc<Manager>, Receiver<Sender<L
             requests.send(reply).unwrap();
             response.recv_timeout(LIST_WAIT).unwrap()
         };
-        let Some((time, name)) = reply else { return Err(std::io::Error::other("test list failure")); };
+        let Some((time, name)) = reply else { return Err(std::io::Error::other("test list failure").into()); };
         keelson_core::set_time(Some(time));
         let body = format!("<ListBucketResult><Contents><Key>{name}</Key><Size>4</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>");
         Ok(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).parse().unwrap())
@@ -243,7 +265,7 @@ fn backup_clear_obsoletes_an_in_flight_refresh() {
 #[test]
 fn backup_warming_fills_the_archive_list_before_status() {
     with_blocked_archive_lists(|m, _| {
-        m.warm_at_start();
+        m.warm_in_background();
         assert_eq!(m.wait_for_archive_listings(1), 1);
         let warmed = backup_status(m);
         assert_eq!(warmed["backups"][0]["name"], OLD_ARCHIVE);
@@ -269,6 +291,159 @@ fn backup_schedule_once_per_day_and_missed_day() {
     assert_eq!(m.run(true).unwrap()["skipped"], true);
     keelson_core::set_time(Some(day + 86400000 * 3));
     assert_eq!(m.run(true).unwrap()["skipped"], true, "yesterday's early catch-up counts for that day");
+}
+
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+const SLOT: u64 = 20_000 * DAY + 120 * MINUTE;
+
+#[test]
+fn backup_schedule_backs_off_resumes_after_restart_and_resets_at_the_daily_slot() {
+    let _reset = ResetTime;
+    let (tmp, m) = fixture();
+    keelson_core::set_time(Some(SLOT));
+    let path = tmp.0.join("blocked"); fs::write(&path, "not a folder").unwrap();
+    m.call("settings", &json!({"path":path,"enabled":true,"time":"02:00"})).unwrap();
+    let mut at = SLOT;
+    for (i, minutes) in [5, 15, 30, 60, 60].into_iter().enumerate() {
+        keelson_core::set_time(Some(at));
+        assert!(m.run(true).is_err());
+        at += minutes * MINUTE;
+        let saved = saved_status(&tmp);
+        assert_eq!(saved["failures"], i + 1);
+        assert_eq!(saved["next_run"], keelson_core::iso(at));
+        assert_eq!(backup_status(&m)["status"]["next_run"], keelson_core::iso(at));
+        keelson_core::set_time(Some(at - 1));
+        assert_eq!(m.run(true).unwrap()["skipped"], true);
+        if i == 0 {
+            let m = restart(&tmp);
+            assert_eq!(m.run(true).unwrap()["skipped"], true);
+            assert!(m.run(false).is_err());
+            assert_eq!(saved_status(&tmp)["failures"], 1);
+            assert_eq!(saved_status(&tmp)["next_run"], keelson_core::iso(at));
+        }
+    }
+    keelson_core::set_time(Some(SLOT + DAY - 2 * MINUTE));
+    assert!(m.run(true).is_err());
+    assert_eq!(saved_status(&tmp)["next_run"], keelson_core::iso(SLOT + DAY));
+    keelson_core::set_time(Some(SLOT + DAY - 1));
+    assert_eq!(m.run(true).unwrap()["skipped"], true);
+    keelson_core::set_time(Some(SLOT + DAY));
+    assert!(m.run(true).is_err());
+    assert_eq!(saved_status(&tmp)["failures"], 1);
+    assert_eq!(saved_status(&tmp)["next_run"], keelson_core::iso(SLOT + DAY + 5 * MINUTE));
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
+
+    m.call("settings", &json!({"keep":10})).unwrap();
+    assert!(saved_status(&tmp)["retry_at"].is_null());
+    assert!(m.run(true).is_err(), "saving settings clears the wait");
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
+    keelson_core::set_time(Some(SLOT + DAY + MINUTE));
+    fs::remove_file(&path).unwrap();
+    assert!(m.run(false).unwrap()["name"].is_string());
+    let saved = saved_status(&tmp);
+    assert_eq!(saved["failures"], 0);
+    assert!(saved["retry_at"].is_null());
+    assert_eq!(saved["next_run"], keelson_core::iso(SLOT + 2 * DAY));
+}
+
+#[test]
+fn backup_schedule_measures_failed_wait_from_end_and_interrupted_wait_from_start() {
+    let _reset = ResetTime;
+    let (tmp, m) = fixture();
+    keelson_core::set_time(Some(SLOT));
+    m.call("settings", &json!({"provider":"s3","endpoint":"http://example.test","bucket":"backups","access_key":"access",
+        "secret_key":"secret","enabled":true})).unwrap();
+    Http::with_stub(Arc::new(|method, _, _, _, _| {
+        assert_eq!(method, "PUT");
+        keelson_core::set_time(Some(SLOT + 2 * MINUTE));
+        ureq::Response::new(503, "Test", "<Error><Code>SlowDown</Code><Message>Try again</Message></Error>")
+    }), || {
+        let err = m.run(true).unwrap_err();
+        assert_eq!(err.to_string(), "backup failed; see backup status");
+        let detail = "check upload: HTTP 503: SlowDown Try again";
+        assert_eq!(crate::backup::detail(&err), Some(detail));
+        let saved = saved_status(&tmp);
+        assert_eq!(saved["runs"][0]["detail"], detail);
+        assert_eq!(saved["next_run"], keelson_core::iso(SLOT + 7 * MINUTE));
+    });
+    keelson_core::set_time(Some(SLOT + 7 * MINUTE));
+    let interrupted = Http::with_stub(Arc::new(|_, _, _, _, _| panic!("simulated crash during upload")),
+        || std::panic::catch_unwind(|| m.run(true)));
+    assert!(interrupted.is_err());
+    let saved = saved_status(&tmp);
+    assert_eq!(saved["last_error"], "Backup interrupted before completion.");
+    assert_eq!(saved["next_run"], keelson_core::iso(SLOT + 22 * MINUTE));
+    let m = restart(&tmp);
+    keelson_core::set_time(Some(SLOT + 8 * MINUTE));
+    assert_eq!(m.run(true).unwrap()["skipped"], true);
+    let saved = saved_status(&tmp);
+    assert_eq!(saved["last_error"], "Backup was interrupted. Check the server and run again.");
+    assert_eq!(saved["next_run"], keelson_core::iso(SLOT + 22 * MINUTE));
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
+}
+
+#[test]
+fn backup_loads_status_with_only_the_original_fields() {
+    let _reset = ResetTime;
+    let (tmp, m) = fixture();
+    keelson_core::set_time(Some(SLOT));
+    m.call("settings", &json!({"path":tmp.0.join("copies")})).unwrap();
+    let legacy = json!({"last_attempt": keelson_core::iso(SLOT), "last_success": null, "last_error": "Backup failed.",
+        "size": 0, "duration_ms": 40, "next_run": null, "success_ms": null,
+        "runs": [{"created_at": keelson_core::iso(SLOT), "size": null, "duration_ms": 40, "error": "Backup failed."}],
+        "pending_notification": "Backup failed"});
+    crate::remote_access::write_private(&tmp.0.join("backups/status.json"), &legacy.to_string()).unwrap();
+    let m = restart(&tmp);
+    assert_eq!(backup_status(&m)["status"]["last_error"], legacy["last_error"]);
+    assert_eq!(m.run(true).unwrap()["skipped"], true);
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
+    assert_eq!(saved_status(&tmp)["outage"], true);
+    assert_eq!(saved_status(&tmp)["failures"], 0);
+    assert!(saved_status(&tmp)["retry_at"].is_null());
+    keelson_core::set_time(Some(SLOT + MINUTE));
+    m.run(false).unwrap();
+    assert_eq!(notifications(&tmp), ["Backup failed", "Backups are working again"]);
+}
+
+#[test]
+fn backup_retries_pending_notifications_during_the_wait() {
+    let _reset = ResetTime;
+    let (tmp, m) = fixture();
+    keelson_core::set_time(Some(SLOT));
+    let path = tmp.0.join("blocked"); fs::write(&path, "not a folder").unwrap();
+    m.call("settings", &json!({"path":path,"enabled":true})).unwrap();
+    let db = crate::backends::open(tmp.0.join("keelson.db").to_str().unwrap()).unwrap();
+    keelson_core::push::ensure(&db).unwrap();
+    db.execute_batch("CREATE TRIGGER block_notification BEFORE INSERT ON _notifications BEGIN SELECT RAISE(FAIL, 'blocked'); END;").unwrap();
+    assert!(m.run(true).is_err());
+    assert!(notifications(&tmp).is_empty());
+    assert_eq!(saved_status(&tmp)["pending_notification"], "Backup failed");
+    db.execute_batch("DROP TRIGGER block_notification").unwrap();
+    keelson_core::set_time(Some(SLOT + MINUTE));
+    let m = restart(&tmp);
+    assert_eq!(m.run(true).unwrap()["skipped"], true);
+    assert_eq!(notifications(&tmp), ["Backup failed"]);
+    assert!(saved_status(&tmp)["pending_notification"].is_null());
+}
+
+#[test]
+fn backup_write_queue_only_exempts_single_backup_mcp_calls_and_backup_routes() {
+    use keelson_core::http::Request;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"backup_now"}}"#;
+    let queued = |method: &str, path: &str, body: &str| crate::needs_write_queue(&Request {
+        method: method.into(), path: path.into(), query: String::new(), body: body.as_bytes().into(),
+        headers: vec![], peer_loopback: true, peer_ip: None,
+    });
+    for (method, path, body) in [("GET", "/api/v1/things", ""), ("HEAD", "/", ""), ("POST", "/api/v1/remote-access/quick", "{}"),
+        ("POST", "/api/v1/backups/run", "{}"), ("PUT", "/api/v1/backups/settings", "{}"), ("POST", "/mcp", call)] {
+        assert!(!queued(method, path, body), "{method} {path}");
+    }
+    for (method, path, body) in [("POST", "/api/v1/things", call), ("POST", "/api/v1/backups-other/run", "{}"),
+        ("PUT", "/mcp", call), ("POST", "/mcp", &format!("[{call}]")), ("POST", "/mcp", "not json"),
+        ("POST", "/mcp", &call.replace("backup_now", "create_record")), ("POST", "/mcp", &call.replace("tools/call", "tools/list"))] {
+        assert!(queued(method, path, body), "{method} {path} {body}");
+    }
 }
 
 #[test]
@@ -332,6 +507,7 @@ fn backup_interrupted_run_notifies_even_with_schedule_off() {
     let mut status: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     status["last_attempt"] = json!("2026-12-01T01:00:00.000Z");
     status["last_error"] = json!("Backup interrupted before completion.");
+    status.as_object_mut().unwrap().remove("outage");
     crate::remote_access::write_private(&path, &status.to_string()).unwrap();
     assert_eq!(m.run(true).unwrap()["skipped"], true);
     assert_eq!(m.run(true).unwrap()["skipped"], true);
@@ -445,7 +621,7 @@ cat "$0.token"
     let (uploading, upload_started) = mpsc::channel();
     let (release_upload, wait_upload) = mpsc::channel();
     let wait_upload = Mutex::new(wait_upload);
-    Http::with_stub(Arc::new(move |method, url, headers, _| {
+    Http::with_stub(Arc::new(move |method, url, headers, _, _| {
         assert_eq!(headers[0], ("Authorization", "Bearer cf-wrangler"));
         let (status, body) = match method {
             "GET" if url.ends_with("/objects?per_page=1000") => {

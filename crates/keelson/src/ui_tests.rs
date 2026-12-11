@@ -3,6 +3,39 @@ use std::collections::BTreeMap;
 
 const UI: &str = include_str!("../../../ui/index.html");
 
+#[test]
+fn ui_markdown_fields_render_safely_and_keep_the_source_editable() {
+    let markdown = UI.split_once("function mdHref(").unwrap().1
+        .split_once("// HTML shown as it renders").unwrap().0;
+    for forbidden in ["innerHTML", "insertAdjacentHTML", "DOMParser", "srcdoc"] {
+        assert!(!markdown.contains(forbidden), "Markdown uses {forbidden}");
+    }
+    for required in ["function mdParse(text)", "function mdRender(blocks)", "document.createElement(tag)",
+        "document.createTextNode(s)", "setAttribute('start',b.start)", "value:'edit'", "ta.hidden=ta.readOnly=show",
+        "mdRender(mdParse(ta.value))", "control:{el:box,control:ta}", "'html-source'",
+        "ui.segmented({label:'How to show the text',options:[['preview','Preview'],['source','Source']],value:'preview'",
+        "ui.el('div','md-view',[mode,preview,source])"] {
+        assert!(markdown.contains(required), "Markdown is missing {required}");
+    }
+    for wiring in ["td.textContent=mdText(mdParse(s))", "format==='markdown'?mdText(mdParse(s))",
+        "return markdownInput(f,String(val))", "return markdownView(s,f.title||f.label||k)",
+        "d.format==='markdown'||", ".field-grid>.field:has(.md-editor){grid-column:1/-1",
+        "i.closest('.md-editor')?.querySelector('[data-value=\"edit\"]').click();errs[x.field].setError"] {
+        assert!(UI.contains(wiring), "Markdown is missing {wiring}");
+    }
+    let rule = |selector| declarations(UI.split_once(selector).unwrap().1.split_once('}').unwrap().0);
+    let table = rule(".md table{");
+    assert_eq!(table["width"], "auto");
+    assert_eq!(table["max-width"], "none");
+    let cells = rule(".md :where(th,td){");
+    assert_eq!(cells["min-width"], "calc(2 * var(--space-8))");
+    assert_eq!(cells["max-width"], "none");
+    assert_eq!(cells["white-space"], "normal");
+    assert_eq!(cells["overflow"], "visible");
+    assert_eq!(rule(".md .md-table{")["overflow"], "auto");
+    assert_eq!(rule(".md :where(h3,h4,h5,h6){")["margin"], "var(--space-5) 0 var(--space-2)");
+}
+
 fn tokens() -> &'static str {
     UI.split_once("/* tokens:start").unwrap().1.split_once("/* tokens:end */").unwrap().0
 }
@@ -112,6 +145,7 @@ fn ui_token_contrast() {
         ("success-text", "success-subtle", 4.5), ("warning-text", "warning-subtle", 4.5),
         ("danger-text", "danger-subtle", 4.5), ("info-text", "info-subtle", 4.5),
         ("neutral-text", "neutral-subtle", 4.5), ("accent-subtle-text", "accent-subtle", 4.5),
+        ("violet-text", "violet-subtle", 4.5), ("teal-text", "teal-subtle", 4.5),
         ("toast-text", "toast-bg", 4.5), ("border-input", "surface", 3.0),
         ("focus", "bg", 3.0), ("focus", "surface", 3.0),
     ];
@@ -546,7 +580,7 @@ fn class_words(expression: &[&str], classes: &mut std::collections::BTreeSet<Str
                     "btn-" => &["primary", "secondary", "ghost", "danger", "danger-secondary", "md", "sm"],
                     "icon-" | "dialog-" => &["sm", "md", "lg"],
                     "avatar-" => &["sm", "md"],
-                    "chip-" => &["neutral", "info", "success", "warning", "danger", "accent"],
+                    "chip-" => &["neutral", "info", "success", "warning", "danger", "accent", "violet", "teal"],
                     "banner-" => &["neutral", "info", "success", "warning", "danger", "accent", "neutral-inverse"],
                     "toast-" => &["info", "danger"],
                     "skeleton-" => &["rows", "cards", "record"],
@@ -684,13 +718,22 @@ fn ui_changes_page_pages_and_loads_reports_on_open() {
     let page = UI.split_once("async function changesPage(){").unwrap().1.split_once("function contractRead(yaml){").unwrap().0;
     for part in ["LIM=25", "'/changes?limit='+LIM+'&offset='+offset", "my!==seq||!active()", "Math.ceil(j.total/LIM)-1",
         "if(j.total>LIM)host.append(ui.pager(", "pageSize:LIM", "host.focus({preventScroll:true})", "host.scrollIntoView({block:'start'})",
-        "ui.card(", "ui.el('details','read-section'", "'Show details'", "details.open=proposed", "details.ontoggle=async",
-        "if(!details.open||loading||loaded", "ui.skeleton()", "encodeURIComponent(c.id)", "api('GET',path+'?contract=0')",
-        "reportBox(report)", "t.passed===false", "t.failures", "ui.formError(content).set", "loaded=true"] {
+        "ui.card(", "ui.el('details','read-section'", "'Show details'", "details.open=previous?.details.open??proposed", "details.ontoggle=async",
+        "if(!details.open||loading||loaded", "ui.skeleton()", "encodeURIComponent(c.id)",
+        "reportBox(report)", "t.passed===false", "t.failures", "ui.formError(content).set", "loaded=true",
+        "c.updating?updatingHint()", "c.status==='stale'&&c.note", "'Out of date: '+c.note",
+        "if(report?.rebased)", "'Updated for contract v'+fresh.base_version",
+        "if(fresh.updating&&!c.updating){content.prepend(updatingHint());void load(st.off,false,true)}",
+        "if(['change_updated','change_updating'].includes(e.err?.code))await load(st.off,false,true)",
+        "old?.key===JSON.stringify(c)?old:card(c,old)", "if(!quiet)er.replaceChildren()", "clearTimeout(timer)",
+        "[...shown.values()].some(c=>c.updating))timer=setTimeout(()=>{if(active())void load(st.off,false,true)},5000)"] {
         assert!(page.contains(part), "the changes page lacks: {part}");
     }
-    let details = page.find("await api('GET',path+'?contract=0')").unwrap();
-    assert!(details < page.find("if(report&&proposed&&can('owner'))").unwrap());
+    let report = page.split_once("const fresh=await api('GET',path+'?contract=0')").unwrap().1;
+    let actions = report.split_once("if(fresh.status==='proposed'&&can('owner')){").unwrap().1;
+    let (reject, approve) = actions.split_once("if(report&&!c.updating&&!fresh.updating){").unwrap();
+    assert!(reject.contains("act('reject',{})"));
+    assert!(approve.contains("act('approve',{base_version:fresh.base_version})"));
     assert!(!page.contains("innerHTML"), "report and test text must be rendered as text");
     assert!(UI.contains("section('Pager with page number',ui.pager("));
 }
@@ -745,6 +788,17 @@ fn ui_connectors_page_follows_the_backups_pattern() {
     }
     assert!(page.contains("className:'read-section'") && !page.contains("open:"), "the guide is folded");
     assert!(!page.contains("style=\""), "no inline styles");
+}
+
+#[test]
+fn ui_send_only_signin_outage_has_one_danger_banner_for_all_readers() {
+    let page = UI.split_once("async function connectorsPage(){").unwrap().1.split_once("async function remotePage(){").unwrap().0;
+    let send_only = page.split_once("if(sendOnly){").unwrap().1.split_once("const ready=").unwrap().0;
+    assert_eq!(send_only.matches("ui.banner({tone:'danger',title:'Sign in again'").count(), 1);
+    assert!(send_only.contains("ui.banner({tone:'danger',title:'Sign in again',text:say(c.reason)})"));
+    assert!(send_only.contains("label:c.reconnect_needed?'Sign in again'") && send_only.contains("tone:c.reconnect_needed?'danger'"));
+    assert!(page.find("paint(c0)").unwrap() < page.find("if(!can('owner'))").unwrap());
+    assert!(page.contains("if(c0.reconnect_needed&&!sendOnly)"));
 }
 
 #[test]
@@ -883,6 +937,33 @@ fn ui_honours_a_connector_entitys_marks() {
     assert!(UI.contains("delOK=!!rec&&cando.delete"), "no Delete on a record");
     assert!(UI.contains("f.readonly||f.read_only"), "read-only fields are not editable");
     assert!(UI.contains("!meta.entities[n].can.create"), "#/Entity/new is refused too");
+}
+
+#[test]
+fn ui_calendar_views_have_their_own_route_and_use_the_view_endpoint() {
+    assert!(UI.contains("summaryViews=views.filter(v=>!v.layout)"));
+    assert!(UI.contains("calendarViews=views.filter(v=>v.layout==='calendar')"));
+    let route = UI.split_once("async function route(){").unwrap().1.split_once("function firstEntity()").unwrap().0;
+    let calendar = route.find("if(n==='Calendar'&&id){const view=calendarViews.find(v=>v.name===id);if(view){await calendarPage(view,q);return}}").unwrap();
+    assert!(calendar < route.find("if(!meta.entities[n])").unwrap());
+    assert!(route.contains("if(id)return openRecord(n,id==='new'?null:id)"));
+    let nav = UI.split_once("function nav(){").unwrap().1.split_once("// Lists come one page").unwrap().0;
+    assert!(nav.contains("current:v===currentCal") && nav.contains("holds(x.items)"));
+    assert!(nav.contains("if(!holds(tree,v.on))calItem(v,side)"));
+    let palette = UI.split_once("function palette(){").unwrap().1.split_once("document.addEventListener('keydown'").unwrap().0;
+    assert!(palette.contains("k:'Calendar',h:calHref(v)"));
+    let page = UI.split_once("async function calendarPage(").unwrap().1.split_once("// Summaries use the startup catalogue").unwrap().0;
+    for helper in ["pageHeader", "toolbar", "button", "segmented", "select", "refPicker", "skeleton", "chip", "listItem", "sheet", "empty", "banner"] {
+        assert!(page.contains(&format!("ui.{helper}(")), "calendar is missing {helper}");
+    }
+    for part in ["calRange(at,show,phone)", "p.set('from',from);p.set('to',to)", "go(address(", "isPhone()",
+        "my===calendarSeq&&cur===base&&page.isConnected&&location.hash===hash", "await api('GET','/views/'+encodeURIComponent(v.name)",
+        "ui.el('table',", "scope:'col'", "scope:'row'", "items.slice(0,3)", "items.length>3", "data.truncated", "Nothing in this period."] {
+        assert!(page.contains(part), "calendar is missing {part}");
+    }
+    assert_eq!(page.matches("api(").count(), 1);
+    let test = include_str!("../../../ui/calendar.test.cjs");
+    assert!(test.contains("// calendar-helpers:start") && test.contains("vm.runInContext"));
 }
 
 #[test]

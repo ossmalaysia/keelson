@@ -15,6 +15,7 @@ const TEXT: &str = "Keep <this> & this\non a new line";
 const OAUTH_CLIENT: &str = "Test mail agent";
 const AT: u64 = 1_797_000_000_000;
 const MINUTE: u64 = 60_000;
+const SIGNIN: &str = "Sign in again to allow sending";
 
 struct TestMail;
 struct ReadOnly;
@@ -47,6 +48,7 @@ thread_local! {
 
 impl sending::Sender for TestMail {
     fn connector(&self) -> &'static str { self.name() }
+    fn signin_error(&self) -> Option<&'static str> { Some(SIGNIN) }
     fn ready(&self, _: &str, _: &Map<String, Value>) -> Result<(), String> {
         MAIL.with_borrow(|m| m.blocked.clone().map_or(Ok(()), Err))
     }
@@ -517,6 +519,395 @@ fn admin_told(f: &Fixture, title: &str) -> Vec<String> {
         .query_map(params![title], |r| r.get::<_, String>(0)).unwrap().filter_map(|x| x.ok()).collect()
 }
 
+fn refuse_signin(f: &Fixture) {
+    MAIL.with_borrow_mut(|m| m.blocked = Some(SIGNIN.into()));
+    f.tick(0);
+    MAIL.with_borrow_mut(|m| m.blocked = None);
+}
+
+fn resend(app: &keelson_core::App, now: u64, allowed: bool) {
+    let settings = sending::Settings { send_from: vec![FROM.into()], ..sending::Settings::default() };
+    sending::resend_refused(app, "OutgoingMail", now as i64, &settings, |mailbox| allowed && mailbox == FROM).unwrap();
+}
+
+#[test]
+fn send_resend_keeps_the_approval_and_owner_and_tells_each_owner_once() {
+    let mut f = Fixture::production();
+    let a = f.queue(json!({}));
+    let b = f.queue(json!({}));
+    let before = f.record(&a);
+    refuse_signin(&f);
+    let old_tag = f.log().into_iter().find(|r| r["record"] == a).unwrap()["id"].clone();
+    keelson_core::set_time(Some(AT + MINUTE));
+    keelson_core::set_ctx("original", "screen");
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(keelson_core::ctx(), ("original".into(), "screen".into()));
+    resend(&f.server.app, AT + MINUTE, true);
+    let rec = f.record(&a);
+    assert_eq!(rec["stage"], "Sending");
+    assert_eq!(rec["approved_by"], "root");
+    assert_eq!(rec["approved_by"], before["approved_by"]);
+    assert_eq!(rec["approved_at"], before["approved_at"]);
+    assert_eq!(rec["version"].as_i64(), before["version"].as_i64().map(|v| v + 2));
+    assert_eq!(f.record(&b)["stage"], "Sending");
+    let db = &f.server.app.db;
+    let (owner, tag, attempt): (String, String, i64) = db.query_row(
+        "SELECT owner, tag, attempt FROM _sends WHERE record = ?1 AND state = 'queued'", params![a],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!((owner.as_str(), attempt), ("root", 1));
+    assert_ne!(tag, old_tag.as_str().unwrap());
+    let (actor, surface): (String, String) = db.query_row(
+        "SELECT actor, surface FROM _audit WHERE record_id = ?1 ORDER BY rowid DESC LIMIT 1", params![a],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!((actor, surface), (connectors::actor("test.mail").name, "connector".into()));
+    let told = admin_told(&f, "Sending 2 emails again");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].matches("Sending email").count(), 2, "{told:?}");
+    MAIL.with_borrow_mut(|m| m.sends.extend([sent(), sent()]));
+    f.tick(MINUTE);
+    assert_eq!(f.record(&a)["stage"], "Sent");
+    assert_eq!(f.record(&b)["stage"], "Sent");
+    assert_eq!(f.log().len(), 4);
+}
+
+#[test]
+fn send_resend_updates_stored_values_and_keeps_the_approval_records() {
+    let contract = CONTRACT
+        .replace("      owner: { type: user }\n      approved_by:", "      box: { type: ref, entity: Outbox }\n      owner: { type: user }\n      approved_by:")
+        .replace("      copied_email:", "      send_stage: { type: text, expr: stage, index: true }\n      copied_email:")
+        .replace("approved_at: now } }", "approved_at: now }, creates: [{ entity: ApprovalEntry, data: { mail: id } }] }")
+        + r#"
+  Outbox:
+    fields:
+      name: { type: text }
+    computed:
+      sending: { type: number, rollup: { entity: OutgoingMail, via: box, op: count, where: "stage == 'Sending'", store: true } }
+  ApprovalEntry:
+    fields:
+      mail: { type: ref, entity: OutgoingMail }
+"#;
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let outbox = f.create("Outbox", json!({"name": "Dispatch"}));
+    let id = f.queue(json!({"box": outbox}));
+    let record_count = |f: &mut Fixture| f.call("GET", &format!("/api/v1/records/Outbox/{outbox}"), Value::Null)["sending"].clone();
+    assert_eq!(record_count(&mut f), 1);
+    refuse_signin(&f);
+    assert_eq!(record_count(&mut f), 0);
+
+    let enqueue = format!("CREATE TRIGGER refuse_enqueue BEFORE INSERT ON _sends WHEN NEW.record = '{id}' BEGIN SELECT RAISE(ABORT, 'test'); END;");
+    f.server.app.db.execute_batch(&enqueue).unwrap();
+    let settings = sending::Settings { send_from: vec![FROM.into()], ..sending::Settings::default() };
+    assert!(sending::resend_refused(&f.server.app, "OutgoingMail", (AT + MINUTE) as i64, &settings, |_| true).is_err());
+    assert_eq!(f.record(&id)["stage"], "Failed");
+    assert_eq!(f.record(&id)["send_stage"], "Failed");
+    assert_eq!(record_count(&mut f), 0);
+    f.server.app.db.execute_batch("DROP TRIGGER refuse_enqueue").unwrap();
+
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&id)["stage"], "Sending");
+    assert_eq!(f.record(&id)["send_stage"], "Sending");
+    assert_eq!(record_count(&mut f), 1);
+    let entries = f.call("GET", "/api/v1/records/ApprovalEntry", Value::Null);
+    assert_eq!(entries["total"], 1);
+    assert_eq!(entries["items"][0]["mail"], id);
+    MAIL.with_borrow_mut(|m| m.sends.push_back(sent()));
+    f.tick(MINUTE);
+    assert_eq!(record_count(&mut f), 0);
+}
+
+#[test]
+fn send_resend_two_workers_queue_one_new_attempt() {
+    let mut f = Fixture::production();
+    let id = f.queue(json!({}));
+    refuse_signin(&f);
+    let path = f.dir.join("contract.yaml");
+    let db = f.dir.join("test.db");
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            let (path, db, together) = (&path, &db, &together);
+            threads.spawn(move || {
+                together.wait();
+                let app = open_app(path.to_str().unwrap(), db.to_str().unwrap()).unwrap();
+                resend(&app, AT + MINUTE, true);
+            });
+        }
+    });
+    assert_eq!(f.record(&id)["stage"], "Sending");
+    assert_eq!(f.log().len(), 2);
+    assert_eq!(admin_told(&f, "Sending 1 email again").len(), 1);
+}
+
+#[test]
+fn send_resend_accepts_the_logged_reply_recipients_before_or_after_filling_to() {
+    let mut f = Fixture::production();
+    let original = f.incoming("original", json!({"from": TO, "direction": "IN", "thread": "thread", "at": keelson_core::iso(AT - MINUTE)}));
+    let mut replies = vec![];
+    for ready in [false, true] {
+        let id = f.create("OutgoingMail", json!({"mailbox": FROM, "subject": "Reply", "draft": TEXT, "reply": original}));
+        f.call("PATCH", &path(&id), json!({"stage": "Sending"}));
+        if ready {
+            MAIL.with_borrow_mut(|m| m.sends.push_back(SendOutcome::Failed { error: SIGNIN.into(), code: Some("401".into()), retry_after: None }));
+            f.tick(0);
+        } else {
+            refuse_signin(&f);
+        }
+        let item = f.log().into_iter().find(|r| r["record"] == id).unwrap();
+        assert_eq!(item["recipients"]["to"], if ready { json!([TO]) } else { json!([]) });
+        replies.push(id);
+    }
+    resend(&f.server.app, AT + MINUTE, true);
+    MAIL.with_borrow_mut(|m| m.sends.extend([sent(), sent()]));
+    f.tick(MINUTE);
+    for id in replies { assert_eq!(f.record(&id)["stage"], "Sent"); }
+    MAIL.with_borrow(|m| assert!(m.messages.iter().all(|msg| msg.recipients.to == vec![TO])));
+}
+
+#[test]
+fn send_resend_attaches_the_kept_document_with_or_without_a_reply() {
+    let mut f = Fixture::production();
+    keelson_core::set_time(Some(AT - MINUTE));
+    let doc = f.create("Issued", json!({"detail": "Original words"}));
+    f.call("PATCH", &format!("/api/v1/records/Issued/{doc}"), json!({"stage": "Issued"}));
+    let kept = keelson_core::documents::serve(&f.server.app.db, &f.server.app.contract, f.server.app.files.as_deref(),
+        &root(), "Issued", &doc, "notice", "", false).unwrap();
+    let keelson_core::documents::Served::Html { body: Some(kept), version: Some(_), .. } = kept else { panic!("no kept bytes") };
+    let original = f.incoming("original", json!({"from": TO, "direction": "IN", "thread": "thread", "at": keelson_core::iso(AT - MINUTE)}));
+    keelson_core::set_time(Some(AT));
+    let ids = [f.queue(json!({"document": doc})), f.queue(json!({"document": doc, "reply": original}))];
+    refuse_signin(&f);
+    for id in &ids { assert_eq!(f.record(id)["stage"], "Failed"); }
+    resend(&f.server.app, AT + MINUTE, true);
+    MAIL.with_borrow_mut(|m| m.sends.extend([sent(), sent()]));
+    f.tick(MINUTE);
+    for id in &ids { assert_eq!(f.record(id)["stage"], "Sent"); }
+    MAIL.with_borrow(|m| {
+        assert_eq!(m.messages.len(), 2);
+        assert_eq!(m.messages.iter().filter(|msg| msg.reply_to.is_some()).count(), 1);
+        for msg in &m.messages {
+            assert_eq!(msg.attachments.len(), 1);
+            assert_eq!(msg.attachments[0].bytes, kept);
+        }
+    });
+}
+
+#[test]
+fn send_resend_refuses_a_changed_linked_signature_or_mailbox() {
+    let contract = CONTRACT.replace("mailbox: { type: email, to: from }", concat!(
+        "mailbox: { type: email }\n",
+        "      profile: { type: ref, entity: EmailProfile }\n",
+        "      from_mailbox: { type: email, to: from, compute: 'profile.mailbox' }",
+    )).replace("signature: { type: text, to: signature_html }", "signature: { type: text, to: signature_html, compute: 'profile.signature' }");
+    let contract = contract + "\n  EmailProfile:\n    fields:\n      mailbox: { type: email }\n      signature: { type: text }\n";
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let other = "other@example.com";
+    f.call("PUT", "/api/v1/connectors/OutgoingMail/settings", json!({"send_from": [FROM, other]}));
+    let cases = [json!({"signature": "<p>New signature</p>"}), json!({"mailbox": other})].map(|edit| {
+        let profile = f.create("EmailProfile", json!({"mailbox": FROM, "signature": "<p>Original signature</p>"}));
+        (f.queue(json!({"profile": profile})), profile, edit)
+    });
+    refuse_signin(&f);
+    let before = cases.each_ref().map(|(id, _, _)| f.record(id));
+    keelson_core::set_time(Some(AT + MINUTE));
+    for (_, profile, edit) in &cases {
+        f.call("PATCH", &format!("/api/v1/records/EmailProfile/{profile}"), edit.clone());
+    }
+    let settings = sending::Settings { send_from: vec![FROM.into(), other.into()], ..sending::Settings::default() };
+    sending::resend_refused(&f.server.app, "OutgoingMail", (AT + MINUTE) as i64, &settings, |mailbox| mailbox == FROM || mailbox == other).unwrap();
+    for ((id, _, edit), before) in cases.iter().zip(before) {
+        assert_eq!(before["stage"], "Failed", "{edit}");
+        assert_eq!(f.record(id), before, "{edit}");
+    }
+    assert_eq!(f.log().len(), cases.len());
+}
+
+#[test]
+fn send_resend_requires_a_send_move_from_failed() {
+    let contract = CONTRACT.replace("name: send, from: [Draft, Failed]", "name: send, from: [Draft]");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let id = f.queue(json!({}));
+    refuse_signin(&f);
+    let before = f.record(&id);
+    assert_eq!(before["stage"], "Failed");
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&id), before);
+    assert_eq!(f.log().len(), 1);
+}
+
+#[test]
+fn send_resend_requires_the_owners_current_roles_and_guard() {
+    let contract = CONTRACT.replace("  clerk: { title: Clerk }", "  clerk: { title: Clerk }\n  editor: { title: Editor }\n  sender: { title: Sender }")
+        .replacen("- { roles: [clerk], allow: [all] }", "- { roles: [clerk], allow: [read] }\n      - { roles: [editor], allow: [update] }", 1)
+        .replace("to: Sending, guard: \"user.via == 'screen'\"", "to: Sending, roles: [sender], guard: \"user.via == 'screen' && user.name == document.detail\"");
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let set_roles = |f: &Fixture, roles: &[&str]| {
+        users::set_roles(&f.server.app.db, "clerk1", &roles.iter().map(|r| r.to_string()).collect::<Vec<_>>()).unwrap();
+    };
+    users::create(&f.server.app.db, "clerk1", "clerk long password", Scope::Use).unwrap();
+    set_roles(&f, &["clerk", "editor", "sender"]);
+    let clerk = users::actor_for(&f.server.app.db, "clerk1").unwrap();
+    let doc = f.create("Issued", json!({"detail": "clerk1"}));
+    let doc_path = format!("/api/v1/records/Issued/{doc}");
+    f.call("PATCH", &doc_path, json!({"stage": "Issued"}));
+    let id = f.draft(json!({"document": doc}));
+    route(&mut f.server.app, &clerk, "PATCH", &path(&id), r#"{"stage":"Sending"}"#).unwrap();
+    refuse_signin(&f);
+    let before = f.record(&id);
+    assert_eq!(before["stage"], "Failed");
+    for retained in ["editor", "sender"] {
+        set_roles(&f, &["clerk", retained]);
+        resend(&f.server.app, AT + MINUTE, true);
+        assert_eq!(f.record(&id), before, "only kept the {retained} role");
+    }
+    set_roles(&f, &["clerk", "editor", "sender"]);
+    keelson_core::set_time(Some(AT + MINUTE));
+    f.call("PATCH", &doc_path, json!({"detail": "root"}));
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&id), before, "the owner no longer passes the guard");
+    assert_eq!(f.log().len(), 1);
+    f.call("PATCH", &doc_path, json!({"detail": "clerk1"}));
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&id)["stage"], "Sending");
+}
+
+#[test]
+fn send_log_upgrades_existing_attempts_in_place() {
+    register();
+    let contract = changes::parse_and_check(CONTRACT).unwrap();
+    let db = crate::backends::open(":memory:").unwrap();
+    db.execute_batch("CREATE TABLE _sends (
+        id TEXT PRIMARY KEY, entity TEXT NOT NULL, record TEXT NOT NULL, connector TEXT NOT NULL, record_version INTEGER NOT NULL,
+        attempt INTEGER NOT NULL, state TEXT NOT NULL, tag TEXT NOT NULL, mailbox TEXT, recipients TEXT, error TEXT, provider_code TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, owner TEXT, due_at BIGINT, attempt_at BIGINT, first_empty BIGINT,
+        apply_at BIGINT, apply_error TEXT, sent_at TEXT, message_id TEXT, UNIQUE (entity, record, record_version, attempt)
+    ); INSERT INTO _sends (id, entity, record, connector, record_version, attempt, state, tag, created_at, updated_at)
+       VALUES ('s-1', 'OutgoingMail', 'r-1', 'test.mail', 2, 1, 'failed', 's-1', '2026-12-01', '2026-12-01');").unwrap();
+    keelson_core::ensure_tables(&db, &contract).unwrap();
+    keelson_core::ensure_tables(&db, &contract).unwrap();
+    let row: (String, Option<String>) = db.query_row("SELECT state, content FROM _sends WHERE id = 's-1'", params![],
+        |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, ("failed".into(), None));
+}
+
+#[test]
+fn send_resend_rolls_back_one_bad_enqueue_and_keeps_the_other() {
+    let mut f = Fixture::production();
+    let bad = f.queue(json!({}));
+    let good = f.queue(json!({}));
+    refuse_signin(&f);
+    let before = f.record(&bad);
+    f.server.app.db.execute_batch(&format!(
+        "CREATE TRIGGER refuse_enqueue BEFORE INSERT ON _sends WHEN NEW.record = '{}' BEGIN SELECT RAISE(ABORT, 'test'); END;", bad,
+    )).unwrap();
+    let settings = sending::Settings { send_from: vec![FROM.into()], ..sending::Settings::default() };
+    assert!(sending::resend_refused(&f.server.app, "OutgoingMail", (AT + MINUTE) as i64, &settings, |_| true).is_err());
+    assert_eq!(f.record(&bad), before);
+    assert_eq!(f.record(&good)["stage"], "Sending");
+    assert_eq!(admin_told(&f, "Sending 1 email again").len(), 1);
+}
+
+#[test]
+fn send_connection_alerts_open_two_outages_without_an_email_between_them() {
+    let f = Fixture::production();
+    for elapsed in [0, 2 * MINUTE] {
+        keelson_core::set_time(Some(AT + elapsed));
+        let app = &f.server.app;
+        sending::connection_down(app, "OutgoingMail", "Sign-in refused").unwrap();
+        sending::connection_down(app, "OutgoingMail", "A send confirmed the refusal").unwrap();
+        keelson_core::set_time(Some(AT + elapsed + MINUTE));
+        sending::connection_up(app, "OutgoingMail").unwrap();
+        sending::connection_up(app, "OutgoingMail").unwrap();
+    }
+    assert_eq!(admin_told(&f, "Email sending stopped"), ["Sign-in refused", "Sign-in refused"]);
+    assert_eq!(admin_told(&f, "Email sending working again").len(), 2);
+}
+
+#[test]
+fn send_resend_leaves_ineligible_records_exactly_as_they_are() {
+    let contract = CONTRACT.replace("    computed:\n      copied_email:", concat!(
+        "    invariants:\n",
+        "      - { id: current_document, expr: \"document == null || document.detail != 'withdrawn'\", message: 'The document was withdrawn' }\n",
+        "    computed:\n      copied_email:",
+    ));
+    let mut f = Fixture::with_contract(Delivery { production: true, redirect: None }, &contract);
+    let doc = f.create("Issued", json!({"detail": "notice"}));
+    let withdrawn = f.create("Issued", json!({"detail": "notice"}));
+    let unreadable = f.create("Issued", json!({"detail": "notice"}));
+    f.call("PATCH", &format!("/api/v1/records/Issued/{doc}"), json!({"stage": "Issued"}));
+    let original = f.incoming("original", json!({"from": TO, "direction": "IN", "thread": "thread", "at": keelson_core::iso(AT - MINUTE)}));
+    let control = f.queue(json!({}));
+    let mut ids = vec![];
+    for (case, options) in [
+        ("error", json!({})), ("400", json!({})), ("403", json!({})), ("old", json!({})),
+        ("edited", json!({})), ("added", json!({})), ("removed", json!({})), ("changed", json!({})),
+        ("invalid", json!({})), ("other_mailbox", json!({"mailbox": "other@example.com"})), ("no_content", json!({})),
+        ("new_document", json!({"document": doc})), ("withdrawn", json!({"document": withdrawn})),
+        ("unreadable", json!({"document": unreadable})), ("answered", json!({"reply": original})),
+        ("deleted_user", json!({})), ("too_many", json!({})), ("newer_attempt", json!({})),
+        ("apply_waiting", json!({})), ("apply_error", json!({})),
+    ] {
+        ids.push((case, f.queue(options)));
+    }
+    refuse_signin(&f);
+    users::create(&f.server.app.db, "clerk1", "clerk long password", Scope::Use).unwrap();
+    users::set_roles(&f.server.app.db, "clerk1", &["clerk".into()]).unwrap();
+    keelson_core::set_time(Some(AT + MINUTE));
+    f.incoming("answer", json!({"direction": "OUT", "thread": "thread", "at": keelson_core::iso(AT + MINUTE)}));
+    for (case, id) in &ids {
+        let db = &f.server.app.db;
+        let sql = match *case {
+            "error" => "UPDATE _sends SET error = 'Other failure' WHERE record = ?1",
+            "400" => "UPDATE _sends SET provider_code = '400' WHERE record = ?1",
+            "403" => "UPDATE _sends SET provider_code = '403' WHERE record = ?1",
+            "old" => "UPDATE _sends SET updated_at = '2026-01-01T00:00:00Z' WHERE record = ?1",
+            "no_content" => "UPDATE _sends SET content = NULL WHERE record = ?1",
+            "edited" => "UPDATE \"OutgoingMail\" SET version = version + 1 WHERE id = ?1",
+            "added" => { f.create("Recipient", json!({"mail": id, "kind": "TO", "email": "added@example.net"})); continue; }
+            "removed" => "DELETE FROM \"Recipient\" WHERE json_extract(data, '$.mail') = ?1 AND json_extract(data, '$.kind') = 'TO'",
+            "changed" => "UPDATE \"Recipient\" SET data = json_set(data, '$.email', 'changed@example.net') WHERE json_extract(data, '$.mail') = ?1",
+            "invalid" => "UPDATE \"Recipient\" SET data = json_set(data, '$.kind', '') WHERE json_extract(data, '$.mail') = ?1",
+            "new_document" => {
+                db.execute("UPDATE _documents SET rendered_at = ?2 WHERE record_id = ?1", params![doc, keelson_core::iso(AT + MINUTE)]).unwrap();
+                continue;
+            }
+            "withdrawn" => {
+                f.call("PATCH", &format!("/api/v1/records/Issued/{withdrawn}"), json!({"detail": "withdrawn"}));
+                continue;
+            }
+            "unreadable" => {
+                db.execute("UPDATE _sends SET owner = 'clerk1' WHERE record = ?1", params![id]).unwrap();
+                f.call("PATCH", &format!("/api/v1/records/Issued/{unreadable}"), json!({"detail": "secret"}));
+                continue;
+            }
+            "deleted_user" => "UPDATE _sends SET owner = 'deleted' WHERE record = ?1",
+            "too_many" | "newer_attempt" => {
+                for n in 2..=if *case == "too_many" { 4 } else { 2 } {
+                    db.execute("INSERT INTO _sends (id, entity, record, connector, record_version, attempt, state, tag, mailbox, recipients, content, error, created_at, updated_at, owner)
+                        SELECT ?2, entity, record, connector, record_version, ?3, ?4, ?2, mailbox, recipients, content, error, created_at, updated_at, owner
+                        FROM _sends WHERE record = ?1 AND attempt = 1", params![id, keelson_core::new_id(), n,
+                        if *case == "too_many" { "failed" } else { "unknown" }]).unwrap();
+                }
+                continue;
+            }
+            "apply_waiting" => "UPDATE _sends SET apply_at = 1 WHERE record = ?1",
+            "apply_error" => "UPDATE _sends SET apply_error = 'Could not apply' WHERE record = ?1",
+            _ => continue,
+        };
+        db.execute(sql, params![id]).unwrap();
+    }
+    let before = ids.iter().map(|(_, id)| f.record(id)).collect::<Vec<_>>();
+    resend(&f.server.app, AT + MINUTE, false);
+    assert_eq!(f.record(&control)["stage"], "Failed", "the mailbox is no longer a sender choice");
+    resend(&f.server.app, AT + MINUTE, true);
+    assert_eq!(f.record(&control)["stage"], "Sending");
+    for ((case, id), before) in ids.iter().zip(before) {
+        assert_eq!(f.record(id), before, "{case}");
+        assert_eq!(before["stage"], "Failed", "{case}");
+    }
+}
+
 #[test]
 fn sending_that_cannot_work_tells_the_admins_once_and_once_when_it_works_again() {
     let mut f = Fixture::production();
@@ -793,6 +1184,7 @@ fn rest_and_mcp_log_are_paginated_and_exclude_message_text_and_secrets() {
     assert_eq!(rest["items"][0]["mailbox"], FROM);
     assert_eq!(rest["items"][0]["error"], "Provider refused (hidden)");
     assert_eq!(rest["items"][0]["recipients"]["to"], json!([TO]));
+    assert!(rest["items"][0].get("content").is_none());
     let (_, mcp) = f.http("POST", "/mcp", tool("connector_sends", json!({"entity": "OutgoingMail", "limit": 1, "offset": 1})), ("Authorization", &bearer));
     let mcp: Value = serde_json::from_str(mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(rest, mcp);

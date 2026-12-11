@@ -28,7 +28,8 @@ impl Stub {
     }
     fn http(&self) -> crate::backup_s3::Http {
         let (replies, seen) = (self.replies.clone(), self.seen.clone());
-        crate::backup_s3::Http::stub(Arc::new(move |method, url, headers, body| {
+        crate::backup_s3::Http::stub(Arc::new(move |method, url, headers, body, timeout| {
+            assert_eq!(timeout, crate::backup_s3::REQUEST_TIMEOUT);
             let (status, text) = replies.lock().unwrap().pop_front().expect("unexpected HTTP request");
             seen.lock().unwrap().push(Seen { method: method.into(), url: url.into(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: body.to_vec() });
             Ok(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{text}", text.len()).parse::<ureq::Response>().unwrap())

@@ -160,8 +160,16 @@ pub fn check(contract: &Value, case: &Value) -> Vec<String> {
                 Err(e) => errs.push(format!("{at}.view: {}", e.2)),
                 Ok(args) => {
                     let v = &contract["views"][name];
-                    for (k, value) in args.as_object().into_iter().flatten() {
+                    let calendar = v["layout"] == "calendar";
+                    let args = args.as_object().unwrap();
+                    if calendar {
+                        if let Err(e) = crate::views::calendar_bounds(args) {
+                            errs.push(format!("{at}.view: {}", e.2));
+                        }
+                    }
+                    for (k, value) in args {
                         match k.as_str() {
+                            "from" | "to" if calendar => {}
                             "from" | "to" => {
                                 if let Some(f) = v["date"].as_str() {
                                     if !value.is_string() || crate::listing::prepare_filter(&contract["entities"][v["on"].as_str().unwrap_or("")], &format!("{f}.{k}"), text(value), crate::timezone_offset(contract).unwrap_or(0)).is_err() {
@@ -169,6 +177,7 @@ pub fn check(contract: &Value, case: &Value) -> Vec<String> {
                                     }
                                 } else { errs.push(format!("{at}.view: this view has no date field")); }
                             }
+                            "group" if calendar => errs.push(format!("{at}.view: group is not allowed for a calendar")),
                             "group" => {
                                 let groups: Vec<&str> = v["group_by"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                                 if value.as_object().is_none_or(|o| o.len() != groups.len() || o.keys().any(|k| !groups.contains(&k.as_str())) || o.values().any(|x| x.is_array() || x.is_object())) { errs.push(format!("{at}.view: group must name exactly the group_by entries with scalar values")); }

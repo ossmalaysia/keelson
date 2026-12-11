@@ -161,22 +161,40 @@ read whole and filtered in memory.
 
 ```mermaid
 sequenceDiagram
-  participant P as Proposer (AI, UI, or keelson propose)
+  participant P as Proposer (the AI agent, UI, or keelson propose)
   participant K as Keelson
   participant A as Admin
   P->>K: proposed contract + summary
   K->>K: parse, check structure and every expression
   K->>K: diff against live contract, dry-run invariants on existing records
+  K->>K: run contract tests
   K-->>P: change request (status: proposed)
+  opt Another version goes live while it waits
+    K->>K: mark the change as updating in API responses
+    K->>K: merge from its base to live, validate, report and run tests again
+    K->>K: store the updated proposal, or mark it stale with a reason
+  end
   A->>K: approve
-  K->>K: still based on the live version? else mark stale
+  K->>K: check the proposal is pending and based on the live version
   K->>K: create tables, write contract.yaml, record version
   K-->>A: applied — live on the next request
 ```
 
 A change is classed `additive` or `breaking` (a field or entity removed, or a
-type changed). Rollback re-applies an earlier version as a new version; data
-is not touched.
+type changed). On a native server, an updater merges waiting proposals from
+their stored base directly to the latest contract. It merges carried tests by
+name, rebuilds the report and runs the tests before saving the new base. The
+report records the first base and latest tested version in `rebased`. Failing
+tests stay in the report for the owner to review. Conflicts, invalid merges,
+missing base versions and changes already present in the live contract become `stale`, with
+the reason in `note`. The Worker marks a proposal based on an older version
+stale on approval.
+
+An owner can approve a pending change once it is based on the live version.
+If the proposal was rebased, the owner reads its new report and the approval
+request must include the `base_version` from that response. Rollback re-applies
+an earlier contract as a new version and also wakes the updater. Stored records
+are kept.
 
 ## Identity and access
 

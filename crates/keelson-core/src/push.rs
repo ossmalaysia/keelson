@@ -239,6 +239,14 @@ pub fn key_info(db: &Connection, actor: &Actor) -> Value {
 /// Seconds between two test notifications for one person.
 pub const TEST_GAP_SECS: i64 = 30;
 
+/// What to check when a test notification does not pop up.
+pub const IF_NOT_SHOWN: [&str; 4] = [
+    "In the app, open Notifications and turn on \"On this device\" on each device and browser. The app only sends to this device once you turn this on, even if the browser already allows notifications.",
+    "Allow notifications for the browser on your computer or phone. On macOS, open System Settings > Notifications > Google Chrome. If Chrome is listed twice, allow both. An installed app may use the browser's notification settings.",
+    "Turn off Focus or Do Not Disturb, or allow the browser in those settings.",
+    "Check that the devices count includes this device. If it does not, use the first step to turn on notifications here.",
+];
+
 /// `POST /api/v1/push/test`: a "Test notification" to the caller's own devices
 /// (and their list), so a person can see that notifications reach them. Takes
 /// nothing: the title, body and link are fixed, and it names no record.
@@ -261,7 +269,7 @@ pub fn send_test(db: &Connection, actor: &Actor) -> Result<Value, ApiErr> {
     }
     let id = crate::new_id();
     enqueue(db, &actor.name, &id, ("Test notification", Some("Notifications reach this device."), Some("#/Notifications")), None, Some("push_test"))?;
-    Ok(json!({"id": id, "devices": n}))
+    Ok(json!({"id": id, "devices": n, "if_not_shown": IF_NOT_SHOWN}))
 }
 
 // ---- the notification list

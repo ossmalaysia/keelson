@@ -363,6 +363,10 @@ The engine checks every write and a refusal says why: a `code`, a plain `message
     );
     // the client's own tool list is already the caller's; naming tools here would go stale
     o.push_str("\n## Tools\n\nYour client's tool list is exactly what your account may use. Start with describe_app; update_record also makes moves; batch_records saves a record with its lines in one step; explain_record answers \"why\"; to put a file (a photo, a PDF) in a file field, upload_file first (or, for anything but a small file, create_upload_link and send the bytes there with your code tool), then set the field to the id it returns; read_file shows a file you may read.\n");
+    o.push_str("\n## Notifications on a new device\n\nOnce notifications are on, choose \"Send a test notification\" in the app or call `send_test_notification` from a person's signed-in session. If you use an API key, ask the person to send the test in the app. If the test does not pop up, follow these steps.\n\n");
+    for step in crate::push::IF_NOT_SHOWN {
+        o.push_str(&format!("- {}\n", step));
+    }
     o
 }
 

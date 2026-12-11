@@ -2580,9 +2580,13 @@ may be cleared or past 30 days: it is still in the database
 `send_test_notification`) sends the signed-in person a fixed "Test
 notification" on each of their own devices and to their list: people
 only (403 for an API key), 409 `no_devices` when no device has them on,
-429 within 30 seconds of the last one. If a person says notifications do
-not show: have them open the app once (it updates its service worker),
-send a test, and check `GET /api/v1/push/key` `devices` is at least 1. Android and computers: in the browser, over https (or localhost).
+429 within 30 seconds of the last one. The result has `id`, `devices` and
+`if_not_shown`. If notifications do not show, have the person open the app
+once (it updates its service worker), send a test, and check that
+`GET /api/v1/push/key` reports at least 1 device in `devices`. If the test
+does not show, see `if_not_shown` and "Notifications on a new device" in
+the app guide (`keelson://app/guide`).
+Android and computers: in the browser, over https (or localhost).
 iPhone and iPad (iOS/iPadOS 16.4 or later): only once the app is added to
 the Home Screen and opened from there, over https.
 

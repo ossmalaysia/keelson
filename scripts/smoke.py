@@ -207,6 +207,7 @@ check("mcp advertises guides as resources and prompts", "resources" in r["result
 c, r = mcp("resources/list", key=use_key); check("use scope lists only the app guide", [x["uri"] for x in r["result"]["resources"]] == ["keelson://app/guide"], str(r))
 c, r = mcp("resources/read", {"uri": "keelson://skills/port"}, key=use_key); check("use scope cannot read the port guide", r.get("error", {}).get("code") == -32002, str(r))
 c, r = mcp("resources/read", {"uri": "keelson://app/guide"}, key=use_key); check("the app guide is made from the live contract", "### Deal (`Deal`)" in r["result"]["contents"][0]["text"], str(r)[:500])
+check("the app guide helps turn on notifications", "## Notifications on a new device" in r["result"]["contents"][0]["text"])
 c, r = mcp("resources/read", {"uri": "keelson://skills/keelson"}, key=build_key); check("build scope reads the build guide", r["result"]["contents"][0]["text"].startswith("# Building with Keelson"))
 c, r = mcp("prompts/get", {"name": "port-an-app", "arguments": {"source": "an old CRM on PostgreSQL"}}, key=build_key)
 check("mcp prompt carries the port guide", r["result"]["messages"][1]["content"]["resource"]["uri"] == "keelson://skills/port", str(r)[:500])

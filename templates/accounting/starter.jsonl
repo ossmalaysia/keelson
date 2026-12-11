@@ -1,0 +1,58 @@
+{"entity": "Account", "id": "acc-1000", "data": {"code": "1000", "name": "Cash in hand", "category": "BANK", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1010", "data": {"code": "1010", "name": "Bank - current account", "category": "BANK", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1100", "data": {"code": "1100", "name": "Trade receivables", "category": "RECEIVABLE", "active": true, "default_for": "RECEIVABLES"}}
+{"entity": "Account", "id": "acc-1150", "data": {"code": "1150", "name": "Other receivables and deposits", "category": "CURRENT_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1160", "data": {"code": "1160", "name": "Prepayments", "category": "CURRENT_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1200", "data": {"code": "1200", "name": "Inventory", "category": "CURRENT_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1500", "data": {"code": "1500", "name": "Office equipment", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1501", "data": {"code": "1501", "name": "Accumulated depreciation - office equipment", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1510", "data": {"code": "1510", "name": "Computer equipment", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1511", "data": {"code": "1511", "name": "Accumulated depreciation - computer equipment", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1520", "data": {"code": "1520", "name": "Motor vehicles", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-1521", "data": {"code": "1521", "name": "Accumulated depreciation - motor vehicles", "category": "FIXED_ASSET", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2000", "data": {"code": "2000", "name": "Trade payables", "category": "PAYABLE", "active": true, "default_for": "PAYABLES"}}
+{"entity": "Account", "id": "acc-2100", "data": {"code": "2100", "name": "Accruals", "category": "CURRENT_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2110", "data": {"code": "2110", "name": "Other payables", "category": "CURRENT_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2200", "data": {"code": "2200", "name": "SST payable", "category": "TAX_PAYABLE", "active": true, "default_for": "SST_PAYABLE"}}
+{"entity": "Account", "id": "acc-2210", "data": {"code": "2210", "name": "Income tax payable", "category": "TAX_PAYABLE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2300", "data": {"code": "2300", "name": "EPF, SOCSO and EIS payable", "category": "CURRENT_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2400", "data": {"code": "2400", "name": "Amount due to directors", "category": "CURRENT_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2500", "data": {"code": "2500", "name": "Hire purchase payable", "category": "LONG_TERM_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-2600", "data": {"code": "2600", "name": "Term loan", "category": "LONG_TERM_LIABILITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-3000", "data": {"code": "3000", "name": "Share capital", "category": "EQUITY", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-3100", "data": {"code": "3100", "name": "Retained earnings", "category": "RETAINED_EARNINGS", "active": true, "default_for": "RETAINED_EARNINGS"}}
+{"entity": "Account", "id": "acc-4000", "data": {"code": "4000", "name": "Sales - goods", "category": "SALES", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-4010", "data": {"code": "4010", "name": "Sales - services", "category": "SALES", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-4500", "data": {"code": "4500", "name": "Other income", "category": "OTHER_INCOME", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-4510", "data": {"code": "4510", "name": "Interest income", "category": "OTHER_INCOME", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-5000", "data": {"code": "5000", "name": "Purchases", "category": "COST_OF_SALES", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-5010", "data": {"code": "5010", "name": "Subcontract costs", "category": "COST_OF_SALES", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-5020", "data": {"code": "5020", "name": "Freight and delivery in", "category": "COST_OF_SALES", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6000", "data": {"code": "6000", "name": "Salaries and wages", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6010", "data": {"code": "6010", "name": "EPF contributions", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6020", "data": {"code": "6020", "name": "SOCSO and EIS contributions", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6100", "data": {"code": "6100", "name": "Rental", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6110", "data": {"code": "6110", "name": "Utilities", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6120", "data": {"code": "6120", "name": "Telephone and internet", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6130", "data": {"code": "6130", "name": "Software and subscriptions", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6200", "data": {"code": "6200", "name": "Travelling", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6210", "data": {"code": "6210", "name": "Entertainment", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6300", "data": {"code": "6300", "name": "Audit, secretarial and tax fees", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6310", "data": {"code": "6310", "name": "Bank charges", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6400", "data": {"code": "6400", "name": "Depreciation", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6500", "data": {"code": "6500", "name": "Printing and stationery", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6510", "data": {"code": "6510", "name": "Repairs and maintenance", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6600", "data": {"code": "6600", "name": "Advertising and marketing", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-6900", "data": {"code": "6900", "name": "General expenses", "category": "EXPENSE", "active": true, "default_for": "NONE"}}
+{"entity": "Account", "id": "acc-8000", "data": {"code": "8000", "name": "Income tax expense", "category": "TAXATION", "active": true, "default_for": "NONE"}}
+{"entity": "TaxCode", "id": "tax-SV-8", "data": {"code": "SV-8", "description": "Service tax 8%", "usage": "SUPPLY", "tax_type": "SERVICE_TAX", "rate": 8, "active": true, "account": "acc-2200"}}
+{"entity": "TaxCode", "id": "tax-SV-6", "data": {"code": "SV-6", "description": "Service tax 6% (F&B, telecoms, logistics, parking)", "usage": "SUPPLY", "tax_type": "SERVICE_TAX", "rate": 6, "active": true, "account": "acc-2200"}}
+{"entity": "TaxCode", "id": "tax-ST-10", "data": {"code": "ST-10", "description": "Sales tax 10%", "usage": "SUPPLY", "tax_type": "SALES_TAX", "rate": 10, "active": true, "account": "acc-2200"}}
+{"entity": "TaxCode", "id": "tax-ST-5", "data": {"code": "ST-5", "description": "Sales tax 5%", "usage": "SUPPLY", "tax_type": "SALES_TAX", "rate": 5, "active": true, "account": "acc-2200"}}
+{"entity": "TaxCode", "id": "tax-ZR", "data": {"code": "ZR", "description": "Zero-rated or exempt supply", "usage": "SUPPLY", "tax_type": "EXEMPT", "rate": 0, "active": true}}
+{"entity": "TaxCode", "id": "tax-NT", "data": {"code": "NT", "description": "Not subject to SST", "usage": "SUPPLY", "tax_type": "OUT_OF_SCOPE", "rate": 0, "active": true}}
+{"entity": "TaxCode", "id": "tax-PS-8", "data": {"code": "PS-8", "description": "Service tax 8% paid (part of cost)", "usage": "PURCHASE", "tax_type": "SERVICE_TAX", "rate": 8, "active": true}}
+{"entity": "TaxCode", "id": "tax-PS-6", "data": {"code": "PS-6", "description": "Service tax 6% paid (part of cost)", "usage": "PURCHASE", "tax_type": "SERVICE_TAX", "rate": 6, "active": true}}
+{"entity": "TaxCode", "id": "tax-PT-10", "data": {"code": "PT-10", "description": "Sales tax 10% paid (part of cost)", "usage": "PURCHASE", "tax_type": "SALES_TAX", "rate": 10, "active": true}}
+{"entity": "TaxCode", "id": "tax-PT-5", "data": {"code": "PT-5", "description": "Sales tax 5% paid (part of cost)", "usage": "PURCHASE", "tax_type": "SALES_TAX", "rate": 5, "active": true}}
+{"entity": "TaxCode", "id": "tax-PN", "data": {"code": "PN", "description": "No SST on purchase", "usage": "PURCHASE", "tax_type": "OUT_OF_SCOPE", "rate": 0, "active": true}}

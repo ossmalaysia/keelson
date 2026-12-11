@@ -209,12 +209,13 @@ pub fn template_text(id: &str) -> Option<String> {
         "crm" => Some(include_str!("../../../templates/crm/contract.yaml").to_string()),
         "empty" => Some(include_str!("../../../templates/empty/contract.yaml").to_string()),
         "wms" => Some(include_str!("../../../templates/wms/contract.yaml").to_string()),
+        "accounting" => Some(include_str!("../../../templates/accounting/contract.yaml").to_string()),
         _ => None,
     })
 }
 
 pub fn template_ids() -> Vec<String> {
-    let mut ids = vec!["crm".to_string(), "empty".to_string(), "wms".to_string()];
+    let mut ids = vec!["accounting".to_string(), "crm".to_string(), "empty".to_string(), "wms".to_string()];
     if let Ok(rd) = std::fs::read_dir("templates") {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
@@ -2338,6 +2339,7 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/template-crm.jpg" =>Some(("image/jpeg", include_bytes!("../../../ui/assets/template-crm.jpg"))),
         "/assets/template-empty.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-empty.jpg"))),
         "/assets/template-wms.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-wms.jpg"))),
+        "/assets/template-accounting.jpg" => Some(("image/jpeg", include_bytes!("../../../ui/assets/template-accounting.jpg"))),
         // pdf.js (vendor/pdfjs), loaded by the screen's PDF viewer only when a PDF is opened;
         // the version is in the path, so a new one is fetched at once
         "/assets/pdfjs-5.7.284/pdf.min.mjs" => Some(("text/javascript", include_bytes!("../../../vendor/pdfjs/pdf.min.mjs"))),

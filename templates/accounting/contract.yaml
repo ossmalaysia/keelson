@@ -1,0 +1,1409 @@
+keelson: 1
+app:
+  name: accounting
+  title: Accounting
+  version: "0.1.0"
+  description: "Double-entry accounting for a Malaysian SME: chart of accounts, sales invoices, supplier bills, receipts, payments, journals, SST, bank reconciliation, period closing and financial reports"
+  timezone: "+08:00"
+settings:
+  currency_default: MYR
+
+roles:
+  clerk:           { title: Accounts clerk }
+  accountant:      { title: Accountant, inherits: [clerk] }
+  finance_manager: { title: Finance manager, inherits: [accountant] }
+  auditor:         { title: Auditor (read only) }
+  acct_bot:        { title: Accounting automations }
+
+menu_groups:
+  Sales:     { order: 10 }
+  Purchases: { order: 20 }
+  Cash and bank: { order: 30 }
+  General ledger: { order: 40 }
+  Setup:     { order: 90 }
+
+entities:
+
+  # ================================================================ setup
+  CompanyProfile:
+    title: Company profile
+    description: >-
+      The business that issues the invoices: its name, registration and SST
+      numbers as printed on every document. Keep one record, with key "main".
+    menu: { group: Setup, order: 900 }
+    label: name
+    fields:
+      key: { type: text, required: true, unique: true, default: main, hint: "Leave as main: documents find the company profile by this key" }
+      name: { type: text, required: true, label: Company name }
+      reg_no: { type: text, label: Registration no. (SSM) }
+      tin: { type: text, label: Tax identification no. (TIN) }
+      sst_no: { type: text, label: SST registration no. }
+      address: { type: text }
+      phone: { type: phone }
+      email: { type: email }
+      bank_details: { type: text, label: Bank details for payment, hint: "Printed on invoices, e.g. Maybank 5123 4567 8901" }
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [finance_manager], allow: [all] }
+
+  Account:
+    title: Account
+    description: >-
+      The chart of accounts. Every posting goes to one account; its category
+      decides where it appears in the trial balance, profit and loss and
+      balance sheet. The balance is kept from the postings, never typed.
+    menu: { group: Setup, order: 910 }
+    label: "{code} {name}"
+    fields:
+      code: { type: text, required: true, unique: true, searchable: true, label: Account code }
+      name: { type: text, required: true, searchable: true }
+      category:
+        type: enum
+        required: true
+        values: [BANK, RECEIVABLE, CURRENT_ASSET, FIXED_ASSET, OTHER_ASSET, PAYABLE, TAX_PAYABLE, CURRENT_LIABILITY, LONG_TERM_LIABILITY, EQUITY, RETAINED_EARNINGS, SALES, OTHER_INCOME, COST_OF_SALES, EXPENSE, TAXATION]
+      default_for:
+        type: enum
+        label: Default account for
+        values: [NONE, RECEIVABLES, PAYABLES, SST_PAYABLE, RETAINED_EARNINGS]
+        default: NONE
+        index: true
+        hint: "New customers take the RECEIVABLES account and new suppliers the PAYABLES account"
+      description: { type: text }
+      active: { type: bool, default: true }
+    computed:
+      type: { type: text, expr: "if(category in ['BANK', 'RECEIVABLE', 'CURRENT_ASSET', 'FIXED_ASSET', 'OTHER_ASSET'], 'ASSET', if(category in ['PAYABLE', 'TAX_PAYABLE', 'CURRENT_LIABILITY', 'LONG_TERM_LIABILITY'], 'LIABILITY', if(category in ['EQUITY', 'RETAINED_EARNINGS'], 'EQUITY', if(category in ['SALES', 'OTHER_INCOME'], 'INCOME', 'EXPENSE'))))" }
+      net: { type: money, currency: MYR, label: "Net (debit - credit)", rollup: { entity: Posting, via: account, op: sum, field: net, store: true } }
+      balance: { type: money, currency: MYR, label: Balance, expr: "if(type in ['ASSET', 'EXPENSE'], coalesce(net, 0), -coalesce(net, 0))" }
+      side: { type: text, label: Normal side, expr: "if(type in ['ASSET', 'EXPENSE'], 'Debit', 'Credit')" }
+    list: [code, name, category, type, balance, side, active]
+    sort: code
+    page_size: 100
+    related:
+      postings: { title: Ledger, entity: Posting, via: account, sort: -date, limit: 25 }
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [accountant], allow: [read, create, update] }
+      - { roles: [finance_manager], allow: [all] }
+
+  TaxCode:
+    title: Tax code
+    description: >-
+      SST and other tax treatments used on invoice and bill lines. The rate is
+      data, not a rule: when the government changes a rate, add a new code and
+      stop using the old one.
+    menu: { group: Setup, order: 920 }
+    label: code
+    fields:
+      code: { type: text, required: true, unique: true, searchable: true }
+      description: { type: text, required: true }
+      usage: { type: enum, values: [SUPPLY, PURCHASE], required: true, hint: "SUPPLY on sales lines, PURCHASE on bill lines" }
+      tax_type: { type: enum, values: [SALES_TAX, SERVICE_TAX, EXEMPT, ZERO_RATED, OUT_OF_SCOPE], required: true }
+      rate: { type: number, label: Rate (%), default: 0 }
+      account: { type: ref, entity: Account, label: Tax account, hint: "Where the tax is posted. On a purchase code leave it empty when the tax is part of the cost (SST paid is not claimable)" }
+      active: { type: bool, default: true }
+    invariants:
+      - { id: rate_range, expr: "rate >= 0 && rate <= 100", message: "The rate is a percentage from 0 to 100" }
+      - { id: supply_tax_account, expr: "usage != 'SUPPLY' || rate == 0 || account != null", message: "A sales tax code with a rate needs the account the tax is owed to (SST payable)" }
+    list: [code, description, usage, tax_type, rate, account, active]
+    sort: code
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [accountant], allow: [all] }
+
+  Item:
+    title: Item / service
+    description: A product or service sold or bought, with its default price, accounts and tax codes, so lines fill themselves in.
+    menu: { group: Setup, order: 930 }
+    label: "{code} {description}"
+    fields:
+      code: { type: text, required: true, unique: true, searchable: true }
+      description: { type: text, required: true, searchable: true }
+      kind: { type: enum, values: [SERVICE, GOODS], default: SERVICE }
+      uom: { type: text, label: Unit, default: UNIT }
+      unit_price: { type: money, currency: MYR, label: Selling price }
+      unit_cost: { type: money, currency: MYR, label: Purchase price }
+      sales_account: { type: ref, entity: Account, label: Sales account }
+      purchase_account: { type: ref, entity: Account, label: Purchase account }
+      sales_tax: { type: ref, entity: TaxCode, label: Sales tax code }
+      purchase_tax: { type: ref, entity: TaxCode, label: Purchase tax code }
+      active: { type: bool, default: true }
+    list: [code, description, kind, uom, unit_price, sales_account, sales_tax, active]
+    sort: code
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+      - { roles: [accountant], allow: [all] }
+
+  Customer:
+    description: Someone we invoice. Their balance is the sum of their postings to the receivables account.
+    menu: { group: Sales, order: 140 }
+    label: "{code} {name}"
+    fields:
+      code: { type: text, unique: true, searchable: true, code: { from: name, length: 4, drop: [SDN, BHD, BERHAD, PLT, ENTERPRISE] } }
+      name: { type: text, required: true, searchable: true }
+      reg_no: { type: text, label: Registration no. (SSM / IC) }
+      tin: { type: text, label: TIN, searchable: true }
+      sst_no: { type: text, label: SST no. }
+      contact_person: { type: text }
+      email: { type: email }
+      phone: { type: phone }
+      address: { type: text }
+      terms_days: { type: number, label: Credit terms (days), default: 30 }
+      credit_limit: { type: money, currency: MYR }
+      ar_account: { type: ref, entity: Account, label: Receivables account, hint: "Filled with the default receivables account when left empty" }
+      active: { type: bool, default: true }
+    computed:
+      net: { type: money, currency: MYR, rollup: { entity: Posting, via: customer, op: sum, field: net, store: true } }
+      balance: { type: money, currency: MYR, label: Balance owed to us, expr: "coalesce(net, 0)" }
+      open_invoices: { type: number, rollup: { entity: SalesInvoice, via: customer, op: count, where: "outstanding > 0" } }
+      over_limit: { type: bool, label: Over credit limit, expr: "credit_limit > 0 && coalesce(net, 0) > credit_limit" }
+    invariants:
+      - { id: terms_valid, expr: "terms_days >= 0", message: "Credit terms cannot be negative" }
+    list: [code, name, phone, terms_days, balance, open_invoices, over_limit, active]
+    card: { title: name, subtitle: [code, phone], amount: balance }
+    sort: code
+    sections:
+      - { title: Tax and e-invoice, fields: [reg_no, tin, sst_no] }
+      - { title: Credit, fields: [terms_days, credit_limit, ar_account, balance, over_limit] }
+    related:
+      invoices: { title: Invoices and notes, entity: SalesInvoice, via: customer, sort: -date, limit: 10 }
+      receipts: { title: Receipts, entity: Receipt, via: customer, sort: -date, limit: 10 }
+      statement: { title: Account postings, entity: Posting, via: customer, sort: -date, limit: 20 }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+      - { roles: [accountant], allow: [all] }
+
+  Supplier:
+    description: Someone who bills us. What we owe is the sum of their postings to the payables account.
+    menu: { group: Purchases, order: 240 }
+    label: "{code} {name}"
+    fields:
+      code: { type: text, unique: true, searchable: true, code: { from: name, length: 4, drop: [SDN, BHD, BERHAD, PLT, ENTERPRISE] } }
+      name: { type: text, required: true, searchable: true }
+      reg_no: { type: text, label: Registration no. (SSM / IC) }
+      tin: { type: text, label: TIN, searchable: true }
+      sst_no: { type: text, label: SST no. }
+      contact_person: { type: text }
+      email: { type: email }
+      phone: { type: phone }
+      address: { type: text }
+      terms_days: { type: number, label: Credit terms (days), default: 30 }
+      bank_details: { type: text, label: Bank account for payments }
+      ap_account: { type: ref, entity: Account, label: Payables account, hint: "Filled with the default payables account when left empty" }
+      active: { type: bool, default: true }
+    computed:
+      net: { type: money, currency: MYR, rollup: { entity: Posting, via: supplier, op: sum, field: net, store: true } }
+      balance: { type: money, currency: MYR, label: Balance we owe, expr: "-coalesce(net, 0)" }
+      open_bills: { type: number, rollup: { entity: PurchaseBill, via: supplier, op: count, where: "outstanding > 0" } }
+    list: [code, name, phone, terms_days, balance, open_bills, active]
+    card: { title: name, subtitle: [code, phone], amount: balance }
+    sort: code
+    sections:
+      - { title: Tax and e-invoice, fields: [reg_no, tin, sst_no] }
+      - { title: Payment, fields: [terms_days, bank_details, ap_account, balance] }
+    related:
+      bills: { title: Bills and notes, entity: PurchaseBill, via: supplier, sort: -date, limit: 10 }
+      payments: { title: Payments, entity: Payment, via: supplier, sort: -date, limit: 10 }
+      statement: { title: Account postings, entity: Posting, via: supplier, sort: -date, limit: 20 }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+      - { roles: [accountant], allow: [all] }
+
+  FiscalYear:
+    title: Financial year
+    description: >-
+      A financial year of twelve months. Opening it makes its twelve periods;
+      it can be closed once every period is closed.
+    menu: { group: General ledger, order: 480 }
+    label: code
+    fields:
+      code: { type: text, required: true, unique: true, label: Year, hint: "e.g. FY2026" }
+      starts: { type: date, required: true, label: First day, hint: "The first day of a month" }
+      status: { type: enum, values: [DRAFT, OPEN, CLOSED], default: DRAFT }
+      closed_by: { type: user }
+    computed:
+      period_count: { type: number, rollup: { entity: FiscalPeriod, via: fiscal_year, op: count } }
+      open_periods: { type: number, rollup: { entity: FiscalPeriod, via: fiscal_year, op: count, where: "status == 'OPEN'" } }
+      ends: { type: date, label: Last day, expr: "add_days(add_days(starts, 365), 0 - 1)" }
+    invariants:
+      - { id: first_of_month, expr: "date(starts, 'D') == '1'", message: "A financial year starts on the first day of a month" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, OPEN, CLOSED]
+      terminal: [CLOSED]
+      lock_terminal: true
+      transitions:
+        - name: open
+          title: Open the year
+          from: [DRAFT]
+          to: OPEN
+          guard: "period_count == 0"
+          creates:
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(starts, 'YYYY-MM')", no: "1" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 31), 'YYYY-MM')", no: "2" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 62), 'YYYY-MM')", no: "3" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 93), 'YYYY-MM')", no: "4" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 124), 'YYYY-MM')", no: "5" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 155), 'YYYY-MM')", no: "6" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 186), 'YYYY-MM')", no: "7" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 217), 'YYYY-MM')", no: "8" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 248), 'YYYY-MM')", no: "9" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 279), 'YYYY-MM')", no: "10" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 310), 'YYYY-MM')", no: "11" } }
+            - { entity: FiscalPeriod, data: { fiscal_year: "id", code: "date(add_days(starts, 341), 'YYYY-MM')", no: "12" } }
+        - name: close
+          title: Close the year
+          from: [OPEN]
+          to: CLOSED
+          roles: [finance_manager]
+          guard: "open_periods == 0"
+          message: "Close every period of the year first (post the closing journal to retained earnings before closing the last one)"
+          set: { closed_by: current_owner }
+    list: [code, starts, ends, open_periods, status]
+    sort: -starts
+    related:
+      periods: { title: Periods, entity: FiscalPeriod, via: fiscal_year, sort: code, limit: 12 }
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [finance_manager], allow: [all] }
+
+  FiscalPeriod:
+    title: Period
+    description: >-
+      One month of a financial year. Documents dated in it post into it; once
+      closed nothing more can be posted or voided in that month.
+    menu: { group: General ledger, order: 490 }
+    label: code
+    fields:
+      fiscal_year: { type: ref, entity: FiscalYear, required: true, part_of: true }
+      code: { type: text, required: true, unique: true, label: Month, hint: "YYYY-MM" }
+      no: { type: number, label: Period no. }
+      status: { type: enum, values: [OPEN, CLOSED], default: OPEN }
+      closed_by: { type: user }
+      closed_at: { type: datetime }
+    computed:
+      debit: { type: money, currency: MYR, rollup: { entity: Posting, via: period, op: sum, field: debit, store: true } }
+      credit: { type: money, currency: MYR, rollup: { entity: Posting, via: period, op: sum, field: credit, store: true } }
+      postings: { type: number, rollup: { entity: Posting, via: period, op: count, store: true } }
+      balanced: { type: bool, expr: "round(coalesce(debit, 0) - coalesce(credit, 0), 2) == 0" }
+    invariants:
+      - { id: code_format, expr: "matches(code, '^[0-9]{4}-(0[1-9]|1[0-2])$')", message: "The month is written YYYY-MM" }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, CLOSED]
+      transitions:
+        - { name: close, title: Close period, from: [OPEN], to: CLOSED, roles: [finance_manager], set: { closed_by: current_owner, closed_at: now } }
+        - { name: reopen, title: Reopen period, from: [CLOSED], to: OPEN, roles: [finance_manager], guard: "fiscal_year.status == 'OPEN'", message: "The financial year is closed" }
+    list: [code, no, fiscal_year, postings, debit, credit, balanced, status]
+    sort: code
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [finance_manager], allow: [all] }
+
+  # ================================================================ sales
+  SalesInvoice:
+    title: Sales invoice
+    description: >-
+      An invoice, debit note or credit note to a customer. Issuing it gives it
+      its number and posts it: the total to the customer's receivables, each
+      line to its sales account and the SST to the tax account. Once issued it
+      is locked; correct it with a credit note, or void it while nothing is
+      paid or credited.
+    menu: { group: Sales, order: 100 }
+    label: "{number|or:DRAFT} {customer.name}"
+    fields:
+      number: { type: text, searchable: true, numbering: { pattern: "{kind|map:INVOICE=IV,DEBIT_NOTE=DN,CREDIT_NOTE=CN}-{yyyy}-{seq:5}", on: issue } }
+      kind: { type: enum, values: [INVOICE, DEBIT_NOTE, CREDIT_NOTE], default: INVOICE }
+      customer: { type: ref, entity: Customer, required: true }
+      date: { type: date, required: true, default: today }
+      due_date: { type: date, label: Due date, hint: "Leave empty to use the customer's credit terms" }
+      reference: { type: text, label: Customer PO / reference, searchable: true }
+      against: { type: ref, entity: SalesInvoice, label: Against invoice, hint: "For a credit or debit note: the invoice it corrects" }
+      notes: { type: text }
+      period: { type: ref, entity: FiscalPeriod, hint: "Filled from the date" }
+      company: { type: ref, entity: CompanyProfile, hint: "Filled in by itself" }
+      issued_by: { type: user }
+      issued_at: { type: datetime }
+      void_reason: { type: text }
+      status: { type: enum, values: [DRAFT, ISSUED, VOID], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: SalesInvoiceLine, via: invoice, op: count } }
+      unposted_lines: { type: number, label: Lines without an account, rollup: { entity: SalesInvoiceLine, via: invoice, op: count, where: "post_account == null" } }
+      subtotal: { type: money, currency: MYR, rollup: { entity: SalesInvoiceLine, via: invoice, op: sum, field: amount } }
+      tax_total: { type: money, currency: MYR, label: SST, rollup: { entity: SalesInvoiceLine, via: invoice, op: sum, field: tax } }
+      total: { type: money, currency: MYR, expr: "round(coalesce(subtotal, 0) + coalesce(tax_total, 0), 2)" }
+      paid: { type: money, currency: MYR, rollup: { entity: ReceiptLine, via: invoice, op: sum, field: amount, where: "receipt_status == 'POSTED'" } }
+      credited: { type: money, currency: MYR, rollup: { entity: SalesInvoice, via: against, op: sum, field: total, where: "kind == 'CREDIT_NOTE' && status == 'ISSUED'" } }
+      debited: { type: money, currency: MYR, rollup: { entity: SalesInvoice, via: against, op: sum, field: total, where: "kind == 'DEBIT_NOTE' && status == 'ISSUED'" } }
+      outstanding: { type: money, currency: MYR, expr: "if(status == 'ISSUED' && kind != 'CREDIT_NOTE', round(total - coalesce(paid, 0) - coalesce(credited, 0), 2), 0)" }
+      payment_status: { type: text, label: Payment, expr: "if(status != 'ISSUED' || kind == 'CREDIT_NOTE', '', if(outstanding <= 0, 'PAID', if(coalesce(paid, 0) + coalesce(credited, 0) > 0, 'PART_PAID', 'UNPAID')))" }
+      due_on: { type: date, label: Due, expr: "coalesce(due_date, add_days(date, customer.terms_days))" }
+      days_overdue: { type: number, expr: "if(outstanding > 0, max(days_between(due_on, today()), 0), 0)" }
+      age: { type: text, label: Ageing, expr: "if(outstanding <= 0, '', if(days_overdue == 0, '0 CURRENT', if(days_overdue <= 30, '1 1-30 DAYS', if(days_overdue <= 60, '2 31-60 DAYS', if(days_overdue <= 90, '3 61-90 DAYS', '4 OVER 90 DAYS')))))" }
+      customer_name: { type: text, expr: "customer.name" }
+      customer_address: { type: text, expr: "customer.address" }
+      customer_reg: { type: text, expr: "customer.reg_no" }
+      customer_tin: { type: text, expr: "customer.tin" }
+      customer_sst: { type: text, expr: "customer.sst_no" }
+      against_no: { type: text, expr: "against.number" }
+      title_text: { type: text, expr: "if(kind == 'CREDIT_NOTE', 'CREDIT NOTE', if(kind == 'DEBIT_NOTE', 'DEBIT NOTE', if(tax_total > 0, 'TAX INVOICE', 'INVOICE')))" }
+      co_name: { type: text, expr: "company.name" }
+      co_reg: { type: text, expr: "company.reg_no" }
+      co_tin: { type: text, expr: "company.tin" }
+      co_sst: { type: text, expr: "company.sst_no" }
+      co_address: { type: text, expr: "company.address" }
+      co_contact: { type: text, expr: "trim(coalesce(company.phone, '') + '  ' + coalesce(company.email, ''))" }
+      co_bank: { type: text, expr: "company.bank_details" }
+    invariants:
+      - { id: note_against, expr: "kind == 'INVOICE' || against == null || (against.customer == customer && against.kind == 'INVOICE')", message: "A note corrects an invoice of the same customer" }
+      - { id: invoice_not_against, expr: "kind != 'INVOICE' || against == null", message: "Only credit and debit notes are against an invoice" }
+      - { id: due_after_date, expr: "due_date == null || due_date >= date", message: "The due date cannot be before the invoice date" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, ISSUED, VOID]
+      terminal: [VOID]
+      lock_terminal: true
+      lock_states: [ISSUED]
+      transitions:
+        - name: issue
+          title: Issue and post
+          from: [DRAFT]
+          to: ISSUED
+          guard: >-
+            line_count > 0 && total > 0 && unposted_lines == 0
+            && period != null && period.status == 'OPEN' && period.code == date(date, 'YYYY-MM')
+            && customer.ar_account != null
+            && (kind != 'CREDIT_NOTE' || against == null || total <= against.outstanding)
+          message: "Add lines with an account and a total above zero; the date's period must be open (wait a moment after changing the date while the period is filled in), the customer needs a receivables account, and a credit note cannot be more than what is still owed on its invoice"
+          set: { issued_by: current_owner, issued_at: now }
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "customer.ar_account", category: "customer.ar_account.category", debit: "if(kind == 'CREDIT_NOTE', 0, total)", credit: "if(kind == 'CREDIT_NOTE', total, 0)", net: "if(kind == 'CREDIT_NOTE', 0 - total, total)", source: "'SALES'", sales_invoice: "id", customer: "customer", reference: "number", description: "customer.name" }
+            - entity: Posting
+              for_each: { entity: SalesInvoiceLine, via: invoice, where: "amount != 0" }
+              data: { date: "invoice.date", period: "invoice.period", account: "post_account", category: "post_category", debit: "if(sign < 0, amount, 0)", credit: "if(sign < 0, 0, amount)", net: "0 - sign * amount", source: "'SALES'", sales_invoice: "invoice", reference: "invoice.number", description: "description_text", tax_code: "tax_code_used", tax_base: "sign * amount", tax_amount: "sign * tax" }
+            - entity: Posting
+              for_each: { entity: SalesInvoiceLine, via: invoice, where: "tax != 0" }
+              data: { date: "invoice.date", period: "invoice.period", account: "tax_account", category: "tax_category", debit: "if(sign < 0, tax, 0)", credit: "if(sign < 0, 0, tax)", net: "0 - sign * tax", source: "'SALES'", sales_invoice: "invoice", reference: "invoice.number", description: "'SST ' + tax_label" }
+        - name: void
+          title: Void
+          from: [ISSUED]
+          to: VOID
+          roles: [accountant]
+          inputs: [void_reason]
+          guard: "trim(void_reason) != '' && coalesce(paid, 0) == 0 && coalesce(credited, 0) == 0 && coalesce(debited, 0) == 0 && period.status == 'OPEN'"
+          message: "Give a reason. Only an invoice with nothing paid, credited or debited against it, in an open period, can be voided; otherwise issue a credit note"
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "customer.ar_account", category: "customer.ar_account.category", debit: "if(kind == 'CREDIT_NOTE', total, 0)", credit: "if(kind == 'CREDIT_NOTE', 0, total)", net: "if(kind == 'CREDIT_NOTE', total, 0 - total)", source: "'SALES'", sales_invoice: "id", customer: "customer", reference: "number", description: "'VOID ' + void_reason", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: SalesInvoiceLine, via: invoice, where: "amount != 0" }
+              data: { date: "invoice.date", period: "invoice.period", account: "post_account", category: "post_category", debit: "if(sign < 0, 0, amount)", credit: "if(sign < 0, amount, 0)", net: "sign * amount", source: "'SALES'", sales_invoice: "invoice", reference: "invoice.number", description: "'VOID ' + description_text", tax_code: "tax_code_used", tax_base: "0 - sign * amount", tax_amount: "0 - sign * tax", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: SalesInvoiceLine, via: invoice, where: "tax != 0" }
+              data: { date: "invoice.date", period: "invoice.period", account: "tax_account", category: "tax_category", debit: "if(sign < 0, 0, tax)", credit: "if(sign < 0, tax, 0)", net: "sign * tax", source: "'SALES'", sales_invoice: "invoice", reference: "invoice.number", description: "'VOID SST ' + tax_label", reversal: "true" }
+    list: [number, date, kind, customer, reference, total, outstanding, due_on, payment_status, status]
+    card: { title: customer_name, subtitle: [number, due_on], amount: total, badge: status, meta: [outstanding] }
+    sort: -date
+    form: [kind, customer, date, due_date, reference, against, notes]
+    sections:
+      - { title: Totals, fields: [subtotal, tax_total, total, paid, credited, debited, outstanding, payment_status, days_overdue] }
+      - { title: Posting, fields: [period, issued_by, issued_at, void_reason], folded: true }
+    related:
+      receipts: { title: Receipts against it, entity: ReceiptLine, via: invoice }
+      notes: { title: Credit and debit notes, entity: SalesInvoice, via: against }
+    create_from:
+      record_receipt:
+        title: Record receipt
+        when: "status == 'ISSUED' && kind != 'CREDIT_NOTE' && outstanding > 0"
+        create: Receipt
+        fill: { customer: customer, date: today(), description: "'Payment for ' + number" }
+        line:
+          entity: ReceiptLine
+          fill: { kind: "'INVOICE'", invoice: id, amount: outstanding }
+      credit_note:
+        title: Credit note
+        when: "status == 'ISSUED' && kind == 'INVOICE' && outstanding > 0"
+        create: SalesInvoice
+        fill: { kind: "'CREDIT_NOTE'", customer: customer, against: id, date: today(), reference: number }
+    documents:
+      invoice:
+        title: Invoice
+        audience: customer
+        lines: { entity: SalesInvoiceLine, via: invoice, sort: position }
+        filename: "{number}.pdf"
+        freeze_on: issue
+        page: { size: A4, margin: 14mm, footer: "{number|or:DRAFT}  ·  Page {page} of {pages}" }
+        style: { color: "#1f3a5f" }
+        layout:
+          - header: { title: "{title_text}", text: ["**{co_name}**", "Reg. no. {co_reg}", "{co_address}", "{co_contact}", "TIN {co_tin}", "SST no. {co_sst}"], rule: true }
+          - boxes:
+              - { title: BILL TO, width: 2, text: ["**{customer_name}**", "{customer_address}", "Reg. no. {customer_reg}", "TIN {customer_tin}", "SST no. {customer_sst}"] }
+              - { title: "NUMBER", text: ["**{number|or:DRAFT}**", "Date {date|DD/MM/YYYY}", "Due {due_on|DD/MM/YYYY}"], then: { title: REFERENCE, text: ["{reference}", "Against {against_no}"] } }
+          - table:
+              rows: lines
+              columns:
+                - { title: "#", value: position, width: 8mm }
+                - { title: DESCRIPTION, value: description_text, width: 4 }
+                - { title: QTY, value: qty, align: right }
+                - { title: UNIT PRICE, value: price, money: true }
+                - { title: DISC %, value: discount_pct, align: right }
+                - { title: AMOUNT, value: amount, money: true }
+                - { title: TAX, value: tax_label }
+                - { title: SST, value: tax, money: true }
+              total:
+                - { label: SUBTOTAL, sums: { amount: subtotal } }
+                - { label: SST, sums: { tax: tax_total }, when: "tax_total > 0" }
+                - { label: "TOTAL (MYR)", sums: { amount: total }, bold: true }
+          - text: "{notes}"
+          - box: { title: PAYMENT, text: ["{co_bank}"], when: "kind != 'CREDIT_NOTE'" }
+          - text: { text: "This is a computer-generated document. No signature is required.", size: 7.5 }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [clerk], allow: [delete], where: "status == 'DRAFT'" }
+      - { roles: [auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+
+  SalesInvoiceLine:
+    title: Invoice line
+    menu: false
+    fields:
+      invoice: { type: ref, entity: SalesInvoice, required: true, part_of: true }
+      position: { type: number, default: 1, label: "#" }
+      item: { type: ref, entity: Item }
+      description: { type: text, hint: "Leave empty to use the item's description" }
+      qty: { type: number, default: 1, label: Quantity }
+      unit_price: { type: money, currency: MYR, hint: "Leave empty to use the item's selling price" }
+      discount_pct: { type: number, label: Discount (%), default: 0 }
+      account: { type: ref, entity: Account, label: Sales account, hint: "Leave empty to use the item's sales account" }
+      tax_code: { type: ref, entity: TaxCode, hint: "Leave empty to use the item's sales tax code" }
+    computed:
+      price: { type: money, currency: MYR, label: Unit price, expr: "coalesce(unit_price, item.unit_price, 0)" }
+      description_text: { type: text, label: Description, expr: "if(trim(description) != '', description, item.description)" }
+      post_account: { type: ref, entity: Account, label: Posts to, expr: "coalesce(account, item.sales_account)" }
+      tax_code_used: { type: ref, entity: TaxCode, label: Tax, expr: "coalesce(tax_code, item.sales_tax)" }
+      # a computed link cannot be followed, so each value the posting needs is read through the stored links
+      post_category: { type: text, expr: "if(account != null, account.category, item.sales_account.category)" }
+      tax_label: { type: text, label: Tax code, expr: "if(tax_code != null, tax_code.code, item.sales_tax.code)" }
+      tax_account: { type: ref, entity: Account, expr: "if(tax_code != null, tax_code.account, item.sales_tax.account)" }
+      tax_category: { type: text, expr: "if(tax_code != null, tax_code.account.category, item.sales_tax.account.category)" }
+      tax_usage: { type: text, expr: "if(tax_code != null, tax_code.usage, item.sales_tax.usage)" }
+      rate: { type: number, expr: "coalesce(if(tax_code != null, tax_code.rate, item.sales_tax.rate), 0)" }
+      amount: { type: money, currency: MYR, expr: "round(qty * price * (1 - coalesce(discount_pct, 0) / 100), 2)" }
+      tax: { type: money, currency: MYR, label: SST, expr: "round(amount * rate / 100, 2)" }
+      line_total: { type: money, currency: MYR, expr: "amount + tax" }
+      sign: { type: number, expr: "if(invoice.kind == 'CREDIT_NOTE', -1, 1)" }
+    invariants:
+      - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
+      - { id: price_not_negative, expr: "price >= 0", message: "The unit price cannot be negative" }
+      - { id: discount_range, expr: "coalesce(discount_pct, 0) >= 0 && coalesce(discount_pct, 0) <= 100", message: "Discount is a percentage from 0 to 100" }
+      - { id: supply_tax_code, expr: "tax_code_used == null || tax_usage == 'SUPPLY'", message: "Use a sales (SUPPLY) tax code on an invoice line" }
+      - { id: needs_description, expr: "trim(coalesce(description_text, '')) != ''", message: "Give a description or choose an item" }
+    list: [position, item, description_text, qty, price, discount_pct, amount, tax_label, tax, post_account]
+    sort: position
+    access:
+      - { roles: [clerk], allow: [all] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+
+  Receipt:
+    title: Receipt
+    description: >-
+      Money received into a bank or cash account: a customer paying invoices,
+      a deposit in advance, or other income. Posting it debits the bank and
+      credits the customer's receivables or the income account.
+    menu: { group: Cash and bank, order: 300 }
+    label: "{number|or:DRAFT} {customer.name}"
+    fields:
+      number: { type: text, searchable: true, label: Receipt no., numbering: { pattern: "OR-{yyyy}-{seq:5}", on: post } }
+      customer: { type: ref, entity: Customer }
+      date: { type: date, required: true, default: today }
+      bank_account: { type: ref, entity: Account, required: true, label: Received into }
+      method: { type: enum, values: [TRANSFER, CHEQUE, CASH, CARD, EWALLET], default: TRANSFER }
+      reference: { type: text, label: Cheque / transaction no., searchable: true }
+      description: { type: text }
+      period: { type: ref, entity: FiscalPeriod, hint: "Filled from the date" }
+      company: { type: ref, entity: CompanyProfile, hint: "Filled in by itself" }
+      posted_by: { type: user }
+      void_reason: { type: text }
+      status: { type: enum, values: [DRAFT, POSTED, VOID], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: count } }
+      amount: { type: money, currency: MYR, rollup: { entity: ReceiptLine, via: receipt, op: sum, field: line_total } }
+      receivable_lines: { type: number, rollup: { entity: ReceiptLine, via: receipt, op: count, where: "kind != 'INCOME'" } }
+      over_lines: { type: number, label: Lines over what is owed, rollup: { entity: ReceiptLine, via: receipt, op: count, where: "over" } }
+      cleared_lines: { type: number, rollup: { entity: Posting, via: receipt, op: count, where: "cleared > 0" } }
+      customer_name: { type: text, expr: "customer.name" }
+      bank_name: { type: text, expr: "bank_account.name" }
+      co_name: { type: text, expr: "company.name" }
+      co_reg: { type: text, expr: "company.reg_no" }
+      co_address: { type: text, expr: "company.address" }
+    invariants:
+      - { id: bank_account, expr: "bank_account.category == 'BANK'", message: "Receive into a bank or cash account" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, POSTED, VOID]
+      terminal: [VOID]
+      lock_terminal: true
+      lock_states: [POSTED]
+      transitions:
+        - name: post
+          title: Post receipt
+          from: [DRAFT]
+          to: POSTED
+          guard: >-
+            line_count > 0 && amount > 0 && over_lines == 0
+            && period != null && period.status == 'OPEN' && period.code == date(date, 'YYYY-MM')
+            && (receivable_lines == 0 || (customer != null && customer.ar_account != null))
+          message: "Add lines above zero, none more than its invoice still owes; the date's period must be open, and receipts from a customer need the customer and their receivables account"
+          set: { posted_by: current_owner }
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "bank_account", category: "'BANK'", debit: "amount", net: "amount", source: "'RECEIPT'", receipt: "id", reference: "number", description: "coalesce(customer.name, description)" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "kind != 'INCOME'" }
+              data: { date: "receipt.date", period: "receipt.period", account: "receipt.customer.ar_account", category: "'RECEIVABLE'", credit: "amount", net: "0 - amount", source: "'RECEIPT'", receipt: "receipt", customer: "receipt.customer", reference: "receipt.number", description: "if(kind == 'INVOICE', 'Payment ' + invoice.number, 'Advance')" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "kind == 'INCOME'" }
+              data: { date: "receipt.date", period: "receipt.period", account: "account", category: "account.category", credit: "amount", net: "0 - amount", source: "'RECEIPT'", receipt: "receipt", reference: "receipt.number", description: "description", tax_code: "tax_code", tax_base: "amount", tax_amount: "tax" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "tax != 0" }
+              data: { date: "receipt.date", period: "receipt.period", account: "tax_code.account", category: "tax_code.account.category", credit: "tax", net: "0 - tax", source: "'RECEIPT'", receipt: "receipt", reference: "receipt.number", description: "'SST ' + tax_code.code" }
+        - name: void
+          title: Void
+          from: [POSTED]
+          to: VOID
+          roles: [accountant]
+          inputs: [void_reason]
+          guard: "trim(void_reason) != '' && period.status == 'OPEN' && cleared_lines == 0"
+          message: "Give a reason; the period must be open and the receipt not yet cleared in a bank reconciliation"
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "bank_account", category: "'BANK'", credit: "amount", net: "0 - amount", source: "'RECEIPT'", receipt: "id", reference: "number", description: "'VOID ' + void_reason", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "kind != 'INCOME'" }
+              data: { date: "receipt.date", period: "receipt.period", account: "receipt.customer.ar_account", category: "'RECEIVABLE'", debit: "amount", net: "amount", source: "'RECEIPT'", receipt: "receipt", customer: "receipt.customer", reference: "receipt.number", description: "'VOID'", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "kind == 'INCOME'" }
+              data: { date: "receipt.date", period: "receipt.period", account: "account", category: "account.category", debit: "amount", net: "amount", source: "'RECEIPT'", receipt: "receipt", reference: "receipt.number", description: "'VOID ' + description", tax_code: "tax_code", tax_base: "0 - amount", tax_amount: "0 - tax", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: ReceiptLine, via: receipt, where: "tax != 0" }
+              data: { date: "receipt.date", period: "receipt.period", account: "tax_code.account", category: "tax_code.account.category", debit: "tax", net: "tax", source: "'RECEIPT'", receipt: "receipt", reference: "receipt.number", description: "'VOID SST'", reversal: "true" }
+    list: [number, date, customer, bank_account, method, reference, amount, status]
+    card: { title: customer_name, subtitle: [number, reference], amount: amount, badge: status }
+    sort: -date
+    form: [customer, date, bank_account, method, reference, description]
+    documents:
+      official_receipt:
+        title: Official receipt
+        audience: customer
+        lines: { entity: ReceiptLine, via: receipt }
+        filename: "{number}.pdf"
+        freeze_on: post
+        page: { size: A5, margin: 10mm }
+        style: { color: "#1f3a5f" }
+        layout:
+          - header: { title: OFFICIAL RECEIPT, text: ["**{co_name}**", "Reg. no. {co_reg}", "{co_address}"], rule: true }
+          - boxes:
+              - { title: RECEIVED FROM, width: 2, text: ["**{customer_name}**", "{description}"] }
+              - { title: "RECEIPT NO.", text: ["**{number|or:DRAFT}**", "{date|DD/MM/YYYY}"], then: { title: PAID BY, text: ["{method}", "{reference}"] } }
+          - table:
+              rows: lines
+              columns:
+                - { title: FOR, value: for_text, width: 4 }
+                - { title: AMOUNT, value: line_total, money: true }
+              total: { label: "TOTAL RECEIVED (MYR)", sums: { line_total: amount }, bold: true }
+          - text: { text: "This is a computer-generated receipt. No signature is required.", size: 7.5 }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [clerk], allow: [delete], where: "status == 'DRAFT'" }
+      - { roles: [auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+
+  ReceiptLine:
+    title: Receipt line
+    menu: false
+    fields:
+      receipt: { type: ref, entity: Receipt, required: true, part_of: true }
+      kind: { type: enum, values: [INVOICE, ADVANCE, INCOME], default: INVOICE, hint: "INVOICE: pays an invoice. ADVANCE: a deposit kept on the customer's account. INCOME: other money received, to an income account" }
+      invoice: { type: ref, entity: SalesInvoice }
+      account: { type: ref, entity: Account, label: Income account }
+      tax_code: { type: ref, entity: TaxCode }
+      description: { type: text }
+      amount: { type: money, currency: MYR, required: true }
+    computed:
+      receipt_status: { type: text, expr: "receipt.status" }
+      tax: { type: money, currency: MYR, label: SST, expr: "round(amount * coalesce(tax_code.rate, 0) / 100, 2)" }
+      line_total: { type: money, currency: MYR, label: Total, expr: "amount + tax" }
+      invoice_outstanding: { type: money, currency: MYR, label: Still owed, expr: "invoice.outstanding" }
+      over: { type: bool, expr: "kind == 'INVOICE' && receipt.status == 'DRAFT' && amount > coalesce(invoice.outstanding, 0) + 0.001" }
+      for_text: { type: text, expr: "if(kind == 'INVOICE', 'Invoice ' + invoice.number, if(kind == 'ADVANCE', 'Advance payment', if(trim(description) != '', description, account.name)))" }
+    invariants:
+      - { id: amount_positive, expr: "amount > 0", message: "The amount must be more than zero" }
+      - { id: invoice_line, expr: "(kind == 'INVOICE') == (invoice != null)", message: "Choose the invoice paid, only on an INVOICE line" }
+      - { id: income_line, expr: "(kind == 'INCOME') == (account != null)", message: "Choose the income account, only on an INCOME line" }
+      - { id: tax_on_income, expr: "tax_code == null || (kind == 'INCOME' && tax_code.usage == 'SUPPLY')", message: "Only an INCOME line takes a sales tax code" }
+      - { id: invoice_of_customer, expr: "invoice == null || (invoice.customer == receipt.customer && invoice.status == 'ISSUED' && invoice.kind != 'CREDIT_NOTE')", message: "Pay an issued invoice or debit note of this receipt's customer" }
+      - { id: income_account, expr: "account == null || account.type in ['INCOME', 'LIABILITY', 'EQUITY']", message: "Other money received goes to an income, liability or equity account" }
+    list: [kind, invoice, account, description, amount, tax, line_total, invoice_outstanding]
+    access:
+      - { roles: [clerk], allow: [all] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+
+  # ================================================================ purchases
+  PurchaseBill:
+    title: Supplier bill
+    description: >-
+      A supplier's invoice or credit note, entered as it arrived. Posting it
+      credits the supplier's payables and debits each line's expense or asset
+      account; SST paid is part of the cost unless its tax code names an account.
+    menu: { group: Purchases, order: 200 }
+    label: "{number|or:DRAFT} {supplier_ref}"
+    unique: [supplier, supplier_ref, kind]
+    fields:
+      number: { type: text, searchable: true, label: Our ref., numbering: { pattern: "{kind|map:BILL=PB,CREDIT_NOTE=SC}-{yyyy}-{seq:5}", on: post } }
+      kind: { type: enum, values: [BILL, CREDIT_NOTE], default: BILL }
+      supplier: { type: ref, entity: Supplier, required: true }
+      supplier_ref: { type: text, required: true, searchable: true, label: Supplier's invoice no. }
+      date: { type: date, required: true, default: today, label: Invoice date }
+      due_date: { type: date, hint: "Leave empty to use the supplier's credit terms" }
+      against: { type: ref, entity: PurchaseBill, label: Against bill }
+      notes: { type: text }
+      attachment: { type: file, label: Supplier's invoice (scan or PDF), accept: [pdf, image] }
+      period: { type: ref, entity: FiscalPeriod, hint: "Filled from the date" }
+      entered_by: { type: user, default: current_user }
+      posted_by: { type: user }
+      void_reason: { type: text }
+      status: { type: enum, values: [DRAFT, POSTED, VOID], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: PurchaseBillLine, via: bill, op: count } }
+      subtotal: { type: money, currency: MYR, rollup: { entity: PurchaseBillLine, via: bill, op: sum, field: amount } }
+      tax_total: { type: money, currency: MYR, label: SST, rollup: { entity: PurchaseBillLine, via: bill, op: sum, field: tax } }
+      total: { type: money, currency: MYR, expr: "round(coalesce(subtotal, 0) + coalesce(tax_total, 0), 2)" }
+      paid: { type: money, currency: MYR, rollup: { entity: PaymentLine, via: bill, op: sum, field: amount, where: "payment_status == 'POSTED'" } }
+      credited: { type: money, currency: MYR, rollup: { entity: PurchaseBill, via: against, op: sum, field: total, where: "kind == 'CREDIT_NOTE' && status == 'POSTED'" } }
+      outstanding: { type: money, currency: MYR, expr: "if(status == 'POSTED' && kind == 'BILL', round(total - coalesce(paid, 0) - coalesce(credited, 0), 2), 0)" }
+      payment_status: { type: text, label: Payment, expr: "if(status != 'POSTED' || kind != 'BILL', '', if(outstanding <= 0, 'PAID', if(coalesce(paid, 0) + coalesce(credited, 0) > 0, 'PART_PAID', 'UNPAID')))" }
+      due_on: { type: date, label: Due, expr: "coalesce(due_date, add_days(date, supplier.terms_days))" }
+      days_overdue: { type: number, expr: "if(outstanding > 0, max(days_between(due_on, today()), 0), 0)" }
+      age: { type: text, label: Ageing, expr: "if(outstanding <= 0, '', if(days_overdue == 0, '0 CURRENT', if(days_overdue <= 30, '1 1-30 DAYS', if(days_overdue <= 60, '2 31-60 DAYS', if(days_overdue <= 90, '3 61-90 DAYS', '4 OVER 90 DAYS')))))" }
+      supplier_name: { type: text, expr: "supplier.name" }
+    invariants:
+      - { id: note_against, expr: "kind == 'BILL' || against == null || (against.supplier == supplier && against.kind == 'BILL')", message: "A credit note corrects a bill of the same supplier" }
+      - { id: bill_not_against, expr: "kind != 'BILL' || against == null", message: "Only a credit note is against a bill" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, POSTED, VOID]
+      terminal: [VOID]
+      lock_terminal: true
+      lock_states: [POSTED]
+      transitions:
+        - name: post
+          title: Post bill
+          from: [DRAFT]
+          to: POSTED
+          roles: [accountant]
+          guard: >-
+            line_count > 0 && total > 0
+            && period != null && period.status == 'OPEN' && period.code == date(date, 'YYYY-MM')
+            && supplier.ap_account != null
+            && (kind != 'CREDIT_NOTE' || against == null || total <= against.outstanding)
+          message: "Add lines with a total above zero; the date's period must be open, the supplier needs a payables account, and a credit note cannot be more than the bill still owes"
+          set: { posted_by: current_owner }
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "supplier.ap_account", category: "supplier.ap_account.category", debit: "if(kind == 'CREDIT_NOTE', total, 0)", credit: "if(kind == 'CREDIT_NOTE', 0, total)", net: "if(kind == 'CREDIT_NOTE', total, 0 - total)", source: "'PURCHASE'", purchase_bill: "id", supplier: "supplier", reference: "number", description: "supplier.name + ' ' + supplier_ref" }
+            - entity: Posting
+              for_each: { entity: PurchaseBillLine, via: bill, where: "cost != 0" }
+              data: { date: "bill.date", period: "bill.period", account: "account", category: "account.category", debit: "if(sign < 0, 0, cost)", credit: "if(sign < 0, cost, 0)", net: "sign * cost", source: "'PURCHASE'", purchase_bill: "bill", reference: "bill.number", description: "description", tax_code: "tax_code", tax_base: "sign * amount", tax_amount: "sign * tax" }
+            - entity: Posting
+              for_each: { entity: PurchaseBillLine, via: bill, where: "claimable_tax != 0" }
+              data: { date: "bill.date", period: "bill.period", account: "tax_code.account", category: "tax_code.account.category", debit: "if(sign < 0, 0, claimable_tax)", credit: "if(sign < 0, claimable_tax, 0)", net: "sign * claimable_tax", source: "'PURCHASE'", purchase_bill: "bill", reference: "bill.number", description: "'SST ' + tax_code.code" }
+        - name: void
+          title: Void
+          from: [POSTED]
+          to: VOID
+          roles: [accountant]
+          inputs: [void_reason]
+          guard: "trim(void_reason) != '' && coalesce(paid, 0) == 0 && coalesce(credited, 0) == 0 && period.status == 'OPEN'"
+          message: "Give a reason. Only a bill with nothing paid or credited against it, in an open period, can be voided"
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "supplier.ap_account", category: "supplier.ap_account.category", debit: "if(kind == 'CREDIT_NOTE', 0, total)", credit: "if(kind == 'CREDIT_NOTE', total, 0)", net: "if(kind == 'CREDIT_NOTE', 0 - total, total)", source: "'PURCHASE'", purchase_bill: "id", supplier: "supplier", reference: "number", description: "'VOID ' + void_reason", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: PurchaseBillLine, via: bill, where: "cost != 0" }
+              data: { date: "bill.date", period: "bill.period", account: "account", category: "account.category", debit: "if(sign < 0, cost, 0)", credit: "if(sign < 0, 0, cost)", net: "0 - sign * cost", source: "'PURCHASE'", purchase_bill: "bill", reference: "bill.number", description: "'VOID ' + description", tax_code: "tax_code", tax_base: "0 - sign * amount", tax_amount: "0 - sign * tax", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: PurchaseBillLine, via: bill, where: "claimable_tax != 0" }
+              data: { date: "bill.date", period: "bill.period", account: "tax_code.account", category: "tax_code.account.category", debit: "if(sign < 0, claimable_tax, 0)", credit: "if(sign < 0, 0, claimable_tax)", net: "0 - sign * claimable_tax", source: "'PURCHASE'", purchase_bill: "bill", reference: "bill.number", description: "'VOID SST'", reversal: "true" }
+    list: [number, date, supplier, supplier_ref, total, outstanding, due_on, payment_status, status]
+    card: { title: supplier_name, subtitle: [supplier_ref, due_on], amount: total, badge: status, meta: [outstanding] }
+    sort: -date
+    form: [kind, supplier, supplier_ref, date, due_date, against, notes, attachment]
+    sections:
+      - { title: Totals, fields: [subtotal, tax_total, total, paid, credited, outstanding, payment_status, days_overdue] }
+      - { title: Posting, fields: [period, entered_by, posted_by, void_reason], folded: true }
+    related:
+      payments: { title: Payments against it, entity: PaymentLine, via: bill }
+    create_from:
+      pay_bill:
+        title: Pay this bill
+        when: "status == 'POSTED' && kind == 'BILL' && outstanding > 0"
+        create: Payment
+        fill: { supplier: supplier, date: today(), description: "'Payment for ' + supplier_ref" }
+        line:
+          entity: PaymentLine
+          fill: { kind: "'BILL'", bill: id, amount: outstanding }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [clerk], allow: [delete], where: "status == 'DRAFT'" }
+      - { roles: [auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+
+  PurchaseBillLine:
+    title: Bill line
+    menu: false
+    fields:
+      bill: { type: ref, entity: PurchaseBill, required: true, part_of: true }
+      position: { type: number, default: 1, label: "#" }
+      description: { type: text, required: true }
+      account: { type: ref, entity: Account, required: true, label: Expense / asset account }
+      amount: { type: money, currency: MYR, required: true, label: Amount before tax }
+      tax_code: { type: ref, entity: TaxCode }
+    computed:
+      tax: { type: money, currency: MYR, label: SST, expr: "round(amount * coalesce(tax_code.rate, 0) / 100, 2)" }
+      claimable_tax: { type: money, currency: MYR, expr: "if(tax_code.account != null, tax, 0)" }
+      cost: { type: money, currency: MYR, label: Posted to account, expr: "amount + tax - claimable_tax" }
+      sign: { type: number, expr: "if(bill.kind == 'CREDIT_NOTE', -1, 1)" }
+    invariants:
+      - { id: amount_positive, expr: "amount > 0", message: "The amount must be more than zero" }
+      - { id: purchase_tax_code, expr: "tax_code == null || tax_code.usage == 'PURCHASE'", message: "Use a PURCHASE tax code on a bill line" }
+      - { id: cost_account, expr: "account.type in ['EXPENSE', 'ASSET']", message: "A bill line goes to an expense or asset account" }
+    list: [position, description, account, amount, tax_code, tax, cost]
+    sort: position
+    access:
+      - { roles: [clerk], allow: [all] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+
+  Payment:
+    title: Payment
+    description: >-
+      Money paid out of a bank or cash account: supplier bills, an advance to a
+      supplier, or an expense paid directly. A clerk prepares it, a finance
+      manager approves it, and approval posts it.
+    menu: { group: Cash and bank, order: 310 }
+    label: "{number|or:DRAFT} {supplier.name}{payee}"
+    fields:
+      number: { type: text, searchable: true, label: Voucher no., numbering: { pattern: "PV-{yyyy}-{seq:5}", on: approve } }
+      supplier: { type: ref, entity: Supplier }
+      payee: { type: text, hint: "Who is paid, when it is not a supplier" }
+      date: { type: date, required: true, default: today }
+      bank_account: { type: ref, entity: Account, required: true, label: Paid from }
+      method: { type: enum, values: [TRANSFER, CHEQUE, CASH, CARD, EWALLET], default: TRANSFER }
+      reference: { type: text, label: Cheque / transaction no., searchable: true }
+      description: { type: text }
+      period: { type: ref, entity: FiscalPeriod, hint: "Filled from the date" }
+      company: { type: ref, entity: CompanyProfile, hint: "Filled in by itself" }
+      prepared_by: { type: user, default: current_user }
+      approved_by: { type: user }
+      reject_reason: { type: text }
+      void_reason: { type: text }
+      status: { type: enum, values: [DRAFT, SUBMITTED, POSTED, VOID], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: PaymentLine, via: payment, op: count } }
+      amount: { type: money, currency: MYR, rollup: { entity: PaymentLine, via: payment, op: sum, field: line_total } }
+      payable_lines: { type: number, rollup: { entity: PaymentLine, via: payment, op: count, where: "kind != 'EXPENSE'" } }
+      over_lines: { type: number, label: Lines over what is owed, rollup: { entity: PaymentLine, via: payment, op: count, where: "over" } }
+      cleared_lines: { type: number, rollup: { entity: Posting, via: payment, op: count, where: "cleared > 0" } }
+      payee_name: { type: text, label: Pay to, expr: "if(supplier != null, supplier.name, payee)" }
+      bank_name: { type: text, expr: "bank_account.name" }
+      co_name: { type: text, expr: "company.name" }
+      co_reg: { type: text, expr: "company.reg_no" }
+    invariants:
+      - { id: bank_account, expr: "bank_account.category == 'BANK'", message: "Pay from a bank or cash account" }
+      - { id: payee_named, expr: "supplier != null || trim(payee) != ''", message: "Choose the supplier or name the payee" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, SUBMITTED, POSTED, VOID]
+      terminal: [VOID]
+      lock_terminal: true
+      lock_states: [SUBMITTED, POSTED]
+      transitions:
+        - name: submit
+          title: Submit for approval
+          from: [DRAFT]
+          to: SUBMITTED
+          guard: "line_count > 0 && amount > 0 && over_lines == 0 && (payable_lines == 0 || (supplier != null && supplier.ap_account != null))"
+          message: "Add lines above zero, none more than its bill still owes; paying a supplier needs the supplier and their payables account"
+          set: { prepared_by: current_owner }
+        - name: approve
+          title: Approve and post
+          from: [SUBMITTED]
+          to: POSTED
+          roles: [finance_manager]
+          approval: true
+          guard: >-
+            prepared_by != user.name && over_lines == 0
+            && period != null && period.status == 'OPEN' && period.code == date(date, 'YYYY-MM')
+          message: "Someone other than the preparer approves; nothing may be paid over what a bill owes, and the date's period must be open"
+          set: { approved_by: current_owner }
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "bank_account", category: "'BANK'", credit: "amount", net: "0 - amount", source: "'PAYMENT'", payment: "id", reference: "number", description: "payee_name" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "kind != 'EXPENSE'" }
+              data: { date: "payment.date", period: "payment.period", account: "payment.supplier.ap_account", category: "'PAYABLE'", debit: "amount", net: "amount", source: "'PAYMENT'", payment: "payment", supplier: "payment.supplier", reference: "payment.number", description: "if(kind == 'BILL', 'Payment ' + bill.supplier_ref, 'Advance')" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "kind == 'EXPENSE'" }
+              data: { date: "payment.date", period: "payment.period", account: "account", category: "account.category", debit: "cost", net: "cost", source: "'PAYMENT'", payment: "payment", reference: "payment.number", description: "description", tax_code: "tax_code", tax_base: "amount", tax_amount: "tax" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "claimable_tax != 0" }
+              data: { date: "payment.date", period: "payment.period", account: "tax_code.account", category: "tax_code.account.category", debit: "claimable_tax", net: "claimable_tax", source: "'PAYMENT'", payment: "payment", reference: "payment.number", description: "'SST ' + tax_code.code" }
+        - name: reject
+          title: Send back
+          from: [SUBMITTED]
+          to: DRAFT
+          roles: [finance_manager]
+          inputs: [reject_reason]
+          guard: "trim(reject_reason) != ''"
+          message: "Say why it is sent back"
+          approval: { title: Send back }
+        - name: void
+          title: Void
+          from: [POSTED]
+          to: VOID
+          roles: [finance_manager]
+          inputs: [void_reason]
+          guard: "trim(void_reason) != '' && period.status == 'OPEN' && cleared_lines == 0"
+          message: "Give a reason; the period must be open and the payment not yet cleared in a bank reconciliation"
+          creates:
+            - entity: Posting
+              data: { date: "date", period: "period", account: "bank_account", category: "'BANK'", debit: "amount", net: "amount", source: "'PAYMENT'", payment: "id", reference: "number", description: "'VOID ' + void_reason", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "kind != 'EXPENSE'" }
+              data: { date: "payment.date", period: "payment.period", account: "payment.supplier.ap_account", category: "'PAYABLE'", credit: "amount", net: "0 - amount", source: "'PAYMENT'", payment: "payment", supplier: "payment.supplier", reference: "payment.number", description: "'VOID'", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "kind == 'EXPENSE'" }
+              data: { date: "payment.date", period: "payment.period", account: "account", category: "account.category", credit: "cost", net: "0 - cost", source: "'PAYMENT'", payment: "payment", reference: "payment.number", description: "'VOID ' + description", tax_code: "tax_code", tax_base: "0 - amount", tax_amount: "0 - tax", reversal: "true" }
+            - entity: Posting
+              for_each: { entity: PaymentLine, via: payment, where: "claimable_tax != 0" }
+              data: { date: "payment.date", period: "payment.period", account: "tax_code.account", category: "tax_code.account.category", credit: "claimable_tax", net: "0 - claimable_tax", source: "'PAYMENT'", payment: "payment", reference: "payment.number", description: "'VOID SST'", reversal: "true" }
+    list: [number, date, payee_name, bank_account, method, reference, amount, status]
+    card: { title: payee_name, subtitle: [number, reference], amount: amount, badge: status }
+    sort: -date
+    form: [supplier, payee, date, bank_account, method, reference, description]
+    documents:
+      voucher:
+        title: Payment voucher
+        audience: internal
+        lines: { entity: PaymentLine, via: payment }
+        filename: "{number}.pdf"
+        freeze_on: approve
+        page: { size: A5, margin: 10mm }
+        style: { color: "#1f3a5f" }
+        layout:
+          - header: { title: PAYMENT VOUCHER, text: ["**{co_name}**", "Reg. no. {co_reg}"], rule: true }
+          - boxes:
+              - { title: PAY TO, width: 2, text: ["**{payee_name}**", "{description}"] }
+              - { title: "VOUCHER NO.", text: ["**{number|or:DRAFT}**", "{date|DD/MM/YYYY}"], then: { title: PAID BY, text: ["{method} {reference}", "From {bank_name}"] } }
+          - table:
+              rows: lines
+              columns:
+                - { title: FOR, value: for_text, width: 4 }
+                - { title: AMOUNT, value: line_total, money: true }
+              total: { label: "TOTAL PAID (MYR)", sums: { line_total: amount }, bold: true }
+          - spacer: 10mm
+          - boxes:
+              - { title: PREPARED BY, text: ["{prepared_by}"] }
+              - { title: APPROVED BY, text: ["{approved_by}"] }
+              - { title: RECEIVED BY (SIGN), text: [" "] }
+    access:
+      - { roles: [clerk], allow: [read, create, update] }
+      - { roles: [clerk], allow: [delete], where: "status == 'DRAFT'" }
+      - { roles: [auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+
+  PaymentLine:
+    title: Payment line
+    menu: false
+    fields:
+      payment: { type: ref, entity: Payment, required: true, part_of: true }
+      kind: { type: enum, values: [BILL, ADVANCE, EXPENSE], default: BILL, hint: "BILL: pays a supplier bill. ADVANCE: a deposit kept on the supplier's account. EXPENSE: paid straight to an expense or asset account" }
+      bill: { type: ref, entity: PurchaseBill }
+      account: { type: ref, entity: Account, label: Expense / asset account }
+      tax_code: { type: ref, entity: TaxCode }
+      description: { type: text }
+      amount: { type: money, currency: MYR, required: true }
+    computed:
+      payment_status: { type: text, expr: "payment.status" }
+      tax: { type: money, currency: MYR, label: SST, expr: "round(amount * coalesce(tax_code.rate, 0) / 100, 2)" }
+      claimable_tax: { type: money, currency: MYR, expr: "if(tax_code.account != null, tax, 0)" }
+      cost: { type: money, currency: MYR, expr: "amount + tax - claimable_tax" }
+      line_total: { type: money, currency: MYR, label: Total, expr: "amount + tax" }
+      bill_outstanding: { type: money, currency: MYR, label: Still owed, expr: "bill.outstanding" }
+      over: { type: bool, expr: "kind == 'BILL' && payment.status in ['DRAFT', 'SUBMITTED'] && amount > coalesce(bill.outstanding, 0) + 0.001" }
+      for_text: { type: text, expr: "if(kind == 'BILL', 'Bill ' + bill.supplier_ref, if(kind == 'ADVANCE', 'Advance payment', if(trim(description) != '', description, account.name)))" }
+    invariants:
+      - { id: amount_positive, expr: "amount > 0", message: "The amount must be more than zero" }
+      - { id: bill_line, expr: "(kind == 'BILL') == (bill != null)", message: "Choose the bill paid, only on a BILL line" }
+      - { id: expense_line, expr: "(kind == 'EXPENSE') == (account != null)", message: "Choose the expense account, only on an EXPENSE line" }
+      - { id: tax_on_expense, expr: "tax_code == null || (kind == 'EXPENSE' && tax_code.usage == 'PURCHASE')", message: "Only an EXPENSE line takes a purchase tax code" }
+      - { id: bill_of_supplier, expr: "bill == null || (bill.supplier == payment.supplier && bill.status == 'POSTED' && bill.kind == 'BILL')", message: "Pay a posted bill of this payment's supplier" }
+      - { id: expense_account, expr: "account == null || account.type in ['EXPENSE', 'ASSET', 'LIABILITY', 'EQUITY']", message: "Pay to an expense, asset, liability or equity account" }
+    list: [kind, bill, account, description, amount, tax, line_total, bill_outstanding]
+    access:
+      - { roles: [clerk], allow: [all] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+
+  # ================================================================ general ledger
+  JournalEntry:
+    title: Journal entry
+    description: >-
+      A general journal: accruals, depreciation, opening balances, corrections
+      and the year-end closing entry. Its debits must equal its credits.
+      Posting it writes one posting per line; a posted journal is corrected by
+      reversing it.
+    menu: { group: General ledger, order: 400 }
+    label: "{number|or:DRAFT} {description}"
+    fields:
+      number: { type: text, searchable: true, numbering: { pattern: "JV-{yyyy}-{seq:5}", on: post } }
+      date: { type: date, required: true, default: today }
+      description: { type: text, required: true }
+      kind: { type: enum, values: [GENERAL, OPENING, ACCRUAL, DEPRECIATION, YEAR_END], default: GENERAL }
+      period: { type: ref, entity: FiscalPeriod, hint: "Filled from the date" }
+      prepared_by: { type: user, default: current_user }
+      posted_by: { type: user }
+      reverse_reason: { type: text }
+      status: { type: enum, values: [DRAFT, POSTED, REVERSED], default: DRAFT }
+    computed:
+      line_count: { type: number, rollup: { entity: JournalLine, via: entry, op: count } }
+      total_debit: { type: money, currency: MYR, rollup: { entity: JournalLine, via: entry, op: sum, field: debit } }
+      total_credit: { type: money, currency: MYR, rollup: { entity: JournalLine, via: entry, op: sum, field: credit } }
+      difference: { type: money, currency: MYR, expr: "round(coalesce(total_debit, 0) - coalesce(total_credit, 0), 2)" }
+    lifecycle:
+      field: status
+      initial: DRAFT
+      states: [DRAFT, POSTED, REVERSED]
+      terminal: [REVERSED]
+      lock_terminal: true
+      lock_states: [POSTED]
+      transitions:
+        - name: post
+          title: Post journal
+          from: [DRAFT]
+          to: POSTED
+          roles: [accountant]
+          guard: "line_count >= 2 && difference == 0 && total_debit > 0 && period != null && period.status == 'OPEN' && period.code == date(date, 'YYYY-MM')"
+          message: "A journal needs two or more lines whose debits equal their credits, dated in an open period"
+          set: { posted_by: current_owner }
+          creates:
+            - entity: Posting
+              for_each: { entity: JournalLine, via: entry }
+              data: { date: "entry.date", period: "entry.period", account: "account", category: "account.category", debit: "coalesce(debit, 0)", credit: "coalesce(credit, 0)", net: "round(coalesce(debit, 0) - coalesce(credit, 0), 2)", source: "'JOURNAL'", journal: "entry", customer: "customer", supplier: "supplier", reference: "entry.number", description: "if(trim(description) != '', description, entry.description)" }
+        - name: reverse
+          title: Reverse
+          from: [POSTED]
+          to: REVERSED
+          roles: [accountant]
+          inputs: [reverse_reason]
+          guard: "trim(reverse_reason) != '' && period.status == 'OPEN'"
+          message: "Give a reason; the journal's period must be open"
+          creates:
+            - entity: Posting
+              for_each: { entity: JournalLine, via: entry }
+              data: { date: "entry.date", period: "entry.period", account: "account", category: "account.category", debit: "coalesce(credit, 0)", credit: "coalesce(debit, 0)", net: "round(coalesce(credit, 0) - coalesce(debit, 0), 2)", source: "'JOURNAL'", journal: "entry", customer: "customer", supplier: "supplier", reference: "entry.number", description: "'REVERSED ' + entry.reverse_reason", reversal: "true" }
+    list: [number, date, kind, description, total_debit, total_credit, status]
+    sort: -date
+    form: [date, kind, description]
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [acct_bot], allow: [read, update] }
+      - { roles: [accountant], allow: [read, create, update] }
+      - { roles: [accountant], allow: [delete], where: "status == 'DRAFT'" }
+
+  JournalLine:
+    title: Journal line
+    menu: false
+    fields:
+      entry: { type: ref, entity: JournalEntry, required: true, part_of: true }
+      account: { type: ref, entity: Account, required: true }
+      description: { type: text }
+      debit: { type: money, currency: MYR }
+      credit: { type: money, currency: MYR }
+      customer: { type: ref, entity: Customer, hint: "Only on a receivables line" }
+      supplier: { type: ref, entity: Supplier, hint: "Only on a payables line" }
+    computed:
+      account_code: { type: text, expr: "account.code" }
+    invariants:
+      - { id: one_side, expr: "coalesce(debit, 0) >= 0 && coalesce(credit, 0) >= 0 && (coalesce(debit, 0) > 0) != (coalesce(credit, 0) > 0)", message: "Give a debit or a credit on each line, not both" }
+      - { id: customer_on_receivables, expr: "customer == null || account.category == 'RECEIVABLE'", message: "Name a customer only on a receivables account" }
+      - { id: supplier_on_payables, expr: "supplier == null || account.category == 'PAYABLE'", message: "Name a supplier only on a payables account" }
+      - { id: control_needs_party, expr: "!(account.category in ['RECEIVABLE', 'PAYABLE']) || customer != null || supplier != null", message: "A receivables or payables line names its customer or supplier" }
+    list: [account, description, debit, credit, customer, supplier]
+    access:
+      - { roles: [clerk, auditor, acct_bot], allow: [read] }
+      - { roles: [accountant], allow: [all] }
+
+  BankReconciliation:
+    title: Bank reconciliation
+    description: >-
+      Matches a bank account's postings to its bank statement. Creating one
+      lists the postings not yet cleared; tick those on the statement. It can
+      be completed when the ticked amounts bring the opening balance to the
+      statement balance.
+    menu: { group: Cash and bank, order: 330 }
+    label: "{bank_account.code} {statement_date|DD/MM/YYYY}"
+    fields:
+      bank_account: { type: ref, entity: Account, required: true }
+      statement_date: { type: date, required: true }
+      opening_balance: { type: money, currency: MYR, required: true, label: Statement opening balance }
+      statement_balance: { type: money, currency: MYR, required: true, label: Statement closing balance }
+      done_by: { type: user }
+      status: { type: enum, values: [OPEN, DONE], default: OPEN }
+    computed:
+      lines: { type: number, rollup: { entity: ReconLine, via: recon, op: count } }
+      cleared_amount: { type: money, currency: MYR, label: Cleared this statement, rollup: { entity: ReconLine, via: recon, op: sum, field: amount, where: "cleared" } }
+      difference: { type: money, currency: MYR, label: Difference, expr: "round(statement_balance - opening_balance - coalesce(cleared_amount, 0), 2)" }
+      book_balance: { type: money, currency: MYR, label: Balance in the books, expr: "bank_account.net" }
+      uncleared_amount: { type: money, currency: MYR, label: Not on the statement, rollup: { entity: ReconLine, via: recon, op: sum, field: amount, where: "!cleared" } }
+    invariants:
+      - { id: bank_account, expr: "bank_account.category == 'BANK'", message: "Reconcile a bank or cash account" }
+    lifecycle:
+      field: status
+      initial: OPEN
+      states: [OPEN, DONE]
+      terminal: [DONE]
+      lock_terminal: true
+      transitions:
+        - name: complete
+          title: Complete reconciliation
+          from: [OPEN]
+          to: DONE
+          roles: [accountant]
+          guard: "difference == 0"
+          message: "The ticked postings must bring the opening balance to the statement balance (difference zero)"
+          set: { done_by: current_owner }
+    list: [bank_account, statement_date, opening_balance, statement_balance, cleared_amount, difference, status]
+    sort: -statement_date
+    access:
+      - { roles: [clerk, auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read] }
+      - { roles: [accountant], allow: [read, create, update] }
+      - { roles: [accountant], allow: [delete], where: "status == 'OPEN'" }
+
+  ReconLine:
+    title: Reconciliation line
+    menu: false
+    unique: [recon, posting]
+    fields:
+      recon: { type: ref, entity: BankReconciliation, required: true, part_of: true }
+      posting: { type: ref, entity: Posting, required: true }
+      cleared: { type: bool, default: false, label: On the statement }
+    computed:
+      date: { type: date, expr: "posting.date" }
+      reference: { type: text, expr: "posting.reference" }
+      description: { type: text, expr: "posting.description" }
+      amount: { type: money, currency: MYR, label: "Amount (+ in, - out)", expr: "posting.net" }
+      cleared_elsewhere: { type: number, expr: "coalesce(posting.cleared, 0) - if(cleared, 1, 0)" }
+    invariants:
+      - { id: same_account, expr: "posting.account == recon.bank_account", message: "The posting is to another account" }
+      - { id: cleared_once, expr: "!cleared || cleared_elsewhere <= 0", message: "This posting is already cleared in another reconciliation" }
+    list: [cleared, date, reference, description, amount]
+    sort: date
+    page_size: 100
+    access:
+      - { roles: [clerk, auditor], allow: [read] }
+      - { roles: [acct_bot], allow: [read, create] }
+      - { roles: [accountant], allow: [all] }
+
+  # ================================================================ the ledger
+  Posting:
+    title: Posting
+    description: >-
+      The general ledger. One debit or one credit to one account, made by the
+      move that posts a document (an invoice issued, a bill posted, a receipt,
+      a payment, a journal) and never typed or edited. A mistake is corrected
+      by voiding or reversing the document, which posts the opposite entries.
+    menu: { group: General ledger, order: 410 }
+    label: "{reference} {date|DD/MM/YYYY}"
+    fields:
+      date: { type: date, required: true, index: true }
+      period: { type: ref, entity: FiscalPeriod, required: true }
+      account: { type: ref, entity: Account, required: true }
+      category: { type: enum, required: true, values: [BANK, RECEIVABLE, CURRENT_ASSET, FIXED_ASSET, OTHER_ASSET, PAYABLE, TAX_PAYABLE, CURRENT_LIABILITY, LONG_TERM_LIABILITY, EQUITY, RETAINED_EARNINGS, SALES, OTHER_INCOME, COST_OF_SALES, EXPENSE, TAXATION] }
+      debit: { type: money, currency: MYR, default: 0 }
+      credit: { type: money, currency: MYR, default: 0 }
+      net: { type: money, currency: MYR, label: "Net (debit - credit)" }
+      source: { type: enum, required: true, values: [SALES, PURCHASE, RECEIPT, PAYMENT, JOURNAL] }
+      reversal: { type: bool, default: false }
+      reference: { type: text, searchable: true, label: Document no. }
+      description: { type: text }
+      customer: { type: ref, entity: Customer }
+      supplier: { type: ref, entity: Supplier }
+      tax_code: { type: ref, entity: TaxCode }
+      tax_base: { type: money, currency: MYR, label: Taxable amount }
+      tax_amount: { type: money, currency: MYR, label: Tax on this amount }
+      sales_invoice: { type: ref, entity: SalesInvoice, part_of: true }
+      purchase_bill: { type: ref, entity: PurchaseBill, part_of: true }
+      receipt: { type: ref, entity: Receipt, part_of: true }
+      payment: { type: ref, entity: Payment, part_of: true }
+      journal: { type: ref, entity: JournalEntry, part_of: true }
+    computed:
+      account_code: { type: text, expr: "account.code" }
+      type: { type: text, expr: "if(category in ['BANK', 'RECEIVABLE', 'CURRENT_ASSET', 'FIXED_ASSET', 'OTHER_ASSET'], 'ASSET', if(category in ['PAYABLE', 'TAX_PAYABLE', 'CURRENT_LIABILITY', 'LONG_TERM_LIABILITY'], 'LIABILITY', if(category in ['EQUITY', 'RETAINED_EARNINGS'], 'EQUITY', if(category in ['SALES', 'OTHER_INCOME'], 'INCOME', 'EXPENSE'))))" }
+      statement: { type: text, expr: "if(type in ['INCOME', 'EXPENSE'], 'PROFIT_AND_LOSS', 'BALANCE_SHEET')" }
+      # profit and loss: income positive, costs negative, so the sum is the profit
+      pl_amount: { type: money, currency: MYR, label: Profit and loss amount, expr: "if(statement == 'PROFIT_AND_LOSS', 0 - net, 0)" }
+      # balance sheet: assets positive on one side, liabilities and equity positive on the other;
+      # income and costs not yet closed to retained earnings show as current year earnings
+      bs_side: { type: text, label: Side, expr: "if(type == 'ASSET', '1 ASSETS', '2 LIABILITIES AND EQUITY')" }
+      bs_line: { type: text, label: Line, expr: "if(statement == 'PROFIT_AND_LOSS', 'CURRENT_YEAR_EARNINGS', category)" }
+      bs_amount: { type: money, currency: MYR, label: Amount, expr: "if(type == 'ASSET', net, 0 - net)" }
+      cleared: { type: number, label: Times cleared, rollup: { entity: ReconLine, via: posting, op: count, where: "cleared" } }
+    invariants:
+      - { id: one_side, expr: "debit >= 0 && credit >= 0 && (debit > 0) != (credit > 0)", message: "A posting is either a debit or a credit, more than zero" }
+      - { id: net_matches, expr: "net == round(debit - credit, 2)", message: "Net is the debit less the credit" }
+      - { id: category_matches, expr: "category == account.category", message: "The posting's category must be its account's" }
+      - { id: account_active, expr: "account.active", message: "This account is no longer in use" }
+      - { id: period_matches, expr: "period.code == date(date, 'YYYY-MM')", message: "The posting date must fall in its period" }
+      - { id: period_open, expr: "period.status == 'OPEN'", message: "The period is closed: nothing more can be posted in that month" }
+      - id: one_source
+        expr: >-
+          (source == 'SALES') == (sales_invoice != null)
+          && (source == 'PURCHASE') == (purchase_bill != null)
+          && (source == 'RECEIPT') == (receipt != null)
+          && (source == 'PAYMENT') == (payment != null)
+          && (source == 'JOURNAL') == (journal != null)
+        message: "A posting comes from exactly one document of its source"
+      # postings are made only by the document's own posting move: the
+      # document is then in its posted state, and locked afterwards
+      - id: source_posted
+        expr: >-
+          (sales_invoice == null || sales_invoice.status in ['ISSUED', 'VOID'])
+          && (purchase_bill == null || purchase_bill.status in ['POSTED', 'VOID'])
+          && (receipt == null || receipt.status in ['POSTED', 'VOID'])
+          && (payment == null || payment.status in ['POSTED', 'VOID'])
+          && (journal == null || journal.status in ['POSTED', 'REVERSED'])
+        message: "Postings are made only by posting their document"
+      - { id: customer_on_receivables, expr: "customer == null || category == 'RECEIVABLE'", message: "Only receivables postings name a customer" }
+      - { id: supplier_on_payables, expr: "supplier == null || category == 'PAYABLE'", message: "Only payables postings name a supplier" }
+    list: [date, reference, account, description, debit, credit, source, customer, supplier]
+    card: { title: reference, subtitle: [account_code, description], amount: net }
+    sort: -date
+    page_size: 50
+    access:
+      - { roles: [clerk], allow: [read, create] }
+      - { roles: [auditor, acct_bot], allow: [read] }
+
+views:
+  trial_balance:
+    label: Trial balance
+    description: Debits and credits per account for the dates chosen. With no dates, every posting to date; the two columns always agree.
+    on: Posting
+    date: date
+    group_by: [account]
+    measures: { debit: "sum(debit)", credit: "sum(credit)", net: "sum(net)" }
+    limit: 1000
+  profit_and_loss:
+    label: Profit and loss
+    description: Income (positive) and costs (negative) per category and account for the dates chosen. Their total is the profit; see Net profit.
+    on: Posting
+    where: "statement == 'PROFIT_AND_LOSS'"
+    date: date
+    group_by: [type, category, account]
+    measures: { amount: "sum(pl_amount)" }
+    limit: 1000
+  net_profit:
+    label: Net profit
+    description: Income less costs for the dates chosen.
+    on: Posting
+    where: "statement == 'PROFIT_AND_LOSS'"
+    date: date
+    measures: { profit: "sum(pl_amount)", postings: "count()" }
+  profit_by_month:
+    label: Profit by month
+    on: Posting
+    where: "statement == 'PROFIT_AND_LOSS'"
+    date: date
+    group_by: ["month(date)", type]
+    measures: { amount: "sum(pl_amount)" }
+  balance_sheet:
+    label: Balance sheet
+    description: >-
+      Assets on one side, liabilities and equity on the other, as at the "to"
+      date (leave "from" empty). Income and costs not yet closed to retained
+      earnings show as current year earnings, so both sides agree.
+    on: Posting
+    date: date
+    group_by: [bs_side, bs_line, account]
+    measures: { amount: "sum(bs_amount)" }
+    limit: 1000
+  balance_sheet_totals:
+    label: Balance sheet totals
+    description: The two sides of the balance sheet as at the "to" date; they agree when the books balance.
+    on: Posting
+    date: date
+    group_by: [bs_side]
+    measures: { amount: "sum(bs_amount)" }
+  receivables_ageing:
+    label: Receivables ageing
+    description: What customers still owe, by how long it is overdue.
+    on: SalesInvoice
+    where: "outstanding > 0"
+    filters: [customer]
+    group_by: [customer, age]
+    measures: { invoices: "count()", outstanding: "sum(outstanding)" }
+    limit: 1000
+  payables_ageing:
+    label: Payables ageing
+    description: What we still owe suppliers, by how long it is overdue.
+    on: PurchaseBill
+    where: "outstanding > 0"
+    filters: [supplier]
+    group_by: [supplier, age]
+    measures: { bills: "count()", outstanding: "sum(outstanding)" }
+    limit: 1000
+  sst_summary:
+    label: SST summary
+    description: >-
+      Taxable sales and purchases and their SST per tax code and month, for the
+      SST return. Sales are positive, credit notes negative.
+    on: Posting
+    where: "tax_code != null"
+    date: date
+    group_by: ["month(date)", tax_code]
+    measures: { taxable: "sum(tax_base)", tax: "sum(tax_amount)" }
+  sales_by_month:
+    label: Sales by month
+    on: Posting
+    where: "category == 'SALES'"
+    date: date
+    group_by: ["month(date)", account]
+    measures: { sales: "sum(pl_amount)" }
+  cash_movement:
+    label: Cash in and out
+    description: Money in (debits) and out (credits) of each bank and cash account by month.
+    on: Posting
+    where: "category == 'BANK'"
+    date: date
+    group_by: ["month(date)", account]
+    measures: { money_in: "sum(debit)", money_out: "sum(credit)", net: "sum(net)" }
+
+automations:
+  # ---- documents take the period of their date, and the company profile
+  invoice_period_new:
+    title: Fill an invoice's period and company
+    run_as: acct_bot
+    when: { entity: SalesInvoice, created: true }
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))", company: "find(CompanyProfile, key, 'main')" } }
+  invoice_period_changed:
+    title: Refill an invoice's period when its date changes
+    run_as: acct_bot
+    when: { entity: SalesInvoice, changed: [date] }
+    if: "status == 'DRAFT'"
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  bill_period_new:
+    title: Fill a bill's period
+    run_as: acct_bot
+    when: { entity: PurchaseBill, created: true }
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  bill_period_changed:
+    title: Refill a bill's period when its date changes
+    run_as: acct_bot
+    when: { entity: PurchaseBill, changed: [date] }
+    if: "status == 'DRAFT'"
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  receipt_period_new:
+    title: Fill a receipt's period and company
+    run_as: acct_bot
+    when: { entity: Receipt, created: true }
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))", company: "find(CompanyProfile, key, 'main')" } }
+  receipt_period_changed:
+    title: Refill a receipt's period when its date changes
+    run_as: acct_bot
+    when: { entity: Receipt, changed: [date] }
+    if: "status == 'DRAFT'"
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  payment_period_new:
+    title: Fill a payment's period and company
+    run_as: acct_bot
+    when: { entity: Payment, created: true }
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))", company: "find(CompanyProfile, key, 'main')" } }
+  payment_period_changed:
+    title: Refill a payment's period when its date changes
+    run_as: acct_bot
+    when: { entity: Payment, changed: [date] }
+    if: "status == 'DRAFT'"
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  journal_period_new:
+    title: Fill a journal's period
+    run_as: acct_bot
+    when: { entity: JournalEntry, created: true }
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  journal_period_changed:
+    title: Refill a journal's period when its date changes
+    run_as: acct_bot
+    when: { entity: JournalEntry, changed: [date] }
+    if: "status == 'DRAFT'"
+    do:
+      - update: { set: { period: "find(FiscalPeriod, code, date(date, 'YYYY-MM'))" } }
+  # ---- default control accounts
+  customer_receivables:
+    title: Give a new customer the default receivables account
+    run_as: acct_bot
+    when: { entity: Customer, created: true }
+    if: "ar_account == null"
+    do:
+      - update: { set: { ar_account: "find(Account, default_for, 'RECEIVABLES')" } }
+  supplier_payables:
+    title: Give a new supplier the default payables account
+    run_as: acct_bot
+    when: { entity: Supplier, created: true }
+    if: "ap_account == null"
+    do:
+      - update: { set: { ap_account: "find(Account, default_for, 'PAYABLES')" } }
+  # ---- bank reconciliation lists what is not yet cleared
+  recon_lines:
+    title: List a bank account's uncleared postings on a new reconciliation
+    run_as: acct_bot
+    when: { entity: BankReconciliation, created: true }
+    do:
+      - for_each:
+          entity: Posting
+          from: bank_account
+          via: account
+          where: "cleared == 0"
+          do:
+            - create: { entity: ReconLine, link: recon, data: { posting: "id" } }
+  # ---- people
+  payment_waiting:
+    title: Tell finance managers a payment waits for approval
+    run_as: acct_bot
+    when: { entity: Payment, moves: { to: SUBMITTED } }
+    do:
+      - notify: { to: finance_manager, title: "Payment to {payee_name} waits for approval", body: "RM {amount}", url: "#/Approvals" }
+  invoice_overdue:
+    title: Tell clerks an invoice fell overdue yesterday
+    run_as: acct_bot
+    every: daily at 08:00
+    for: { entity: SalesInvoice, where: "status == 'ISSUED' && outstanding > 0 && days_overdue == 1" }
+    do:
+      - notify: { to: clerk, title: "Invoice {number} is overdue", body: "{customer_name} still owes RM {outstanding}" }

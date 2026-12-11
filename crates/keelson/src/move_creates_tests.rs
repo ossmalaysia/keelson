@@ -299,3 +299,74 @@ fn creates_review_already_refuses_links_from_the_moving_record() {
     assert_eq!(s.status("Pick", &pick), "OPEN");
     assert_eq!(s.movements().len(), 1);
 }
+
+#[test]
+fn creates_review_finds_each_leak_when_moves_share_the_access_walks() {
+    // the access walks are shared by every move's check: a leak in one move
+    // and another in a later one are both still found
+    let src = CONTRACT
+        .replace("pick: \"id\" }", "pick: \"id\", value: \"bin.cost * picked_qty\" }")
+        .replace("where: \"variance != 0\"", "where: \"variance != 0 && bin.cost > 0\"");
+    let errors = changes::parse_and_check(&src).err().unwrap_or_default().join("\n");
+    assert!(errors.contains("`bin.cost` of Pick is not visible to everyone who can read Movement.value"), "{errors:?}");
+    assert!(errors.contains("for_each.where: `bin.cost` of CountLine is not visible to everyone who can read Movement."), "{errors:?}");
+}
+
+/// A contract where each copied value walks links across many entities with
+/// read rules: six entities in a ring, rollups through filtered links, four
+/// roles, and `moves` moves that each make four records.
+fn ring_contract(moves: usize) -> String {
+    let n = 6;
+    let mut out = vec![
+        "keelson: 1".to_string(),
+        "app: { name: ring, title: Ring }".into(),
+        "roles:".into(),
+        "  r1: { title: R1 }".into(),
+        "  r2: { title: R2, inherits: [r1] }".into(),
+        "  r3: { title: R3, inherits: [r2] }".into(),
+        "  r4: { title: R4 }".into(),
+        "entities:".into(),
+    ];
+    for i in 0..n {
+        let (e, next, prev) = (format!("E{i}"), format!("E{}", (i + 1) % n), format!("E{}", (i + n - 1) % n));
+        out.extend([
+            format!("  {e}:"),
+            "    fields:".into(),
+            "      name: { type: text }".into(),
+            format!("      up: {{ type: ref, entity: {next} }}"),
+            format!("      down: {{ type: ref, entity: {prev}, part_of: true }}"),
+            "      amount: { type: money, currency: MYR }".into(),
+            "      secret: { type: number, read: [r3] }".into(),
+            "      status: { type: enum, values: [A, B], default: A }".into(),
+            "    computed:".into(),
+            format!("      total: {{ type: money, currency: MYR, rollup: {{ entity: {next}, via: down, op: sum, field: amount, where: \"up.status == 'A'\" }} }}"),
+            "      up_total: { type: money, currency: MYR, expr: \"up.total + up.up.amount\" }".into(),
+            format!("      kids: {{ type: number, rollup: {{ entity: {prev}, via: up, op: count, where: \"down.status == 'A'\" }} }}"),
+            "    access:".into(),
+            "      - { roles: [r1, r4], allow: [read] }".into(),
+            "      - { roles: [r2], allow: [all] }".into(),
+        ]);
+        if i == 0 {
+            out.extend(["    lifecycle:", "      field: status", "      initial: A", "      states: [A, B]", "      transitions:"].map(String::from));
+            for m in 0..moves {
+                out.extend([format!("        - name: go{m}"), "          from: [A]".into(), "          to: B".into(), "          creates:".into()]);
+                for _ in 0..4 {
+                    out.push(format!("            - {{ entity: {next}, data: {{ name: \"name\", up: \"up\", amount: \"up.amount + up_total\", down: \"id\" }} }}"));
+                }
+            }
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+#[test]
+fn many_moves_that_make_records_are_checked_quickly() {
+    // every copied value is checked against every role. Before the moves
+    // shared the access walks this contract took about 6 s to check in a
+    // debug build (and an accounting contract with 42 `creates` took 10 s in
+    // release); shared, it takes well under a second
+    let src = ring_contract(12);
+    let started = std::time::Instant::now();
+    changes::parse_and_check(&src).unwrap_or_else(|e| panic!("{:?}", e));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+}

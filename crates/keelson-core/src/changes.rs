@@ -188,6 +188,14 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
         errs.extend(crate::connectors::check(&c));
         errs.extend(crate::pwa::check(&c));
         errs.extend(crate::automations::check(&c));
+        // the records a move makes: each copied value is checked against every
+        // role, the same walks as above, so they share the answers too
+        for (name, def) in c.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
+            for t in def.pointer("/lifecycle/transitions").and_then(|x| x.as_array()).into_iter().flatten() {
+                let at = format!("{}.lifecycle.{}", name, t.get("name").and_then(|x| x.as_str()).unwrap_or("?"));
+                errs.extend(crate::move_creates::check(&c, &at, name, def, t));
+            }
+        }
     });
     if let Some(ents) = c.get("entities").and_then(|e| e.as_object()) {
         for (name, def) in ents {
@@ -256,7 +264,6 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
                 }
                 if let Some(ts) = lc.get("transitions").and_then(|x| x.as_array()) {
                     for t in ts {
-                        errs.extend(crate::move_creates::check(&c, &format!("{}.lifecycle.{}", name, t.get("name").and_then(|x| x.as_str()).unwrap_or("?")), name, def, t));
                         if let Some(g) = t.get("guard").and_then(|g| g.as_str()) {
                             let n = t.get("name").and_then(|x| x.as_str()).unwrap_or("?");
                             exprs.push((format!("{}.lifecycle.{}.guard", name, n), g.to_string()));

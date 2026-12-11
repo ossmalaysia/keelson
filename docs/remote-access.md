@@ -251,6 +251,9 @@ its own, separate session.
 
 ### The installed app behind a gate
 
+The page requests the manifest with the browser's cookies so it passes the gate after sign-in
+without a bypass.
+
 When the gate's session runs out, the installed app (or an open tab) gets the gate's redirect
 instead of an answer. The app then loads its page again past its kept copy, so the gate's sign-in
 page shows; after signing in there, the app opens where it was. It tries this at most once a minute;

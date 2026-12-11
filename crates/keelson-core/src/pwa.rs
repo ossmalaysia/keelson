@@ -5,6 +5,7 @@
 //! - `GET /manifest.webmanifest`: name and short name from `app.title` /
 //!   `app.name`, `start_url: /`, `display: standalone`, `theme_color` from
 //!   `app.theme_color` (`"#1f6feb"`, optional) or the UI's accent colour.
+//!   The launch handler focuses the open app window for supported links.
 //!   Icons: the `logo` asset when it is a square PNG of at least 144 px
 //!   (served at `/app-icon.png`, with its real size declared), and always
 //!   Keelson's own at 192 and 512 px, plus a maskable one.
@@ -72,6 +73,7 @@ pub fn manifest(contract: &Value, logo: Option<u32>) -> Value {
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
+        "launch_handler": {"client_mode": "focus-existing"},
         "theme_color": theme,
         "background_color": BACKGROUND,
         "icons": icons,
@@ -114,6 +116,7 @@ mod tests {
         assert_eq!(m["short_name"], json!("quotes"));
         assert_eq!(m["theme_color"], json!("#112233"));
         assert_eq!(m["display"], json!("standalone"));
+        assert_eq!(m["launch_handler"], json!({"client_mode": "focus-existing"}));
         assert!(m["icons"].as_array().unwrap().iter().any(|i| i["purpose"] == "maskable"));
         assert_eq!(manifest(&json!({}), Some(256))["icons"][0], json!({"src": "/app-icon.png", "sizes": "256x256", "type": "image/png", "purpose": "any"}));
         assert_eq!(manifest(&json!({"app": {"title": "A very long application title"}}), None)["short_name"], json!("A very long"));

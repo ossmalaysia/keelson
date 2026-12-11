@@ -271,6 +271,24 @@ fn ui_overlay_navigation_and_layers() {
 }
 
 #[test]
+fn ui_open_in_app_uses_the_banner_stack_and_a_native_link() {
+    let open_app = UI.split_once("function syncOpenAppBanner(){").unwrap().1
+        .split_once("\nfunction rememberAppWindow(").unwrap().0;
+    assert!(UI.contains("me=await api('GET','/whoami');meta=await api('GET','/meta');syncOpenAppBanner()"));
+    assert!(UI.contains("installEvt=e;ls.remove(appFlag);syncOpenAppBanner()"));
+    assert!(UI.contains("ui.appBanner('update-bar',updateBanner())"));
+    assert!(open_app.contains("ui.appBanner(openAppBar,{tone:'info'"));
+    assert!(open_app.contains("action,onClose:dismiss"));
+    assert!(UI.contains("onClose?ui.el('div','banner-actions',[action,ui.iconButton("));
+    assert!(UI.contains("ui.el(href?'a':'button','btn btn-'"));
+    assert!(open_app.contains("ui.button({href:location.href,label:'Open in the app'})"));
+    assert!(open_app.contains("action.target='_blank';action.rel='noopener'"));
+    assert!(open_app.contains("action.onclick=action.onauxclick="));
+    assert!(open_app.contains("action.href=location.href;setTimeout(dismiss,0)"));
+    assert!(!open_app.contains("preventDefault"));
+}
+
+#[test]
 fn ui_list_uses_components_and_keeps_typed_cells() {
     let list = UI.split_once("async function render(){").unwrap().1
         .split_once("function localDT(").unwrap().0;

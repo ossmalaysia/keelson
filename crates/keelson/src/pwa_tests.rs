@@ -45,6 +45,7 @@ fn the_manifest_and_service_worker_are_public_and_say_nothing_else() {
     assert_eq!(m["short_name"], "shop");
     assert_eq!(m["start_url"], "/");
     assert_eq!(m["display"], "standalone");
+    assert_eq!(m["launch_handler"]["client_mode"], "focus-existing");
     assert_eq!(m["theme_color"], "#123456");
     let srcs: Vec<&str> = m["icons"].as_array().unwrap().iter().map(|i| i["src"].as_str().unwrap()).collect();
     assert!(!srcs.contains(&"/app-icon.png"), "no logo uploaded yet: {:?}", srcs);
@@ -61,7 +62,11 @@ fn the_manifest_and_service_worker_are_public_and_say_nothing_else() {
     let js = String::from_utf8(sw.body).unwrap();
     assert!(js.contains("NETWORK_ONLY") && js.contains("'/api/'") && js.contains("'/mcp'") && js.contains("'/oauth/'"));
     // the HTTP cache must revalidate the page, and data still needs sign-in
-    assert_eq!(header(&anon(&mut t, "/"), "Cache-Control"), Some("no-cache"));
+    let page = anon(&mut t, "/");
+    assert_eq!(header(&page, "Cache-Control"), Some("no-cache"));
+    let html = String::from_utf8(page.body).unwrap();
+    assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">"#), "the manifest request carries the gate's sign-in cookies");
+    assert!(html.contains("window.launchQueue.setConsumer("), "the page handles app launches");
     assert_eq!(anon(&mut t, "/api/v1/records/Item").status, 401);
     assert_eq!(anon(&mut t, "/app-icon.png").status, 404);
 }

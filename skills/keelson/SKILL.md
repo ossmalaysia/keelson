@@ -2522,7 +2522,8 @@ business data in them:
 
 - `GET /manifest.webmanifest` (`application/manifest+json`): `name` and
   `short_name` from `app.title` and `app.name`, `start_url: /`,
-  `display: standalone`, `theme_color` from `app.theme_color` (optional,
+  `display: standalone`, `launch_handler.client_mode: focus-existing`,
+  and `theme_color` from `app.theme_color` (optional,
   `"#rrggbb"`, checked) or the screen's blue. Icons: the `logo` asset at
   `/app-icon.png` when it is a square PNG of 144 px or more (its real size
   declared; a wide letterhead logo is not used, and serving it there makes
@@ -2535,6 +2536,23 @@ business data in them:
   app shows the kept page at once and checks for a newer one behind it. It
   never answers for `/api/`, `/mcp`, `/oauth/`, documents or files: data and
   sign-in always go to the server.
+
+The page requests the manifest with the browser's cookies so it passes the gate after sign-in
+without a bypass.
+
+**Opening links.** On desktop Chrome, supported links open in the installed
+app and reuse its open window. The app asks before leaving unsaved work.
+Each person controls this in the app's settings under **Opening supported
+links**. On iPhone and iPad, links always open in the browser.
+[Chrome's guide to opening links in installed apps](https://developer.chrome.com/docs/capabilities/pwa-navigation-management).
+
+A link from a mail or chat app may open in a browser tab. On desktop Chrome,
+the tab offers **Open in the app** after you sign in and the page loads, if
+you've opened the installed app for that site at least once on this computer
+in the same Chrome profile. You can dismiss the banner for that tab. If
+**Opening supported links** is off, the button opens another browser tab.
+To turn it on, open **More → App info → Settings** in the installed app.
+[Chrome help for managing web app settings](https://support.google.com/chrome/answer/9658361?hl=en-001#manage-web-app-settings).
 
 **Which build and contract are live.** `GET /api/v1/whoami` gives `version`
 (the engine), `build` (the screen now served) and `contract_version`. The

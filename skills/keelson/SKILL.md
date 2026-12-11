@@ -2543,11 +2543,13 @@ Each person controls this in the app's settings under **Opening supported
 links**. On iPhone and iPad, links always open in the browser.
 [Chrome's guide to opening links in installed apps](https://developer.chrome.com/docs/capabilities/pwa-navigation-management).
 
-If a link opens in the browser, check that the app is installed for the same
-site address in the Chrome profile you're using. In the app window, open
-**More → App info → Settings** and turn on **Opening supported links**. If
-you clicked the link in a native program, try clicking the same link from a
-page in Chrome. [Chrome help for managing web app settings](https://support.google.com/chrome/answer/9658361?hl=en-001#manage-web-app-settings).
+A link from a mail or chat app may open in a browser tab. On desktop Chrome,
+the tab offers **Open in the app** after you sign in and the page loads, if
+you've opened the installed app for that site at least once on this computer
+in the same Chrome profile. You can dismiss the banner for that tab. If
+**Opening supported links** is off, the button opens another browser tab.
+To turn it on, open **More → App info → Settings** in the installed app.
+[Chrome help for managing web app settings](https://support.google.com/chrome/answer/9658361?hl=en-001#manage-web-app-settings).
 
 **Which build and contract are live.** `GET /api/v1/whoami` gives `version`
 (the engine), `build` (the screen now served) and `contract_version`. The

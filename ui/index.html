@@ -134,6 +134,7 @@
 
 .card[data-ui]{display:block;cursor:default;text-align:left;background:var(--color-surface);color:var(--color-text);border:var(--border-w) solid var(--color-border);border-radius:var(--radius-md);box-shadow:var(--shadow-1);padding:var(--space-4);margin-bottom:var(--space-4);max-width:var(--measure-text)}.card.card-full{max-width:none}.card.card-flush{padding:0}.card.card-action{cursor:pointer}.card-header,.card-footer{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}.card-header{margin-bottom:var(--space-3)}.card-header h3{flex:1;margin:0;font-size:var(--text-lg);font-weight:var(--weight-semibold)}.card-footer{margin-top:var(--space-3)}.card-body{min-width:0}.file-control{display:block}
 .banner{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--space-2);border-left:var(--bar-w-lg) solid currentColor;border-radius:var(--radius-md);padding:var(--space-3);margin:0 0 var(--space-4)}.banner-stack .banner,.banner:last-child{margin-bottom:0}.banner-title{font-weight:var(--weight-semibold)}.banner-text{margin:0}.banner-content{flex:1 1 var(--measure-menu);min-width:0}.banner-neutral-inverse{background:var(--color-toast-bg);color:var(--color-toast-text)}
+.banner-actions{display:flex;align-items:center;gap:var(--space-2);margin-inline-start:auto}
 .banner-stack,.toast-stack{position:fixed;display:flex;flex-direction:column;gap:var(--space-2);left:50%;transform:translateX(-50%);width:min(var(--measure-toast),calc(100% - 2*var(--space-4)))}.banner-stack{bottom:0;padding-bottom:env(safe-area-inset-bottom);z-index:var(--z-banner)}.toast-stack{bottom:calc(var(--banner-stack-h,0) + var(--space-4));z-index:var(--z-toast)}.toast,.toast-info,.toast-danger{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2) var(--space-4);background:var(--color-toast-bg);color:var(--color-toast-text);border-radius:var(--radius-md);box-shadow:var(--shadow-2);max-width:min(var(--measure-toast),calc(100vw - 2*var(--space-4)))}.toast .btn{color:inherit}
 .empty[data-ui]{text-align:center;padding:var(--space-8) var(--space-4);white-space:normal}.empty[data-ui]>.icon,.empty-text{color:var(--color-text-muted)}.empty-title{font-size:var(--text-lg);font-weight:var(--weight-semibold)}
 .skeleton-group,.skeleton-rows{display:grid;gap:var(--space-3)}.skeleton{height:var(--text-xs);border-radius:var(--radius-sm);background:var(--color-surface-sunken);animation:ui-shimmer calc(var(--dur-base)*6) linear infinite}.skeleton-cards .skeleton{height:var(--size-list-item)}.skeleton-record .skeleton:nth-child(even){width:60%}@keyframes ui-shimmer{50%{opacity:.4}}
@@ -400,7 +401,7 @@ const ui={
  field({id='ui-field-'+(++uiId),label,required=false,hint,control,hideLabel=false}){const node=control.el||control,c=control.control||control.input||node,labelEl=ui.el('label',hideLabel?'field-label is-sr':'field-label',label,{for:id}),error=ui.el('p','field-error',[],{id:id+'-err',role:'alert',hidden:''}),el=ui.el('div','field',[labelEl,node]);c.id=id;if(required){labelEl.append(ui.el('span','field-req',' *',{'aria-hidden':true}));c.required=true;c.setAttribute('aria-required','true')}const described=[];if(hint){el.append(ui.el('p','field-hint',hint,{id:id+'-hint'}));described.push(id+'-hint')}described.push(id+'-err');el.append(error);c.setAttribute('aria-describedby',described.join(' '));return{el,get control(){return control.control||control.input||c},setError(msg){const c=this.control;error.replaceChildren();error.hidden=!msg;el.classList.toggle('is-invalid',!!msg);c.setAttribute('aria-invalid',String(!!msg));if(msg)error.append(ui.icon('alert','sm'),' '+msg)}}},
  formError(container){const e=ui.banner({tone:'danger',text:''});e.hidden=true;container.append(e);return{set(msg){e.querySelector('.banner-text').textContent=msg;e.hidden=false;e.scrollIntoView({block:'nearest'})},clear(){e.hidden=true}}},
  card({title,actions=[],body=[],flush=false,full=false,footer}={}){const c=ui.el('section','card'+(flush?' card-flush':'')+(full?' card-full':''));if(title||actions.length)c.append(ui.el('div','card-header',[ui.el('h3','card-title',title||''),...actions]));c.append(ui.el('div','card-body',body));if(footer)c.append(ui.el('div','card-footer',footer));return c},
- banner({tone='info',title,text='',action,icon,id}={}){return ui.el('div','banner banner-'+tone,[ui.icon(icon||(tone==='danger'||tone==='warning'?'alert':'info')),ui.el('div','banner-content',[title?ui.el('div','banner-title',title):null,ui.el('p','banner-text',text)]),action],{id,role:tone==='danger'?'alert':'status'})},
+ banner({tone='info',title,text='',action,icon,id,onClose}={}){return ui.el('div','banner banner-'+tone,[ui.icon(icon||(tone==='danger'||tone==='warning'?'alert':'info')),ui.el('div','banner-content',[title?ui.el('div','banner-title',title):null,ui.el('p','banner-text',text)]),onClose?ui.el('div','banner-actions',[action,ui.iconButton({icon:'close',label:'Dismiss banner',onClick:onClose})]):action],{id,role:tone==='danger'?'alert':'status'})},
  dialog({title,body=[],actions=[],size='md',dismissible=true,layer='dialog',id,preview=false,beforeClose,initialFocus,form}={}){
   const headingId='ui-dialog-'+(++uiId),heading=ui.el('h3','dialog-title',title,{id:headingId}),pane=form||ui.el('div','');pane.className='dialog dialog-'+size;pane.dataset.ui='';pane.setAttribute('role','dialog');pane.setAttribute('aria-modal','true');pane.setAttribute('aria-labelledby',headingId);pane.tabIndex=-1;
   const el=ui.el('div','dialog-backdrop',pane,{'data-layer':layer,id}),opener=document.activeElement;let resolve,closed=false,closing=false;const result=new Promise(r=>resolve=r);
@@ -507,7 +508,7 @@ function componentGallery(){
 }
 // component-gallery:end
 // Preferences live in localStorage; it can be blocked, so every access is guarded.
-const ls={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+const ls={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}},remove:k=>{try{localStorage.removeItem(k)}catch(e){}}};
 const root=document.documentElement;let fold={};try{fold=JSON.parse(ls.get('keelson.fold')||'{}')||{}}catch(e){}
 function theme(k){if(k==='light'||k==='dark')root.dataset.theme=k;else delete root.dataset.theme;ls.set('keelson.theme',k)}
 const closeMenu=()=>{if(document.body.classList.contains('open')){document.body.classList.remove('open');document.getElementById('burger').setAttribute('aria-expanded','false');document.getElementById('burger').focus()}};
@@ -523,7 +524,7 @@ function signIn(msg){return new Promise(res=>{const fm=$('form');if(msg)fm.appen
  const u=field(fm,'User name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password',{type:'password',autocomplete:'current-password',required:true});
  const er=$('div'),a=ui.toolbar(),submit=ui.button({label:'Sign in',kind:'primary',type:'submit'});a.append(submit);fm.append(er,a);
  fm.onsubmit=async e=>{e.preventDefault();return ui.busy(submit,async()=>{er.replaceChildren();try{const w=await post('/auth/login',{name:u.value.trim(),password:p.value});dialog.close();locked=false;res(w&&w.name)}catch(x){ui.formError(er).set(x.message)}})};
- locked=true;a.remove();const dialog=ui.dialog({id:'si',title:'Sign in to Keelson',body:ui.card({body:[...fm.children]}),actions:[...a.children],form:fm,dismissible:false,layer:'signin'});dialog.pane.querySelector('.dialog-header').prepend(ui.el('div','user',[$('img',{className:'avatar',src:'/assets/icon.png?v=2',alt:''}),meta?.app?.name||'Keelson']))})}
+ locked=true;syncOpenAppBanner();a.remove();const dialog=ui.dialog({id:'si',title:'Sign in to Keelson',body:ui.card({body:[...fm.children]}),actions:[...a.children],form:fm,dismissible:false,layer:'signin'});dialog.pane.querySelector('.dialog-header').prepend(ui.el('div','user',[$('img',{className:'avatar',src:'/assets/icon.png?v=2',alt:''}),meta?.app?.name||'Keelson']))})}
 function setupAdmin(needCode){return new Promise(res=>{const sideHidden=side.hidden;side.hidden=true;const fm=$('form');
  const u=field(fm,'Your user name',{type:'text',autocomplete:'username',required:true}),p=field(fm,'Password (at least 10 characters)',{type:'password',autocomplete:'new-password',required:true,minLength:10}),
   p2=field(fm,'Password again',{type:'password',autocomplete:'new-password',required:true});
@@ -551,7 +552,7 @@ async function api(m,u,b){let r;try{r=await fetch(A+u,{method:m,headers:b?{'Cont
  if(r.type==='opaqueredirect'){if(gateSignIn())return new Promise(()=>{});throw new Error('The sign-in page in front of this site did not open. Reload the page to sign in again.')}
  if(r.status===401){if(!signing)signing=signIn('Your session has ended. Sign in again to continue.').finally(()=>{signing=null});const who=await signing;
   // someone else signed in here: start again as them, rather than show what the last person had open
-  if(me&&me.actor&&who&&who!==me.actor){location.reload();return new Promise(()=>{})}return api(m,u,b)}
+  if(me&&me.actor&&who&&who!==me.actor){location.reload();return new Promise(()=>{})}syncOpenAppBanner();return api(m,u,b)}
  let j=null;try{j=await r.json()}catch(e){}
  if(!r.ok){const e=new Error((j&&j.error&&j.error.message)||r.statusText);e.err=j&&j.error;throw e}return j}
 const main=document.getElementById('main'),side=document.getElementById('side'),ttl=document.getElementById('ttl');
@@ -2599,7 +2600,7 @@ async function gallery(){side.replaceChildren(head('Keelson'),foot());if(!can('o
   if(!x.empty){const d=$('div');for(const n of x.entities)d.append(ui.chip({label:n}));body.append(d)}
   c.onclick=()=>ui.busy(c,async()=>{er.replaceChildren();try{await api('POST','/workspace',{template:x.id});await start()}catch(e){ui.formError(er).set(e.message)}});g.append(c)}
  main.replaceChildren(ui.pageHeader({title:'Start a workspace'}),ui.el('p','field-hint','Choose a template, or start from an empty workspace.'),g,er)}
-async function start(){try{const sr=await fetch(A+'/auth/state',{redirect:'manual'});if(sr.type==='opaqueredirect'&&gateSignIn())return;const st=await sr.json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');if(meta.setup)return gallery();summaryViews=[];calendarViews=[];calZones.clear();try{const views=(await api('GET','/views')).items||[];summaryViews=views.filter(v=>!v.layout);calendarViews=views.filter(v=>v.layout==='calendar')}catch(e){}if(can('build'))try{hasAutos=((await api('GET','/automations')).items||[]).length>0}catch(e){}poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
+async function start(){try{const sr=await fetch(A+'/auth/state',{redirect:'manual'});if(sr.type==='opaqueredirect'&&gateSignIn())return;const st=await sr.json();if(st.dev){}else if(!st.claimed)await setupAdmin(st.setup_code_required);else if(!st.signed_in)await signIn();me=await api('GET','/whoami');meta=await api('GET','/meta');syncOpenAppBanner();if(meta.setup)return gallery();summaryViews=[];calendarViews=[];calZones.clear();try{const views=(await api('GET','/views')).items||[];summaryViews=views.filter(v=>!v.layout);calendarViews=views.filter(v=>v.layout==='calendar')}catch(e){}if(can('build'))try{hasAutos=((await api('GET','/automations')).items||[]).length>0}catch(e){}poll();if(meta.app&&meta.app.theme_color)document.querySelectorAll('meta[name=theme-color]').forEach(el=>el.content=meta.app.theme_color);const n=Object.keys(meta.entities);
  if(!n.length){cur=null;nav();main.replaceChildren($('h2',0,'Empty workspace'),$('p',{className:'mut'},'No entities yet. Open Contract to add them yourself, or connect an AI client (see Connect) and ask it to propose your app. Changes go live when you approve them.'));return}
  route()}catch(e){if(!navigator.onLine||e instanceof TypeError||/offline/.test(e.message)){ui.appBanner('off',offlineBanner);const b=$('button',{className:'p'},'Try again');b.onclick=()=>location.reload();main.replaceChildren($('h2',0,'You\u2019re offline'),$('p',{className:'mut'},'This app shows only what the server sends; nothing is kept on this device. Connect, then try again.'),b);return}main.textContent='Failed to load: '+e.message}}
 // Installable: the service worker keeps only the page, so the installed app opens and can say it is offline.
@@ -2619,6 +2620,19 @@ async function reloadMeta(){meta=await api('GET','/meta');try{me=await api('GET'
 async function refresh(){if(!await leaveOk())return;dirty=false;
  try{for(const k of await caches.keys())if(k.startsWith('keelson-shell-'))await (await caches.open(k)).delete('/')}catch(e){}location.reload()}
 const updateBanner=()=>({tone:'info',text:'Update available: refresh to load the new version.',action:ui.button({label:'Refresh',onClick:refresh})});
+// An app window and browser tabs in the same profile share the install flag.
+const appDisplay=matchMedia('(display-mode: standalone)'),appFlag='keelson.app',openAppBar='open-app-bar',openAppDismissal='keelson.open-app-dismissed';
+let openAppDismissed=false;
+function syncOpenAppBanner(){const shown=document.getElementById(openAppBar);
+ const eligible=me.actor&&meta&&!locked&&!appDisplay.matches&&!installEvt&&ls.get(appFlag)==='1'&&'launchQueue' in window&&!navigator.userAgentData?.mobile&&!/Android|iPhone|iPad/i.test(navigator.userAgent);
+ try{openAppDismissed=openAppDismissed||sessionStorage.getItem(openAppDismissal)==='1'}catch(e){}
+ if(!eligible||openAppDismissed){if(shown)ui.appBanner(openAppBar,null);return}if(shown)return;
+ const dismiss=()=>{openAppDismissed=true;try{sessionStorage.setItem(openAppDismissal,'1')}catch(e){}ui.appBanner(openAppBar,null)};
+ const action=ui.button({href:location.href,label:'Open in the app'});action.target='_blank';action.rel='noopener';
+ // Read the current route and let Chrome follow the link before removing it.
+ action.onclick=action.onauxclick=e=>{if(e.type==='auxclick'&&e.button!==1)return;action.href=location.href;setTimeout(dismiss,0)};
+ ui.appBanner(openAppBar,{tone:'info',text:'You have this installed as an app.',action,onClose:dismiss})}
+function rememberAppWindow(){if(appDisplay.matches)ls.set(appFlag,'1');syncOpenAppBanner()}
 // The build this page was served with (pwa.rs writes it in); GET /whoami gives the one now live.
 const BUILD=document.querySelector('meta[name=keelson-build]')?.content||'';
 let checked=0;
@@ -2782,7 +2796,7 @@ document.addEventListener('keydown',e=>{if(!meta||overlays.some(d=>d.el.id==='si
  if((e.key==='k'||e.key==='K')&&(e.ctrlKey||e.metaKey)){e.preventDefault();palette()}else if(e.key==='/'&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();palette()}
 });
 mq.addEventListener('change',()=>{if(meta&&cur&&!dirty&&!PAGES[cur]){overlays.find(d=>d.el.id==='dl')?.close();route()}});
-let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;if(meta)nav()});
+let installEvt=null;addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;ls.remove(appFlag);syncOpenAppBanner();if(meta)nav()});
 addEventListener("appinstalled",()=>{installEvt=null;if(meta)nav()});
 function installed(){return matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: window-controls-overlay)').matches||navigator.standalone===true}
 function installSteps(ua=navigator.userAgent,secure=window.isSecureContext){
@@ -2804,6 +2818,8 @@ async function installApp(){
  const list=ui.el('ol','');for(const t of installSteps())list.append(ui.el('li','',t));
  const ok=ui.button({label:'Done',kind:'primary',onClick:()=>d.close()}),d=ui.dialog({title:'Install app',body:[ui.el('p','field-hint','Installing puts this app on your home screen or desktop and opens it in its own window.'),list],actions:[ok],size:'sm',initialFocus:ok});
 }
+appDisplay.addEventListener('change',rememberAppWindow);rememberAppWindow();
+addEventListener('storage',e=>{if(e.key===appFlag||e.key===null)syncOpenAppBanner()});
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
 start();
 </script></body></html>

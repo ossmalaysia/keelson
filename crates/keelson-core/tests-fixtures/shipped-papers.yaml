@@ -1,0 +1,23 @@
+# A work estimate using only layout options available before this change.
+page: { size: A5, margin: 12mm, footer: "Page {page} of {pages}" }
+style: { color: "#38546a", fill: "#e8eff3", grid: true, size: 9, gap: 3mm }
+layout:
+  - header:
+      logo: logo
+      title: Work estimate
+      text: ["**Example Studio**", "Reference {reference}"]
+      rule: true
+  - boxes:
+      - title: Prepared for
+        text: ["{recipient}", "{address}", "{email}"]
+      - title: Date
+        align: center
+        text: "{issued_on|DD/MM/YYYY}"
+  - table:
+      rows: lines
+      columns:
+        - { title: Task, value: description }
+        - { title: Quantity, value: quantity, align: center, width: 35pt }
+        - { title: Amount, value: amount, money: true, width: 60pt }
+      total: { label: Estimate total, sums: { amount: sum } }
+  - text: "{notes|labels}"

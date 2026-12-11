@@ -353,6 +353,22 @@ pub fn restore(source: &Path, key: &[u8; 32], out: &Path) -> Result<()> {
     let dest = tmp.0.join("restored");
     fs::create_dir(&dest)?;
     unpack(File::open(compressed)?, &dest)?;
+    let contract_file = dest.join("contract.yaml");
+    if contract_file.is_file() {
+        let yaml = fs::read_to_string(contract_file)?;
+        let has_templates = serde_yaml::from_str::<Value>(&yaml).is_ok_and(|contract| keelson_core::documents::has_record_templates(&contract));
+        if has_templates {
+            let contract = keelson_core::changes::parse_and_check(&yaml).map_err(|errors| io::Error::other(errors.join("\n")))?;
+            let db_file = dest.join("keelson.db");
+            let db = crate::backends::open(db_file.to_str().ok_or_else(|| io::Error::other("database path must be UTF-8"))?).map_err(|e| io::Error::other(e.to_string()))?;
+            keelson_core::stored_rollups::rebuild_all(&db, &contract).map_err(|e| io::Error::other(e.to_string()))?;
+            let old_clock = keelson_engine::clock();
+            keelson_core::set_clock(&contract);
+            let checked = keelson_core::documents::check_restored_templates(&db, &contract);
+            keelson_engine::set_clock(old_clock);
+            checked.map_err(|e| io::Error::other(e.2))?;
+        }
+    }
     if out.exists() { fs::remove_dir(out)?; }
     fs::rename(dest, out)
 }

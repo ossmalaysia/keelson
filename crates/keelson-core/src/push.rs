@@ -505,16 +505,24 @@ pub fn notify(app: &App, automation: &str, def: &Value, ent: &str, edef: &Value,
 }
 
 /// What decides whether an automation's actions happen at all: its `if`, a
-/// date trigger's date and a schedule's `where`, as expressions on the record
-/// that fired.
+/// date trigger's date, a schedule's `where` and named change fields, as
+/// expressions on the record that fired.
 pub fn conditions(def: &Value) -> Vec<String> {
-    ["/if", "/when/date", "/for/where"].iter().filter_map(|p| def.pointer(p).and_then(|i| i.as_str()).map(String::from)).collect()
+    ["/if", "/when/date", "/for/where"].iter().filter_map(|p| def.pointer(p).and_then(Value::as_str))
+        .chain(def["when"]["changed"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .map(String::from).collect()
 }
 
 /// `notify`, where `deciding` are the expressions on `rec` (as `conditions`
 /// gives them) that decided it is sent: a person who may not read a value
 /// one of them reads is not told.
 pub fn notify_deciding(app: &App, automation: &str, deciding: &[String], ent: &str, edef: &Value, rec: &Value, action: &Value) -> Result<usize, ApiErr> {
+    notify_from(app, automation, deciding, ent, edef, rec, action, None)
+}
+
+/// A peer notification also depends on the record that fired, the fields
+/// used to find peers and the conditions on that record.
+pub(crate) fn notify_from(app: &App, automation: &str, deciding: &[String], ent: &str, edef: &Value, rec: &Value, action: &Value, peer_source: Option<(&Value, &[Value], &[String])>) -> Result<usize, ApiErr> {
     let n = action.get("notify").cloned().unwrap_or(Value::Null);
     let text = |k: &str| n.get(k).and_then(|v| v.as_str()).map(String::from);
     let title = text("title").unwrap_or_default();
@@ -545,11 +553,22 @@ pub fn notify_deciding(app: &App, automation: &str, deciding: &[String], ent: &s
         }
         // a value they may not see, on this record or read through a link (as explain checks)
         let meta_name = |p: &[String]| p.len() == 1 && crate::META.contains(&p[0].as_str());
-        let reveals = |e: &String| match keelson_expr::parse(e) {
-            Ok(ast) => keelson_expr::paths(&ast).iter().filter(|p| !meta_name(p) && !matches!(p[0].as_str(), "null" | "true" | "false")).any(|p| access::lookup_hidden(&app.contract, edef, &who, p)),
+        let reveals = |e: &String, peer: bool| match keelson_expr::parse(e) {
+            Ok(ast) => keelson_expr::paths(&ast).iter().filter(|p| !meta_name(p) && !matches!(p[0].as_str(), "null" | "true" | "false")).any(|p| {
+                let path = if peer && p[0] == "trigger" && p.len() > 1 { &p[1..] } else { p };
+                access::lookup_hidden(&app.contract, edef, &who, path)
+            }),
             Err(_) => true,
         };
-        if read.iter().any(reveals) {
+        if let Some((source, same, conditions)) = peer_source {
+            if !access::can_with(&links, edef, &who, "read", source) ||
+                same.iter().filter_map(Value::as_str).any(|f| access::lookup_hidden(&app.contract, edef, &who, &[f.to_string()])) ||
+                conditions.iter().any(|e| reveals(e, false))
+            {
+                continue;
+            }
+        }
+        if read.iter().any(|e| reveals(e, peer_source.is_some())) {
             continue;
         }
         let fill = |t: &str| labels::of(t, rec);

@@ -112,6 +112,7 @@ pub struct DocSpec {
     pub data: Option<Value>,
     pub hidden: Option<Value>,
     pub assets: Option<Value>,
+    pub template: Option<crate::documents::TemplateRef>,
 }
 
 /// Where a kept document's bytes come from.
@@ -130,7 +131,7 @@ pub enum DocFrom {
 /// A kept document's HTML and PDF, either or both.
 type HtmlPdf = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-const DOC_KEYS: [&str; 12] = ["final", "file", "field", "html", "pdf", "version", "kept_at", "kept_by", "filename", "data", "hidden", "assets"];
+const DOC_KEYS: [&str; 13] = ["final", "file", "field", "html", "pdf", "version", "kept_at", "kept_by", "filename", "data", "hidden", "assets", "template"];
 
 /// A record to import, as a JSON object in the import format, and where it
 /// came from (used in messages).
@@ -216,6 +217,10 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
     // Bytes put in the store, removed again if the import does not commit.
     let mut stored: Vec<String> = vec![];
     let done = db.transaction(|| -> Result<(), Abort> {
+        let as_errors = |e: crate::ApiErr| Abort::Errors(vec![e.2]);
+        crate::documents::lock_template_writes(db, contract).map_err(as_errors)?;
+        let loader = crate::lookups::Loader::new(db, contract);
+        let before = crate::documents::templates_before_write(&loader, None).map_err(as_errors)?;
         let mut errors: Vec<String> = vec![];
         let mut finals: Vec<Map<String, Value>> = Vec::with_capacity(items.len());
         let (actor, _) = ctx();
@@ -356,15 +361,17 @@ pub fn run_inputs(db: &Connection, contract: &Value, store: Option<&dyn FileStor
         if !errors.is_empty() {
             return Err(Abort::Errors(errors));
         }
+        // Check and render against the totals over the imported rows.
+        let loaded: std::collections::BTreeSet<&str> = items.iter().map(|it| it.ent.as_str()).collect();
+        crate::stored_rollups::rebuild_over(db, contract, &loaded.into_iter().collect::<Vec<_>>()).map_err(sql)?;
+        let loader = crate::lookups::Loader::new(db, contract);
+        crate::documents::check_template_write(&loader, &before, None, |ent, id| seen.contains(&(ent.into(), id.into()))).map_err(as_errors)?;
         // documents already issued in the old system: kept now, with every record (and line) in
         let errors = keep_documents(db, contract, store, read_file, &items, opts, &mut report, &mut stored);
         if !errors.is_empty() {
             return Err(Abort::Errors(errors));
         }
         raise_series(db, contract, &items, &finals, &mut report).map_err(sql)?;
-        // kept totals over the records loaded around the rules: built again from what is stored now
-        let loaded: std::collections::BTreeSet<&str> = items.iter().map(|it| it.ent.as_str()).collect();
-        crate::stored_rollups::rebuild_over(db, contract, &loaded.into_iter().collect::<Vec<_>>()).map_err(sql)?;
         if opts.check_refs {
             report.dangling = dangling(db, contract, &items, &finals);
         }
@@ -694,7 +701,16 @@ fn doc_specs(ent: &str, edef: &Value, v: &Value, files: &[(String, Vec<FileSpec>
             if hidden.is_some() && data.is_none() {
                 err(format!("{}.hidden: goes with `data` (what the kept copy shows and what it leaves out are kept together)", at));
             }
-            out.push(DocSpec { doc: name.clone(), from, version, kept_at, kept_by: text("kept_by", err), filename: text("filename", err).map(|f| files::clean_name(&f)), data, hidden, assets });
+            let template = o.get("template").and_then(|v| {
+                if !matches!(from, DocFrom::Render) {
+                    if let Some(t) = crate::documents::TemplateRef::from_json(v) {
+                        return Some(t);
+                    }
+                }
+                err(format!("{}.template: give entity, id and a positive version of the template for archived bytes", at));
+                None
+            });
+            out.push(DocSpec { doc: name.clone(), from, version, kept_at, kept_by: text("kept_by", err), filename: text("filename", err).map(|f| files::clean_name(&f)), data, hidden, assets, template });
         }
     }
     out
@@ -768,6 +784,7 @@ fn keep_documents(db: &Connection, contract: &Value, store: Option<&dyn FileStor
                 data: d.data.clone(),
                 hidden: d.hidden.clone(),
                 assets: d.assets.clone(),
+                template: d.template.clone(),
             };
             match crate::documents::keep_import(db, contract, store, &it.ent, &it.id, k, opts.dry_run, stored) {
                 Ok(crate::documents::Imported::Added(_)) => *report.documents.entry(it.ent.clone()).or_default() += 1,

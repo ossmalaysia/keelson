@@ -316,13 +316,47 @@ impl Drop for Restore {
 
 /// Runs every case; `{passed, failed, results}`.
 pub fn run_all(contract: &Value, cases: &[Value]) -> Value {
-    let results: Vec<Value> = cases.iter().map(|c| run(contract, c)).collect();
+    results_for(run_for_report(contract, cases), true)
+}
+
+pub(crate) fn run_for_report(contract: &Value, cases: &[Value]) -> Value {
+    let results: Vec<Value> = cases.iter().map(|c| {
+        let (mut result, diagnostic) = crate::documents::case_diagnostics(|| run_case(contract, c));
+        if let Some(message) = diagnostic {
+            result["_template_diagnostic"] = json!(message);
+        }
+        result
+    }).collect();
     let passed = results.iter().filter(|r| r["passed"] == json!(true)).count();
     json!({"passed": passed, "failed": results.len() - passed, "results": results})
 }
 
+pub(crate) fn results_for(mut report: Value, all_data: bool) -> Value {
+    for result in report.get_mut("results").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(result) = result.as_object_mut() else { continue };
+        let diagnostic = result.remove("_template_diagnostic");
+        if all_data {
+            continue;
+        }
+        let Some(message) = diagnostic else { continue };
+        if let Some(refused) = result.get_mut("refused").and_then(Value::as_object_mut) {
+            refused.insert("message".into(), message.clone());
+            refused.insert("field".into(), Value::Null);
+        }
+        if result.get("failures").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
+            result.insert("failures".into(), json!([message]));
+        }
+        result.insert("runs".into(), json!([]));
+    }
+    report
+}
+
 /// Runs one case in a scratch database of its own: `{name, passed, failures, refused, runs}`.
 pub fn run(contract: &Value, case: &Value) -> Value {
+    crate::documents::case_diagnostics(|| run_case(contract, case)).0
+}
+
+fn run_case(contract: &Value, case: &Value) -> Value {
     let name = case.get("name").and_then(|n| n.as_str()).unwrap_or("(no name)").to_string();
     let invalid = check(contract, case);
     if !invalid.is_empty() {
@@ -485,6 +519,7 @@ impl<'a> Case<'a> {
         // kept totals over the records `given` loaded around the rules
         let ents: Vec<&str> = contract.get("entities").and_then(|e| e.as_object()).map(|e| e.keys().map(String::as_str).collect()).unwrap_or_default();
         crate::stored_rollups::rebuild_over(&self.app.db, contract, &ents).map_err(|e| format!("kept totals: {}", e.message))?;
+        crate::documents::check_restored_templates(&self.app.db, contract).map_err(|e| format!("given: {}", e.2))?;
         Ok(())
     }
 

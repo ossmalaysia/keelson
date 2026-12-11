@@ -3,7 +3,7 @@
 //! the contract is hot-swapped. Every applied contract is kept as a version.
 //! Data is never dropped: removed entities/fields are hidden, not deleted.
 use crate::{now, ApiErr};
-use crate::auth::{Actor, Scope};
+use crate::auth::{Actor, Scope, Via};
 use crate::db::{Db as Connection, OptionalExtension};
 use crate::params;
 use serde_json::{json, Value};
@@ -108,11 +108,19 @@ pub fn record_version(db: &Connection, yaml: &str, by: &str, change_id: Option<&
     insert_version(db, yaml, by, change_id, note, None, true)
 }
 
-/// Startup: the contract file is the source of truth; record it if it differs
-/// from the last version known to this database (e.g. edited in git).
+/// Load the contract file, recording it if it differs from the last version.
+/// Check templates before rebuilding any changed kept values.
 pub fn sync_from_disk(db: &Connection, yaml: &str) -> Result<(), String> {
     let _lock = VersionLock::take(db).map_err(|e| e.to_string())?;
-    if current_yaml(db).as_deref() != Some(yaml) {
+    let current = current_yaml(db);
+    let proposed = parse_and_check(yaml).map_err(|errors| errors.join("; "))?;
+    let changed = current.as_deref() != Some(yaml);
+    if changed {
+        let live = current.as_deref().and_then(|text| parse_and_check(text).ok());
+        check_templates(db, live.as_ref(), &proposed).map_err(|e| e.2)?;
+    }
+    crate::ensure_tables(db, &proposed)?;
+    if changed {
         insert_version(db, yaml, "disk", None, "loaded from contract file", None, true)?;
     }
     Ok(())
@@ -179,6 +187,7 @@ fn parse_and_check_text(yaml: &str) -> Result<Value, Vec<String>> {
         errs.extend(crate::approvals::check(&c));
         errs.extend(crate::inbox::check(&c));
         errs.extend(crate::numbering::check(&c));
+        errs.extend(crate::fill_from::check(&c));
         errs.extend(crate::codes::check(&c));
         errs.extend(crate::assets::check(&c));
         errs.extend(crate::documents::check(&c));
@@ -569,7 +578,14 @@ pub fn report(db: &Connection, old: &Value, new: &Value) -> Value {
     } else {
         "additive"
     };
-    json!({ "class": class, "changes": lines, "impact": impact, "already_true": already, "data_loss": false })
+    json!({ "class": class, "changes": lines, "impact": impact, "already_true": already,
+        "data_loss": false, "_has_invariants": has_invariants(new) })
+}
+
+fn has_invariants(contract: &Value) -> bool {
+    contract["entities"].as_object().into_iter().flatten().any(|(_, def)| {
+        def["invariants"].as_array().is_some_and(|rules| !rules.is_empty())
+    })
 }
 
 /// One finding about the stored data under a contract: `key` names it without
@@ -588,7 +604,7 @@ fn standing(db: &Connection, c: &Value) -> Vec<Finding> {
     let mut out = vec![];
     let loader = crate::lookups::Loader::new(db, c);
     for (name, def) in c.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
-        if !def.get("invariants").map(|i| i.is_array()).unwrap_or(false) {
+        if !def["invariants"].is_array() {
             continue;
         }
         let rows = count_rows(db, name);
@@ -623,28 +639,88 @@ fn invalid(errs: Vec<String>) -> ApiErr {
     (422, "invalid_contract", errs.join("; "), Some("contract".to_string()))
 }
 
+fn live_template_contract(db: &Connection, proposed: &Value) -> Option<Value> {
+    if !crate::documents::has_record_templates(proposed) {
+        return None;
+    }
+    current_yaml(db).and_then(|text| parse_and_check(&text).ok())
+}
+
+fn template_errors(db: &Connection, current: Option<&Value>, proposed: &Value) -> Result<Vec<String>, ApiErr> {
+    if !crate::documents::has_record_templates(proposed) {
+        return Ok(Vec::new());
+    }
+    db.read_snapshot(|| crate::documents::check_contract_change(db, current, proposed)).map_err(crate::dberr)?
+}
+
+fn check_templates(db: &Connection, current: Option<&Value>, proposed: &Value) -> Result<(), ApiErr> {
+    let errors = template_errors(db, current, proposed)?;
+    if errors.is_empty() { Ok(()) } else { Err(invalid(errors)) }
+}
+
+const TEMPLATE_CHANGE_REFUSAL: &str = "a document template in use would no longer be valid under this change; ask an admin to check it";
+const TEMPLATE_CHECK_DEFERRED: &str = "Stored document templates in use are checked at the owner's approval.";
+
+fn live_template_errors(db: &Connection, live: &Value, proposed: &Value, actor: Option<&Actor>) -> Result<Vec<String>, ApiErr> {
+    db.read_snapshot(|| crate::documents::check_live_templates(db, live, proposed, actor)).map_err(crate::dberr)?
+}
+
+fn proposed_template_errors(db: &Connection, live: &Value, proposed: &Value, actor: Option<&Actor>) -> Result<Vec<String>, ApiErr> {
+    if let Some(actor) = actor.filter(|actor| !actor.all_data) {
+        let errors = live_template_errors(db, live, proposed, Some(actor))?;
+        if !errors.is_empty() {
+            return Err(invalid(errors));
+        }
+    }
+    let errors = template_errors(db, Some(live), proposed)?;
+    if actor.is_none_or(|actor| actor.all_data) && !errors.is_empty() { Err(invalid(errors)) } else { Ok(errors) }
+}
+
+fn template_note(note: &str) -> Option<&str> {
+    note.strip_prefix(TEMPLATE_CHANGE_REFUSAL).and_then(|n| n.strip_prefix('\n'))
+}
+
+fn template_stale(errors: Vec<String>) -> Rebase {
+    let detail = errors.join("; ");
+    crate::documents::log_template_diagnostic(&detail);
+    Rebase::Stale(format!("{TEMPLATE_CHANGE_REFUSAL}\n{detail}"))
+}
+
 /// Ends every dry-run line, so a report can be redacted for whoever views it.
 const DRY_RUN_TAIL: &str = "; they stay as they are but cannot be saved until fixed";
 
 /// The invariant dry run reads every stored record, whatever the proposer may
 /// see, and a proposed rule can be written to give stored values away (in its
 /// counts, or in the rule's own error). Only someone who may read all data sees
-/// those lines; everyone else is told the check runs when an admin reviews.
+/// those lines; the notice for other viewers depends only on the contract.
 pub fn report_for(mut rep: Value, all_data: bool) -> Value {
-    if all_data {
-        return rep;
+    if let Some(tests) = rep.get_mut("tests") {
+        *tests = crate::cases::results_for(tests.take(), all_data);
     }
-    let mut hidden = false;
-    for key in ["impact", "already_true"] {
-        if let Some(lines) = rep.get_mut(key).and_then(|i| i.as_array_mut()) {
-            let before = lines.len();
-            lines.retain(|l| !l.as_str().map(|s| s.ends_with(DRY_RUN_TAIL)).unwrap_or(false));
-            hidden |= lines.len() != before;
+    let Some(fields) = rep.as_object_mut() else { return rep };
+    let has_invariants = fields.remove("_has_invariants") == Some(json!(true));
+    let templates = fields.remove("_template_check");
+    if !all_data {
+        for key in ["impact", "already_true"] {
+            if let Some(lines) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                lines.retain(|l| !l.as_str().is_some_and(|s| s.ends_with(DRY_RUN_TAIL)));
+            }
         }
     }
-    if hidden {
-        if let Some(impact) = rep.get_mut("impact").and_then(|i| i.as_array_mut()) {
+    if let Some(impact) = fields.get_mut("impact").and_then(Value::as_array_mut) {
+        if !all_data && has_invariants {
             impact.push(json!("Existing records were checked against the new rules; the results are shown to admins only"));
+        }
+        if let Some(templates) = templates {
+            if all_data {
+                if let Some(errors) = templates["errors"].as_array().filter(|errors| !errors.is_empty()) {
+                    impact.extend(errors.iter().cloned());
+                } else {
+                    impact.push(json!("Stored document templates passed the layout_from check."));
+                }
+            } else {
+                impact.push(json!(TEMPLATE_CHECK_DEFERRED));
+            }
         }
     }
     rep
@@ -656,8 +732,15 @@ pub fn change_for(mut chg: Value, all_data: bool) -> Value {
         for c in items.iter_mut() {
             *c = change_for(c.take(), all_data);
         }
-    } else if let Some(r) = chg.get_mut("report") {
-        *r = report_for(r.take(), all_data);
+    } else {
+        if let Some(r) = chg.get_mut("report") {
+            *r = report_for(r.take(), all_data);
+        }
+        if chg["status"] == "stale" {
+            if let Some(detail) = chg["note"].as_str().and_then(template_note) {
+                chg["note"] = json!(if all_data { detail } else { TEMPLATE_CHANGE_REFUSAL });
+            }
+        }
     }
     chg
 }
@@ -681,6 +764,12 @@ struct ProposalBase {
     version: i64,
     yaml: Option<String>,
     cases: Option<String>,
+}
+
+impl ProposalBase {
+    fn contract(&self) -> Result<Option<Value>, ApiErr> {
+        self.yaml.as_deref().map(parse_and_check).transpose().map_err(invalid)
+    }
 }
 
 fn proposal_base(db: &Connection) -> Result<ProposalBase, ApiErr> {
@@ -794,10 +883,20 @@ pub fn part(yaml: &str, name: &str) -> Option<(String, [usize; 2])> {
     Some((text + "\n", [s, e]))
 }
 
+// The library validation entry points have no signed-in actor.
+fn validation_viewer(all_data: bool) -> Actor {
+    Actor { via: Via::System, owner: None, client: None, name: String::new(),
+        scope: Scope::Build, roles: vec![], all_data, key: false }
+}
+
 /// Validate + report without storing anything (simulate before deciding).
-pub fn validate(db: &Connection, cur: &Value, yaml: &str) -> Result<Value, ApiErr> {
+pub fn validate(db: &Connection, cur: &Value, yaml: &str, all_data: bool) -> Result<Value, ApiErr> {
     let new = parse_and_check(yaml).map_err(invalid)?;
-    Ok(report(db, cur, &new))
+    let live = proposal_base(db)?.contract()?;
+    let live = live.as_ref().unwrap_or(cur);
+    let viewer = validation_viewer(all_data);
+    let errors = proposed_template_errors(db, live, &new, Some(&viewer))?;
+    Ok(report_for(proposal_report(db, live, &new, errors), all_data))
 }
 
 fn change_fields(r: &crate::db::Row) -> Result<Value, crate::db::DbErr> {
@@ -829,24 +928,35 @@ fn stored_report(r: &crate::db::Row, column: usize) -> Result<Value, crate::db::
     Ok(r.get::<_, Option<String>>(column)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null))
 }
 
+fn report_with_invariants(r: &crate::db::Row, yaml_column: usize) -> Result<Value, crate::db::DbErr> {
+    let mut report = stored_report(r, 10)?;
+    if report.is_object() && report.get("_has_invariants").is_none() {
+        // Reports written before this flag still have the proposed YAML.
+        if let Ok(contract) = serde_yaml::from_str(&r.get::<_, String>(yaml_column)?) {
+            report["_has_invariants"] = json!(has_invariants(&contract));
+        }
+    }
+    Ok(report)
+}
+
 pub fn get(db: &Connection, id: &str) -> Result<Value, ApiErr> {
     get_with_contract(db, id, true)
 }
 
 pub fn get_with_contract(db: &Connection, id: &str, with_contract: bool) -> Result<Value, ApiErr> {
     refresh_waiting_reports(db);
-    let extra = if with_contract { ", yaml, cases" } else { "" };
+    let extra = if with_contract { ", yaml, cases" } else { ", yaml" };
     let available = crate::cases::available();
     let live = if available { ", (SELECT MAX(version) FROM _contract_versions)" } else { "" };
     db.query_row(&format!("SELECT {}{}{} FROM _changes WHERE id = ?1", COLS, extra, live), params![id], |r| {
         let mut v = change_fields(r)?;
-        v["report"] = stored_report(r, 10)?;
+        v["report"] = report_with_invariants(r, 11)?;
         if with_contract {
             v["contract"] = json!(r.get::<_, String>(11)?);
             v["cases"] = json!(r.get::<_, Option<String>>(12)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()));
         }
         if available {
-            mark_updating(&mut v, r.get(if with_contract { 13 } else { 11 })?);
+            mark_updating(&mut v, r.get(if with_contract { 13 } else { 12 })?);
         }
         Ok(v)
     }).map_err(|_| (404, "not_found", format!("change `{}` not found", id), None))
@@ -900,10 +1010,10 @@ fn refresh_waiting_reports(db: &Connection) {
 }
 
 pub fn list_sql(with_report: bool) -> String {
-    let version = if with_report { "" } else {
+    let extra = if with_report { ", yaml" } else {
         ", (SELECT version FROM _contract_versions WHERE change_id = _changes.id ORDER BY version DESC LIMIT 1)"
     };
-    format!("SELECT {}{} FROM _changes ORDER BY {} LIMIT ?1 OFFSET ?2", COLS, version, LIST_ORDER)
+    format!("SELECT {}{} FROM _changes ORDER BY {} LIMIT ?1 OFFSET ?2", COLS, extra, LIST_ORDER)
 }
 
 pub fn list(db: &Connection, limit: i64, offset: i64, with_report: bool) -> Result<Value, ApiErr> {
@@ -921,10 +1031,10 @@ pub fn list(db: &Connection, limit: i64, offset: i64, with_report: bool) -> Resu
         let items = st.query_map(params![limit, offset], |r| {
             let mut v = change_fields(r)?;
             mark_updating(&mut v, live);
-            let report = stored_report(r, 10)?;
             if with_report {
-                v["report"] = report;
+                v["report"] = report_with_invariants(r, 11)?;
             } else {
+                let report = stored_report(r, 10)?;
                 v["version"] = json!(r.get::<_, Option<i64>>(11)?);
                 v["class"] = json!(report["class"].as_str());
                 let tests = &report["tests"];
@@ -947,13 +1057,38 @@ pub fn list(db: &Connection, limit: i64, offset: i64, with_report: bool) -> Resu
 /// `validate`, with the results of the contract tests (`cases`, or those kept
 /// with the live version) on the proposed contract. A failing test warns; it
 /// does not refuse the change: an admin decides.
-pub fn validate_with_tests(db: &Connection, cur: &Value, yaml: &str, cases: Option<&[Value]>) -> Result<Value, ApiErr> {
-    let new = parse_and_check(yaml).map_err(invalid)?;
-    report_with_tests(db, cur, &new, cases, &current_cases(db))
+pub fn validate_with_tests(db: &Connection, cur: &Value, yaml: &str, cases: Option<&[Value]>, all_data: bool) -> Result<Value, ApiErr> {
+    let viewer = validation_viewer(all_data);
+    validate_on_base(db, cur, yaml, cases, &proposal_base(db)?, &viewer)
 }
 
-fn report_with_tests(db: &Connection, cur: &Value, new: &Value, cases: Option<&[Value]>, kept: &[Value]) -> Result<Value, ApiErr> {
-    let mut rep = report(db, cur, new);
+pub(crate) fn validate_request(db: &Connection, cur: &Value, body: &serde_json::Map<String, Value>, actor: &Actor) -> Result<Value, ApiErr> {
+    let base = proposal_base(db)?;
+    let cases = crate::cases_in(body)?;
+    let yaml = edits_on(body, base.version, base.yaml.as_deref())?;
+    validate_on_base(db, cur, &yaml, cases.as_deref(), &base, actor)
+}
+
+fn validate_on_base(db: &Connection, cur: &Value, yaml: &str, cases: Option<&[Value]>, base: &ProposalBase, actor: &Actor) -> Result<Value, ApiErr> {
+    let new = parse_and_check(yaml).map_err(invalid)?;
+    let live = base.contract()?;
+    let live = live.as_ref().unwrap_or(cur);
+    let errors = proposed_template_errors(db, live, &new, Some(actor))?;
+    let report = report_with_tests(proposal_report(db, live, &new, errors), &new, cases, &read_cases(base.cases.as_deref())?)?;
+    Ok(report_for(report, actor.all_data))
+}
+
+fn proposal_report(db: &Connection, live: &Value, proposed: &Value, template_errors: Vec<String>) -> Value {
+    let mut rep = report(db, live, proposed);
+    if crate::documents::has_record_templates(proposed) {
+        rep["_template_check"] = json!({
+            "errors": template_errors,
+        });
+    }
+    rep
+}
+
+fn report_with_tests(mut rep: Value, new: &Value, cases: Option<&[Value]>, kept: &[Value]) -> Result<Value, ApiErr> {
     if let Some(given) = cases {
         let dup = crate::cases::duplicates(given);
         if !dup.is_empty() {
@@ -972,7 +1107,7 @@ fn report_with_tests(db: &Connection, cur: &Value, new: &Value, cases: Option<&[
     if !cases.is_empty() && !crate::cases::available() {
         rep["tests"] = json!({"not_run": "contract tests cannot run on this server (no scratch database); run them with `keelson test`"});
     } else if !cases.is_empty() {
-        let tests = crate::cases::run_all(new, cases);
+        let tests = crate::cases::run_for_report(new, cases);
         let failed: Vec<&str> = tests["results"].as_array().into_iter().flatten().filter(|r| r["passed"] != json!(true)).filter_map(|r| r["name"].as_str()).collect();
         if !failed.is_empty() {
             let line = format!("{} of {} contract tests fail on the proposed contract: {}", failed.len(), cases.len(), failed.join("; "));
@@ -994,22 +1129,24 @@ pub fn propose(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor: &
 
 /// `propose`, carrying contract tests (`cases`): they replace the kept ones when it is approved.
 pub fn propose_with_cases(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor: &str, surface: &str, cases: Option<Vec<Value>>) -> Result<Value, ApiErr> {
-    store_proposal(db, cur, yaml, summary, actor, surface, cases, proposal_base(db)?)
+    store_proposal(db, cur, yaml, summary, actor, surface, cases, proposal_base(db)?, None)
 }
 
-pub(crate) fn propose_request(db: &Connection, cur: &Value, body: &serde_json::Map<String, Value>, actor: &str, surface: &str) -> Result<Value, ApiErr> {
+pub(crate) fn propose_request(db: &Connection, cur: &Value, body: &serde_json::Map<String, Value>, actor: &Actor, surface: &str) -> Result<Value, ApiErr> {
     let base = proposal_base(db)?;
     let yaml = edits_on(body, base.version, base.yaml.as_deref())?;
     let cases = crate::cases_in(body)?;
-    let live = base.yaml.as_deref().map(parse_and_check).transpose().map_err(invalid)?;
     let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
-    store_proposal(db, live.as_ref().unwrap_or(cur), &yaml, summary, actor, surface, cases, base)
+    store_proposal(db, cur, &yaml, summary, &actor.name, surface, cases, base, Some(actor))
 }
 
-fn store_proposal(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor: &str, surface: &str, cases: Option<Vec<Value>>, base: ProposalBase) -> Result<Value, ApiErr> {
+fn store_proposal(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor: &str, surface: &str, cases: Option<Vec<Value>>, base: ProposalBase, viewer: Option<&Actor>) -> Result<Value, ApiErr> {
     let kept = read_cases(base.cases.as_deref())?;
     let new = parse_and_check(yaml).map_err(invalid)?;
-    let rep = report_with_tests(db, cur, &new, cases.as_deref(), &kept)?;
+    let live = base.contract()?;
+    let live = live.as_ref().unwrap_or(cur);
+    let errors = proposed_template_errors(db, live, &new, viewer)?;
+    let rep = report_with_tests(proposal_report(db, live, &new, errors), &new, cases.as_deref(), &kept)?;
     if rep["class"] == "none" && rep.get("cases_changed").is_none() {
         return Err((422, "no_change", "the proposed contract is identical to the live contract".to_string(), None));
     }
@@ -1024,7 +1161,7 @@ fn store_proposal(db: &Connection, cur: &Value, yaml: &str, summary: &str, actor
     // Tell owners when a proposal is waiting for their decision.
     let what = if summary.trim().is_empty() { "No summary given." } else { summary.trim() };
     crate::push::notify_admins(db, &id, "Contract change to review", &format!("{} (proposed by {})", what, actor), "#/Changes");
-    get(db, &id)
+    Ok(change_for(get(db, &id)?, viewer.is_none_or(|actor| actor.all_data)))
 }
 
 fn read_cases(text: Option<&str>) -> Result<Vec<Value>, ApiErr> {
@@ -1144,6 +1281,10 @@ fn prepare_rebase_for(db: &Connection, id: &str, expected_live: Option<i64>) -> 
             Err(errs) => return Ok(Rebase::Stale(format!("the merged contract is invalid: {}", errs.join("; ")))),
         };
         let cur = parse_and_check(&live_yaml).map_err(invalid)?;
+        let errors = live_template_errors(db, &cur, &new, None)?;
+        if !errors.is_empty() {
+            return Ok(template_stale(errors));
+        }
         let kept = read_cases(live_cases.as_deref())?;
         let cases = if let Some(raw) = proposed_cases.as_deref() {
             let before = read_cases(base_cases.as_deref().or(version_cases.as_deref()))?;
@@ -1160,7 +1301,8 @@ fn prepare_rebase_for(db: &Connection, id: &str, expected_live: Option<i64>) -> 
         }
         let _clock = RestoreClock(keelson_engine::clock());
         crate::set_clock(&cur);
-        let mut report = report_with_tests(db, &cur, &new, cases.as_deref(), &kept)?;
+        let errors = template_errors(db, Some(&cur), &new)?;
+        let mut report = report_with_tests(proposal_report(db, &cur, &new, errors), &new, cases.as_deref(), &kept)?;
         let from = old_report["rebased"]["from"].as_i64().or(base);
         report["rebased"] = json!({"from": from, "to": live});
         Ok(Rebase::Ready { yaml, cases, report })
@@ -1176,6 +1318,19 @@ pub fn commit_rebase(db: &Connection, prepared: Prepared) -> Result<bool, ApiErr
         AND (SELECT MAX(version) FROM _contract_versions) = ?3
         AND (SELECT cases FROM _contract_versions WHERE version = ?3) IS NOT DISTINCT FROM ?4";
     db.transaction(|| {
+        // A template might have started to apply while the merged cases ran.
+        let result = if let Rebase::Ready { yaml, .. } = &result {
+            let proposed = parse_and_check(yaml).map_err(invalid)?;
+            crate::documents::lock_template_writes(db, &proposed)?;
+            let live = live_template_contract(db, &proposed);
+            let errors = match &live {
+                Some(live) => live_template_errors(db, live, &proposed, None)?,
+                None => Vec::new(),
+            };
+            if errors.is_empty() { result } else { template_stale(errors) }
+        } else {
+            result
+        };
         if db.is_postgres() {
             // Keep version and case writes outside the guarded update's transaction.
             db.execute_batch("LOCK TABLE _contract_versions IN SHARE MODE").map_err(crate::dberr)?;
@@ -1198,6 +1353,7 @@ pub fn commit_rebase(db: &Connection, prepared: Prepared) -> Result<bool, ApiErr
                     &format!("UPDATE _changes SET status = 'stale', decided_at = ?5, note = ?6 {GUARD}"),
                     params![id, base, live, live_cases, now(), reason],
                 ).map_err(crate::dberr)?;
+                let reason = if template_note(&reason).is_some() { TEMPLATE_CHANGE_REFUSAL } else { &reason };
                 let notice = (reason != ALREADY_LIVE).then(|| {
                     let what = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("No summary given");
                     format!("{what}: {}. Ask for it to be proposed again.", reason.trim_end_matches('.'))
@@ -1278,6 +1434,8 @@ pub(crate) fn approve_with_report(db: &Connection, contract_path: &str, id: &str
     }
     let yaml = chg["contract"].as_str().unwrap_or("").to_string();
     let new = parse_and_check(&yaml).map_err(invalid)?;
+    let live = live_template_contract(db, &new);
+    check_templates(db, live.as_ref(), &new)?;
     crate::ensure_tables(db, &new).map_err(|e| (500, "db_error", e, None))?;
     write_contract(contract_path, &yaml)?;
     let cases = chg.get("cases").filter(|c| c.is_array()).map(Value::to_string);
@@ -1332,6 +1490,8 @@ pub fn rollback(db: &Connection, contract_path: &str, version: i64, actor: &str)
         return Err((409, "no_change", "that version is already live".to_string(), None));
     }
     let new = parse_and_check(&yaml).map_err(invalid)?;
+    let live = live_template_contract(db, &new);
+    check_templates(db, live.as_ref(), &new)?;
     crate::ensure_tables(db, &new).map_err(|e| (500, "db_error", e, None))?;
     write_contract(contract_path, &yaml)?;
     let v = insert_version(db, &yaml, actor, None, &format!("rollback to v{}", version), cases.as_deref(), false)

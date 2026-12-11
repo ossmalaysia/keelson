@@ -992,6 +992,46 @@ check("a template document has no PDF from Keelson (415)", st == 415 and "pdf_no
 st, hd, text = raw("PUT", "/api/v1/assets/font", b"\x89PNG\r\n\x1a\nsmoke", {"Cookie": cookie, "X-Filename": "font.ttf", "Content-Type": "font/ttf"})
 check("a font asset must really be a font", st == 422 and "TrueType" in text, f"{st} {text[:200]}")
 err, r = tool("list_assets"); check("mcp lists assets (read only)", not err and r["items"][0]["name"] == "logo" and r["items"][0]["used_by"] == ["Deal.offer", "Deal.sheet"], str(r))
+# --- saved document layouts and wording
+NOTICES = DOCS.replace("entities:\n", """entities:
+  NoticeTemplate:
+    fields:
+      published: { type: bool, default: false }
+      source: { type: text }
+      default_message: { type: text }
+  Notice:
+    fields:
+      wording: { type: ref, entity: NoticeTemplate }
+      message: { type: text, fill_from: wording.default_message }
+      show_extra: { type: bool, default: false }
+    documents:
+      notice:
+        layout_from: { entity: NoticeTemplate, source: source, where: published, sort: id }
+        layout: [{ text: "Fallback notice: {message}" }]
+      extra:
+        when: show_extra
+        layout: [{ text: "Extra notice" }]
+""", 1)
+c, chg = http("POST", "/api/v1/changes", {"contract": NOTICES, "summary": "Notices use saved layouts and wording"})
+check("notice contract proposed", c == 201, str(chg))
+c, r = http("POST", f"/api/v1/changes/{chg['id']}/approve", {}); check("notice contract applied", c == 200, str(r))
+c, tpl = http("POST", "/api/v1/records/NoticeTemplate", {"source": 'layout: [{ text: "Saved notice: {message}" }]', "default_message": "Bring a notebook"})
+check("draft notice template saved", c == 201 and tpl["published"] is False, str(tpl))
+c, notice = http("POST", "/api/v1/records/Notice", {"wording": tpl["id"], "message": ""})
+check("fill_from copies wording into a blank field", c == 201 and notice["message"] == "Bring a notebook", str(notice))
+notice_docs = f"/api/v1/documents/Notice/{notice['id']}"
+c, r = http("GET", notice_docs)
+check("a document whose when is false is not offered", c == 200 and [x["name"] for x in r["items"]] == ["notice"], str(r))
+st, _, text = raw("GET", f"{notice_docs}/notice", None, {"Cookie": cookie})
+check("the contract layout is used without a published template",
+      st == 200 and "Fallback notice: Bring a notebook" in text and "Saved notice:" not in text, f"{st} {text[:300]}")
+st, _, text = raw("GET", f"{notice_docs}/notice?template={tpl['id']}", None, {"Cookie": cookie})
+check("a saved draft template previews on the notice", st == 200 and "Saved notice: Bring a notebook" in text and "DRAFT" in text, f"{st} {text[:300]}")
+c, r = http("PATCH", f"/api/v1/records/NoticeTemplate/{tpl['id']}", {"published": True})
+check("notice template published", c == 200 and r["published"] is True, str(r))
+st, _, text = raw("GET", f"{notice_docs}/notice", None, {"Cookie": cookie})
+check("the published template supplies the layout", st == 200 and "Saved notice: Bring a notebook" in text and "Fallback notice:" not in text, f"{st} {text[:300]}")
+
 if not PG:
     bk = os.path.join(tempfile.mkdtemp(prefix="keelson-bk-"), "backup")
     r = cli("backup", "--out", bk, "--db", DB, "--contract", CONTRACT)

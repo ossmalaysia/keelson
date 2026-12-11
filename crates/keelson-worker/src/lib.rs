@@ -194,6 +194,7 @@ pub struct Workspace {
 impl Workspace {
     /// Open the workspace the first time this object is asked for anything.
     fn open(&self) -> std::result::Result<Server, String> {
+        keelson_core::documents::set_template_logger(|message| console_error!("keelson: {}", message));
         let db = Db::new(Box::new(DurableSqlite(self.state.storage().sql())));
         auth::ensure(&db)?;
         oauth::ensure(&db)?;

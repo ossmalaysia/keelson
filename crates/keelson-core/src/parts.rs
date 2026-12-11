@@ -420,6 +420,8 @@ pub fn batch(db: &Connection, contract: &Value, actor: &Actor, body: &str) -> Re
     // files of the documents kept, deleted again if the batch does not commit
     let mut kept: Vec<String> = vec![];
     let out = db.transaction(|| -> Result<Vec<Value>, (usize, ApiErr)> {
+        crate::documents::lock_template_writes(db, contract).map_err(|e| (0, e))?;
+        let _access = crate::documents::scope_template_write_access(&crate::lookups::Loader::new(db, contract), actor).map_err(|e| (0, e))?;
         let mut results = Map::new();
         let mut out = vec![];
         for (i, op) in ops.iter().enumerate() {
@@ -490,7 +492,7 @@ fn deferred_freezes(db: &Connection, contract: &Value, actor: &Actor, freezes: V
         // its fields, as a single write hands them over (no version or timestamps)
         let fields = edef.get("fields").and_then(|f| f.as_object());
         let data: Map<String, Value> = rec.as_object().into_iter().flatten().filter(|(k, _)| fields.map(|f| f.contains_key(*k)).unwrap_or(false)).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let files = crate::documents::freeze(db, contract, &f.entity, edef, &f.id, Some(&f.mv), &data, actor).map_err(|e| (f.op, e))?;
+        let files = crate::documents::freeze(db, contract, &f.entity, edef, &f.id, Some(&f.mv), &data, actor, None).map_err(|e| (f.op, e))?;
         kept.extend(files);
     }
     Ok(())

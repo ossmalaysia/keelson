@@ -3,7 +3,7 @@ use keelson_core::auth::{Actor, Scope};
 use keelson_core::{changes, mcp, params, route, App};
 use serde_json::{json, Value};
 
-const CONTRACT: &str = "app: { name: Changes }\nentities: { Deal: { fields: { name: { type: text } } } }\n";
+const CONTRACT: &str = "app: { name: Changes }\nentities:\n  Deal:\n    fields: { name: { type: text } }\n    invariants: [{id: named, expr: 'name != null', message: Give the deal a name}]\n";
 const OLD: &str = "old/one?draft#";
 const FINDING: &str = "Private finding; they stay as they are but cannot be saved until fixed";
 

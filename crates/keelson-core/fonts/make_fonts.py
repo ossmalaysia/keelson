@@ -1,6 +1,7 @@
 # Makes the built-in document font and the test CJK font; see README.md.
-# usage: python3 make_fonts.py <fonts dir> <test font path>
+# usage: python3 make_fonts.py <fonts dir> <test font path> [source dir] [styles...]
 import sys
+from pathlib import Path
 from fontTools.ttLib import TTFont
 from fontTools import subset
 from fontTools.fontBuilder import FontBuilder
@@ -8,8 +9,9 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 out = sys.argv[1]
 fixt = sys.argv[2]
 unicodes = list(range(0x20,0x7F)) + list(range(0xA0,0x180)) + [0x2010,0x2011,0x2012,0x2013,0x2014,0x2018,0x2019,0x201A,0x201C,0x201D,0x201E,0x2020,0x2021,0x2022,0x2026,0x2030,0x2039,0x203A,0x20AC,0x2122,0x2212,0x00D7,0x2191,0x2193,0x2713,0x2116]
-for style in ["Regular","Bold"]:
-    f = TTFont(f"/usr/share/fonts/truetype/liberation/LiberationSans-{style}.ttf")
+source = Path(sys.argv[3]) if len(sys.argv) > 3 else Path("/usr/share/fonts/truetype/liberation")
+for style in sys.argv[4:] or ["Regular", "Bold", "Italic", "BoldItalic"]:
+    f = TTFont(source / f"LiberationSans-{style}.ttf")
     opts = subset.Options()
     opts.hinting = False
     opts.layout_features = ["kern"]
@@ -26,8 +28,9 @@ for style in ["Regular","Bold"]:
         if rec.nameID in (1,4,6,16,3):
             pass
     name.setName(fam, 1, 3, 1, 0x409); name.setName(fam, 1, 1, 0, 0)
-    name.setName(style, 2, 3, 1, 0x409); name.setName(style, 2, 1, 0, 0)
-    full = f"{fam} {style}" if style != "Regular" else fam
+    subfamily = "Bold Italic" if style == "BoldItalic" else style
+    name.setName(subfamily, 2, 3, 1, 0x409); name.setName(subfamily, 2, 1, 0, 0)
+    full = f"{fam} {subfamily}" if style != "Regular" else fam
     name.setName(full, 4, 3, 1, 0x409); name.setName(full, 4, 1, 0, 0)
     ps = f"KeelsonSans-{style}"
     name.setName(ps, 6, 3, 1, 0x409); name.setName(ps, 6, 1, 0, 0)
@@ -57,4 +60,5 @@ fb.setupHorizontalHeader(ascent=880, descent=-120)
 fb.setupNameTable({"familyName": "Keelson Test CJK", "styleName": "Regular"})
 fb.setupOS2(sTypoAscender=880, sTypoDescender=-120, usWinAscent=880, usWinDescent=120)
 fb.setupPost()
-fb.save(fixt)
+if fixt != "-":
+    fb.save(fixt)

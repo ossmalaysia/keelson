@@ -926,3 +926,146 @@ fn a_reissue_back_from_draft_keeps_its_number_and_adds_version_2() {
     let (_, third) = t.json(&admin, "POST", "/api/v1/records/Invoice", json!({"note": "third"}));
     assert_eq!(t.json(&admin, "PATCH", &format!("/api/v1/records/Invoice/{}", third["id"].as_str().unwrap()), json!({"status": "Issued"})).1["number"], json!("INV-0003"));
 }
+
+const CONDITIONAL_DOCUMENTS: &str = r#"
+app: { title: Paper test }
+roles:
+  sales: { title: Sales }
+  manager: { title: Manager }
+assets:
+  seal: { kind: image, title: Seal }
+entities:
+  Note:
+    fields:
+      stage: { type: enum, values: [Draft, Issued], default: Draft }
+      published: { type: bool, default: false }
+      private_switch: { type: bool, read: [manager], default: false }
+      issued: { type: bool, write: [] }
+    access:
+      - { roles: [sales, manager], allow: [all] }
+    lifecycle:
+      field: stage
+      initial: Draft
+      transitions:
+        - { name: issue, from: [Draft], to: Issued, set: { issued: published } }
+        - { name: revise, from: [Issued], to: Draft }
+    documents:
+      notice:
+        audience: customer
+        when: "published && (stage == 'Draft' || (issued && version > 1))"
+        freeze_on: issue
+        layout_from: { entity: Design, source: source, where: "active", sort: id }
+        layout:
+          - text: { text: "**First section**", numbered: true }
+          - text: { text: "**Skipped section**", numbered: true, when: "false" }
+          - text: { text: "{preview_label}", numbered: true }
+          - text: { text: "**Next section**", numbered: true }
+      extra:
+        when: "false"
+        freeze_on: issue
+        layout: [{ image: { asset: seal } }]
+      private:
+        when: "published || private_switch"
+        layout: [{ text: Private paper }]
+    computed:
+      preview_label: { type: text, expr: "''" }
+  Design:
+    fields:
+      active: { type: bool, default: false }
+      source: { type: text }
+"#;
+
+#[test]
+fn documents_when_controls_live_requests_and_keeping_without_hiding_history() {
+    // The write path checks the pending record even when the host cannot roll it back.
+    for no_undo in [false, true] {
+        let mut t = workspace_on(CONDITIONAL_DOCUMENTS, |d| Rc::new(filestore::LocalDir { dir: d.join("files") }), no_undo);
+        let admin = t.admin.clone();
+        let sales = t.sales.clone();
+        let (c, note) = t.json(&admin, "POST", "/api/v1/records/Note", json!({}));
+        assert_eq!(c, 201, "{note}");
+        let id = note["id"].as_str().unwrap();
+        let record = format!("/api/v1/records/Note/{id}");
+        let list = format!("/api/v1/documents/Note/{id}");
+        let notice = format!("{list}/notice");
+        let (c, tpl) = t.json(&admin, "POST", "/api/v1/records/Design", json!({"source": "layout: [{ text: 'Template trial' }]"}));
+        assert_eq!(c, 201, "{tpl}");
+        let template = tpl["id"].as_str().unwrap();
+        let mcp = |t: &mut T, key: &str, name, arguments| {
+            let (c, r) = t.json(key, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
+            assert_eq!(c, 200, "{r}");
+            r["result"].clone()
+        };
+        for query in ["", "?format=pdf", "?format=json", &format!("?template={template}")] {
+            assert_eq!(t.doc(&admin, &format!("{notice}{query}")).0, 404);
+        }
+        assert_eq!(t.json(&admin, "GET", &list, Value::Null).1["items"], json!([]));
+        let r = mcp(&mut t, &admin, "list_documents", json!({"entity": "Note", "id": id}));
+        assert_eq!(serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap()["items"], json!([]));
+        assert_eq!(mcp(&mut t, &admin, "get_document", json!({"entity": "Note", "id": id, "document": "notice"}))["isError"], true);
+
+        let (c, saved) = t.json(&sales, "PATCH", &record, json!({"stage": "Issued"}));
+        assert_eq!(c, 200, "{saved}");
+        assert_eq!(t.json(&admin, "GET", &list, Value::Null).1["items"], json!([]));
+        let (c, saved) = t.json(&sales, "PATCH", &record, json!({"stage": "Draft", "published": true}));
+        assert_eq!(c, 200, "{saved}");
+        let (_, body) = t.doc(&sales, &notice);
+        assert!(body.contains("1. ") && body.contains("2. ") && !body.contains("3. ") && !body.contains("Skipped section"), "{body}");
+        assert_eq!(t.doc(&sales, &format!("{list}/private")).0, 404, "the readable part of || cannot bypass a hidden dependency");
+        assert_eq!(t.doc(&admin, &format!("{list}/private")).0, 200);
+        assert_eq!(t.doc(&admin, &format!("{notice}?template={template}")).0, 200);
+        let (c, saved) = t.json(&sales, "PATCH", &record, json!({"stage": "Issued"}));
+        assert_eq!(c, 200, "{saved}");
+        let first_pdf = t.call(&sales, "GET", &format!("{notice}?format=pdf&version=1"), vec![], &[]);
+        assert_eq!(first_pdf.status, 200);
+        assert!(first_pdf.body.starts_with(b"%PDF-"));
+
+        let (c, saved) = t.json(&sales, "PATCH", &record, json!({"stage": "Draft", "published": false}));
+        assert_eq!(c, 200, "{saved}");
+        let (_, listed) = t.json(&sales, "GET", &list, Value::Null);
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        let paper = &listed["items"][0];
+        assert_eq!(paper["name"], "notice");
+        assert_eq!(paper["preview_available"], false);
+        assert!(paper.get("draft_current").is_none());
+        assert_eq!(paper["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(t.call(&sales, "GET", &format!("{notice}?format=pdf"), vec![], &[]).body, first_pdf.body);
+        for query in ["?preview=1", "?preview=1&format=pdf", "?preview=1&format=json", &format!("?template={template}")] {
+            assert_eq!(t.doc(&admin, &format!("{notice}{query}")).0, 404);
+        }
+        let args = json!({"entity": "Note", "id": id, "document": "notice", "version": 1});
+        let r = mcp(&mut t, &sales, "get_document", args);
+        assert_eq!(keelson_core::assets::unbase64(r["content"][1]["resource"]["blob"].as_str().unwrap()).unwrap(), first_pdf.body);
+    }
+}
+
+#[test]
+fn documents_when_validation_and_issue_access_are_independent_of_hidden_values() {
+    let original = "published || private_switch";
+    for (condition, message) in [
+        ("unknown_switch", "is not a field of Note"),
+        ("private_switch(", "does not parse"),
+        ("count(Note, id, id)", "reads other records"),
+        ("published.bad", "is not a link"),
+    ] {
+        let yaml = CONDITIONAL_DOCUMENTS.replace(original, condition);
+        let errors = changes::parse_and_check(&yaml).unwrap_err().join("\n");
+        assert!(errors.contains("Note.documents.private.when") && errors.contains(message), "{errors}");
+    }
+    let yaml = CONDITIONAL_DOCUMENTS.replace("      private:\n", "      private:\n        audience: customer\n");
+    let errors = changes::parse_and_check(&yaml).unwrap_err().join("\n");
+    assert!(errors.contains("Note.documents.private.when") && errors.contains("private_switch") && errors.contains("not shown"), "{errors}");
+    let yaml = CONDITIONAL_DOCUMENTS.replace("      private:\n", "      private:\n        freeze_on: issue\n");
+    let mut t = workspace(&yaml);
+    let admin = t.admin.clone();
+    let sales = t.sales.clone();
+    for private_switch in [false, true] {
+        let (_, record) = t.json(&admin, "POST", "/api/v1/records/Note", json!({"private_switch": private_switch}));
+        let id = record["id"].as_str().unwrap();
+        let (c, refused) = t.json(&sales, "PATCH", &format!("/api/v1/records/Note/{id}"), json!({"stage": "Issued"}));
+        assert_eq!(c, 403, "{refused}");
+        assert_eq!(refused["error"]["code"], "not_allowed");
+        assert!(!refused.to_string().contains("private_switch"));
+        assert_eq!(t.json(&sales, "GET", &format!("/api/v1/documents/Note/{id}"), Value::Null).1["items"], json!([]));
+    }
+}

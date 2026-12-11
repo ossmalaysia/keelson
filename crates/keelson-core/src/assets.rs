@@ -321,21 +321,9 @@ pub fn restore(app: &App, actor: &Actor, name: &str, body: &Map<String, Value>) 
     Ok(json!({"name": name, "current_version": found.version}))
 }
 
-/// Which documents use an asset, as `Entity.document`.
-pub fn used_by(contract: &Value, name: &str) -> Vec<String> {
-    let mut out = vec![];
-    for (ent, edef) in contract.get("entities").and_then(|e| e.as_object()).into_iter().flatten() {
-        for (doc, ddef) in edef.get("documents").and_then(|d| d.as_object()).into_iter().flatten() {
-            if crate::documents::doc_asset_names(ddef).iter().any(|a| a == name) {
-                out.push(format!("{}.{}", ent, doc));
-            }
-        }
-    }
-    out
-}
-
 /// Every asset the contract declares or the database holds, with its versions.
-pub fn list(db: &Connection, contract: &Value) -> Value {
+pub fn list(db: &Connection, contract: &Value, actor: &Actor) -> Result<Value, ApiErr> {
+    let (uses, unresolved) = crate::documents::asset_uses(db, contract, actor);
     let decl = declared(contract);
     let mut names: Vec<String> = decl.keys().cloned().collect();
     if let Ok(mut st) = db.prepare("SELECT name FROM _assets ORDER BY name") {
@@ -365,12 +353,12 @@ pub fn list(db: &Connection, contract: &Value) -> Value {
                 "current_version": cur,
                 "mime": now_v.map(|v| json!(v.mime)).unwrap_or(Value::Null),
                 "size": now_v.map(|v| json!(v.size)).unwrap_or(Value::Null),
-                "used_by": used_by(contract, n),
+                "used_by": uses.get(n).map(Vec::as_slice).unwrap_or_default(),
                 "versions": vs.iter().map(|v| v.json(cur.unwrap_or(0))).collect::<Vec<_>>(),
             })
         })
         .collect();
-    json!({"items": items, "max_bytes": MAX_BYTES, "max_font_bytes": MAX_FONT_BYTES})
+    Ok(json!({"items": items, "unresolved": unresolved, "max_bytes": MAX_BYTES, "max_font_bytes": MAX_FONT_BYTES}))
 }
 
 /// An asset's bytes for a direct download. Anyone signed in may download a

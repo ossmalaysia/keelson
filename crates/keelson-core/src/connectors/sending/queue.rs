@@ -523,6 +523,7 @@ fn resend_one(app: &App, entity: &str, edef: &Value, connector: &str, on: &Value
     settings: &Settings, can_send: &impl Fn(&str) -> bool, now: i64) -> Result<Option<String>, ApiErr> {
     let Some(content) = row.content.as_deref() else { return Ok(None) };
     let db = &app.db;
+    crate::documents::lock_template_writes(db, &app.contract)?;
     let stage = text(&edef["lifecycle"], "field");
     let Some((raw, created, updated)) = db.query_row(
         &format!("SELECT data, created_at, updated_at FROM \"{}\" WHERE id = ?1 AND version = ?2", entity),
@@ -578,10 +579,15 @@ fn resend_one(app: &App, entity: &str, edef: &Value, connector: &str, on: &Value
     }
     if recipients.to.is_empty() || !logged.is_some_and(|r| r == before_reply || r == recipients.log()) { return Ok(None); }
     crate::lookups::detach(&mut worked);
+    let loader = crate::lookups::Loader::new(db, &app.contract);
+    let _access = crate::documents::scope_template_write_access(&loader, owner)?;
+    let before = crate::documents::templates_before_write(&loader, Some(owner))?;
     let n = db.execute(&format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND version = ?4", entity),
         params![worked.to_string(), at, row.record, row.version + 1]).map_err(dberr)?;
     if n == 0 { return Ok(None); }
     crate::stored_rollups::on_write(db, &app.contract, entity, Some(&old), Some(&worked))?;
+    let loader = crate::lookups::Loader::new(db, &app.contract);
+    crate::documents::check_template_write(&loader, &before, Some(owner), |ent, id| ent == entity && id == row.record)?;
     crate::audit_checked(db, entity, &row.record, "update")?;
     enqueue_attempt(db, entity, &row.record, connector, version, Some(&owner.name), now)?;
     crate::automations::on_write(db, &app.contract, entity, &row.record, Some(&old), worked.as_object().unwrap(), Some(on), version)?;

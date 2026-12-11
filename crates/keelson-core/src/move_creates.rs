@@ -79,7 +79,12 @@ pub fn run(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str,
                 body.insert(field.clone(), eval(db, contract, &src_ent, sdef, &row, src).map_err(|e| (422, "rule_error", format!("the move {}: {}", move_name, e), Some(field.clone())))?);
             }
             crate::parts::exempting(ent, id, || crate::handle(db, contract, actor, "POST", &format!("/api/v1/records/{}", target), &Value::Object(body).to_string()))
-                .map_err(|e| (e.0, e.1, format!("the move {} could not make its {}: {}", move_name, target, e.2), e.3))?;
+                .map_err(|e| {
+                    if e.2.lines().any(|line| line == crate::documents::WRITE_ERROR) {
+                        return e;
+                    }
+                    (e.0, e.1, format!("the move {} could not make its {}: {}", move_name, target, e.2), e.3)
+                })?;
         }
     }
     Ok(())

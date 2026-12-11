@@ -158,7 +158,7 @@ impl<'a> Draft<'a> {
                     }
                 },
                 "attach_document" if !text(&self.values, f).is_empty() => {
-                    match documents::newest_kept(app, target, text(&self.values, f), preview.then_some(file_reader)) {
+                    match documents::newest_kept(app, target, text(&self.values, f), quote_reader, preview) {
                         Ok((name, mime, bytes, url)) => msg.attachments.push(Attachment {
                             name, mime: mime.into(), bytes, url: preview.then_some(url), from: label(def, f) }),
                         Err(error) => problem(error)?,

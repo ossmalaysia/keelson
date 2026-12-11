@@ -17,6 +17,7 @@ pub mod db;
 pub mod display;
 pub mod documents;
 pub mod files;
+mod fill_from;
 pub mod filelist;
 pub mod guides;
 pub mod http;
@@ -752,6 +753,12 @@ pub fn clock_default(fdef: &Value) -> Option<&'static str> {
 }
 
 pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, Value>>) -> Result<Map<String, Value>, ApiErr> {
+    let mut out = input_with_defaults(edef, input, base)?;
+    validate_values(edef, &mut out, true)?;
+    Ok(out)
+}
+
+fn input_with_defaults(edef: &Value, input: &Map<String, Value>, base: Option<Map<String, Value>>) -> Result<Map<String, Value>, ApiErr> {
     let empty = Map::new();
     let fields = edef.get("fields").and_then(|f| f.as_object()).unwrap_or(&empty);
     let creating = base.is_none();
@@ -765,29 +772,40 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
         }
         out.insert(k.clone(), v.clone());
     }
-    for (k, fdef) in fields {
+    for (k, fdef) in fields.iter().filter(|_| creating) {
         // `default: now` / `today` on a date-time / date field: the moment of creation, also when sent empty
-        if creating {
-            if let Some(kw) = clock_default(fdef) {
-                if out.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
-                    if let Some(v) = approvals::clock_value(kw, &now()) {
-                        out.insert(k.clone(), v);
-                    }
+        if let Some(kw) = clock_default(fdef) {
+            if out.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+                if let Some(v) = approvals::clock_value(kw, &now()) {
+                    out.insert(k.clone(), v);
                 }
             }
         }
-        if creating && !out.contains_key(k) {
+        if !out.contains_key(k) {
             // `current_user` is a keyword, filled in (or left empty) by whoever creates the record
             if let Some(d) = fdef.get("default").filter(|d| d.as_str() != Some("current_user")) {
                 out.insert(k.clone(), d.clone());
             }
         }
+    }
+    Ok(out)
+}
+
+fn require_value(k: &str, fdef: &Value) -> Result<(), ApiErr> {
+    // A code is assigned on create and may never be cleared.
+    if fdef.get("required").and_then(Value::as_bool).unwrap_or(false) || fdef.get("code").is_some() {
+        return Err((422, "required", format!("{} is required", label(k, fdef)), Some(k.into())));
+    }
+    Ok(())
+}
+
+fn validate_values(edef: &Value, out: &mut Map<String, Value>, required: bool) -> Result<(), ApiErr> {
+    for (k, fdef) in edef.get("fields").and_then(Value::as_object).into_iter().flatten() {
         let val = out.get(k).cloned().unwrap_or(Value::Null);
         let missing = val.is_null() || val.as_str().map(|s| s.is_empty()).unwrap_or(false);
         if missing {
-            // a `code:` field is filled on create before this check, so it is never left empty
-            if fdef.get("required").and_then(|r| r.as_bool()).unwrap_or(false) || fdef.get("code").is_some() {
-                return Err((422, "required", format!("{} is required", label(k, fdef)), Some(k.clone())));
+            if required {
+                require_value(k, fdef)?;
             }
             continue;
         }
@@ -842,7 +860,7 @@ pub fn validate(edef: &Value, input: &Map<String, Value>, base: Option<Map<Strin
             _ => {}
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub fn record(id: &str, version: i64, created: &str, updated: &str, data: &str) -> Value {
@@ -1515,7 +1533,19 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
             // an empty `code:` field gets the first free code made from its name
             let mut input = input.clone();
             codes::fill(db, ent, edef, &mut input)?;
-            validated = validate(edef, &input, None)?;
+            validated = input_with_defaults(edef, &input, None)?;
+            if fill_from::applies(edef, &validated) {
+                validate_values(edef, &mut validated, false)?;
+                fill_from::apply(db, contract, ent, edef, actor, &mut validated)?;
+                for (k, fdef) in edef.get("fields").and_then(Value::as_object).into_iter().flatten() {
+                    let empty = |s: &str| s.is_empty() || (fdef.get("fill_from").is_some() && s.trim().is_empty());
+                    if validated.get(k).is_none_or(|v| v.is_null() || v.as_str().is_some_and(empty)) {
+                        require_value(k, fdef)?;
+                    }
+                }
+            } else {
+                validate_values(edef, &mut validated, true)?;
+            }
             plan = files::check(db, contract, ent, None, edef, actor, &mut validated, None)?;
             data = rules(db, contract, ent, None, edef, None, validated, actor)?;
             if !access::can(db, contract, edef, actor, "create", &Value::Object(data.clone())) {
@@ -1581,40 +1611,82 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
     // number taken (who may issue them, the bytes they embed, and where a failed
     // write cannot be undone, a dry render with the number it will most likely get)
     let freezing = documents::freezes(edef, mv.as_ref());
+    let conditional_freeze = freezing && documents::conditional_freeze(edef, mv.as_ref());
+    let transactional = db.transactional();
+    let template_writes = documents::has_record_templates(contract);
     if freezing && parts::deferring() {
         parts::defer_freeze(ent, &id, mv.as_ref());
-    } else if freezing {
+    } else if freezing && !template_writes && !conditional_freeze {
         let dry_run = numbered && !db.transactional();
         let mut shown = data.clone();
         if dry_run {
             numbering::preview(db, contract, ent, edef, creating, mv.as_ref(), &mut shown)?;
         }
-        documents::prepare(db, contract, ent, edef, &id, mv.as_ref(), &shown, actor, dry_run)?;
+        documents::prepare(db, contract, ent, edef, &id, mv.as_ref(), &shown, actor, dry_run, None)?;
     }
     // files a kept document wrote, deleted again if the write does not commit
     let mut kept: Vec<String> = vec![];
     let done = db.transaction(|| {
+        documents::lock_template_writes(db, contract)?;
+        let _access = documents::scope_template_write_access(&lookups::Loader::new(db, contract), actor)?;
+        if template_writes {
+            if let Some((_, cur)) = target {
+                if get_one(db, ent, &id)?["version"] != cur["version"] {
+                    return Err((409, "conflict", "this record was changed by someone else; reload and try again".into(), None));
+                }
+            }
+        }
+        let at = now();
+        let pending = |data: &Map<String, Value>| {
+            let mut rec = Value::Object(data.clone());
+            rec["id"] = json!(id);
+            rec["version"] = json!(target.and_then(|(_, cur)| cur["version"].as_i64()).unwrap_or(0) + 1);
+            rec["created_at"] = target.map(|(_, cur)| cur["created_at"].clone()).unwrap_or_else(|| json!(at));
+            rec["updated_at"] = json!(at);
+            rec
+        };
         // the checks that can refuse come before the number is taken: where a
         // failed write cannot be undone (Cloudflare Worker), a refusal uses none
         check_users(db, edef, &data)?;
         check_refs(db, edef, &data)?;
         check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
-        // kept totals (`store: true` rollups) this write changes, and their floors
-        stored_rollups::on_write(db, contract, ent, old_rec.as_ref(), Some(&Value::Object(data.clone())))?;
+        let before = if transactional && template_writes {
+            Some(documents::templates_before_write(&lookups::Loader::new(db, contract), Some(actor))?)
+        } else {
+            None
+        };
+        if !transactional {
+            let mut shown = data.clone();
+            if numbered {
+                numbering::preview(db, contract, ent, edef, creating, mv.as_ref(), &mut shown)?;
+                check_unique(db, ent, edef, &shown, target.map(|t| t.0))?;
+            }
+            // The pending loader projects the kept totals too. A refusal here
+            // changes neither a total nor a sequence on the Worker.
+            if template_writes {
+                documents::check_pending_template_write(db, contract, ent, &id, Some(pending(&shown)), actor)?;
+            }
+            if (template_writes || conditional_freeze) && freezing && !parts::deferring() {
+                let rec = pending(&shown);
+                documents::prepare(db, contract, ent, edef, &id, mv.as_ref(), &shown, actor, true, Some(&rec))?;
+            }
+            stored_rollups::check_write(db, contract, ent, target.map(|(_, cur)| cur), Some(&Value::Object(shown)))?;
+        }
         if numbered {
             numbering::assign(db, contract, ent, edef, creating, mv.as_ref(), &mut data)?;
             check_unique(db, ent, edef, &data, target.map(|t| t.0))?;
         }
-        // documents kept on this move are made before anything is stored, so one that fails refuses it
-        if freezing && !parts::deferring() {
-            kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor)?;
+        if !transactional && freezing && !parts::deferring() {
+            let rec = (template_writes || conditional_freeze).then(|| pending(&data));
+            kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor, rec.as_ref())?;
         }
+        // Use the final data, including any number used by a kept rollup's filter.
+        stored_rollups::on_write(db, contract, ent, target.map(|(_, cur)| cur), Some(&Value::Object(data.clone())))?;
         match target {
             None => {
-                let t = now();
                 db.execute(
                     &format!("INSERT INTO \"{}\" (id, data, version, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)", ent),
-                    params![id, Value::Object(data.clone()).to_string(), t],
+                    params![id, Value::Object(data.clone()).to_string(), at],
                 )
                 .map_err(dberr)?;
                 audit(db, ent, &id, "create");
@@ -1630,16 +1702,27 @@ fn write_record(db: &Connection, contract: &Value, ent: &str, edef: &Value, acto
                     }
                 }
                 let mut sql = format!("UPDATE \"{}\" SET data = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3", ent);
-                let mut args = params![Value::Object(data).to_string(), now(), id];
-                if edef.get("send").is_some() {
+                let mut args = params![Value::Object(data).to_string(), at, id];
+                let check_version = template_writes || edef.get("send").is_some();
+                if check_version {
                     sql.push_str(" AND version = ?4");
                     args.extend(params![cur["version"].as_i64()]);
                 }
-                if db.execute(&sql, args).map_err(dberr)? == 0 && edef.get("send").is_some() {
+                if db.execute(&sql, args).map_err(dberr)? == 0 && check_version {
                     return Err((409, "conflict", "this record was changed by someone else; reload and try again".into(), None));
                 }
                 audit(db, ent, &id, "update");
             }
+        }
+        if let Some(before) = &before {
+            let loader = lookups::Loader::new(db, contract);
+            documents::check_template_write(&loader, before, Some(actor), |entity, record| entity == ent && record == id)?;
+        }
+        if transactional && freezing && !parts::deferring() {
+            if template_writes || conditional_freeze {
+                documents::prepare(db, contract, ent, edef, &id, mv.as_ref(), &data, actor, false, None)?;
+            }
+            kept = documents::freeze(db, contract, ent, edef, &id, mv.as_ref(), &data, actor, None)?;
         }
         // the records this move makes, once the move is stored: their checks see the record
         // in its new state (a pick no longer reserving stock), and its new lock does not bar them
@@ -1874,6 +1957,13 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                 check_locked(ent, edef, &cur)?;
                 parts::before_write(db, contract, actor, ent, edef, id, Some(&cur), None)?;
                 db.transaction(|| {
+                    let template_writes = documents::has_record_templates(contract);
+                    if template_writes {
+                        documents::lock_template_writes(db, contract)?;
+                        if get_one(db, ent, id)?["version"] != cur["version"] {
+                            return Err((409, "conflict", "this record was changed by someone else; reload and try again".into(), None));
+                        }
+                    }
                     // Refuse to delete a record other records still point at.
                     if let Some(ents) = contract.get("entities").and_then(|e| e.as_object()) {
                         for (other, odef) in ents {
@@ -1891,8 +1981,21 @@ pub fn handle(db: &Connection, contract: &Value, actor: &Actor, method: &str, pa
                             }
                         }
                     }
+                    let _access = documents::scope_template_write_access(&lookups::Loader::new(db, contract), actor)?;
+                    let before = if template_writes && db.transactional() {
+                        Some(documents::templates_before_write(&lookups::Loader::new(db, contract), Some(actor))?)
+                    } else {
+                        None
+                    };
+                    if template_writes && !db.transactional() {
+                        documents::check_pending_template_write(db, contract, ent, id, None, actor)?;
+                    }
                     stored_rollups::on_write(db, contract, ent, Some(&cur), None)?;
                     db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![id]).map_err(dberr)?;
+                    if let Some(before) = &before {
+                        let loader = lookups::Loader::new(db, contract);
+                        documents::check_template_write(&loader, before, Some(actor), |_, _| false)?;
+                    }
                     audit(db, ent, id, "delete");
                     automations::clock::on_delete(db, ent, id);
                     files::detach_record(db, ent, id);
@@ -2088,7 +2191,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
                 (None, Some(names)) => kept.into_iter().filter(|k| names.contains(k.get("name").unwrap_or(&Value::Null))).collect(),
                 _ => kept,
             };
-            Ok((200, cases::run_all(&contract, &chosen)))
+            Ok((200, cases::results_for(cases::run_for_report(&contract, &chosen), actor.all_data)))
         }
         ("GET", ["tests", name]) => {
             need(actor, Scope::Build)?;
@@ -2097,7 +2200,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("POST", ["tests", name, "run"]) => {
             need(actor, Scope::Build)?;
             let case = changes::current_cases(&app.db).into_iter().find(|c| c.get("name").and_then(|n| n.as_str()) == Some(*name)).ok_or((404, "not_found", format!("no test named `{}`", name), None))?;
-            Ok((200, cases::run_all(&app.contract, &[case])))
+            Ok((200, cases::results_for(cases::run_for_report(&app.contract, &[case]), actor.all_data)))
         }
         ("PUT", ["tests", name]) => {
             need(actor, Scope::Owner)?;
@@ -2190,7 +2293,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("GET", ["records", ent, id, "create_from", name]) if !setup => { need(actor, Scope::Use)?; Ok((200, create_from::run_one(&app.db, &app.contract, actor, ent, id, name)?)) }
         ("GET", ["records", ent, id, "related", section]) if !setup => { need(actor, Scope::Use)?; Ok((200, related::run_one(&app.db, &app.contract, actor, ent, id, section, full.split_once('?').map(|x| x.1).unwrap_or(""))?)) }
         // ---- the asset library and documents
-        ("GET", ["assets"]) => Ok((200, assets::list(&app.db, &app.contract))),
+        ("GET", ["assets"]) => Ok((200, assets::list(&app.db, &app.contract, actor)?)),
         ("POST", ["assets", name, "restore"]) => Ok((200, assets::restore(app, actor, name, &parse_body(body)?)?)),
         ("GET", ["documents", rest @ ..]) => Ok((200, documents::route(app, actor, rest, full.split_once('?').map(|x| x.1).unwrap_or(""))?)),
         ("GET", ["meta"]) => {
@@ -2205,6 +2308,9 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
                         let pdf = o.contains_key("layout");
                         for k in ["template", "layout", "page", "style"] {
                             o.remove(k);
+                        }
+                        if let Some(from) = o.get_mut("layout_from").and_then(Value::as_object_mut) {
+                            from.retain(|key, _| key == "entity" || key == "source");
                         }
                         o.insert("pdf".into(), json!(pdf));
                     }
@@ -2278,9 +2384,7 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
         ("POST", ["changes", "validate"]) => {
             need(actor, Scope::Build)?;
             let b = parse_body(body)?;
-            let cases = cases_in(&b)?;
-            let text = changes::proposed_text(&app.db, &b)?;
-            Ok((200, changes::report_for(changes::validate_with_tests(&app.db, &app.contract, &text, cases.as_deref())?, actor.all_data)))
+            Ok((200, changes::validate_request(&app.db, &app.contract, &b, actor)?))
         }
         ("POST", ["changes"]) => {
             need(actor, Scope::Build)?;
@@ -2289,8 +2393,8 @@ pub fn route(app: &mut App, actor: &Actor, method: &str, path: &str, body: &str)
             }
             let b = parse_body(body)?;
             let surface = CTX.with(|c| c.borrow().1.clone());
-            let chg = changes::propose_request(&app.db, &app.contract, &b, &actor.name, &surface)?;
-            Ok((201, changes::change_for(chg, actor.all_data)))
+            let chg = changes::propose_request(&app.db, &app.contract, &b, actor, &surface)?;
+            Ok((201, chg))
         }
         ("GET", ["changes", id]) => {
             need(actor, Scope::Build)?;

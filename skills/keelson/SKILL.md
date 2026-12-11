@@ -2537,6 +2537,9 @@ business data in them:
   never answers for `/api/`, `/mcp`, `/oauth/`, documents or files: data and
   sign-in always go to the server.
 
+The page requests the manifest with the browser's cookies so it passes the gate after sign-in
+without a bypass.
+
 **Opening links.** On desktop Chrome, supported links open in the installed
 app and reuse its open window. The app asks before leaving unsaved work.
 Each person controls this in the app's settings under **Opening supported

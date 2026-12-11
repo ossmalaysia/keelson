@@ -64,7 +64,9 @@ fn the_manifest_and_service_worker_are_public_and_say_nothing_else() {
     // the HTTP cache must revalidate the page, and data still needs sign-in
     let page = anon(&mut t, "/");
     assert_eq!(header(&page, "Cache-Control"), Some("no-cache"));
-    assert!(String::from_utf8(page.body).unwrap().contains("window.launchQueue.setConsumer("), "the page handles app launches");
+    let html = String::from_utf8(page.body).unwrap();
+    assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">"#), "the manifest request carries the gate's sign-in cookies");
+    assert!(html.contains("window.launchQueue.setConsumer("), "the page handles app launches");
     assert_eq!(anon(&mut t, "/api/v1/records/Item").status, 401);
     assert_eq!(anon(&mut t, "/app-icon.png").status, 404);
 }

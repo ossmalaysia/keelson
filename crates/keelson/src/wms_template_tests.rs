@@ -1,7 +1,5 @@
 //! The warehouse template (`templates/wms`): it passes the contract check, is
-//! offered in the gallery, and its stock ledger holds on a real database: a
-//! receipt and a putaway post through a batch, a move without its postings is
-//! refused, and stock cannot go below zero.
+//! offered in the gallery, and its stock ledger holds on a real database.
 use crate::test_support::{self, who};
 use keelson_core::auth::{Actor, Scope};
 use keelson_core::db::Db;
@@ -39,7 +37,7 @@ fn the_warehouse_template_is_offered_and_its_ledger_holds() {
     }
     let admin = who("admin", &["manager"]);
     let rina = who("rina", &["receiver"]);
-    let wh = post(&db, &c, &admin, "Warehouse", json!({"code": "SHA", "name": "Shah Alam DC"}));
+    let wh = post(&db, &c, &admin, "Warehouse", json!({"code": "BRI", "name": "Brindle Depot"}));
     let dz = post(&db, &c, &admin, "Zone", json!({"warehouse": wh, "code": "DOCK", "kind": "RECEIVING"}));
     let pz = post(&db, &c, &admin, "Zone", json!({"warehouse": wh, "code": "P", "kind": "PICKING"}));
     let db1 = post(&db, &c, &admin, "Bin", json!({"zone": dz, "code": "DOCK-01"}));
@@ -48,33 +46,74 @@ fn the_warehouse_template_is_offered_and_its_ledger_holds() {
     let sup = post(&db, &c, &admin, "Supplier", json!({"name": "S"}));
     let dock = post(&db, &c, &rina, "BinStock", json!({"product": pr, "bin": db1}));
     let face = post(&db, &c, &rina, "BinStock", json!({"product": pr, "bin": pb1}));
-    // receive 50 onto the dock: receipt, line and movement in one step
-    let (s, r) = batch(&db, &c, &rina, json!([
-        {"method": "POST", "path": "/api/v1/records/Receipt", "body": {"supplier": sup, "warehouse": wh}, "ref": "r"},
-        {"method": "POST", "path": "/api/v1/records/ReceiptLine", "body": {"receipt": "$r.id", "product": pr, "expected_qty": 50}, "ref": "l"},
-        {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": dock, "qty": 50, "kind": "RECEIPT", "receipt_line": "$l.id"}}]))
-    .unwrap();
-    assert_eq!(s, 200, "{}", r);
-    assert_eq!(on_hand(&db, &c, &rina, &dock), 50.0);
-    // a putaway confirmed without its postings is refused by the guard
-    let t = post(&db, &c, &rina, "StockTransfer", json!({"from_stock": dock, "to_stock": face, "qty": 40}));
-    let e = call(&db, &c, &rina, "PATCH", &format!("records/StockTransfer/{}", t), json!({"status": "DONE", "scanned_bin": "P-01"})).unwrap_err();
-    assert_eq!(e.0, 422, "{:?}", e);
-    // with them, in one step
-    let (s, r) = batch(&db, &c, &rina, json!([
-        {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": dock, "qty": -40, "kind": "PUTAWAY", "transfer": t}},
-        {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": face, "qty": 40, "kind": "PUTAWAY", "transfer": t}},
-        {"method": "PATCH", "path": format!("/api/v1/records/StockTransfer/{}", t), "body": {"status": "DONE", "scanned_bin": "P-01"}}]))
-    .unwrap();
-    assert_eq!(s, 200, "{}", r);
-    assert_eq!((on_hand(&db, &c, &rina, &dock), on_hand(&db, &c, &rina, &face)), (10.0, 40.0));
-    // the dock holds 10: a putaway of 20 more cannot take it below zero
-    let t2 = post(&db, &c, &rina, "StockTransfer", json!({"from_stock": dock, "to_stock": face, "qty": 20}));
-    let refused = batch(&db, &c, &rina, json!([
-        {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": dock, "qty": -20, "kind": "PUTAWAY", "transfer": t2}},
-        {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": face, "qty": 20, "kind": "PUTAWAY", "transfer": t2}}]));
-    assert!(refused.as_ref().map(|(s, _)| *s >= 400).unwrap_or(true), "{:?}", refused);
-    assert_eq!((on_hand(&db, &c, &rina, &dock), on_hand(&db, &c, &rina, &face)), (10.0, 40.0), "nothing kept");
+    let receipt = post(&db, &c, &rina, "Receipt", json!({"supplier": sup, "warehouse": wh}));
+    let line = post(&db, &c, &rina, "ReceiptLine", json!({"receipt": receipt, "product": pr, "expected_qty": 50}));
+    let receipt_path = format!("records/Receipt/{receipt}");
+    call(&db, &c, &rina, "PATCH", &receipt_path, json!({"status": "RECEIVING"})).unwrap();
+    post(&db, &c, &rina, "StockMovement", json!({"bin_stock": dock, "qty": 50, "kind": "RECEIPT", "receipt_line": line}));
+    call(&db, &c, &rina, "PATCH", &receipt_path, json!({"status": "RECEIVED"})).unwrap();
+    let balances = || (on_hand(&db, &c, &rina, &dock), on_hand(&db, &c, &rina, &face));
+    assert_eq!(balances(), (50.0, 0.0));
+    let err = call(&db, &c, &rina, "POST", "records/StockMovement",
+        json!({"bin_stock": dock, "qty": 1, "kind": "RECEIPT", "receipt_line": line})).unwrap_err();
+    assert_eq!(err.1, "record_locked", "{err:?}");
+
+    let ledger = || call(&db, &c, &rina, "GET", "records/StockMovement", Value::Null).unwrap();
+    for (kind, qty, movement, expected) in [
+        ("PUTAWAY", 30.0, "PUTAWAY", (20.0, 30.0)),
+        ("REPLENISH", 10.0, "TRANSFER", (10.0, 40.0)),
+    ] {
+        let id = post(&db, &c, &rina, "StockTransfer", json!({"from_stock": dock, "to_stock": face, "qty": qty, "kind": kind}));
+        let path = format!("records/StockTransfer/{id}");
+        let before = balances();
+        let err = call(&db, &c, &rina, "PATCH", &path, json!({"status": "DONE", "scanned_bin": "DOCK-01"})).unwrap_err();
+        assert_eq!(err.1, "guard_failed", "{err:?}");
+        assert_eq!(balances(), before);
+        let confirm = json!({"status": "DONE", "scanned_bin": "P-01"});
+        let done = call(&db, &c, &rina, "PATCH", &path, confirm.clone()).unwrap();
+        assert_eq!(done["status"], "DONE");
+        assert_eq!(done["done_by"], "rina");
+        assert_eq!(call(&db, &c, &rina, "PATCH", &path, confirm).unwrap_err().1, "record_locked");
+        assert_eq!(balances(), expected);
+        let entries = ledger();
+        let legs: Vec<_> = entries["items"].as_array().unwrap().iter().filter(|m| m["transfer"] == id).collect();
+        assert_eq!(legs.len(), 2, "{legs:?}");
+        for (stock, signed_qty) in [(&dock, -qty), (&face, qty)] {
+            let leg = legs.iter().find(|m| m["bin_stock"] == *stock).unwrap();
+            assert_eq!(leg["qty"].as_f64(), Some(signed_qty));
+            assert_eq!(leg["kind"], movement);
+            assert_eq!(leg["posted_by"], "rina");
+            assert!(leg["posted_at"].is_string());
+            let err = call(&db, &c, &test_support::root(), "DELETE",
+                &format!("records/StockMovement/{}", leg["id"].as_str().unwrap()), Value::Null).unwrap_err();
+            assert_eq!(err.1, "record_locked", "{err:?}");
+        }
+        let err = call(&db, &c, &rina, "POST", "records/StockMovement",
+            json!({"transfer": id, "bin_stock": face, "qty": qty, "kind": movement})).unwrap_err();
+        assert_eq!(err.1, "record_locked", "{err:?}");
+    }
+
+    let id = post(&db, &c, &rina, "StockTransfer", json!({"from_stock": dock, "to_stock": face, "qty": 20}));
+    let path = format!("records/StockTransfer/{id}");
+    let err = call(&db, &c, &rina, "PATCH", &path, json!({"status": "DONE", "scanned_bin": "P-01"})).unwrap_err();
+    assert_eq!(err.0, 422, "{err:?}");
+    assert!(err.2.contains("Not enough stock"), "{err:?}");
+    assert_eq!(call(&db, &c, &rina, "GET", &path, Value::Null).unwrap()["status"], "OPEN");
+    assert_eq!(balances(), (10.0, 40.0));
+    assert_eq!(ledger()["total"], 5);
+
+    // Force the destination leg to fail after the source leg has been written.
+    let mut limited = c.clone();
+    limited["entities"]["BinStock"]["invariants"].as_array_mut().unwrap().push(json!({
+        "id": "face_capacity", "expr": "bin_code != 'P-01' || on_hand <= 40", "message": "Pick face is full"
+    }));
+    let id = post(&db, &c, &rina, "StockTransfer", json!({"from_stock": dock, "to_stock": face, "qty": 1}));
+    let path = format!("records/StockTransfer/{id}");
+    let err = call(&db, &limited, &rina, "PATCH", &path, json!({"status": "DONE", "scanned_bin": "P-01"})).unwrap_err();
+    assert!(err.2.contains("Pick face is full"), "{err:?}");
+    assert_eq!(call(&db, &c, &rina, "GET", &path, Value::Null).unwrap()["status"], "OPEN");
+    assert_eq!(balances(), (10.0, 40.0));
+    assert_eq!(ledger()["total"], 5);
 }
 
 /// A product picked by lot takes the earliest expiry first (FEFO) or the
@@ -90,7 +129,7 @@ fn picks_take_the_earliest_expiry_or_the_oldest_lot_first() {
     let admin = who("admin", &["manager"]);
     let rina = who("rina", &["receiver"]);
     let sam = who("sam", &["supervisor"]);
-    let wh = post(&db, &c, &admin, "Warehouse", json!({"code": "SHA", "name": "Shah Alam DC"}));
+    let wh = post(&db, &c, &admin, "Warehouse", json!({"code": "BRI", "name": "Brindle Depot"}));
     let pz = post(&db, &c, &admin, "Zone", json!({"warehouse": wh, "code": "P", "kind": "PICKING"}));
     let a = post(&db, &c, &admin, "Bin", json!({"zone": pz, "code": "P-01"}));
     let b = post(&db, &c, &admin, "Bin", json!({"zone": pz, "code": "P-02"}));
@@ -98,7 +137,7 @@ fn picks_take_the_earliest_expiry_or_the_oldest_lot_first() {
     let tile = post(&db, &c, &admin, "Product", json!({"sku": "TIL-30", "name": "Tile 30cm", "pick_rule": "FIFO"}));
     let bolt = post(&db, &c, &admin, "Product", json!({"sku": "BLT-M8", "name": "Bolt M8"}));
     let sup = post(&db, &c, &admin, "Supplier", json!({"name": "S"}));
-    let cu = post(&db, &c, &admin, "Customer", json!({"name": "Kedai Runcit"}));
+    let cu = post(&db, &c, &admin, "Customer", json!({"name": "Fallow Workshop"}));
     // a product picked by lot needs its lot, and its expiry or received date
     let refused = |body: Value, want: &str| {
         let e = call(&db, &c, &rina, "POST", "records/BinStock", body).unwrap_err();
@@ -114,12 +153,10 @@ fn picks_take_the_earliest_expiry_or_the_oldest_lot_first() {
     let b1 = post(&db, &c, &rina, "BinStock", json!({"product": bolt, "bin": a}));
     let b2 = post(&db, &c, &rina, "BinStock", json!({"product": bolt, "bin": b}));
     for (stock, product) in [(&late, &milk), (&soon, &milk), (&new, &tile), (&old, &tile), (&b1, &bolt), (&b2, &bolt)] {
-        let (s, r) = batch(&db, &c, &rina, json!([
-            {"method": "POST", "path": "/api/v1/records/Receipt", "body": {"supplier": sup, "warehouse": wh}, "ref": "r"},
-            {"method": "POST", "path": "/api/v1/records/ReceiptLine", "body": {"receipt": "$r.id", "product": product, "expected_qty": 10}, "ref": "l"},
-            {"method": "POST", "path": "/api/v1/records/StockMovement", "body": {"bin_stock": stock, "qty": 10, "kind": "RECEIPT", "receipt_line": "$l.id"}}]))
-        .unwrap();
-        assert_eq!(s, 200, "{}", r);
+        let receipt = post(&db, &c, &rina, "Receipt", json!({"supplier": sup, "warehouse": wh}));
+        let line = post(&db, &c, &rina, "ReceiptLine", json!({"receipt": receipt, "product": product, "expected_qty": 10}));
+        call(&db, &c, &rina, "PATCH", &format!("records/Receipt/{receipt}"), json!({"status": "RECEIVING"})).unwrap();
+        post(&db, &c, &rina, "StockMovement", json!({"bin_stock": stock, "qty": 10, "kind": "RECEIPT", "receipt_line": line}));
     }
     let order = post(&db, &c, &sam, "OutboundOrder", json!({"customer": cu, "warehouse": wh}));
     let line = |product: &str, qty: u32| post(&db, &c, &sam, "OrderLine", json!({"order": order, "product": product, "qty": qty}));
@@ -180,9 +217,276 @@ fn approval_stock() -> (keelson_core::App, String, String, String, String) {
     let other = post(&db, &c, &receiver, "BinStock", json!({"bin": b, "product": product}));
     let receipt = post(&db, &c, &receiver, "Receipt", json!({"warehouse": wh, "supplier": supplier}));
     let line = post(&db, &c, &receiver, "ReceiptLine", json!({"receipt": receipt, "product": product, "expected_qty": 20}));
+    call(&db, &c, &receiver, "PATCH", &format!("records/Receipt/{receipt}"), json!({"status": "RECEIVING"})).unwrap();
     post(&db, &c, &receiver, "StockMovement", json!({"bin_stock": bin, "qty": 20, "kind": "RECEIPT", "receipt_line": line}));
     let app = keelson_core::App { db, contract: c, contract_path: String::new(), throttle: Default::default(), files: None };
     (app, zone, bin, other, line)
+}
+
+fn order_for_receipt_product(app: &keelson_core::App, supervisor: &Actor, receipt_line: &str, qty: u32) -> (String, String) {
+    let (db, c) = (&app.db, &app.contract);
+    let seed = call(db, c, supervisor, "GET", &format!("records/ReceiptLine/{receipt_line}"), Value::Null).unwrap();
+    let receipt = call(db, c, supervisor, "GET", &format!("records/Receipt/{}", seed["receipt"].as_str().unwrap()), Value::Null).unwrap();
+    let customer = post(db, c, supervisor, "Customer", json!({"name": "Fallow Workshop"}));
+    let order = post(db, c, supervisor, "OutboundOrder", json!({"warehouse": receipt["warehouse"], "customer": customer}));
+    let line = post(db, c, supervisor, "OrderLine", json!({"order": order, "product": seed["product"], "qty": qty}));
+    (order, line)
+}
+
+#[test]
+fn warehouse_full_and_short_picks_post_once_when_confirmed() {
+    let (app, _, bin, other, seed_line) = approval_stock();
+    let (db, c) = (&app.db, &app.contract);
+    let picker = who("tavi", &["picker"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let (order, line) = order_for_receipt_product(&app, &supervisor, &seed_line, 20);
+    call(db, c, &supervisor, "PATCH", &format!("records/OutboundOrder/{order}"), json!({"status": "RELEASED"})).unwrap();
+    let task = |qty| post(db, c, &supervisor, "PickTask",
+        json!({"order": order, "order_line": line, "bin_stock": bin, "qty": qty, "assigned_to": picker.name}));
+    let full = task(6);
+    let short = task(14);
+    let other_picker = who("luro", &["picker"]);
+    assert_eq!(call(db, c, &other_picker, "GET", &format!("records/PickTask/{full}"), Value::Null).unwrap_err().0, 404);
+    let read_stock = || call(db, c, &supervisor, "GET", &format!("records/BinStock/{bin}"), Value::Null).unwrap();
+    assert_eq!(read_stock()["available"].as_f64(), Some(0.0));
+    let transfer = post(db, c, &supervisor, "StockTransfer", json!({"from_stock": bin, "to_stock": other, "qty": 1}));
+    let err = call(db, c, &supervisor, "PATCH", &format!("records/StockTransfer/{transfer}"),
+        json!({"status": "DONE", "scanned_bin": "A-02"})).unwrap_err();
+    assert!(err.2.contains("Not enough unreserved stock"), "{err:?}");
+    assert_eq!(on_hand(db, c, &supervisor, &other), 0.0);
+
+    let full_path = format!("records/PickTask/{full}");
+    for bad in [
+        json!({"status": "PICKED", "scanned_bin": "A-02", "scanned_item": "SP-1", "picked_qty": 6}),
+        json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-2", "picked_qty": 6}),
+        json!({"status": "PICKED", "scanned_bin": "A-01", "picked_qty": 6}),
+        json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-1", "picked_qty": 7}),
+        json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-1", "picked_qty": 5}),
+    ] {
+        assert_eq!(call(db, c, &picker, "PATCH", &full_path, bad).unwrap_err().1, "guard_failed");
+    }
+    assert_eq!(on_hand(db, c, &picker, &bin), 20.0);
+    assert_eq!(call(db, c, &picker, "GET", &full_path, Value::Null).unwrap()["status"], "OPEN");
+
+    for (id, actor, qty, reason, balance, reserved) in [
+        (&full, &picker, 6.0, None, 14.0, 14.0),
+        (&short, &supervisor, 5.0, Some("Crushed carton"), 9.0, 0.0),
+    ] {
+        let path = format!("records/PickTask/{id}");
+        let confirm = json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-1", "picked_qty": qty, "short_reason": reason});
+        let picked = call(db, c, actor, "PATCH", &path, confirm.clone()).unwrap();
+        assert_eq!(picked["status"], "PICKED");
+        assert_eq!(picked["picked_by"], actor.name);
+        for reader in [&other_picker, &who("nemi", &["receiver"]), &who("robot", &["ops_bot"])] {
+            assert_eq!(call(db, c, reader, "GET", &path, Value::Null).unwrap()["status"], "PICKED");
+        }
+        assert_eq!(call(db, c, actor, "PATCH", &path, confirm).unwrap_err().1, "record_locked");
+        let stock = read_stock();
+        assert_eq!((stock["on_hand"].as_f64(), stock["reserved"].as_f64()), (Some(balance), Some(reserved)));
+        let ledger = call(db, c, actor, "GET", "records/StockMovement", Value::Null).unwrap();
+        let entries: Vec<_> = ledger["items"].as_array().unwrap().iter().filter(|m| m["pick_task"] == *id).collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entry = entries[0];
+        assert_eq!(entry["kind"], "PICK");
+        assert_eq!(entry["bin_stock"], bin);
+        assert_eq!(entry["qty"].as_f64(), Some(-qty));
+        assert_eq!(entry["posted_by"], actor.name);
+        assert!(entry["posted_at"].is_string());
+        let err = call(db, c, actor, "POST", "records/StockMovement",
+            json!({"pick_task": id, "bin_stock": bin, "qty": -qty, "kind": "PICK"})).unwrap_err();
+        assert_eq!(err.1, "record_locked", "{err:?}");
+        let err = call(db, c, &test_support::root(), "PATCH",
+            &format!("records/StockMovement/{}", entry["id"].as_str().unwrap()), json!({"qty": -1})).unwrap_err();
+        assert_eq!(err.1, "record_locked", "{err:?}");
+    }
+    let line = call(db, c, &supervisor, "GET", &format!("records/OrderLine/{line}"), Value::Null).unwrap();
+    assert_eq!(line["picked_qty"].as_f64(), Some(11.0));
+}
+
+#[test]
+fn warehouse_legacy_postings_prevent_confirmation_and_cancellation() {
+    let (app, _, bin, other, seed_line) = approval_stock();
+    let (db, c) = (&app.db, &app.contract);
+    let receiver = who("nemi", &["receiver"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let mut legacy = c.clone();
+    for (entity, removed) in [
+        ("StockMovement", &["transfer_matches", "pick_matches"][..]),
+        ("Receipt", &["stock_requires_receiving"][..]),
+    ] {
+        legacy["entities"][entity]["invariants"].as_array_mut().unwrap()
+            .retain(|r| !removed.contains(&r["id"].as_str().unwrap()));
+    }
+
+    for (dest, qty) in [(&bin, -2), (&other, 2)] {
+        let id = post(db, c, &receiver, "StockTransfer", json!({"from_stock": bin, "to_stock": other, "qty": 2}));
+        post(db, &legacy, &receiver, "StockMovement", json!({"kind": "PUTAWAY", "bin_stock": dest, "qty": qty, "transfer": id}));
+        let path = format!("records/StockTransfer/{id}");
+        for status in ["DONE", "CANCELLED"] {
+            let err = call(db, c, &receiver, "PATCH", &path, json!({"status": status, "scanned_bin": "A-02"})).unwrap_err();
+            assert_eq!(err.1, "guard_failed", "{err:?}");
+        }
+        assert_eq!(call(db, c, &receiver, "GET", &path, Value::Null).unwrap()["status"], "OPEN");
+    }
+
+    let (order, line) = order_for_receipt_product(&app, &supervisor, &seed_line, 4);
+    let id = post(db, c, &supervisor, "PickTask", json!({"order": order, "order_line": line, "bin_stock": bin, "qty": 4}));
+    post(db, &legacy, &supervisor, "StockMovement", json!({"kind": "PICK", "bin_stock": bin, "qty": -1, "pick_task": id}));
+    let path = format!("records/PickTask/{id}");
+    for request in [
+        json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-1", "picked_qty": 4}),
+        json!({"status": "CANCELLED"}),
+    ] {
+        assert_eq!(call(db, c, &supervisor, "PATCH", &path, request).unwrap_err().1, "guard_failed");
+    }
+    assert_eq!(call(db, c, &supervisor, "GET", &path, Value::Null).unwrap()["status"], "OPEN");
+
+    let seed = call(db, c, &receiver, "GET", &format!("records/ReceiptLine/{seed_line}"), Value::Null).unwrap();
+    let receipt = call(db, c, &receiver, "GET", &format!("records/Receipt/{}", seed["receipt"].as_str().unwrap()), Value::Null).unwrap();
+    let id = post(db, c, &receiver, "Receipt", json!({"warehouse": receipt["warehouse"], "supplier": receipt["supplier"]}));
+    let line = post(db, c, &receiver, "ReceiptLine", json!({"receipt": id, "product": seed["product"], "expected_qty": 1}));
+    post(db, &legacy, &receiver, "StockMovement", json!({"kind": "RECEIPT", "bin_stock": other, "qty": 1, "receipt_line": line}));
+    let path = format!("records/Receipt/{id}");
+    assert_eq!(call(db, c, &receiver, "PATCH", &path, json!({"status": "CANCELLED"})).unwrap_err().1, "invariant_failed");
+    call(db, c, &receiver, "PATCH", &path, json!({"status": "RECEIVING"})).unwrap();
+    call(db, c, &receiver, "PATCH", &path, json!({"status": "RECEIVED"})).unwrap();
+    assert_eq!((on_hand(db, c, &receiver, &bin), on_hand(db, c, &receiver, &other)), (17.0, 3.0));
+}
+
+#[test]
+fn warehouse_batch_cannot_attach_manual_postings_to_confirmation() {
+    let (app, _, bin, other, seed_line) = approval_stock();
+    let (db, c) = (&app.db, &app.contract);
+    let supervisor = who("vesa", &["supervisor"]);
+    let (order, line) = order_for_receipt_product(&app, &supervisor, &seed_line, 4);
+    let pick = post(db, c, &supervisor, "PickTask", json!({"order": order, "order_line": line, "bin_stock": bin, "qty": 4}));
+    let transfer = post(db, c, &supervisor, "StockTransfer", json!({"from_stock": bin, "to_stock": other, "qty": 3}));
+    for (path, movement, confirm) in [
+        (format!("/api/v1/records/PickTask/{pick}"),
+            json!({"kind": "PICK", "bin_stock": bin, "qty": -4, "pick_task": pick}),
+            json!({"status": "PICKED", "scanned_bin": "A-01", "scanned_item": "SP-1", "picked_qty": 4})),
+        (format!("/api/v1/records/StockTransfer/{transfer}"),
+            json!({"kind": "PUTAWAY", "bin_stock": other, "qty": 3, "transfer": transfer}),
+            json!({"status": "DONE", "scanned_bin": "A-02"})),
+    ] {
+        let (status, body) = batch(db, c, &supervisor, json!([
+            {"method": "POST", "path": "/api/v1/records/StockMovement", "body": movement},
+            {"method": "PATCH", "path": path, "body": confirm},
+        ])).unwrap();
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["error"]["code"], "guard_failed", "{body}");
+        assert_eq!(handle(db, c, &supervisor, "GET", &path, "").unwrap().1["status"], "OPEN");
+    }
+    assert_eq!((on_hand(db, c, &supervisor, &bin), on_hand(db, c, &supervisor, &other)), (20.0, 0.0));
+}
+
+#[test]
+fn warehouse_manual_postings_respect_document_state() {
+    let receiver = who("nemi", &["receiver"]);
+    let supervisor = who("vesa", &["supervisor"]);
+    let mut failures = Vec::new();
+    for (role, actor) in [
+        ("receiver", receiver.clone()),
+        ("picker", who("tavi", &["picker"])),
+        ("supervisor", supervisor.clone()),
+    ] {
+        for via_batch in [false, true] {
+            let (mut app, _, bin, other, seed_line) = approval_stock();
+            let read = |app: &keelson_core::App, path: &str| {
+                call(&app.db, &app.contract, &receiver, "GET", path, Value::Null).unwrap()
+            };
+            let seed = read(&app, &format!("records/ReceiptLine/{seed_line}"));
+            let receipt = read(&app, &format!("records/Receipt/{}", seed["receipt"].as_str().unwrap()));
+            let stock = |app: &keelson_core::App, id: &str| on_hand(&app.db, &app.contract, &receiver, id);
+            let surface = if via_batch { "batch" } else { "REST" };
+            let mut check = |app: &mut keelson_core::App, case: &str, method: &str, path: &str, body: Value, allowed: bool| {
+                let path = format!("/api/v1/{path}");
+                let response = if via_batch {
+                    let batch = json!({"operations": [{"method": method, "path": path, "body": body}]});
+                    keelson_core::route(app, &actor, "POST", "/api/v1/batch", &batch.to_string())
+                } else {
+                    keelson_core::route(app, &actor, method, &path, &body.to_string())
+                };
+                let (status, error) = match response {
+                    Ok((status, body)) => (status, body["error"]["code"].as_str().unwrap_or("").to_owned()),
+                    Err((status, code, _, _)) => (status, code.to_owned()),
+                };
+                let succeeded = status < 300;
+                let result = format!("{role} {surface} {case}: {status} {error}");
+                println!("{result}");
+                if succeeded != allowed {
+                    failures.push(result);
+                }
+                succeeded
+            };
+
+            for (kind, movement) in [("PUTAWAY", "PUTAWAY"), ("REPLENISH", "TRANSFER")] {
+                for (direction, dest, qty) in [("inbound", &other, 2.0), ("outbound", &bin, -2.0)] {
+                    let transfer = post(&app.db, &app.contract, &receiver, "StockTransfer",
+                        json!({"from_stock": bin, "to_stock": other, "qty": 2, "kind": kind}));
+                    let path = format!("records/StockTransfer/{transfer}");
+                    let before = stock(&app, dest);
+                    let posted = check(&mut app, &format!("{movement} {direction} alone"), "POST", "records/StockMovement",
+                        json!({"kind": movement, "bin_stock": dest, "qty": qty, "transfer": transfer}), false);
+                    assert_eq!(read(&app, &path)["status"], "OPEN");
+                    assert_eq!(stock(&app, dest), before + if posted { qty } else { 0.0 });
+                    check(&mut app, &format!("cancel after {movement} {direction} attempt"), "PATCH", &path,
+                        json!({"status": "CANCELLED"}), role != "picker" && !posted);
+                }
+            }
+
+            let (order, line) = order_for_receipt_product(&app, &supervisor, &seed_line, 4);
+            let pick = post(&app.db, &app.contract, &supervisor, "PickTask",
+                json!({"order": order, "order_line": line, "bin_stock": bin, "qty": 4}));
+            let before = stock(&app, &bin);
+            let posted = check(&mut app, "PICK left OPEN", "POST", "records/StockMovement",
+                json!({"kind": "PICK", "bin_stock": bin, "qty": -2, "pick_task": pick}), false);
+            let path = format!("records/PickTask/{pick}");
+            assert_eq!(call(&app.db, &app.contract, &supervisor, "GET", &path, Value::Null).unwrap()["status"], "OPEN");
+            assert_eq!(stock(&app, &bin), before - if posted { 2.0 } else { 0.0 });
+            check(&mut app, "cancel after PICK attempt", "PATCH", &path, json!({"status": "CANCELLED"}), role == "supervisor" && !posted);
+
+            let make_receipt = |app: &keelson_core::App| {
+                let id = post(&app.db, &app.contract, &receiver, "Receipt",
+                    json!({"warehouse": receipt["warehouse"], "supplier": receipt["supplier"]}));
+                let line = post(&app.db, &app.contract, &receiver, "ReceiptLine",
+                    json!({"receipt": id, "product": seed["product"], "expected_qty": 10}));
+                (format!("records/Receipt/{id}"), line)
+            };
+            let (path, line) = make_receipt(&app);
+            let body = |line: &str, qty: u32| json!({"kind": "RECEIPT", "bin_stock": other, "qty": qty, "receipt_line": line});
+            let before = stock(&app, &other);
+            let posted = check(&mut app, "RECEIPT left EXPECTED", "POST", "records/StockMovement", body(&line, 10), false);
+            assert_eq!(read(&app, &path)["status"], "EXPECTED");
+            let cancelled = check(&mut app, "cancel after EXPECTED receipt attempt", "PATCH", &path,
+                json!({"status": "CANCELLED"}), role != "picker" && !posted);
+            if cancelled {
+                check(&mut app, "RECEIPT on CANCELLED", "POST", "records/StockMovement", body(&line, 1), false);
+            }
+            assert_eq!(stock(&app, &other), before + if posted { 10.0 } else { 0.0 });
+
+            let (path, line) = make_receipt(&app);
+            call(&app.db, &app.contract, &receiver, "PATCH", &path, json!({"status": "RECEIVING"})).unwrap();
+            let before = stock(&app, &other);
+            check(&mut app, "RECEIPT beyond 10% tolerance", "POST", "records/StockMovement", body(&line, 12), false);
+            assert_eq!(stock(&app, &other), before);
+            let posted = check(&mut app, "RECEIPT within 10% tolerance left RECEIVING", "POST", "records/StockMovement", body(&line, 11), true);
+            assert_eq!(read(&app, &path)["status"], "RECEIVING");
+            check(&mut app, "cancel RECEIVING receipt", "PATCH", &path, json!({"status": "CANCELLED"}), false);
+            let line_path = format!("records/ReceiptLine/{line}");
+            if posted {
+                check(&mut app, "reduce expected quantity below tolerance after posting", "PATCH", &line_path,
+                    json!({"expected_qty": 9}), false);
+                check(&mut app, "delete receipt line after posting", "DELETE", &line_path, Value::Null, false);
+                let target = post(&app.db, &app.contract, &receiver, "Receipt",
+                    json!({"warehouse": receipt["warehouse"], "supplier": receipt["supplier"]}));
+                check(&mut app, "move a posted line to an EXPECTED receipt", "PATCH", &line_path,
+                    json!({"receipt": target}), false);
+            }
+            assert_eq!(stock(&app, &other), before + if posted { 11.0 } else { 0.0 });
+        }
+    }
+    assert!(failures.is_empty(), "Unexpected posting or lifecycle results:\n{}", failures.join("\n"));
 }
 
 #[test]
@@ -367,7 +671,6 @@ fn warehouse_movements_match_their_source_documents() {
     let (app, _, bin, other, receipt_line) = approval_stock();
     let (db, c) = (&app.db, &app.contract);
     let receiver = who("nemi", &["receiver"]);
-    let supervisor = who("vesa", &["supervisor"]);
     let manager = who("vesa", &["manager"]);
     let supplier = post(db, c, &manager, "Supplier", json!({"name": "Dovetail Supply"}));
     let product = post(db, c, &manager, "Product", json!({"sku": "SP-2", "name": "Mallet"}));
@@ -378,19 +681,11 @@ fn warehouse_movements_match_their_source_documents() {
     let warehouse = post(db, c, &manager, "Warehouse", json!({"code": "WH-B", "name": "Thimble Depot"}));
     let wrong_warehouse_receipt = post(db, c, &receiver, "Receipt", json!({"warehouse": warehouse, "supplier": supplier}));
     let wrong_warehouse_line = post(db, c, &receiver, "ReceiptLine", json!({"receipt": wrong_warehouse_receipt, "product": stock["product"], "expected_qty": 10}));
-    let customer = post(db, c, &supervisor, "Customer", json!({"name": "Juniper Workshop"}));
-    let order = post(db, c, &supervisor, "OutboundOrder", json!({"warehouse": warehouse, "customer": customer}));
-    let line = post(db, c, &supervisor, "OrderLine", json!({"order": order, "product": stock["product"], "qty": 3}));
-    let pick = post(db, c, &supervisor, "PickTask", json!({"order": order, "order_line": line, "bin_stock": bin, "qty": 3}));
+    call(db, c, &receiver, "PATCH", &format!("records/Receipt/{wrong_warehouse_receipt}"), json!({"status": "RECEIVING"})).unwrap();
     for (body, message) in [
         (json!({"kind": "RECEIPT", "bin_stock": wrong_product, "qty": 1, "receipt_line": receipt_line}), "receipt's warehouse"),
         (json!({"kind": "RECEIPT", "bin_stock": bin, "qty": 1, "receipt_line": wrong_warehouse_line}), "receipt's warehouse"),
-        (json!({"kind": "PUTAWAY", "bin_stock": bin, "qty": 4, "transfer": transfer}), "matching movement kind"),
-        (json!({"kind": "TRANSFER", "bin_stock": bin, "qty": -4, "transfer": transfer}), "matching movement kind"),
-        (json!({"kind": "PUTAWAY", "bin_stock": other, "qty": 1, "transfer": transfer}), "matching movement kind"),
-        (json!({"kind": "PICK", "bin_stock": other, "qty": -1, "pick_task": pick}), "task quantity"),
-        (json!({"kind": "PICK", "bin_stock": bin, "qty": -4, "pick_task": pick}), "task quantity"),
-        (json!({"kind": "PICK", "bin_stock": bin, "qty": -1, "pick_task": pick, "receipt_line": receipt_line}), "only the source"),
+        (json!({"kind": "RECEIPT", "bin_stock": bin, "qty": 1, "transfer": transfer, "receipt_line": receipt_line}), "only the source"),
     ] {
         let refused = call(db, c, &receiver, "POST", "records/StockMovement", body).unwrap_err();
         assert_eq!(refused.1, "invariant_failed", "{refused:?}");

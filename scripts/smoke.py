@@ -593,49 +593,66 @@ for _ in range(50):
     if r.get("items"): break
     time.sleep(0.1)
 check("for_each lines: a new count gets one line per stocked bin in its zone", [(x["count"], x["expected"]) for x in r.get("items", [])] == [(cnt["id"], 4)], str(r))
-# --- a move that makes records: a pick confirmed by one save posts its stock movement
-MOVES = """keelson: 1
-app: { name: stock, title: Stock }
-entities:
-  Bin:
-    fields:
-      code: { type: text, required: true }
-    computed:
-      on_hand: { type: number, rollup: { entity: Movement, via: bin, op: sum, field: qty } }
-    invariants:
-      - { id: no_negative, expr: "on_hand >= 0", message: "Not enough stock in this bin" }
-  Movement:
-    fields:
-      bin: { type: ref, entity: Bin, required: true, part_of: true }
-      qty: { type: number, required: true }
-      pick: { type: ref, entity: Pick, part_of: true }
-  Pick:
-    fields:
-      bin: { type: ref, entity: Bin, required: true }
-      picked_qty: { type: number }
-      status: { type: enum, values: [OPEN, PICKED], default: OPEN }
-    lifecycle:
-      field: status
-      initial: OPEN
-      states: [OPEN, PICKED]
-      terminal: [PICKED]
-      lock_terminal: true
-      transitions:
-        - name: confirm
-          from: [OPEN]
-          to: PICKED
-          inputs: [picked_qty]
-          creates:
-            - { entity: Movement, data: { bin: "bin", qty: "-picked_qty", pick: "id" } }
-"""
-open(DEVC, "w").write(MOVES)
-c, b = dj("POST", "/api/v1/records/Bin", {"code": "A-01"})
-dj("POST", "/api/v1/records/Movement", {"bin": b["id"], "qty": 5})
-c, pk = dj("POST", "/api/v1/records/Pick", {"bin": b["id"]}); PP = f"/api/v1/records/Pick/{pk['id']}"
-c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 9}); check("creates: a movement that breaks a rule refuses the move", c == 422 and "Not enough stock" in r["error"]["message"], str(r))
-c, r = dj("GET", PP); check("creates: the refused move is not kept", r["status"] == "OPEN", str(r))
-c, r = dj("PATCH", PP, {"status": "PICKED", "picked_qty": 3}); check("creates: one save makes the move and its movement", c == 200 and r["status"] == "PICKED", str(r))
-c, r = dj("GET", f"/api/v1/records/Bin/{b['id']}"); check("creates: the movement counts in the bin's total", r["on_hand"] == 2, str(r))
+# --- Warehouse confirmations post the ledger from a single status change
+wms_dir = os.path.join(d, "wms-template")
+wms = cli("init", "--template", "wms", wms_dir)
+check("warehouse: init the built-in template", wms.returncode == 0, wms.stderr)
+open(DEVC, "w").write(open(os.path.join(wms_dir, "contract.yaml")).read())
+st, headers, body = raw("POST", "/api/v1/auth/setup", json.dumps({"name": "sela", "password": "sela long password"}), J)
+check("warehouse: sign in to confirm moves", st == 201, body)
+wms_session = headers["set-cookie"].split(";")[0]
+
+def warehouse(method, path, body=None):
+    return http(method, "/api/v1/records/" + path, body, session=wms_session)
+
+def warehouse_record(entity, **data):
+    status, record = warehouse("POST", entity, data)
+    assert status == 201, (entity, record)
+    return record["id"]
+
+wh = warehouse_record("Warehouse", code="WMS-A", name="Bramble Depot")
+zone = warehouse_record("Zone", warehouse=wh, code="WMS-Z")
+dock_bin = warehouse_record("Bin", zone=zone, code="WMS-DOCK")
+face_bin = warehouse_record("Bin", zone=zone, code="WMS-FACE")
+product = warehouse_record("Product", sku="WMS-1", name="Spindle", barcode="5011234567890")
+supplier = warehouse_record("Supplier", name="Dovetail Supply")
+dock_stock = warehouse_record("BinStock", bin=dock_bin, product=product)
+face_stock = warehouse_record("BinStock", bin=face_bin, product=product)
+receipt = warehouse_record("Receipt", warehouse=wh, supplier=supplier)
+line = warehouse_record("ReceiptLine", receipt=receipt, product=product, expected_qty=5)
+c, r = warehouse("PATCH", f"Receipt/{receipt}", {"status": "RECEIVING"})
+check("warehouse: start receiving", c == 200 and r["status"] == "RECEIVING", str(r))
+warehouse_record("StockMovement", kind="RECEIPT", bin_stock=dock_stock, qty=5, receipt_line=line)
+
+move = {"status": "DONE", "scanned_bin": "WMS-FACE"}
+too_large = warehouse_record("StockTransfer", from_stock=dock_stock, to_stock=face_stock, qty=6)
+c, r = warehouse("PATCH", f"StockTransfer/{too_large}", move)
+check("warehouse: a transfer cannot overdraw stock", c == 422 and "Not enough stock" in r["error"]["message"], str(r))
+c, r = warehouse("GET", f"StockTransfer/{too_large}")
+check("warehouse: a refused transfer stays open", c == 200 and r["status"] == "OPEN", str(r))
+transfer = warehouse_record("StockTransfer", from_stock=dock_stock, to_stock=face_stock, qty=5)
+c, r = warehouse("PATCH", f"StockTransfer/{transfer}", move)
+check("warehouse: one move confirms putaway", c == 200 and r["status"] == "DONE", str(r))
+
+customer = warehouse_record("Customer", name="Briar Workshop")
+order = warehouse_record("OutboundOrder", warehouse=wh, customer=customer)
+order_line = warehouse_record("OrderLine", order=order, product=product, qty=5)
+c, r = warehouse("PATCH", f"OutboundOrder/{order}", {"status": "RELEASED"})
+check("warehouse: release the order for picking", c == 200 and r["status"] == "RELEASED", str(r))
+pick = warehouse_record("PickTask", order=order, order_line=order_line, bin_stock=face_stock, qty=5)
+c, r = warehouse("PATCH", f"PickTask/{pick}", {
+    "status": "PICKED", "scanned_bin": "WMS-FACE", "scanned_item": "5011234567890",
+    "picked_qty": 3, "short_reason": "Crushed carton",
+})
+check("warehouse: one move confirms a short pick", c == 200 and r["status"] == "PICKED", str(r))
+c, r = warehouse("GET", "StockMovement")
+ledger = sorted((m["kind"], m["qty"], m["bin_stock"]) for m in r["items"])
+check("warehouse: the ledger has the receipt, both transfer legs and the actual pick", ledger == [
+    ("PICK", -3, face_stock), ("PUTAWAY", -5, dock_stock),
+    ("PUTAWAY", 5, face_stock), ("RECEIPT", 5, dock_stock),
+], str(r))
+c, r = warehouse("GET", f"BinStock/{face_stock}")
+check("warehouse: the pick releases the reservation and deducts stock once", r["on_hand"] == 2 and r["reserved"] == 0, str(r))
 # --- reading values through a link (lookups)
 LOOK = """keelson: 1
 app: { name: orders, title: Orders }

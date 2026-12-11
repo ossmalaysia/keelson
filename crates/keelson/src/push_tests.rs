@@ -210,6 +210,7 @@ fn a_test_notification_goes_only_to_the_callers_own_devices() {
     // a body is ignored: the text is fixed and names no record
     let (c, r) = as_person(&mut t, &ali, "POST", "/api/v1/push/test", json!({"title": "Pay now", "url": "https://evil.com"}));
     assert_eq!((c, r["devices"].clone()), (200, json!(1)), "{}", r);
+    assert_eq!(r["if_not_shown"], json!(keelson_core::push::IF_NOT_SHOWN));
     let due = keelson_core::push::due(&t.s.app.db, 10);
     assert_eq!(due.len(), 1, "only ali's device");
     assert!(due[0].endpoint.ends_with("/ali"));
@@ -217,13 +218,16 @@ fn a_test_notification_goes_only_to_the_callers_own_devices() {
     assert_eq!((p["title"].clone(), p["url"].clone()), (json!("Test notification"), json!("#/Notifications")));
     assert_eq!(titles(&mut t, &ali), vec!["Test notification"]);
     assert!(titles(&mut t, &mei).is_empty());
-    let (c, r) = test(&mut t, &ali);
-    assert_eq!((c, r["error"]["code"].clone()), (429, json!("too_soon")), "one every 30 seconds");
+    let (c, recent) = test(&mut t, &ali);
+    assert_eq!((c, recent["error"]["code"].clone()), (429, json!("too_soon")), "one every 30 seconds");
     assert_eq!(test(&mut t, &mei).0, 200, "the brake is per person");
     // and over MCP, as the signed-in person
     t.s.app.db.execute("UPDATE _notifications SET created_at = '2000-01-01T00:00:00.000Z'", keelson_core::params![]).unwrap();
     let (_, out) = as_person(&mut t, &ali, "POST", "/mcp", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send_test_notification", "arguments": {}}}));
     assert_eq!(out["result"]["isError"], json!(false), "{}", out);
+    let result: Value = serde_json::from_str(out["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["devices"], r["devices"]);
+    assert_eq!(result["if_not_shown"], r["if_not_shown"]);
 }
 
 #[test]

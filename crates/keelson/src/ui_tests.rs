@@ -415,7 +415,9 @@ fn ui_notifications_unread_and_push_toggle() {
     let push = UI.split_once("async function pushBox()").unwrap().1
         .split_once("async function notificationsPage()").unwrap().0;
     for required in ["ui.card(", "ui.toggle(", "checked:!!sub", "ui.formError(errors)",
-        "Notification.requestPermission()", "sub.unsubscribe()", "sub.toJSON()"] {
+        "Notification.requestPermission()", "sub.unsubscribe()", "sub.toJSON()",
+        "ui.banner({tone:'warning'", "Pop-ups are not on for this device", "label:'Turn on'",
+        "site settings icon beside the address bar", "select Allow, then reload"] {
         assert!(push.contains(required), "missing push contract: {required}");
     }
 }

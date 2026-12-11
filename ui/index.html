@@ -2198,7 +2198,7 @@ async function checkLive(){if(Date.now()-checked<55000)return;checked=Date.now()
   if((w.build&&BUILD&&!BUILD.startsWith('__')&&w.build!==BUILD)||(me.contract_version!=null&&w.contract_version!==me.contract_version))ui.appBanner('update-bar',updateBanner())}catch(e){}}
 if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',e=>{if(!e.data)return;if(e.data.type==='update-available')ui.appBanner('update-bar',updateBanner());if(e.data.type==='notification')poll();if(e.data.type==='open'&&meta)openUrl(new URL(e.data.url,location.href).hash)});
 const keyBytes=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');const b=atob(s+'='.repeat((4-s.length%4)%4));return Uint8Array.from(b,c=>c.charCodeAt(0))};
-async function pushBox(){const p=ui.el('p','field-hint'),acts=ui.toolbar({}),errors=$('div'),er=ui.formError(errors),d=ui.card({title:'On this device',body:[p,errors,acts]});
+async function pushBox(){const p=ui.el('p','field-hint',[],{tabindex:-1}),acts=ui.toolbar({}),errors=$('div'),er=ui.formError(errors),d=ui.card({title:'On this device',body:[p,errors,acts]});
  const ios=/iP(hone|ad|od)/.test(navigator.userAgent),standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
  let k={};try{k=await api('GET','/push/key')}catch(e){}
  if(!k.public_key){p.textContent='This server does not send push notifications. They are listed here; the bell shows how many are new.';return d}
@@ -2206,14 +2206,20 @@ async function pushBox(){const p=ui.el('p','field-hint'),acts=ui.toolbar({}),err
  const reg=await navigator.serviceWorker.ready;let sub=await reg.pushManager.getSubscription();
  // the server may have dropped it (expired, or another person signed in here): tell it again
  if(sub&&Notification.permission==='granted')try{await api('POST','/push/subscriptions',sub.toJSON())}catch(e){}
- const draw=()=>{const focused=acts.contains(document.activeElement);acts.replaceChildren();er.clear();
-  if(Notification.permission==='denied'){p.textContent='Notifications are blocked for this app in the browser settings. Allow them there, then reload.';return}
-  p.textContent=sub?'Notifications are on for this device. You are told about the records you can see when the app’s rules say so.':'Get a notification on this device when something needs you, even when the app is closed.';
-  const toggle=ui.toggle({label:sub?'Turn off on this device':'Turn on notifications',checked:!!sub,onChange:async enabled=>{toggle.control.disabled=true;er.clear();try{
+ const change=async(enabled,control)=>{const focused=document.activeElement===control;control.disabled=true;er.clear();let failure;
+  try{
    if(!enabled){await api('DELETE','/push/subscriptions',{endpoint:sub.endpoint});await sub.unsubscribe();sub=null}
-   else{if(await Notification.requestPermission()!=='granted'){draw();return}
-    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(k.public_key)});await api('POST','/push/subscriptions',sub.toJSON())}draw()
-   }catch(e){draw();er.set(e.message)}}});acts.append(toggle);
+   else if(Notification.permission==='granted'||await Notification.requestPermission()==='granted'){
+    const next=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(k.public_key)});
+    await api('POST','/push/subscriptions',next.toJSON());sub=next}
+  }catch(e){failure=e}
+  draw(focused&&(document.activeElement===control||document.activeElement===document.body));if(failure)er.set(failure.message)};
+ const draw=focused=>{acts.replaceChildren();p.hidden=Notification.permission==='granted'&&!sub;
+  if(Notification.permission==='denied'){p.textContent='Notifications are blocked for this app. To allow them, use the site settings icon beside the address bar, choose Notifications, select Allow, then reload. For an installed app or phone, check the device or browser notification settings.';if(focused)p.focus();return}
+  if(p.hidden){const turnOn=ui.button({label:'Turn on',onClick:()=>change(true,turnOn)});
+   acts.append(ui.banner({tone:'warning',title:'Pop-ups are not on for this device',text:'Your browser allows notifications, but you still need to turn them on for this device.',action:turnOn}));if(focused)turnOn.focus();return}
+  p.textContent=sub?'Notifications are on for this device. You are told about the records you can see when the app’s rules say so.':'Get a notification on this device when something needs you, even when the app is closed.';
+  const toggle=ui.toggle({label:sub?'Turn off on this device':'Turn on notifications',checked:!!sub,onChange:enabled=>change(enabled,toggle.control)});acts.append(toggle);
   // a fixed "Test notification" to this person's devices (POST /push/test), to see that they arrive
   if(sub)acts.append(ui.button({label:'Send a test notification',onClick:async()=>{er.clear();try{const r=await api('POST','/push/test');ui.toast('Test notification sent to '+(r.devices===1?'your device':r.devices+' devices')+'. It should show in a few seconds.')}catch(e){er.set(e.message)}}}));
   if(focused)toggle.control.focus()};

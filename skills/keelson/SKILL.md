@@ -626,8 +626,11 @@ a `ref` to its parent, then:
   making the move, after the move is stored: access, defaults, numbering and
   every rule apply, and one that is refused refuses the move (nothing kept).
   The moving record's own lock does not stop them, so they can be `part_of`
-  it and stay locked once it is final. A value the person may not read is
-  never copied (`403`). Moves from an existing record only; not on the
+  it and stay locked once it is final. Every linked line must be readable
+  before `where` runs. Hidden values in `data` or `where` and unreadable
+  lines refuse the entire move (`403`). The contract check also refuses
+  copies and filters that expose values to readers who cannot see the source.
+  Moves from an existing record only; not on the
   Cloudflare Worker (`409 creates_unavailable`: use a batch there).
 
 ### Views
@@ -1090,6 +1093,10 @@ Customer:
   changed is checked; one that fails undoes the whole merge (`422
   merge_refused`, naming the record and the rule). `delete` refuses with `409
   in_use` while something the merge did not move still links to it.
+- Kept rollups (`store: true`) are recounted for affected parents, and values
+  for deleted parents are removed. Preview and confirmation check `min`
+  against the final totals and refuse with `422 invariant_failed` and the
+  rollup's message if a floor would break.
 - Audit: each moved record notes `merge: <field> <old> → <new>`, the kept
   record `merged <id> into this`, the duplicate `merged into <id>` (a
   deleted one keeps its history under its old id). Each merge is logged in
@@ -1282,7 +1289,7 @@ entities:
       states: [Draft, Submitted, Approved]
       terminal: [Approved]
       transitions:
-        - { name: submit, from: [Draft], to: Submitted }
+        - { name: submit, from: [Draft], to: Submitted, set: { requested_by: current_owner } }
         - name: approve
           from: [Submitted]
           to: Approved
@@ -1294,7 +1301,9 @@ entities:
 
   `set: { approved_at: null }` clears a field when the move is made (an
   approval reset when a document is sent back); a required or numbered field
-  cannot be cleared.
+  cannot be cleared. For a requester field with `default: current_user` and
+  a submit move that sets it, the draft starts with its creator. The submit
+  move stamps the submitter, and other writes cannot change the field.
 
 - **`roles`** on a transition: only someone holding one of them (inherited
   roles count) may make the move; others get `403 not_allowed`, e.g. "Only
@@ -2135,8 +2144,10 @@ the preceding block moves with it when both fit on that page.
   is not drawn in a PDF and is reported). An `80mm` receipt is one page as
   long as its content, up to 200 inches (14,400 pt), then a new page.
   Limits: 1,000,000 characters of text, 1,000,000 drawing commands and
-  2,000 pages per PDF; past one the PDF is refused (422 `render_failed`,
-  "too large to draw") before it is drawn. The built-in font (Keelson
+  2,000 pages per PDF. Barcode and QR rectangles in blocks and table cells
+  count toward the drawing-command limit in both PDF and HTML. Excess barcode
+  work is refused before layout (422 `render_failed`, "too large to draw").
+  The built-in font (Keelson
   Sans, Latin only) is embedded as a subset of the letters used. For
   Chinese, Tamil or other scripts, declare a font asset and name it:
   `assets: { cjk: { kind: font, title: Chinese font } }`, `style: { font:

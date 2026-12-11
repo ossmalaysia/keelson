@@ -1232,7 +1232,7 @@ pub fn rules(db: &Connection, contract: &Value, ent: &str, id: Option<&str>, ede
     if let Some(t) = mv {
         approvals::apply(&loader, ent, edef, id, old, t, actor, &mut rec)?;
     }
-    approvals::protect_set_fields(edef, mv, old, &rec)?;
+    approvals::protect_set_fields(edef, mv, old, &rec, actor)?;
     numbering::protect(edef, old, &rec)?;
     // a connector's fields: only the connector changes them
     connectors::protect(edef, actor, old, &rec)?;

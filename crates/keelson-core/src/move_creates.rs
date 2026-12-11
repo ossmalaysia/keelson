@@ -30,7 +30,8 @@
 //!   what its maker could not read.
 //! - **`for_each: { entity, via, where }`** makes one record per linked
 //!   record (the lines of the record moving), its values worked out on each
-//!   line (`count.zone` reads back through the link). At most 200.
+//!   line (`count.zone` reads back through the link). Every line must be
+//!   readable before filtering, and `where` must read visible values. At most 200.
 //! - **The record's own lock** does not stop the records its own move makes
 //!   (a count `SUBMITTED` in `lock_states` can post its movements when it is
 //!   approved); every other lock does.
@@ -62,7 +63,7 @@ pub fn run(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str,
         let target = c.get("entity").and_then(Value::as_str).unwrap_or("");
         let rows: Vec<(String, Value)> = match c.get("for_each") {
             None => vec![(ent.to_string(), rec.clone())],
-            Some(fe) => lines(db, contract, id, fe)?,
+            Some(fe) => lines(db, contract, id, fe, actor, move_name)?,
         };
         if rows.len() > MAX_ROWS {
             return Err((422, "too_many_records", format!("the move {} would make more than {} {} records", move_name, MAX_ROWS, target), None));
@@ -86,16 +87,29 @@ pub fn run(db: &Connection, contract: &Value, ent: &str, edef: &Value, id: &str,
 
 /// The records `for_each` reaches: those of `entity` whose `via` is `id`, that
 /// `where` holds for, oldest first, each worked out for its rules.
-fn lines(db: &Connection, contract: &Value, id: &str, fe: &Value) -> Result<Vec<(String, Value)>, ApiErr> {
+fn lines(db: &Connection, contract: &Value, id: &str, fe: &Value, actor: &Actor, move_name: &str) -> Result<Vec<(String, Value)>, ApiErr> {
     let lent = fe.get("entity").and_then(Value::as_str).unwrap_or("");
     let via = fe.get("via").and_then(Value::as_str).unwrap_or("");
     let ldef = &contract["entities"][lent];
     let loader = lookups::Loader::new(db, contract);
+    let rows: Vec<Value> = loader.children(lent, via, id).into_iter().map(|(lid, mut row)| {
+        row["id"] = Value::String(lid);
+        row
+    }).collect();
+    let count = rows.len();
+    let rows = access::readable(&access::Links::new(db, contract), ldef, actor, rows);
+    if rows.len() != count {
+        return Err((403, "not_allowed", format!("the move {} would use records you may not read", move_name), None));
+    }
+    let filter = fe.get("where").and_then(Value::as_str);
+    if filter.is_some_and(|w| reveals(contract, ldef, actor, w)) {
+        return Err((403, "not_allowed", format!("the move {} filters on a value you may not read; ask someone who can read it", move_name), None));
+    }
     let mut out = vec![];
-    for (lid, mut l) in loader.children(lent, via, id) {
-        l["id"] = Value::String(lid.clone());
+    for mut l in rows {
+        let lid = l["id"].as_str().unwrap_or("").to_string();
         work_out(&loader, lent, ldef, Some(&lid), &mut l);
-        if let Some(w) = fe.get("where").and_then(Value::as_str) {
+        if let Some(w) = filter {
             if eval(db, contract, lent, ldef, &l, w).map_err(|e| (422, "rule_error", e, None))? != Value::Bool(true) {
                 continue;
             }
@@ -154,7 +168,14 @@ pub fn check(c: &Value, at: &str, ename: &str, edef: &Value, t: &Value) -> Vec<S
                 }
                 if let Some(w) = fe.get("where") {
                     match w.as_str() {
-                        Some(w) => errs.extend(crate::changes::expr_errors(c, &format!("{}.for_each.where", at), lent, ldef, w, &["id"])),
+                        Some(w) => {
+                            let at = format!("{}.for_each.where", at);
+                            let mut found = crate::changes::expr_errors(c, &at, lent, ldef, w, &["id"]);
+                            if found.is_empty() {
+                                found.extend(copy_errors(c, &at, lent, ldef, target, tdef, "id", w, None, None));
+                            }
+                            errs.extend(found);
+                        }
                         None => errs.push(format!("{}.for_each.where: must be an expression", at)),
                     }
                 }
@@ -164,12 +185,28 @@ pub fn check(c: &Value, at: &str, ename: &str, edef: &Value, t: &Value) -> Vec<S
         match item.get("data").and_then(Value::as_object) {
             None => errs.push(format!("{}.data: give the values of the new {} as {{ field: expression }}", at, target)),
             Some(data) => {
+                let state = if item.get("for_each").is_none() {
+                    edef.pointer("/lifecycle/field").and_then(Value::as_str).zip(t.get("to"))
+                } else {
+                    None
+                };
+                let link = data.iter().find(|(f, expr)| {
+                    lookups::ref_target(tdef, f) == Some(src_ent.as_str())
+                        && expr.as_str().is_some_and(|s| s.trim() == "id")
+                }).map(|(f, _)| f.as_str());
                 for (f, src) in data {
                     if tdef.pointer(&format!("/fields/{}", f)).is_none() {
                         errs.push(format!("{}.data.{}: not a field of {}", at, f, target));
                     }
                     match src.as_str() {
-                        Some(s) => errs.extend(crate::changes::expr_errors(c, &format!("{}.data.{}", at, f), &src_ent, sdef, s, &["id"])),
+                        Some(s) => {
+                            let at = format!("{}.data.{}", at, f);
+                            let mut found = crate::changes::expr_errors(c, &at, &src_ent, sdef, s, &["id"]);
+                            if found.is_empty() {
+                                found.extend(copy_errors(c, &at, &src_ent, sdef, target, tdef, f, s, state, link));
+                            }
+                            errs.extend(found);
+                        }
                         None => errs.push(format!("{}.data.{}: must be an expression in quotes, e.g. \"'PICK'\" or \"qty * -1\"", at, f)),
                     }
                 }
@@ -177,4 +214,22 @@ pub fn check(c: &Value, at: &str, ename: &str, edef: &Value, t: &Value) -> Vec<S
         }
     }
     errs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_errors(c: &Value, at: &str, source: &str, sdef: &Value, target: &str, tdef: &Value, field: &str, src: &str, state: Option<(&str, &Value)>, link: Option<&str>) -> Vec<String> {
+    let Ok(expr) = keelson_expr::parse(src) else { return vec![] };
+    keelson_expr::paths(&expr).into_iter().filter_map(|p| {
+        // As in automation creates, the source id is a link, not a copied field.
+        if p.as_slice() == ["id"] {
+            return None;
+        }
+        let path = if p.last().is_some_and(|s| s == "id") { &p[..p.len() - 1] } else { &p };
+        let role = match (state, link) {
+            (Some(state), link) => access::move_copy_leak(c, tdef, field, sdef, path, state, link),
+            (None, Some(l)) => access::linked_copy_leak(c, tdef, field, sdef, path, l, false),
+            (None, None) => access::copy_leak(c, tdef, field, sdef, path),
+        }?;
+        Some(access::copy_leak_message(at, &p.join("."), source, target, field, &role, "move"))
+    }).collect()
 }

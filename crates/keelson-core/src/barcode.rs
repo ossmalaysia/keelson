@@ -56,6 +56,14 @@ pub fn rects(code: &Code, w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
     out
 }
 
+/// How many drawing commands the code uses, without building its rectangles.
+pub fn rect_count(code: &Code) -> usize {
+    match code {
+        Code::Bars(bars) => runs(bars).count(),
+        Code::Matrix { size, dark } => dark.chunks(*size).map(|row| runs(row).count()).sum(),
+    }
+}
+
 /// The shape of a code: modules across, and for a QR code modules down.
 pub fn modules(code: &Code) -> (usize, usize) {
     match code {
@@ -74,21 +82,21 @@ pub fn svg(code: &Code, w: f32, h: f32) -> String {
 }
 
 /// `(start, length)` of each run of `true`.
-fn runs(v: &[bool]) -> Vec<(usize, usize)> {
-    let mut out = vec![];
+fn runs(v: &[bool]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut i = 0;
-    while i < v.len() {
-        if v[i] {
-            let s = i;
-            while i < v.len() && v[i] {
-                i += 1;
-            }
-            out.push((s, i - s));
-        } else {
+    std::iter::from_fn(move || {
+        while i < v.len() && !v[i] {
             i += 1;
         }
-    }
-    out
+        if i == v.len() {
+            return None;
+        }
+        let start = i;
+        while i < v.len() && v[i] {
+            i += 1;
+        }
+        Some((start, i - start))
+    })
 }
 
 /// Appends a pattern of alternating bar and space widths, starting with a bar.

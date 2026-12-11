@@ -88,8 +88,24 @@ footer { padding-block: 36px 48px; border-top: 1px solid var(--line); color: var
     </div>
 
     <!-- release-notes:start (generated from release-notes.json by scripts/release-notes.mjs; edit that file) -->
+    <section class="release" id="v0.0.12">
+      <h2><a href="#v0.0.12">0.0.12</a> <span class="meta">11 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <p class="summary">Security and correctness fixes for what 0.0.11 added: moves that make records, running totals, barcodes and the warehouse template. Update if you use any of them.</p>
+      <ul>
+        <li><b>Moves that make records</b> (<code>creates:</code>) now check every linked line they use. If the person making the move may not read one of them, or <code>where</code> uses a value hidden from them, the whole move is refused.</li>
+        <li>The contract check refuses a <code>creates:</code> that would copy a value into a field more people can read, or whose <code>where</code> would give one away. Automations already had this check. <b>Before updating, check a contract that uses <code>creates:</code> on a move</b> with <code>npx @ossmalaysia/keelson@0.0.12 validate contract.yaml</code>: one that did this ran on 0.0.11, but the server will not start with it on 0.0.12. The error names the field that needs a <code>read</code> list.</li>
+        <li><b>Merging records keeps running totals right</b>: totals with <code>store: true</code> are counted again for every record the merge touched, and a merge that would take one below its <code>min</code> is refused, already in the preview. Before, the totals could stay wrong after a merge.</li>
+        <li><b>Barcodes and QR codes count towards a document's size limit</b>, so a document with far too many is refused before it is drawn.</li>
+        <li><b>Warehouse template</b>: approving a stock count or an adjustment now posts its stock movements itself, and nobody can post them by hand. The person who submits an adjustment is recorded by the app, so nobody can approve their own. Receipts, transfers and picks must match the document they come from.</li>
+        <li>An app you already made from the warehouse template keeps its own contract, so updating Keelson does not change it. Compare it with the new template and propose the same changes.</li>
+        <li>A field that a move fills with <code>set</code> can also have <code>default: current_user</code>: it starts with the person who makes the record, and only the move can change it.</li>
+        <li><b>Notifications</b>: the Notifications page has a <b>Turn on</b> button when pop-ups are not on for the device you are using. If a test notification does not show, the result lists what to check.</li>
+      </ul>
+      <p class="links-row"><a href="https://github.com/ossmalaysia/keelson/releases/tag/v0.0.12">Downloads and checksums</a></p>
+    </section>
+
     <section class="release" id="v0.0.11">
-      <h2><a href="#v0.0.11">0.0.11</a> <span class="meta">11 Dec 2026</span> <span class="tag">Latest</span></h2>
+      <h2><a href="#v0.0.11">0.0.11</a> <span class="meta">11 Dec 2026</span></h2>
       <p class="summary">A calendar view, readable Markdown fields, barcodes on documents, a warehouse template, moves and automations that make records, and contract proposals that keep up with each other.</p>
       <ul>
         <li><b>Calendar view</b>: <code>layout: calendar</code> on a view shows records by month or by week, with one row per person, room or any other <code>lane</code>, and a day-by-day list on a phone. It shows only what the person may read.</li>

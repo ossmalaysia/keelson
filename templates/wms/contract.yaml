@@ -180,6 +180,7 @@ entities:
       is corrected by another movement.
     menu: { group: Stock, order: 210 }
     label: number
+    unique: [count, bin_stock]
     fields:
       number: { type: text, numbering: { pattern: "MV-{yyyy}-{seq:6}" } }
       bin_stock: { type: ref, entity: BinStock, required: true, part_of: true }
@@ -191,21 +192,42 @@ entities:
       receipt_line: { type: ref, entity: ReceiptLine, part_of: true }
       transfer: { type: ref, entity: StockTransfer, part_of: true }
       pick_task: { type: ref, entity: PickTask, part_of: true }
-      count_line: { type: ref, entity: CountLine }
-      adjustment: { type: ref, entity: Adjustment }
+      count: { type: ref, entity: CycleCount }
+      count_line: { type: ref, entity: CountLine, part_of: true }
+      adjustment: { type: ref, entity: Adjustment, part_of: true, unique: true }
     computed:
       sku: { type: text, expr: "bin_stock.product.sku" }
       bin_code: { type: text, expr: "bin_stock.bin.code" }
     invariants:
       - { id: qty_not_zero, expr: "qty != 0", message: "A movement needs a quantity other than zero" }
-      - { id: has_source, expr: "receipt_line != null || transfer != null || pick_task != null || count_line != null || adjustment != null", message: "A movement must come from a receipt, transfer, pick, count or adjustment" }
-      - { id: receipt_in, expr: "kind != 'RECEIPT' || (receipt_line != null && qty > 0)", message: "A receipt movement adds stock and names its receipt line" }
-      - { id: pick_out, expr: "kind != 'PICK' || (pick_task != null && qty < 0)", message: "A pick movement takes stock out and names its pick task" }
-      # count and adjustment movements are posted by the approval move itself, so their
-      # documents are locked (SUBMITTED) while the movement is written: no part_of, and
-      # these rules stop a second posting once the document is POSTED
-      - { id: count_while_submitted, expr: "count_line == null || count_line.count.status == 'SUBMITTED'", message: "Count movements are posted only when the count is approved" }
-      - { id: adjustment_while_submitted, expr: "adjustment == null || adjustment.status == 'SUBMITTED'", message: "Adjustment movements are posted only when the adjustment is approved" }
+      - id: has_source
+        expr: >-
+          (kind == 'RECEIPT') == (receipt_line != null)
+          && (kind in ['PUTAWAY', 'TRANSFER']) == (transfer != null)
+          && (kind == 'PICK') == (pick_task != null)
+          && (kind == 'COUNT') == (count_line != null)
+          && (kind == 'COUNT') == (count != null)
+          && (kind == 'ADJUSTMENT') == (adjustment != null)
+        message: "Give only the source document for this kind of movement"
+      - id: receipt_matches
+        expr: "kind != 'RECEIPT' || (qty > 0 && bin_stock.product == receipt_line.product && bin_stock.bin.zone.warehouse == receipt_line.receipt.warehouse)"
+        message: "Receive the line's product into a bin in the receipt's warehouse"
+      - id: transfer_matches
+        expr: >-
+          transfer == null || (kind == if(transfer.kind == 'PUTAWAY', 'PUTAWAY', 'TRANSFER')
+          && ((qty == -transfer.qty && bin_stock == transfer.from_stock) || (qty == transfer.qty && bin_stock == transfer.to_stock)))
+        message: "Post the transfer quantity out of its source bin or into its destination bin, with the matching movement kind"
+      - id: pick_matches
+        expr: "kind != 'PICK' || (qty < 0 && -qty <= pick_task.qty && bin_stock == pick_task.bin_stock)"
+        message: "Pick from the task's bin stock, up to the task quantity"
+      # These documents are locked when a posting can be made. Only their
+      # own approval moves can write parts at that point.
+      - id: count_posted
+        expr: "count_line == null || (count == count_line.count && count.status == 'POSTED' && bin_stock == count_line.bin_stock)"
+        message: "Count movements are posted only by the count's approval"
+      - id: adjustment_posted
+        expr: "adjustment == null || (adjustment.status == 'POSTED' && bin_stock == adjustment.bin_stock && qty == adjustment.qty)"
+        message: "Adjustment movements are posted only by the adjustment's approval"
     list: [number, posted_at, kind, sku, bin_code, qty, posted_by]
     sort: -posted_at
     page_size: 50
@@ -240,6 +262,7 @@ entities:
       - { id: same_product, expr: "from_stock.product == to_stock.product", message: "Both bins must hold the same product" }
       - { id: same_lot, expr: "coalesce(from_stock.lot, '') == coalesce(to_stock.lot, '') && from_stock.expiry == to_stock.expiry && from_stock.received_on == to_stock.received_on", message: "Both bins must hold the same lot, with the same expiry and received date" }
       - { id: different_bins, expr: "from_stock != to_stock", message: "Choose two different bins" }
+      - { id: posting_limits, expr: "moved_out >= -qty && moved_in <= qty", message: "This transfer already has all its stock posted in that direction" }
     lifecycle:
       field: status
       initial: OPEN
@@ -516,6 +539,7 @@ entities:
       - { id: qty_positive, expr: "qty > 0", message: "Quantity must be more than zero" }
       - { id: order_matches_line, expr: "order == order_line.order" }
       - { id: product_matches_line, expr: "bin_stock.product == order_line.product", message: "The bin holds a different product from the order line" }
+      - { id: posting_limit, expr: "posted >= -qty", message: "This pick already has all its stock posted" }
       - { id: pick_oldest_first, expr: "status != 'OPEN' || oldest_first || trim(coalesce(skip_reason, '')) != ''", message: "An older lot of this product is free in another bin (earliest expiry first for FEFO, oldest received first for FIFO): pick from it, or give a reason to skip it" }
     lifecycle:
       field: status
@@ -563,7 +587,7 @@ entities:
       line_count: { type: number, rollup: { entity: CountLine, via: count, op: count } }
       uncounted: { type: number, rollup: { entity: CountLine, via: count, op: count, where: "counted_qty == null" } }
       variance_units: { type: number, label: Absolute variance (units), rollup: { entity: CountLine, via: count, op: sum, field: abs_variance } }
-      unposted_lines: { type: number, rollup: { entity: CountLine, via: count, op: count, where: "variance != 0" } }
+      posted_lines: { type: number, rollup: { entity: CountLine, via: count, op: count, where: "movement_count > 0" } }
     lifecycle:
       field: status
       initial: PLANNED
@@ -580,9 +604,13 @@ entities:
           to: POSTED
           roles: [supervisor]
           approval: true
-          guard: "counted_by != user.name && unposted_lines == 0 && (variance_units <= 10 || 'manager' in user.roles)"
-          message: "Someone other than the counter approves; post a count movement for every variance; over 10 units of variance a manager must approve"
+          guard: "counted_by != approved_by && posted_lines == 0 && (variance_units <= 10 || 'manager' in user.roles)"
+          message: "Someone other than the counter approves, and over 10 units of variance a manager must approve. The count must have no existing postings."
           set: { approved_by: current_owner, approved_on: today }
+          creates:
+            - entity: StockMovement
+              for_each: { entity: CountLine, via: count, where: "variance != 0" }
+              data: { bin_stock: "bin_stock", qty: "variance", kind: "'COUNT'", count: "count", count_line: "id", posted_at: "now()" }
         - name: recount
           title: Send back for recount
           from: [SUBMITTED]
@@ -601,6 +629,7 @@ entities:
   CountLine:
     title: Count line
     menu: false
+    unique: [count, bin_stock]
     fields:
       count: { type: ref, entity: CycleCount, required: true, part_of: true }
       bin_stock: { type: ref, entity: BinStock, required: true }
@@ -610,14 +639,17 @@ entities:
       sku: { type: text, expr: "bin_stock.product.sku" }
       system_qty: { type: number, expr: "bin_stock.on_hand" }
       posted: { type: number, rollup: { entity: StockMovement, via: count_line, op: sum, field: qty } }
-      variance: { type: number, label: Variance still to post, expr: "if(counted_qty == null, 0, counted_qty - coalesce(bin_stock.on_hand, 0))" }
-      abs_variance: { type: number, expr: "abs(variance) + abs(coalesce(posted, 0))" }
+      movement_count: { type: number, rollup: { entity: StockMovement, via: count_line, op: count } }
+      variance: { type: number, label: Current variance, expr: "if(counted_qty == null, 0, counted_qty - coalesce(bin_stock.on_hand, 0))" }
+      posted_variance: { type: number, label: Variance, expr: "if(count.status == 'POSTED', coalesce(posted, 0), variance)" }
+      abs_variance: { type: number, expr: "abs(posted_variance)" }
     invariants:
       - { id: counted_not_negative, expr: "counted_qty == null || counted_qty >= 0", message: "A count cannot be negative" }
-    list: [bin_code, sku, counted_qty, variance]
+    list: [bin_code, sku, counted_qty, posted_variance]
     access:
       - { roles: [picker, receiver], allow: [read, update] }
       - { roles: [supervisor], allow: [all] }
+      - { roles: [ops_bot], allow: [read] }
 
   Adjustment:
     description: A stock correction outside a count (damage, expiry, found stock). Needs a supervisor's approval; over RM 500 a manager's.
@@ -637,7 +669,7 @@ entities:
       sku: { type: text, expr: "bin_stock.product.sku" }
       bin_code: { type: text, expr: "bin_stock.bin.code" }
       value: { type: money, currency: MYR, expr: "abs(qty) * bin_stock.product.unit_cost" }
-      posted: { type: number, rollup: { entity: StockMovement, via: adjustment, op: sum, field: qty } }
+      movement_count: { type: number, rollup: { entity: StockMovement, via: adjustment, op: count } }
     invariants:
       - { id: qty_not_zero, expr: "qty != 0", message: "Give a quantity other than zero" }
     lifecycle:
@@ -648,16 +680,19 @@ entities:
       lock_terminal: true
       lock_states: [SUBMITTED]
       transitions:
-        - { name: submit, from: [DRAFT], to: SUBMITTED }
+        - { name: submit, from: [DRAFT], to: SUBMITTED, set: { requested_by: current_owner } }
         - name: post
           title: Approve and post
           from: [SUBMITTED]
           to: POSTED
           roles: [supervisor]
           approval: true
-          guard: "requested_by != user.name && posted == qty && (coalesce(value, 0) <= 500 || 'manager' in user.roles)"
-          message: "Someone other than the requester approves, the adjustment movement is posted in the same step, and over RM 500 a manager must approve"
+          guard: "requested_by != approved_by && movement_count == 0 && (coalesce(value, 0) <= 500 || 'manager' in user.roles)"
+          message: "Someone other than the requester approves, and over RM 500 a manager must approve. The adjustment must have no existing postings."
           set: { approved_by: current_owner }
+          creates:
+            - entity: StockMovement
+              data: { bin_stock: "bin_stock", qty: "qty", kind: "'ADJUSTMENT'", adjustment: "id", posted_at: "now()" }
         - name: reject
           from: [SUBMITTED]
           to: REJECTED
@@ -668,6 +703,7 @@ entities:
     list: [number, sku, bin_code, qty, reason, requested_by, status]
     access:
       - { roles: [receiver, picker], allow: [read, create, update], where: "requested_by == user.name" }
+      - { roles: [receiver, picker, ops_bot], allow: [read], where: "status == 'POSTED'" }
       - { roles: [supervisor], allow: [all] }
 
 views:

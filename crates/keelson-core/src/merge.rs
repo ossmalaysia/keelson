@@ -29,7 +29,7 @@
 //! merge until the send is finished. Refused (`501`) where a write cannot be
 //! undone (Cloudflare Worker).
 use crate::auth::Actor;
-use crate::{access, audit, dberr, get_one, labels, now, params, ApiErr, Connection};
+use crate::{access, audit, dberr, get_one, labels, now, params, stored_rollups, ApiErr, Connection};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -544,6 +544,17 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
     let token = b.get("confirm_token").and_then(|t| t.as_str()).unwrap_or("");
     if token.is_empty() {
         let (p, vias) = plan()?;
+        let defs = stored_rollups::defs(contract);
+        if affects_rollups(&p, &defs) {
+            // The same recount as confirmation, with every write undone.
+            db.transaction(|| -> Result<(), ApiErr> {
+                db.execute_batch("SAVEPOINT merge_preview").map_err(dberr)?;
+                let mut touched = BTreeMap::new();
+                let result = apply(&view, &p, &mut touched).and_then(|_| recount_rollups(&view, &defs, &touched));
+                db.execute_batch("ROLLBACK TO SAVEPOINT merge_preview; RELEASE SAVEPOINT merge_preview").map_err(dberr)?;
+                result
+            }).map_err(dberr).and_then(|r| r).map_err(|e| view.api_error(e))?;
+        }
         let mut buf = [0u8; 32];
         getrandom::getrandom(&mut buf).map_err(|e| (500, "no_random", e.to_string(), None))?;
         let token = format!("mt_{}", hex(&buf));
@@ -577,6 +588,7 @@ pub fn run(db: &Connection, contract: &Value, actor: &Actor, ent: &str, keep_id:
         let out = shown(&view, &p, &vias);
         let mut touched = BTreeMap::new();
         apply(&view, &p, &mut touched)?;
+        recount_rollups(&view, &stored_rollups::defs(contract), &touched)?;
         check_end(&view, &out, &touched)?;
         let (who, surface) = crate::ctx();
         db.execute(
@@ -623,9 +635,7 @@ fn apply(view: &View<'_>, p: &Value, touched: &mut BTreeMap<(String, String), Ma
         apply(view, &c["plan"], touched)?;
     }
     let mut remember = |entity: &str, id: &str, data: &Map<String, Value>| {
-        touched.entry((entity.to_string(), id.to_string())).or_insert_with(|| {
-            if actor.all_data { Map::new() } else { data.clone() }
-        });
+        touched.entry((entity.to_string(), id.to_string())).or_insert_with(|| data.clone());
     };
     for mv in p["moves"].as_array().into_iter().flatten() {
         let other = mv["entity"].as_str().unwrap_or("");
@@ -681,7 +691,11 @@ fn apply(view: &View<'_>, p: &Value, touched: &mut BTreeMap<(String, String), Ma
                     return Err((409, "in_use", message, None));
                 }
             }
+            if let Some(data) = raw(db, ent, drop_id) {
+                remember(ent, drop_id, &data);
+            }
             db.execute(&format!("DELETE FROM \"{}\" WHERE id = ?1", ent), params![drop_id]).map_err(dberr)?;
+            db.execute("DELETE FROM _rollup_values WHERE entity = ?1 AND id = ?2", params![ent, drop_id]).map_err(dberr)?;
             audit(db, ent, drop_id, &format!("merged into {} and deleted", keep_id));
             crate::automations::clock::on_delete(db, ent, drop_id);
             crate::files::detach_record(db, ent, drop_id);
@@ -695,6 +709,48 @@ fn apply(view: &View<'_>, p: &Value, touched: &mut BTreeMap<(String, String), Ma
                 }
                 put(db, ent, edef, drop_id, data, &format!("merged into {}", keep_id))?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn affects_rollups(p: &Value, defs: &[stored_rollups::Def<'_>]) -> bool {
+    let relevant = |e: &Value| defs.iter().any(|d| e == d.parent || e == d.child);
+    relevant(&p["entity"])
+        || p["moves"].as_array().into_iter().flatten().any(|m| relevant(&m["entity"]))
+        || p["collapse"].as_array().into_iter().flatten().any(|m| affects_rollups(&m["plan"], defs))
+}
+
+/// Use the before and final links to find just the parents affected by the
+/// merge. Skip deleted parents and test surviving floors on the final totals.
+fn recount_rollups(view: &View<'_>, defs: &[stored_rollups::Def<'_>], touched: &BTreeMap<(String, String), Map<String, Value>>) -> Result<(), ApiErr> {
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let after: BTreeMap<_, _> = touched.keys().map(|(ent, id)| ((ent.as_str(), id.as_str()), raw(view.db, ent, id))).collect();
+    for d in defs {
+        let mut parents = BTreeSet::new();
+        for ((ent, id), before) in touched {
+            let new = after[&(ent.as_str(), id.as_str())].as_ref();
+            if ent == d.parent && new.is_some() {
+                parents.insert(id.as_str());
+            }
+            if ent == d.child {
+                parents.extend([Some(before), new].into_iter().flatten().filter_map(|r| r.get(d.via).and_then(Value::as_str)));
+            }
+        }
+        for id in parents {
+            if after.get(&(d.parent, id)).is_some_and(Option::is_none) {
+                continue;
+            }
+            stored_rollups::recount(view.db, d, id).map_err(|mut e| {
+                // A floor's message is contract text and contains no record
+                // values. Keep the field itself out of a restricted reply.
+                if !view.actor.all_data && e.3.is_some() {
+                    e.3 = None;
+                }
+                e
+            })?;
         }
     }
     Ok(())

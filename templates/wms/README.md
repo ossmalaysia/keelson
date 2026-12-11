@@ -37,15 +37,18 @@ Roles: `receiver`, `picker`, `supervisor`, `manager`, and `ops_bot` for automati
 
 ### How stock works
 
-- **The ledger is the truth.** `StockMovement` is append-only (people can read
-  and create, never edit or delete). `BinStock.on_hand` is the sum of its
+- **The ledger is the truth.** Floor roles can read movements and post
+  receipts, transfers and picks. `BinStock.on_hand` is the sum of its
   movements, `reserved` the open picks, `available` the difference.
 - **Stock cannot go negative or be over-allocated**: invariants on BinStock,
   re-checked on every movement.
-- **Postings are a single step.** A receipt, putaway, pick, count or adjustment
-  posts its movements and makes its move in one `POST /api/v1/batch`; each
-  move's guard checks that what was posted matches (e.g. a pick posts exactly
-  `-picked_qty`). Once the document is final, its movements are locked.
+- **Postings are a single step.** Clients batch receipt, transfer and pick
+  movements with their document move. The ledger checks the source document,
+  product, bin and quantity that apply to each movement. A supervisor approves
+  counts and adjustments with one move from the record or approval inbox.
+  The move posts the adjustment or one movement per count line with a
+  variance. Clients cannot post either kind directly. Once the document is
+  final, its movements are locked.
 - **Scans are guards.** A pick needs the scanned bin and barcode to match; a
   putaway needs the destination bin. A scanner that types into the field works.
 - **Pick rules by lot.** Each product has a *pick rule*. `ANY` (the default)
@@ -57,9 +60,11 @@ Roles: `receiver`, `picker`, `supervisor`, `manager`, and `ops_bot` for automati
   *reason to skip an older lot*, kept on the pick. Pick lists show the lot
   and expiry, transfers keep lots apart, and lot numbers are searchable for
   recalls.
-- **Approvals.** A count is approved by someone other than the counter;
-  more than 10 units of variance needs a manager. An adjustment worth more than
-  RM 500 needs a manager.
+- **Approvals.** The submit move records who submitted the count or adjustment.
+  Someone else approves. More than 10 units of count variance or an adjustment
+  worth more than RM 500 needs a manager. Count each stock location once per
+  count. Posted adjustments are visible to ledger readers. A floor worker's
+  draft or pending adjustments are visible to that worker and supervisors.
 - An approved count stamps the zone's `last_counted` (automation).
 
 ## Known limits and the engine changes that lift them
@@ -70,7 +75,7 @@ the template works today without them.
 | Gap | Effect today | Engine change |
 |---|---|---|
 | Totals are worked out from every movement on each read | A bin with ~12k movements takes ~0.8 s to read | Kept totals: `store: true` on a rollup (PR 78) |
-| The built-in screen and inbox make a move as one save | A picker can't confirm a pick, and a supervisor can't approve a count or adjustment, from the built-in screen; it needs a client that sends a batch | `creates:` on a transition (PR 80) |
+| The built-in screen and inbox make a move as one save | Pick and transfer confirmation still needs a client that sends a batch | `creates:` on a transition (PR 80) |
 | An empty sum showed `-0` | Cosmetic | PR 79 |
 | Move dialog spacing | Cosmetic | PR 77 |
 | A label or sort can't use a link's value | BinStock's label is a number pattern; a pick list can't sort by bin code | Sort by a computed value (PR 82), `{link.field}` in labels (PR 83) |
@@ -83,8 +88,9 @@ the template works today without them.
 ### Upgrading once they merge
 
 - On `BinStock.on_hand` and `ReceiptLine.received_qty`, add `store: true`.
-- On `StockTransfer.confirm`, `PickTask.confirm`, `CycleCount.post` and
-  `Adjustment.post`, replace the "posted matches" guard with `creates:`, e.g.
+- To make `StockTransfer.confirm` or `PickTask.confirm` post from the built-in
+  screen, use `creates:` as the two approval moves already do, and move the
+  posting check to the created records. For example, a pick can post with
 
   ```yaml
   creates:
@@ -92,17 +98,6 @@ the template works today without them.
       data: { bin_stock: "bin_stock", qty: "-picked_qty", kind: "'PICK'", pick_task: "id", posted_at: "now()" }
   ```
 
-  and for a count, one movement per line with a variance:
-
-  ```yaml
-  creates:
-    - entity: StockMovement
-      for_each: { entity: CountLine, via: count, where: "variance != 0" }
-      data: { bin_stock: "bin_stock", qty: "variance", kind: "'COUNT'", count_line: "id", posted_at: "now()" }
-  ```
-
-  Then make `StockMovement.count_line` and `adjustment` `part_of: true` (so they
-  lock with their document) and drop the `*_while_submitted` rules.
 - On `StockMovement.posted_at`, add `default: now` (and drop `posted_at` from
   the `creates:` data above).
 - To allocate picks when an order is released, give `BinStock.product` nothing

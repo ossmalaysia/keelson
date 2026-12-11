@@ -203,6 +203,32 @@ fn below(d: &Def) -> ApiErr {
     (422, "invariant_failed", msg, Some(d.name.to_string()))
 }
 
+/// Recounts one parent's final children after a merge. Take the same row
+/// lock as an ordinary delta first, so a concurrent write either contributes
+/// to the recount or applies its delta to the recounted value.
+pub(crate) fn recount(db: &Connection, d: &Def, id: &str) -> Result<(), ApiErr> {
+    db.execute(
+        "INSERT INTO _rollup_values (entity, id, name, value) VALUES (?1, ?2, ?3, 0) \
+         ON CONFLICT (entity, id, name) DO UPDATE SET value = _rollup_values.value",
+        params![d.parent, id, d.name],
+    ).map_err(crate::dberr)?;
+    let mut stmt = db.prepare(&format!("SELECT data FROM \"{}\" WHERE {} = ?1", d.child, db.data_field(d.via))).map_err(crate::dberr)?;
+    let mut total = 0_i128;
+    for row in stmt.query_map(params![id], |r| r.get::<_, String>(0)).map_err(crate::dberr)? {
+        let row = row.map_err(crate::dberr)?;
+        if let Some((_, amount)) = serde_json::from_str::<Value>(&row).ok().and_then(|r| d.contribution(&r)) {
+            total += i128::from(amount);
+        }
+    }
+    if d.min.is_some_and(|min| total < i128::from((min * SCALE).round() as i64)) {
+        return Err(below(d));
+    }
+    let total = i64::try_from(total).map_err(|_| (422, "invariant_failed", "the merge would take a kept total outside its supported range".into(), None))?;
+    db.execute("UPDATE _rollup_values SET value = ?4 WHERE entity = ?1 AND id = ?2 AND name = ?3", params![d.parent, id, d.name, total])
+        .map_err(crate::dberr)?;
+    Ok(())
+}
+
 /// Builds every kept rollup whose definition is new or changed since it was
 /// last built, from the children as stored. Run when the contract loads.
 pub fn refresh(db: &Connection, contract: &Value) {
